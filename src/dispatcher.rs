@@ -1,18 +1,15 @@
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
+use crate::assinatura::assinar;
 use crate::cache::CacheAssinantes;
 use crate::db;
 use crate::modelos::Entrega;
-
-type HmacSha256 = Hmac<Sha256>;
 
 const TETO_BACKOFF_MS: u64 = 3_600_000;
 
@@ -23,24 +20,6 @@ pub fn backoff_ms(base: u64, tentativa: u32) -> u64 {
     let expoente = tentativa - 1;
     let fator = 1u64.checked_shl(expoente).unwrap_or(u64::MAX);
     base.saturating_mul(fator).min(TETO_BACKOFF_MS)
-}
-
-pub fn assinar(segredo: &[u8], corpo: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(segredo).expect("HMAC aceita qualquer tamanho de chave");
-    mac.update(corpo);
-    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
-}
-
-pub fn verificar_assinatura(segredo: &[u8], corpo: &[u8], cabecalho: &str) -> bool {
-    let Some(hex_str) = cabecalho.strip_prefix("sha256=") else {
-        return false;
-    };
-    let Ok(esperado) = hex::decode(hex_str) else {
-        return false;
-    };
-    let mut mac = HmacSha256::new_from_slice(segredo).expect("HMAC aceita qualquer tamanho de chave");
-    mac.update(corpo);
-    mac.verify_slice(&esperado).is_ok()
 }
 
 pub async fn executar(

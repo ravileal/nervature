@@ -5,15 +5,17 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use tokio::sync::watch;
+use tracing::error;
 
 use crate::cache::CacheAssinantes;
 use crate::db;
-use crate::dispatcher::verificar_assinatura;
-use crate::modelos::{EventoAceito, NovoAssinanteRequest, NovoTipoRequest};
+use crate::modelos::{NovoAssinanteRequest, NovoTipoRequest};
+use crate::servico::{self, ErroIngestao};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,33 +44,49 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+fn erro_interno(erro: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "erro": erro.to_string() })),
+    )
+}
+
+fn json_status<T: Serialize>(status: StatusCode, valor: &T) -> (StatusCode, Json<Value>) {
+    match serde_json::to_value(valor) {
+        Ok(valor) => (status, Json(valor)),
+        Err(e) => {
+            error!("falha ao serializar resposta: {}", e);
+            erro_interno(&e)
+        }
+    }
+}
+
 async fn saude() -> impl IntoResponse {
     Json(json!({ "ok": true, "versao": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn metricas(State(state): State<AppState>) -> impl IntoResponse {
-    let pool = &state.pool;
+    match coletar_metricas(&state.pool).await {
+        Ok(valor) => (StatusCode::OK, Json(valor)),
+        Err(e) => {
+            error!("falha ao coletar metricas: {}", e);
+            erro_interno(&e)
+        }
+    }
+}
 
-    let eventos_total = db::contar(pool, "SELECT COUNT(*) FROM eventos").await.unwrap_or(0);
-    let tentativas_total = db::contar(pool, "SELECT COUNT(*) FROM tentativas")
-        .await
-        .unwrap_or(0);
-    let topicos = db::contar(pool, "SELECT COUNT(*) FROM topicos").await.unwrap_or(0);
-    let assinantes = db::contar(pool, "SELECT COUNT(*) FROM assinantes")
-        .await
-        .unwrap_or(0);
+async fn coletar_metricas(pool: &SqlitePool) -> anyhow::Result<Value> {
+    let eventos_total = db::contar(pool, "SELECT COUNT(*) FROM eventos").await?;
+    let tentativas_total = db::contar(pool, "SELECT COUNT(*) FROM tentativas").await?;
+    let topicos = db::contar(pool, "SELECT COUNT(*) FROM topicos").await?;
+    let assinantes = db::contar(pool, "SELECT COUNT(*) FROM assinantes").await?;
 
     let mut entregas = Map::new();
-    match db::entregas_por_status(pool).await {
-        Ok(linhas) => {
-            for (status, total) in linhas {
-                entregas.insert(status, json!(total));
-            }
-        }
-        Err(_) => {}
+    for (status, total) in db::entregas_por_status(pool).await? {
+        entregas.insert(status, json!(total));
     }
 
-    Json(json!({
+    Ok(json!({
         "eventos_total": eventos_total,
         "entregas": Value::Object(entregas),
         "tentativas_total": tentativas_total,
@@ -92,22 +110,16 @@ async fn criar_topico(
     match db::criar_topico(&state.pool, &nome, req.descricao.as_deref()).await {
         Ok(topico) => {
             state.sinalizar_recarga();
-            (StatusCode::CREATED, Json(serde_json::to_value(topico).unwrap()))
+            json_status(StatusCode::CREATED, &topico)
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "erro": e.to_string() })),
-        ),
+        Err(e) => erro_interno(&e),
     }
 }
 
 async fn listar_topicos(State(state): State<AppState>) -> impl IntoResponse {
     match db::listar_topicos(&state.pool).await {
-        Ok(topicos) => (StatusCode::OK, Json(serde_json::to_value(topicos).unwrap())),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "erro": e.to_string() })),
-        ),
+        Ok(topicos) => json_status(StatusCode::OK, &topicos),
+        Err(e) => erro_interno(&e),
     }
 }
 
@@ -124,12 +136,7 @@ async fn criar_assinante(
                 Json(json!({ "erro": "topico inexistente" })),
             )
         }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "erro": e.to_string() })),
-            )
-        }
+        Err(e) => return erro_interno(&e),
     };
 
     if req.url.trim().is_empty() {
@@ -155,10 +162,7 @@ async fn criar_assinante(
                 })),
             )
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "erro": e.to_string() })),
-        ),
+        Err(e) => erro_interno(&e),
     }
 }
 
@@ -168,107 +172,45 @@ async fn receber_evento(
     headers: HeaderMap,
     corpo: Bytes,
 ) -> impl IntoResponse {
-    if let Some(segredo) = state.hmac_segredo.as_deref() {
-        let cabecalho = headers
-            .get("X-Assinatura")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        if !verificar_assinatura(segredo.as_bytes(), &corpo, cabecalho) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "erro": "assinatura invalida" })),
-            );
-        }
-    }
-
-    let topico = match db::buscar_topico_por_nome(&state.pool, &topico).await {
-        Ok(Some(t)) => t,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "erro": "topico inexistente" })),
-            )
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "erro": e.to_string() })),
-            )
-        }
-    };
-
-    let payload = String::from_utf8_lossy(&corpo).to_string();
+    let assinatura = headers
+        .get("X-Assinatura")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
     let chave = headers
         .get("X-Idempotencia")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-
-    if let Some(chave) = chave.as_deref() {
-        match db::evento_por_chave(&state.pool, chave).await {
-            Ok(Some(evento)) => {
-                return (
-                    StatusCode::OK,
-                    Json(serde_json::to_value(EventoAceito {
-                        id: evento.id,
-                        entregas_criadas: 0,
-                        duplicado: true,
-                    })
-                    .unwrap()),
-                )
-            }
-            Ok(None) => {}
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "erro": e.to_string() })),
-                )
-            }
-        }
-    }
-
     let cabecalhos = serializar_cabecalhos(&headers);
 
-    let evento = match db::inserir_evento(
+    let resultado = servico::ingerir_evento(
         &state.pool,
-        topico.id,
-        &payload,
+        &state.cache,
+        state.hmac_segredo.as_deref().map(|s| s.as_str()),
+        &topico,
+        &corpo,
         cabecalhos.as_deref(),
         chave.as_deref(),
+        &assinatura,
     )
-    .await
-    {
-        Ok(e) => e,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "erro": e.to_string() })),
-            )
-        }
-    };
+    .await;
 
-    let entregas_criadas = match db::criar_entregas_para_evento(&state.pool, evento.id, topico.id)
-        .await
-    {
-        Ok(n) => n,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "erro": e.to_string() })),
-            )
-        }
-    };
-
-    (
-        StatusCode::ACCEPTED,
-        Json(
-            serde_json::to_value(EventoAceito {
-                id: evento.id,
-                entregas_criadas,
-                duplicado: false,
-            })
-            .unwrap(),
+    match resultado {
+        Ok(aceito) if aceito.duplicado => json_status(StatusCode::OK, &aceito),
+        Ok(aceito) => json_status(StatusCode::ACCEPTED, &aceito),
+        Err(ErroIngestao::AssinaturaInvalida) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "erro": "assinatura invalida" })),
         ),
-    )
+        Err(ErroIngestao::TopicoInexistente) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "erro": "topico inexistente" })),
+        ),
+        Err(ErroIngestao::Interno(e)) => {
+            error!("falha ao ingerir evento: {}", e);
+            erro_interno(&e)
+        }
+    }
 }
 
 fn serializar_cabecalhos(headers: &HeaderMap) -> Option<String> {
@@ -304,11 +246,8 @@ async fn listar_entregas(
     )
     .await
     {
-        Ok(entregas) => (StatusCode::OK, Json(serde_json::to_value(entregas).unwrap())),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "erro": e.to_string() })),
-        ),
+        Ok(entregas) => json_status(StatusCode::OK, &entregas),
+        Err(e) => erro_interno(&e),
     }
 }
 
@@ -325,9 +264,6 @@ async fn reenviar_entrega(
             StatusCode::NOT_FOUND,
             Json(json!({ "erro": "entrega inexistente" })),
         ),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "erro": e.to_string() })),
-        ),
+        Err(e) => erro_interno(&e),
     }
 }

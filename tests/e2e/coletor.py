@@ -19,7 +19,9 @@ FALHAR_ATE = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 FALHAR_SEMPRE = len(sys.argv) > 4 and sys.argv[4] == "falhar_sempre"
 # SINK_ATRASO=n: demora n segundos antes de responder (segura a entrega em 'em_entrega')
 ATRASO = int(os.environ.get("SINK_ATRASO", "0"))
-
+# SINK_HOST: interface de escuta. 127.0.0.1 para teste rodando no host do bus;
+# 0.0.0.0 quando o coletor roda em OUTRO container (senao o bus nao o alcanca).
+HOST = os.environ.get("SINK_HOST", "127.0.0.1")
 contador = defaultdict(int)
 trava = threading.Lock()
 
@@ -52,5 +54,5 @@ class H(BaseHTTPRequestHandler):
         pass
 
 
-print(f"[{NOME}] ouvindo :{PORTA} falhar_ate={FALHAR_ATE} sempre={FALHAR_SEMPRE}", flush=True)
-HTTPServer(("127.0.0.1", PORTA), H).serve_forever()
+print(f"[{NOME}] ouvindo {HOST}:{PORTA} falhar_ate={FALHAR_ATE} sempre={FALHAR_SEMPRE}", flush=True)
+HTTPServer((HOST, PORTA), H).serve_forever()
