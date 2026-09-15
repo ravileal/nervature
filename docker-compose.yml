@@ -1,0 +1,18 @@
+services:
+  webhook-bus:
+    build: .
+    restart: unless-stopped
+    volumes:
+      - ./dados:/dados
+    command: ["--db", "/dados/bus.db", "--porta", "8095", "--retencao-dias", "30"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8095/saude"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # Na LAN o acesso e feito por um reverse proxy (nginx) que roteia pelo Host
+    # header; por isso a porta nao e publicada por padrao. Para expor direto
+    # (apenas para testes locais), descomente:
+    # ports:
+    #   - "8095:8095"

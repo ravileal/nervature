@@ -1,0 +1,6 @@
+target/
+dados/
+*.db
+*.db-wal
+*.db-shm
+*.log

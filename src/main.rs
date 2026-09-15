@@ -1,0 +1,123 @@
+use anyhow::Result;
+use clap::Parser;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::watch;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+use webhook_bus::api::{self, AppState};
+use webhook_bus::cache::CacheAssinantes;
+use webhook_bus::{db, dispatcher, retencao};
+
+#[derive(Debug, Parser)]
+#[command(name = "webhook-bus", version, about = "Hub de eventos por webhook")]
+struct Args {
+    /// Porta HTTP
+    #[arg(long, default_value_t = 8095)]
+    porta: u16,
+
+    /// Caminho do banco SQLite
+    #[arg(long, default_value = "./bus.db")]
+    db: String,
+
+    /// Segredo global para exigir HMAC-SHA256 (X-Assinatura) no POST /eventos
+    #[arg(long)]
+    hmac_segredo: Option<String>,
+
+    /// Dias de retencao das entregas (0 = desligado)
+    #[arg(long, default_value_t = 30)]
+    retencao_dias: i64,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .init();
+
+    let args = Args::parse();
+
+    let pool = db::init(&args.db).await?;
+
+    let recuperadas = db::recuperar_em_entrega(&pool).await?;
+    if recuperadas > 0 {
+        warn!(
+            "boot: {} entregas presas em 'em_entrega' devolvidas para 'pendente'",
+            recuperadas
+        );
+    } else {
+        info!("boot: nenhuma entrega presa em 'em_entrega'");
+    }
+
+    let cache = Arc::new(CacheAssinantes::novo());
+    let total = cache.carregar(&pool).await?;
+    tracing::info!("{} assinantes ativos carregados no cache", total);
+
+    let (recarga_tx, recarga_rx) = watch::channel(0u64);
+    let (encerrar_tx, encerrar_rx) = watch::channel(false);
+
+    let pool_dispatcher = pool.clone();
+    let cache_dispatcher = cache.clone();
+    let mut dispatcher_task = tokio::spawn(async move {
+        dispatcher::executar(pool_dispatcher, cache_dispatcher, recarga_rx, encerrar_rx).await;
+    });
+
+    let pool_retencao = pool.clone();
+    let dias = args.retencao_dias;
+    let retencao_task = tokio::spawn(async move {
+        retencao::executar(pool_retencao, dias).await;
+    });
+
+    let estado = AppState {
+        pool: pool.clone(),
+        cache,
+        recarga: recarga_tx,
+        hmac_segredo: args.hmac_segredo.map(Arc::new),
+    };
+
+    let app = api::router(estado);
+    let endereco = format!("0.0.0.0:{}", args.porta);
+    let listener = tokio::net::TcpListener::bind(&endereco).await?;
+    tracing::info!("webhook-bus ouvindo em http://{}", endereco);
+
+    let encerrar_http = encerrar_tx.clone();
+    let shutdown = async move {
+        aguardar_encerramento().await;
+        let _ = encerrar_http.send(true);
+    };
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+
+    info!("servidor http encerrado; aguardando entregas em voo (ate 15s)");
+    let _ = encerrar_tx.send(true);
+
+    match tokio::time::timeout(Duration::from_secs(15), &mut dispatcher_task).await {
+        Ok(_) => info!("dispatcher encerrado sem entregas em voo"),
+        Err(_) => {
+            warn!("timeout aguardando entregas em voo; abortando dispatcher");
+            dispatcher_task.abort();
+            let _ = dispatcher_task.await;
+        }
+    }
+
+    retencao_task.abort();
+
+    let devolvidas = db::recuperar_em_entrega(&pool).await.unwrap_or(0);
+    info!("encerrando: {} entregas devolvidas para pendente", devolvidas);
+
+    Ok(())
+}
+
+async fn aguardar_encerramento() {
+    let mut terminar = signal(SignalKind::terminate()).expect("instalando handler de SIGTERM");
+    let mut interromper = signal(SignalKind::interrupt()).expect("instalando handler de SIGINT");
+
+    tokio::select! {
+        _ = terminar.recv() => info!("SIGTERM recebido, encerrando"),
+        _ = interromper.recv() => info!("SIGINT recebido, encerrando"),
+    }
+}
