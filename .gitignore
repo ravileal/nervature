@@ -4,3 +4,4 @@ dados/
 *.db-wal
 *.db-shm
 *.log
+tests/e2e/*.json
