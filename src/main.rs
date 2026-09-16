@@ -10,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 use webhook_bus::api::{self, AppState};
 use webhook_bus::cache::CacheAssinantes;
+use webhook_bus::destinos::{ConfigExecutor, Contexto, Executor};
 use webhook_bus::{backup, db, dispatcher, retencao};
 
 #[derive(Debug, Parser)]
@@ -38,6 +39,22 @@ struct Args {
     /// Quantas copias de backup manter na rotacao
     #[arg(long, default_value_t = 7)]
     backup_manter: usize,
+
+    /// Socket do Docker para as entregas por comando
+    #[arg(long, default_value = "/var/run/docker.sock")]
+    docker_socket: String,
+
+    /// Imagem do executor usada nas entregas por comando
+    #[arg(long, default_value = "bus-executor:local")]
+    executor_imagem: String,
+
+    /// Rede do container do executor (vazio = sem rede)
+    #[arg(long, default_value = "")]
+    executor_rede: String,
+
+    /// Timeout padrao das entregas por comando (ms)
+    #[arg(long, default_value_t = 60000)]
+    executor_timeout_ms: u64,
 }
 
 #[tokio::main]
@@ -67,10 +84,38 @@ async fn main() -> Result<()> {
     let (recarga_tx, recarga_rx) = watch::channel(0u64);
     let (encerrar_tx, encerrar_rx) = watch::channel(false);
 
+    let executor = match bollard::Docker::connect_with_socket(
+        &args.docker_socket,
+        120,
+        bollard::API_DEFAULT_VERSION,
+    ) {
+        Ok(docker) => Executor::Docker(docker),
+        Err(e) => {
+            warn!(
+                "docker indisponivel em {} ({}); entregas por comando falharao",
+                args.docker_socket, e
+            );
+            Executor::Indisponivel(e.to_string())
+        }
+    };
+
+    let ctx = Arc::new(Contexto {
+        http: reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()?,
+        executor,
+        config: ConfigExecutor {
+            socket: args.docker_socket.clone(),
+            imagem: args.executor_imagem.clone(),
+            rede: args.executor_rede.clone(),
+            timeout_ms: args.executor_timeout_ms,
+        },
+    });
+
     let pool_dispatcher = pool.clone();
     let cache_dispatcher = cache.clone();
     let mut dispatcher_task = tokio::spawn(async move {
-        dispatcher::executar(pool_dispatcher, cache_dispatcher, recarga_rx, encerrar_rx).await;
+        dispatcher::executar(pool_dispatcher, cache_dispatcher, ctx, recarga_rx, encerrar_rx).await;
     });
 
     let pool_retencao = pool.clone();

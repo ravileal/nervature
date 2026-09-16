@@ -55,6 +55,9 @@ pub async fn listar_topicos(pool: &SqlitePool) -> Result<Vec<TopicoComAssinantes
                 ativo: a.ativo,
                 max_tentativas: a.max_tentativas,
                 backoff_ms: a.backoff_ms,
+                tipo: a.tipo.clone(),
+                comando: a.comando.clone(),
+                timeout_ms: a.timeout_ms,
             })
             .collect();
 

@@ -20,10 +20,13 @@ async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
 fn novo_assinante(nome: &str, url: &str) -> NovoAssinanteRequest {
     NovoAssinanteRequest {
         nome: nome.to_string(),
-        url: url.to_string(),
+        url: Some(url.to_string()),
         segredo: None,
         max_tentativas: None,
         backoff_ms: None,
+        tipo: "webhook".to_string(),
+        comando: None,
+        timeout_ms: None,
     }
 }
 

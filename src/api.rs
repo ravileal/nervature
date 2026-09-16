@@ -139,10 +139,10 @@ async fn criar_assinante(
         Err(e) => return erro_interno(&e),
     };
 
-    if req.url.trim().is_empty() {
+    if let Err(mensagem) = validar_destino(&req) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": "url obrigatoria" })),
+            Json(json!({ "erro": mensagem })),
         );
     }
 
@@ -159,10 +159,35 @@ async fn criar_assinante(
                     "ativo": assinante.ativo,
                     "max_tentativas": assinante.max_tentativas,
                     "backoff_ms": assinante.backoff_ms,
+                    "tipo": assinante.tipo,
+                    "comando": assinante.comando,
+                    "timeout_ms": assinante.timeout_ms,
                 })),
             )
         }
         Err(e) => erro_interno(&e),
+    }
+}
+
+fn validar_destino(req: &NovoAssinanteRequest) -> Result<(), String> {
+    match req.tipo.trim() {
+        "webhook" => {
+            let url = req.url.as_deref().map(str::trim).unwrap_or_default();
+            if url.is_empty() {
+                Err("url obrigatoria para tipo=webhook".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        "comando" => {
+            let comando = req.comando.as_deref().map(str::trim).unwrap_or_default();
+            if comando.is_empty() {
+                Err("comando obrigatorio para tipo=comando".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err("tipo invalido: use 'webhook' ou 'comando'".to_string()),
     }
 }
 

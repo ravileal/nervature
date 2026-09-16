@@ -14,12 +14,15 @@ pub struct Assinante {
     pub id: i64,
     pub topico_id: i64,
     pub nome: String,
-    pub url: String,
+    pub url: Option<String>,
     pub ativo: i64,
     pub segredo: Option<String>,
     pub max_tentativas: i64,
     pub backoff_ms: i64,
     pub criado_em: String,
+    pub tipo: String,
+    pub comando: Option<String>,
+    pub timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -51,6 +54,8 @@ pub struct Tentativa {
     pub entrega_id: i64,
     pub numero: i64,
     pub status_http: Option<i64>,
+    pub codigo_saida: Option<i64>,
+    pub saida: Option<String>,
     pub erro: Option<String>,
     pub ms: Option<i64>,
     pub criado_em: String,
@@ -62,23 +67,34 @@ pub struct NovoTipoRequest {
     pub descricao: Option<String>,
 }
 
+fn tipo_padrao() -> String {
+    String::from("webhook")
+}
+
 #[derive(Debug, Deserialize)]
 pub struct NovoAssinanteRequest {
     pub nome: String,
-    pub url: String,
+    pub url: Option<String>,
     pub segredo: Option<String>,
     pub max_tentativas: Option<i64>,
     pub backoff_ms: Option<i64>,
+    #[serde(default = "tipo_padrao")]
+    pub tipo: String,
+    pub comando: Option<String>,
+    pub timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct AssinanteResumo {
     pub id: i64,
     pub nome: String,
-    pub url: String,
+    pub url: Option<String>,
     pub ativo: i64,
     pub max_tentativas: i64,
     pub backoff_ms: i64,
+    pub tipo: String,
+    pub comando: Option<String>,
+    pub timeout_ms: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -100,7 +116,10 @@ pub struct EntregaResumo {
     pub evento_id: i64,
     pub topico: String,
     pub assinante: String,
-    pub url: String,
+    pub url: Option<String>,
+    pub tipo: String,
+    pub codigo_saida: Option<i64>,
+    pub saida: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

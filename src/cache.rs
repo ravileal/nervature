@@ -3,6 +3,7 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use crate::destinos::TipoDestino;
 use crate::modelos::Assinante;
 
 #[derive(Debug, Clone)]
@@ -11,10 +12,13 @@ pub struct AssinanteCache {
     pub topico_id: i64,
     pub topico_nome: String,
     pub nome: String,
-    pub url: String,
+    pub url: Option<String>,
     pub segredo: Option<String>,
     pub max_tentativas: i64,
     pub backoff_ms: i64,
+    pub tipo: TipoDestino,
+    pub comando: Option<String>,
+    pub timeout_ms: Option<i64>,
 }
 
 pub struct CacheAssinantes {
@@ -60,6 +64,9 @@ impl CacheAssinantes {
                 segredo: assinante.segredo,
                 max_tentativas: assinante.max_tentativas,
                 backoff_ms: assinante.backoff_ms,
+                tipo: TipoDestino::da_str(&assinante.tipo),
+                comando: assinante.comando,
+                timeout_ms: assinante.timeout_ms,
             };
 
             por_topico

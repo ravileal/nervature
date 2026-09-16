@@ -3,6 +3,7 @@ pub mod assinatura;
 pub mod backup;
 pub mod cache;
 pub mod db;
+pub mod destinos;
 pub mod dispatcher;
 pub mod modelos;
 pub mod retencao;

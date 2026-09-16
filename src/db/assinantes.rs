@@ -13,8 +13,9 @@ pub async fn criar_assinante(
     let backoff_ms = req.backoff_ms.unwrap_or(30000);
 
     let assinante = sqlx::query_as::<_, Assinante>(
-        "INSERT INTO assinantes (topico_id, nome, url, ativo, segredo, max_tentativas, backoff_ms, criado_em) \
-         VALUES (?, ?, ?, 1, ?, ?, ?, ?) RETURNING *",
+        "INSERT INTO assinantes \
+             (topico_id, nome, url, ativo, segredo, max_tentativas, backoff_ms, criado_em, tipo, comando, timeout_ms) \
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     )
     .bind(topico_id)
     .bind(&req.nome)
@@ -23,6 +24,9 @@ pub async fn criar_assinante(
     .bind(max_tentativas)
     .bind(backoff_ms)
     .bind(agora())
+    .bind(&req.tipo)
+    .bind(&req.comando)
+    .bind(req.timeout_ms)
     .fetch_one(pool)
     .await
     .context("inserindo assinante")?;

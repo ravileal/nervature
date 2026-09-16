@@ -2,13 +2,13 @@ use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use sqlx::SqlitePool;
 use std::sync::Arc;
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::assinatura::assinar;
 use crate::cache::CacheAssinantes;
 use crate::db;
+use crate::destinos::{self, Contexto, TipoDestino};
 use crate::modelos::Entrega;
 
 const TETO_BACKOFF_MS: u64 = 3_600_000;
@@ -25,20 +25,10 @@ pub fn backoff_ms(base: u64, tentativa: u32) -> u64 {
 pub async fn executar(
     pool: SqlitePool,
     cache: Arc<CacheAssinantes>,
+    ctx: Arc<Contexto>,
     mut recarga: watch::Receiver<u64>,
     mut encerrar: watch::Receiver<bool>,
 ) {
-    let cliente = match reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            error!("falha ao criar cliente http: {}", e);
-            return;
-        }
-    };
-
     loop {
         if *encerrar.borrow() {
             info!("dispatcher: encerrando, nao pega mais entregas novas");
@@ -56,7 +46,7 @@ pub async fn executar(
         match db::pegar_lote_entregas(&pool).await {
             Ok(lote) => {
                 for entrega in lote {
-                    if let Err(e) = processar(&cliente, &pool, &cache, entrega).await {
+                    if let Err(e) = processar(&ctx, &pool, &cache, entrega).await {
                         error!("erro ao processar entrega: {}", e);
                     }
                 }
@@ -72,7 +62,7 @@ pub async fn executar(
 }
 
 async fn processar(
-    cliente: &reqwest::Client,
+    ctx: &Contexto,
     pool: &SqlitePool,
     cache: &CacheAssinantes,
     entrega: Entrega,
@@ -93,6 +83,9 @@ async fn processar(
                 segredo: a.segredo,
                 max_tentativas: a.max_tentativas,
                 backoff_ms: a.backoff_ms,
+                tipo: TipoDestino::da_str(&a.tipo),
+                comando: a.comando,
+                timeout_ms: a.timeout_ms,
             },
             None => {
                 db::marcar_falha(
@@ -111,66 +104,81 @@ async fn processar(
     };
 
     let numero = entrega.tentativas + 1;
+    let resultado = destinos::despachar(ctx, &evento, &assinante, numero).await;
 
-    let mut requisicao = cliente
-        .post(&assinante.url)
-        .header("Content-Type", "application/json")
-        .header("X-Webhook-Bus-Evento", entrega.evento_id.to_string())
-        .header("X-Webhook-Bus-Tentativa", numero.to_string())
-        .body(evento.payload.clone());
+    let codigo = resultado.codigo.map(|c| c as i64);
+    let ms = resultado.ms as i64;
+    let (status_http, codigo_saida) = match assinante.tipo {
+        TipoDestino::Webhook => (codigo, None),
+        TipoDestino::Comando => (None, codigo),
+    };
+    let saida = match assinante.tipo {
+        TipoDestino::Comando => Some(resultado.detalhe.as_str()),
+        TipoDestino::Webhook => None,
+    };
 
-    if let Some(segredo) = assinante.segredo.as_deref() {
-        if !segredo.is_empty() {
-            requisicao = requisicao.header(
-                "X-Webhook-Bus-Assinatura",
-                assinar(segredo.as_bytes(), evento.payload.as_bytes()),
-            );
-        }
-    }
-
-    let inicio = Instant::now();
-    let resposta = requisicao.send().await;
-    let ms = inicio.elapsed().as_millis() as i64;
-
-    match resposta {
-        Ok(resposta) => {
-            let codigo = resposta.status();
-            let status_http = codigo.as_u16() as i64;
-            if codigo.is_success() {
-                db::registrar_tentativa(pool, entrega.id, numero, Some(status_http), None, ms).await?;
-                db::marcar_entregue(pool, entrega.id, numero).await?;
-                info!(
-                    entrega = entrega.id,
-                    evento = entrega.evento_id,
-                    "entregue ({}) em {}ms",
-                    status_http,
-                    ms
-                );
-            } else {
-                let erro = format!("HTTP {status_http}");
-                agendar_ou_falhar(pool, &entrega, &assinante, numero, Some(status_http), &erro, ms)
-                    .await?;
-            }
-        }
-        Err(e) => {
-            let erro = e.to_string();
-            agendar_ou_falhar(pool, &entrega, &assinante, numero, None, &erro, ms).await?;
-        }
+    if resultado.ok {
+        db::registrar_tentativa(
+            pool,
+            entrega.id,
+            numero,
+            status_http,
+            codigo_saida,
+            saida,
+            None,
+            ms,
+        )
+        .await?;
+        db::marcar_entregue(pool, entrega.id, numero).await?;
+        info!(
+            entrega = entrega.id,
+            evento = entrega.evento_id,
+            tipo = assinante.tipo.como_str(),
+            "entregue ({}) em {}ms",
+            codigo.unwrap_or(0),
+            ms
+        );
+    } else {
+        agendar_ou_falhar(
+            pool,
+            &entrega,
+            &assinante,
+            numero,
+            status_http,
+            codigo_saida,
+            saida,
+            &resultado.detalhe,
+            ms,
+        )
+        .await?;
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn agendar_ou_falhar(
     pool: &SqlitePool,
     entrega: &Entrega,
     assinante: &crate::cache::AssinanteCache,
     tentativas: i64,
     status_http: Option<i64>,
+    codigo_saida: Option<i64>,
+    saida: Option<&str>,
     erro: &str,
     ms: i64,
 ) -> Result<()> {
-    db::registrar_tentativa(pool, entrega.id, tentativas, status_http, Some(erro), ms).await?;
+    db::registrar_tentativa(
+        pool,
+        entrega.id,
+        tentativas,
+        status_http,
+        codigo_saida,
+        saida,
+        Some(erro),
+        ms,
+    )
+    .await?;
 
     if tentativas < assinante.max_tentativas {
         let atraso = backoff_ms(assinante.backoff_ms.max(0) as u64, tentativas as u32);

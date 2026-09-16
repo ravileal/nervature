@@ -77,21 +77,27 @@ pub async fn recuperar_em_entrega(pool: &SqlitePool) -> Result<u64> {
     Ok(resultado.rows_affected())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn registrar_tentativa(
     pool: &SqlitePool,
     entrega_id: i64,
     numero: i64,
     status_http: Option<i64>,
+    codigo_saida: Option<i64>,
+    saida: Option<&str>,
     erro: Option<&str>,
     ms: i64,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO tentativas (entrega_id, numero, status_http, erro, ms, criado_em) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO tentativas \
+             (entrega_id, numero, status_http, codigo_saida, saida, erro, ms, criado_em) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(entrega_id)
     .bind(numero)
     .bind(status_http)
+    .bind(codigo_saida)
+    .bind(saida)
     .bind(erro)
     .bind(ms)
     .bind(agora())
@@ -149,11 +155,16 @@ pub async fn listar_entregas(
 ) -> Result<Vec<EntregaResumo>> {
     let mut qb = QueryBuilder::<Sqlite>::new(
         "SELECT d.id, d.status, d.tentativas, d.proxima_tentativa_em, d.ultimo_erro, \
-                e.id AS evento_id, t.nome AS topico, a.nome AS assinante, a.url AS url \
+                e.id AS evento_id, t.nome AS topico, a.nome AS assinante, a.url AS url, \
+                a.tipo AS tipo, ut.codigo_saida AS codigo_saida, \
+                substr(ut.saida, 1, 2000) AS saida \
          FROM entregas d \
          JOIN eventos e ON e.id = d.evento_id \
          JOIN topicos t ON t.id = e.topico_id \
          JOIN assinantes a ON a.id = d.assinante_id \
+         LEFT JOIN tentativas ut ON ut.id = ( \
+             SELECT id FROM tentativas WHERE entrega_id = d.id ORDER BY numero DESC, id DESC LIMIT 1 \
+         ) \
          WHERE 1 = 1",
     );
 
