@@ -52,6 +52,11 @@ struct Args {
     #[arg(long, default_value = "")]
     executor_rede: String,
 
+    /// Nome de variavel de ambiente do hub repassada ao container do executor
+    /// (repetivel; mesmo contrato de `docker run -e NOME`)
+    #[arg(long = "executor-env", value_name = "NOME")]
+    executor_env: Vec<String>,
+
     /// Timeout padrao das entregas por comando (ms)
     #[arg(long, default_value_t = 60000)]
     executor_timeout_ms: u64,
@@ -109,6 +114,7 @@ async fn main() -> Result<()> {
             imagem: args.executor_imagem.clone(),
             rede: args.executor_rede.clone(),
             timeout_ms: args.executor_timeout_ms,
+            env: args.executor_env.clone(),
         },
     });
 

@@ -40,6 +40,8 @@ pub struct ConfigExecutor {
     pub imagem: String,
     pub rede: String,
     pub timeout_ms: u64,
+    /// Nomes de variaveis de ambiente do hub repassadas ao container do executor.
+    pub env: Vec<String>,
 }
 
 #[derive(Clone)]

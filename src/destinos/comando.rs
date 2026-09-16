@@ -32,7 +32,15 @@ pub async fn entregar(
     }
 
     let timeout = duracao_timeout(assinante.timeout_ms, ctx.config.timeout_ms);
-    let env = montar_env(evento, numero);
+    let mut env = montar_env(evento, numero);
+    let (extras, ausentes) =
+        coletar_env_executor(&ctx.config.env, |nome| std::env::var(nome).ok());
+    for nome in ausentes {
+        tracing::warn!(
+            "executor-env: {nome} ausente no ambiente do hub; nao repassada ao executor"
+        );
+    }
+    env.extend(extras);
 
     match &ctx.executor {
         Executor::Docker(docker) => {
@@ -240,6 +248,24 @@ fn montar_env(evento: &Evento, numero: i64) -> Vec<(String, String)> {
     ]
 }
 
+/// Repassa do ambiente do hub as variaveis pedidas em `--executor-env`
+/// (mesmo contrato de `docker run -e NOME`). Nome sem valor no hub nao entra
+/// na entrega; a ausencia e devolvida para ser registrada no log.
+fn coletar_env_executor(
+    nomes: &[String],
+    obter: impl Fn(&str) -> Option<String>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut presentes = Vec::new();
+    let mut ausentes = Vec::new();
+    for nome in nomes {
+        match obter(nome) {
+            Some(valor) => presentes.push((nome.clone(), valor)),
+            None => ausentes.push(nome.clone()),
+        }
+    }
+    (presentes, ausentes)
+}
+
 fn truncar(texto: &str) -> String {
     if texto.chars().count() <= LIMITE_SAIDA {
         return texto.to_string();
@@ -271,5 +297,30 @@ fn falha_ms(motivo: &str, inicio: Instant) -> Resultado {
         codigo: None,
         detalhe: motivo.to_string(),
         ms: inicio.elapsed().as_millis() as u64,
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::coletar_env_executor;
+
+    #[test]
+    fn executor_env_repassa_presentes_e_lista_ausentes() {
+        let nomes = vec!["SONARR_API_KEY".to_string(), "FALTA".to_string()];
+        let (presentes, ausentes) =
+            coletar_env_executor(&nomes, |n| (n == "SONARR_API_KEY").then(|| "segredo".to_string()));
+
+        assert_eq!(
+            presentes,
+            vec![("SONARR_API_KEY".to_string(), "segredo".to_string())]
+        );
+        assert_eq!(ausentes, vec!["FALTA".to_string()]);
+    }
+
+    #[test]
+    fn executor_env_vazio_nao_repassa_nada() {
+        let (presentes, ausentes) = coletar_env_executor(&[], |_| Some("x".to_string()));
+        assert!(presentes.is_empty());
+        assert!(ausentes.is_empty());
     }
 }
