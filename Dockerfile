@@ -7,7 +7,11 @@ COPY tests ./tests
 
 RUN cargo build --release
 
-FROM debian:bookworm-slim
+# O runtime PRECISA acompanhar o builder (rust:1-slim -> Debian trixie, glibc 2.41).
+# O binario compilado aqui e linkado dinamicamente contra a glibc do builder e
+# exige GLIBC_2.39, que nao existe no bookworm (glibc 2.36). Manter as duas
+# imagens na mesma release do Debian evita o erro "version GLIBC_2.39 not found".
+FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
