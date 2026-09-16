@@ -5,23 +5,23 @@
 set -uo pipefail
 
 BASE="http://127.0.0.1:8095"
-BIN="/home/ravi/projects/webhook-bus/target/release/webhook-bus"
-DIR="/tmp/bus-e2e"
+BIN="$(cd "$(dirname "$0")/../.." && pwd)/target/release/webhook-bus"
+DIR="$(cd "$(dirname "$0")" && pwd)"
 FALHAS=0
 linha(){ printf '  %-46s %s\n' "$1" "$2"; }
 falha(){ echo "  !! FALHOU: $1"; FALHAS=$((FALHAS+1)); }
 api(){ curl -sS --max-time 15 "$@"; }
 
-pkill -f 'coletor.py' >/dev/null 2>&1
+pkill -f 'consumidor-de-teste.py' >/dev/null 2>&1
 pkill -f 'target/release/webhook-bus' >/dev/null 2>&1
 sleep 1
 rm -f "$DIR/bus.db" "$DIR/bus.db-wal" "$DIR/bus.db-shm"
 : > "$DIR/bus.log"
 
 # 3 consumidores: ok (200) | instavel (500 nas 2 primeiras, depois 200) | quebrado (500 sempre)
-python3 "$DIR/coletor.py" 9100 coletor-ok        > "$DIR/coletor-ok.log" 2>&1 &
-python3 "$DIR/coletor.py" 9101 coletor-instavel 2 > "$DIR/coletor-instavel.log" 2>&1 &
-python3 "$DIR/coletor.py" 9102 coletor-quebrado 0 falhar_sempre > "$DIR/coletor-quebrado.log" 2>&1 &
+python3 "$DIR/consumidor-de-teste.py" 9100 consumidor-ok        > "$DIR/consumidor-ok.log" 2>&1 &
+python3 "$DIR/consumidor-de-teste.py" 9101 consumidor-instavel 2 > "$DIR/consumidor-instavel.log" 2>&1 &
+python3 "$DIR/consumidor-de-teste.py" 9102 consumidor-quebrado 0 falhar_sempre > "$DIR/consumidor-quebrado.log" 2>&1 &
 sleep 2
 "$BIN" --db "$DIR/bus.db" --porta 8095 --retencao-dias 30 >> "$DIR/bus.log" 2>&1 &
 sleep 3
@@ -38,11 +38,11 @@ linha "1) /saude" "HTTP $COD [esperado 200]"
 c1=$(api -o /dev/null -w '%{http_code}' -X POST "$BASE/topicos" -H 'Content-Type: application/json' \
       -d '{"nome":"onAddMedia","descricao":"midia adicionada no stack"}')
 c2=$(api -o /dev/null -w '%{http_code}' -X POST "$BASE/topicos/onAddMedia/assinantes" -H 'Content-Type: application/json' \
-      -d '{"nome":"coletor-ok","url":"http://127.0.0.1:9100/","max_tentativas":3,"backoff_ms":2000}')
+      -d '{"nome":"consumidor-ok","url":"http://127.0.0.1:9100/","max_tentativas":3,"backoff_ms":2000}')
 c3=$(api -o /dev/null -w '%{http_code}' -X POST "$BASE/topicos/onAddMedia/assinantes" -H 'Content-Type: application/json' \
-      -d '{"nome":"coletor-instavel","url":"http://127.0.0.1:9101/","max_tentativas":4,"backoff_ms":2000}')
+      -d '{"nome":"consumidor-instavel","url":"http://127.0.0.1:9101/","max_tentativas":4,"backoff_ms":2000}')
 c4=$(api -o /dev/null -w '%{http_code}' -X POST "$BASE/topicos/onAddMedia/assinantes" -H 'Content-Type: application/json' \
-      -d '{"nome":"coletor-quebrado","url":"http://127.0.0.1:9102/","max_tentativas":2,"backoff_ms":1000}')
+      -d '{"nome":"consumidor-quebrado","url":"http://127.0.0.1:9102/","max_tentativas":2,"backoff_ms":1000}')
 linha "2) topico + 3 assinantes" "HTTP $c1 / $c2 / $c3 / $c4 [esperado 201]"
 [ "$c1" = "201" ] && [ "$c2" = "201" ] && [ "$c3" = "201" ] && [ "$c4" = "201" ] || falha "criacao de topico/assinante falhou"
 
@@ -56,15 +56,15 @@ linha "   evento criado" "id=$EV entregas=$(python3 -c "import json;print(json.l
 
 # ---------- 4. retry por assinante (o instavel falha 2x e entrega na 3a) ----------
 for _ in $(seq 1 15); do
-  grep -q 'tentativa=3' "$DIR/coletor-instavel.log" && break
+  grep -q 'tentativa=3' "$DIR/consumidor-instavel.log" && break
   sleep 2
 done
-TENT=$(grep -c 'evento=' "$DIR/coletor-instavel.log" 2>/dev/null || echo 0)
-linha "4) coletor-instavel recebeu" "$TENT tentativas [esperado 3: 500,500,200]"
-grep -q 'tentativa=3' "$DIR/coletor-instavel.log" && linha "   retry com backoff" "OK (500 -> 500 -> 200)" \
+TENT=$(grep -c 'evento=' "$DIR/consumidor-instavel.log" 2>/dev/null || echo 0)
+linha "4) consumidor-instavel recebeu" "$TENT tentativas [esperado 3: 500,500,200]"
+grep -q 'tentativa=3' "$DIR/consumidor-instavel.log" && linha "   retry com backoff" "OK (500 -> 500 -> 200)" \
   || falha "o retry do assinante instavel nao completou"
-grep -q 'evento=' "$DIR/coletor-ok.log" && linha "   coletor-ok (1a tentativa)" "OK (200 direto)" \
-  || falha "o coletor-ok nao recebeu"
+grep -q 'evento=' "$DIR/consumidor-ok.log" && linha "   consumidor-ok (1a tentativa)" "OK (200 direto)" \
+  || falha "o consumidor-ok nao recebeu"
 
 # ---------- 5. falha permanente (quebrado, max 2 tentativas) ----------
 for _ in $(seq 1 12); do
@@ -72,8 +72,8 @@ for _ in $(seq 1 12); do
   [ "$N" != "0" ] && break
   sleep 2
 done
-QTD=$(grep -c 'evento=' "$DIR/coletor-quebrado.log" 2>/dev/null || echo 0)
-linha "5) coletor-quebrado -> falha permanente" "$QTD tentativas, status=falha_permanente"
+QTD=$(grep -c 'evento=' "$DIR/consumidor-quebrado.log" 2>/dev/null || echo 0)
+linha "5) consumidor-quebrado -> falha permanente" "$QTD tentativas, status=falha_permanente"
 [ "$QTD" = "2" ] || falha "esperava 2 tentativas no quebrado (max_tentativas=2), veio $QTD"
 
 # ---------- 6. log das entregas + metricas ----------
@@ -93,7 +93,7 @@ if [ -n "$ID" ]; then
   COD=$(api -o /dev/null -w '%{http_code}' -X POST "$BASE/entregas/$ID/reenviar")
   linha "7) POST /entregas/$ID/reenviar" "HTTP $COD [esperado 202]"
   sleep 3
-  DPS=$(grep -c 'evento=' "$DIR/coletor-quebrado.log" 2>/dev/null || echo 0)
+  DPS=$(grep -c 'evento=' "$DIR/consumidor-quebrado.log" 2>/dev/null || echo 0)
   linha "   tentativas apos o reenvio" "$DPS (era $QTD)"
   [ "$DPS" -gt "$QTD" ] && linha "   reenvio disparou nova entrega" "OK" || falha "o reenvio nao gerou tentativa"
 else
@@ -114,6 +114,6 @@ grep -qiE "ERROR.*retencao|retencao.*ERRO" "$DIR/bus.log" && falha "a retencao l
 
 echo
 if [ "$FALHAS" = "0" ]; then echo "== E2E WEBHOOK-BUS: PASSOU"; else echo "== E2E WEBHOOK-BUS: $FALHAS FALHA(S)"; fi
-pkill -f 'coletor.py' >/dev/null 2>&1
+pkill -f 'consumidor-de-teste.py' >/dev/null 2>&1
 pkill -f 'target/release/webhook-bus' >/dev/null 2>&1
 exit 0

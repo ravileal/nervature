@@ -123,6 +123,53 @@ async fn recuperar_em_entrega_devolve_para_pendente() {
     assert_eq!(entregas[0].status, "pendente");
 }
 
+fn contar_backups(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .expect("lendo diretorio de backup")
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let nome = e.file_name();
+            let nome = nome.to_string_lossy();
+            nome.starts_with("bus-") && nome.ends_with(".db")
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn backup_gera_arquivo_legivel_e_rotaciona() {
+    let (pool, _dir) = pool_temporario().await;
+    semear_topico_com_evento(&pool, "t").await;
+
+    let destino = tempfile::tempdir().expect("criando dir de backup");
+    let (caminho, removidos) = webhook_bus::backup::backup_uma_vez(&pool, destino.path(), 3)
+        .await
+        .expect("gerando backup");
+    assert!(caminho.exists(), "backup deve existir em {}", caminho.display());
+    assert_eq!(removidos, 0, "nada a rotacionar no primeiro backup");
+    assert_eq!(contar_backups(destino.path()), 1);
+
+    let copia = db::init(caminho.to_str().unwrap())
+        .await
+        .expect("abrindo o backup como sqlite");
+    let topicos = db::contar(&copia, "SELECT COUNT(*) FROM topicos")
+        .await
+        .expect("contando topicos no backup");
+    assert_eq!(topicos, 1, "o backup deve conter os dados");
+
+    for _ in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        webhook_bus::backup::backup_uma_vez(&pool, destino.path(), 3)
+            .await
+            .expect("gerando backup");
+    }
+
+    assert_eq!(
+        contar_backups(destino.path()),
+        3,
+        "a rotacao deve manter apenas as N copias mais recentes"
+    );
+}
+
 #[test]
 fn backoff_cresce_e_respeita_o_teto() {
     assert_eq!(backoff_ms(1_000, 1), 1_000);

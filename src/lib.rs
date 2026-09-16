@@ -1,5 +1,6 @@
 pub mod api;
 pub mod assinatura;
+pub mod backup;
 pub mod cache;
 pub mod db;
 pub mod dispatcher;

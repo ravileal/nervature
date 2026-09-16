@@ -23,6 +23,8 @@ Flags:
 | `--db`            | `./bus.db`| Caminho do SQLite                                     |
 | `--hmac-segredo`  | —         | Exige `X-Assinatura: sha256=<hex>` no `POST /eventos` |
 | `--retencao-dias` | `30`      | Dias de retenção (`0` desliga)                        |
+| `--backup-dir`    | —         | Diretório dos backups do SQLite (vazio desliga)       |
+| `--backup-manter` | `7`       | Quantas cópias de backup manter na rotação            |
 
 Docker:
 
@@ -144,8 +146,20 @@ Isso zera as tentativas e recoloca a entrega como `pendente`.
 
 ### Backup e restauração
 
-Backup consistente (usa `VACUUM INTO`, seguro com WAL ativo), mantendo as 7
-cópias mais recentes por padrão:
+O próprio hub faz backup consistente (usa `VACUUM INTO`, seguro com WAL ativo) a
+cada 6 h, no mesmo tick da retenção. Ligue com `--backup-dir` (desligado por
+padrão) e ajuste quantas cópias manter com `--backup-manter` (padrão 7):
+
+```bash
+cargo run --release -- --db ./bus.db --backup-dir ./backups --backup-manter 7
+# backup: ./backups/bus-20260915-101530.db (128K)
+```
+
+O hub mantém as N cópias mais recentes e remove as antigas. Falha no backup
+apenas loga o erro, sem derrubar o serviço.
+
+`scripts/backup.sh` continua no repositório para uso manual/emergência
+(fora do caminho normal), com a mesma semântica:
 
 ```bash
 scripts/backup.sh ./bus.db ./backups 7

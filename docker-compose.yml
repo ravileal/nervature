@@ -4,7 +4,17 @@ services:
     restart: unless-stopped
     volumes:
       - ./dados:/dados
-    command: ["--db", "/dados/bus.db", "--porta", "8095", "--retencao-dias", "30"]
+    command:
+      - "--db"
+      - "/dados/bus.db"
+      - "--porta"
+      - "8095"
+      - "--retencao-dias"
+      - "30"
+      - "--backup-dir"
+      - "/dados/backups"
+      - "--backup-manter"
+      - "7"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8095/saude"]
       interval: 30s

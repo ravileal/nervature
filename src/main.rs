@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
@@ -9,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 use webhook_bus::api::{self, AppState};
 use webhook_bus::cache::CacheAssinantes;
-use webhook_bus::{db, dispatcher, retencao};
+use webhook_bus::{backup, db, dispatcher, retencao};
 
 #[derive(Debug, Parser)]
 #[command(name = "webhook-bus", version, about = "Hub de eventos por webhook")]
@@ -29,6 +30,14 @@ struct Args {
     /// Dias de retencao das entregas (0 = desligado)
     #[arg(long, default_value_t = 30)]
     retencao_dias: i64,
+
+    /// Diretorio para backups periodicos do SQLite (vazio = desligado)
+    #[arg(long, default_value = "")]
+    backup_dir: String,
+
+    /// Quantas copias de backup manter na rotacao
+    #[arg(long, default_value_t = 7)]
+    backup_manter: usize,
 }
 
 #[tokio::main]
@@ -70,6 +79,22 @@ async fn main() -> Result<()> {
         retencao::executar(pool_retencao, dias).await;
     });
 
+    let backup_task = if args.backup_dir.is_empty() {
+        None
+    } else {
+        let pool_backup = pool.clone();
+        let dir = PathBuf::from(&args.backup_dir);
+        let manter = args.backup_manter;
+        info!(
+            "backup periodico ligado: dir={} manter={}",
+            dir.display(),
+            manter
+        );
+        Some(tokio::spawn(async move {
+            backup::executar(pool_backup, dir, manter).await;
+        }))
+    };
+
     let estado = AppState {
         pool: pool.clone(),
         cache,
@@ -105,6 +130,9 @@ async fn main() -> Result<()> {
     }
 
     retencao_task.abort();
+    if let Some(tarefa) = backup_task {
+        tarefa.abort();
+    }
 
     let devolvidas = db::recuperar_em_entrega(&pool).await.unwrap_or(0);
     info!("encerrando: {} entregas devolvidas para pendente", devolvidas);

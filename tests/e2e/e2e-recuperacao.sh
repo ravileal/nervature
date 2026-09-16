@@ -3,8 +3,8 @@
 # (morte suja no meio do POST) nem com SIGTERM (encerramento gracioso).
 set -uo pipefail
 
-DIR=/tmp/bus-e2e
-BIN=/home/ravi/projects/webhook-bus/target/release/webhook-bus
+DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="$(cd "$DIR/../.." && pwd)/target/release/webhook-bus"
 BASE=http://127.0.0.1:8097
 FALHAS=0
 linha(){ printf '  %-46s %s\n' "$1" "$2"; }
@@ -20,8 +20,8 @@ d = json.load(sys.stdin)
 i = d if isinstance(d,list) else d.get('entregas',[])
 print(i[0].get('status') if i else '?')" 2>/dev/null; }
 
-pkill -f 'coletor.py' >/dev/null 2>&1
-pkill -f 'webhook-bus --db /tmp/bus-e2e/rec.db' >/dev/null 2>&1
+pkill -f 'consumidor-de-teste.py' >/dev/null 2>&1
+pkill -f "webhook-bus --db $DIR/rec.db" >/dev/null 2>&1
 sleep 1
 rm -f "$DIR/rec.db" "$DIR/rec.db-wal" "$DIR/rec.db-shm"
 : > "$DIR/rec.log"
@@ -31,13 +31,13 @@ echo
 
 # coletor LENTO: dorme 6s (menos que o timeout de 10s do bus, para a entrega poder concluir
 # depois da recuperacao) -> a janela de 0-6s e onde matamos o processo no meio
-SINK_ATRASO=6 python3 "$DIR/coletor.py" 9110 coletor-lento > "$DIR/coletor-lento.log" 2>&1 &
+SINK_ATRASO=6 python3 "$DIR/consumidor-de-teste.py" 9110 consumidor-lento > "$DIR/consumidor-lento.log" 2>&1 &
 sleep 2
 "$BIN" --db "$DIR/rec.db" --porta 8097 --retencao-dias 30 >> "$DIR/rec.log" 2>&1 &
 sleep 3
 curl -sS -o /dev/null -X POST "$BASE/topicos" -H 'Content-Type: application/json' -d '{"nome":"onAddMedia"}'
 curl -sS -o /dev/null -X POST "$BASE/topicos/onAddMedia/assinantes" -H 'Content-Type: application/json' \
-  -d '{"nome":"coletor-lento","url":"http://127.0.0.1:9110/","max_tentativas":3,"backoff_ms":1000}'
+  -d '{"nome":"consumidor-lento","url":"http://127.0.0.1:9110/","max_tentativas":3,"backoff_ms":1000}'
 curl -sS -o /dev/null -X POST "$BASE/eventos/onAddMedia" -H 'Content-Type: application/json' \
   -d '{"titulo":"teste de recuperacao","fonte":"e2e"}'
 sleep 4
@@ -47,7 +47,7 @@ linha "1) entrega em voo (coletor dormindo 12s)" "$S1 [esperado em_entrega/0]"
 case "$S1" in em_entrega*) ;; *) falha "a entrega nao ficou em_entrega (veio $S1)";; esac
 
 # ---------- morte suja no meio da entrega ----------
-PID=$(pgrep -f 'webhook-bus --db /tmp/bus-e2e/rec.db' | head -1)
+PID=$(pgrep -f "webhook-bus --db $DIR/rec.db" | head -1)
 kill -9 "$PID" 2>/dev/null
 sleep 1
 linha "2) kill -9 no meio da entrega" "pid $PID morto"
@@ -65,14 +65,14 @@ for _ in $(seq 1 14); do [ "$(status_api)" = "entregue" ] && break; sleep 2; don
 ENTR=$(status_api)
 linha "4) entrega apos o restart" "status=$ENTR [esperado entregue]"
 [ "$ENTR" = "entregue" ] || falha "a entrega nao foi concluida depois do restart"
-POSTS=$(grep -c 'evento=' "$DIR/coletor-lento.log" 2>/dev/null || echo 0)
+POSTS=$(grep -c 'evento=' "$DIR/consumidor-lento.log" 2>/dev/null || echo 0)
 linha "   POSTs recebidos pelo coletor" "$POSTS (at-least-once: 2 e normal)"
 
 # ---------- encerramento gracioso (SIGTERM) ----------
 curl -sS -o /dev/null -X POST "$BASE/eventos/onAddMedia" -H 'Content-Type: application/json' \
   -d '{"titulo":"teste de SIGTERM","fonte":"e2e"}'
 sleep 4
-PID=$(pgrep -f 'webhook-bus --db /tmp/bus-e2e/rec.db' | head -1)
+PID=$(pgrep -f "webhook-bus --db $DIR/rec.db" | head -1)
 kill -TERM "$PID" 2>/dev/null
 sleep 8
 if grep -q "encerrando:" "$DIR/rec.log"; then
@@ -81,7 +81,7 @@ else
   linha "5) SIGTERM: log de encerramento" "NAO apareceu"
   falha "sem log 'encerrando:' no SIGTERM"
 fi
-pgrep -f 'webhook-bus --db /tmp/bus-e2e/rec.db' >/dev/null \
+pgrep -f "webhook-bus --db $DIR/rec.db" >/dev/null \
   && falha "o processo nao encerrou com SIGTERM" \
   || linha "   processo encerrou" "OK"
 
@@ -97,6 +97,6 @@ linha "6) status de todas as entregas no fim" "$REST"
 
 echo
 if [ "$FALHAS" = "0" ]; then echo "== E2E RECUPERACAO: PASSOU"; else echo "== E2E RECUPERACAO: $FALHAS FALHA(S)"; fi
-pkill -f 'coletor.py' >/dev/null 2>&1
-pkill -f 'webhook-bus --db /tmp/bus-e2e/rec.db' >/dev/null 2>&1
+pkill -f 'consumidor-de-teste.py' >/dev/null 2>&1
+pkill -f "webhook-bus --db $DIR/rec.db" >/dev/null 2>&1
 exit 0
