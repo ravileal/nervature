@@ -61,9 +61,9 @@ campos:                             # mapa de campos: preserva o contrato dos co
 
 ## Pontos a decidir
 
-- **Autenticação do ingest**: o webhook nativo do Sonarr **não manda header custom** — a autenticação
-  teria que ir no query string (`/ingest?segredo=...`) ou ficar sem (LAN interna, como o
-  `/eventos/{topico}` de hoje, que também não tem auth).
+- **Autenticação do ingest**: o webhook nativo do Sonarr **manda header custom** (o campo
+  `headers`, do tipo keyValueList, está no schema) — então dá pra autenticar por header quando/se
+  quiser. Hoje o `/ingest` segue **sem auth**, igual ao `/eventos/{topico}` (postura de LAN interna).
 - **Onde mora a tabela**: no `bus-provisionar.py` (junto da topologia, como hoje) ou num arquivo
   próprio lido pelo hub na subida. A primeira é mais simples; a segunda deixa o hub reutilizável.
 - **Um `/ingest` por origem ou um genérico**: um genérico (com `origem` no header/corpo) é menos

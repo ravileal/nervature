@@ -14,7 +14,9 @@ use tracing::error;
 
 use crate::cache::CacheAssinantes;
 use crate::db;
+use crate::ingest::{self, ErroIngest};
 use crate::modelos::{NovoAssinanteRequest, NovoTipoRequest};
+use crate::rotas::ConfigRotas;
 use crate::servico::{self, ErroIngestao};
 
 #[derive(Clone)]
@@ -23,6 +25,7 @@ pub struct AppState {
     pub cache: Arc<CacheAssinantes>,
     pub recarga: watch::Sender<u64>,
     pub hmac_segredo: Option<Arc<String>>,
+    pub rotas: Option<Arc<ConfigRotas>>,
 }
 
 impl AppState {
@@ -39,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/topicos", post(criar_topico).get(listar_topicos))
         .route("/topicos/{topico}/assinantes", post(criar_assinante))
         .route("/eventos/{topico}", post(receber_evento))
+        .route("/ingest", post(ingerir))
         .route("/entregas", get(listar_entregas))
         .route("/entregas/{id}/reenviar", post(reenviar_entrega))
         .with_state(state)
@@ -233,6 +237,65 @@ async fn receber_evento(
         ),
         Err(ErroIngestao::Interno(e)) => {
             error!("falha ao ingerir evento: {}", e);
+            erro_interno(&e)
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ParamsIngest {
+    origem: Option<String>,
+}
+
+async fn ingerir(
+    State(state): State<AppState>,
+    Query(params): Query<ParamsIngest>,
+    corpo: Bytes,
+) -> impl IntoResponse {
+    match ingest::processar(
+        &state.pool,
+        &state.cache,
+        state.rotas.as_deref(),
+        params.origem.as_deref(),
+        &corpo,
+    )
+    .await
+    {
+        Ok(resposta) => json_status(StatusCode::ACCEPTED, &resposta),
+        Err(ErroIngest::Desligado) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "erro": "roteamento desligado: suba o hub com --rotas <arquivo.json>"
+            })),
+        ),
+        Err(ErroIngest::JsonInvalido(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "erro": format!("corpo nao e JSON valido: {e}") })),
+        ),
+        Err(ErroIngest::SemProdutores) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "erro": "tabela de rotas sem produtores" })),
+        ),
+        Err(ErroIngest::ProdutorDesconhecido(nome)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "erro": format!("produtor desconhecido: {nome}") })),
+        ),
+        Err(ErroIngest::ProdutorAmbiguo) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "erro": "tabela com varios produtores: informe ?origem=<nome>"
+            })),
+        ),
+        Err(ErroIngest::SemTopicoPadrao) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "erro": "nada casou e topico_padrao vazio na config" })),
+        ),
+        Err(ErroIngest::TopicoInexistente(topico)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "erro": format!("topico inexistente: {topico}") })),
+        ),
+        Err(ErroIngest::Interno(e)) => {
+            error!("falha no /ingest: {}", e);
             erro_interno(&e)
         }
     }

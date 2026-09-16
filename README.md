@@ -25,6 +25,7 @@ Flags:
 | `--retencao-dias` | `30`      | Dias de retenção (`0` desliga)                        |
 | `--backup-dir`    | —         | Diretório dos backups do SQLite (vazio desliga)       |
 | `--backup-manter` | `7`       | Quantas cópias de backup manter na rotação            |
+| `--rotas`         | —         | Tabela JSON de rotas do `POST /ingest` (vazio desliga) |
 
 Docker:
 
@@ -36,6 +37,7 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" webhook-bus
 ## Endpoints
 
 - `POST /eventos/{topico}` — publica um evento (JSON livre)
+- `POST /ingest?origem=<nome>` — recebe o payload cru do produtor e roteia pelos tópicos (precisa de `--rotas`; sem auth)
 - `POST /topicos` — cria tópico
 - `GET  /topicos` — lista tópicos com assinantes
 - `POST /topicos/{topico}/assinantes` — cria assinante
@@ -100,6 +102,70 @@ curl -s -X POST localhost:8095/eventos/pedidos \
   -H "X-Assinatura: $ASSINATURA" \
   -H 'content-type: application/json' \
   -d "$CORPO"
+```
+
+## Ingest com roteamento (`POST /ingest`)
+
+Com `--rotas <arquivo.json>`, o hub recebe o **payload cru** de um produtor (ex.:
+o webhook nativo do Sonarr) num endpoint único, decide os tópicos pela tabela
+declarativa e publica **um evento por tópico** (mesmo conteúdo). Sem a flag, o
+`/ingest` responde `404` — o roteamento fica desligado.
+
+Não há autenticação no `/ingest` (uso interno, igual ao `POST /eventos/{topico}`
+de hoje).
+
+Tabela de rotas:
+
+```json
+{
+  "produtores": {
+    "sonarr": {
+      "seletor": "/eventType",
+      "rotas": {
+        "Download":          ["midia.importada"],
+        "Grab":              ["episodio.prioridade"],
+        "SeriesAdd":         ["midia.adicionada"],
+        "SeriesDelete":      ["serie.removida"],
+        "EpisodeFileDelete": ["arquivo.removido"],
+        "Rename":            ["arquivo.renomeado"]
+      },
+      "campos": {
+        "evento":      "/eventType",
+        "titulo":      "/series/title",
+        "series_id":   "/series/id",
+        "tvdb_id":     "/series/tvdbId",
+        "caminho":     "/episodeFile/path",
+        "temporada":   "/episodes/0/seasonNumber",
+        "episodios":   "/episodes/0/episodeNumber",
+        "download_id": "/downloadId"
+      }
+    }
+  },
+  "topico_padrao": "nao.classificado"
+}
+```
+
+- `seletor` e cada valor de `campos` são **JSON Pointers** no corpo de entrada.
+- Uma rota pode apontar para **N tópicos** (`"SeriesDelete": ["serie.removida", "limpeza"]`).
+- **Campo ausente não é erro**: vira string vazia no payload de saída.
+- Nada casou → publica em `topico_padrao` (vazio na config → `400`).
+- O payload de saída leva `fonte` (a origem), os campos mapeados e `bruto` (o
+  corpo original inteiro) — é o que permite conferir os paths em produção.
+- `?origem=<nome>` escolhe o produtor quando a tabela tem mais de um; com um só,
+  é opcional.
+- Resposta: `202` com `{"evento_ids":[...],"topicos":[...]}`.
+
+Paths conferidos contra o **webhook real do Sonarr v4**: `episodeFile` não tem
+`seasonNumber` (a temporada vem de `episodes[0].seasonNumber`) e não existe
+`release.episodeNumbers` (o número do episódio vem de
+`episodes[0].episodeNumber`). O `eventType` chega em PascalCase (`Download`,
+`Grab`, `SeriesAdd`, …) — um upgrade é `Download` com `isUpgrade: true`, não um
+`eventType` separado.
+
+```bash
+curl -s -X POST 'localhost:8095/ingest?origem=sonarr' \
+  -H 'content-type: application/json' \
+  -d '{"eventType":"Download","series":{"id":42,"title":"Teste"},"episodes":[{"seasonNumber":1,"episodeNumber":3}],"episodeFile":{"path":"/tv/Teste/S01E03.mkv"},"downloadId":"ABC123"}'
 ```
 
 ## Comportamento

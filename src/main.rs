@@ -11,8 +11,8 @@ use tracing_subscriber::EnvFilter;
 use webhook_bus::api::{self, AppState};
 use webhook_bus::cache::CacheAssinantes;
 use webhook_bus::destinos::{ConfigExecutor, Contexto, Executor};
+use webhook_bus::rotas::ConfigRotas;
 use webhook_bus::{backup, db, dispatcher, retencao};
-
 #[derive(Debug, Parser)]
 #[command(name = "webhook-bus", version, about = "Hub de eventos por webhook")]
 struct Args {
@@ -60,6 +60,10 @@ struct Args {
     /// Timeout padrao das entregas por comando (ms)
     #[arg(long, default_value_t = 60000)]
     executor_timeout_ms: u64,
+
+    /// Tabela declarativa de rotas do POST /ingest (vazio = roteamento desligado)
+    #[arg(long, default_value = "")]
+    rotas: String,
 }
 
 #[tokio::main]
@@ -146,11 +150,25 @@ async fn main() -> Result<()> {
         }))
     };
 
+    let rotas = if args.rotas.trim().is_empty() {
+        info!("roteamento do /ingest desligado (sem --rotas)");
+        None
+    } else {
+        let config = ConfigRotas::carregar(PathBuf::from(&args.rotas).as_path())?;
+        info!(
+            "tabela de rotas carregada de {} ({} produtor(es))",
+            args.rotas,
+            config.produtores.len()
+        );
+        Some(Arc::new(config))
+    };
+
     let estado = AppState {
         pool: pool.clone(),
         cache,
         recarga: recarga_tx,
         hmac_segredo: args.hmac_segredo.map(Arc::new),
+        rotas,
     };
 
     let app = api::router(estado);
