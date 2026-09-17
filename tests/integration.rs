@@ -6,7 +6,7 @@ use webhook_bus::dispatcher::backoff_ms;
 use webhook_bus::models::NewSubscriberRequest;
 use webhook_bus::service;
 
-const HORA: u64 = 3_600_000;
+const HOUR: u64 = 3_600_000;
 
 async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("criando diretorio temporario");
@@ -76,7 +76,7 @@ async fn ingest_creates_uma_delivery_por_subscriber_active() {
         &cache,
         None,
         "onAddMedia",
-        br#"{"titulo":"oi"}"#,
+        br#"{"title":"oi"}"#,
         None,
         None,
         "",
@@ -87,7 +87,7 @@ async fn ingest_creates_uma_delivery_por_subscriber_active() {
     assert_eq!(accepted.deliveries_created, 2);
     assert!(!accepted.duplicado);
 
-    let total = db::contar(&pool, "SELECT COUNT(*) FROM deliveries")
+    let total = db::count(&pool, "SELECT COUNT(*) FROM deliveries")
         .await
         .expect("contando deliveries");
     assert_eq!(total, 2);
@@ -114,10 +114,10 @@ async fn recover_delivering_returns_para_pending() {
     semear_topic_com_event(&pool, "t").await;
 
     db::fetch_lote_deliveries(&pool).await.expect("pegando lote");
-    let recuperadas = db::recover_delivering(&pool)
+    let recovered = db::recover_delivering(&pool)
         .await
         .expect("recuperando deliveries");
-    assert_eq!(recuperadas, 1);
+    assert_eq!(recovered, 1);
 
     let deliveries = db::list_deliveries(&pool, None, None, 10)
         .await
@@ -144,17 +144,17 @@ async fn backup_gera_file_readable_e_rotaciona() {
     semear_topic_com_event(&pool, "t").await;
 
     let destination = tempfile::tempdir().expect("criando dir of backup");
-    let (path, removidos) = webhook_bus::backup::backup_uma_vez(&pool, destination.path(), 3)
+    let (path, removed) = webhook_bus::backup::backup_uma_vez(&pool, destination.path(), 3)
         .await
         .expect("gerando backup");
     assert!(path.exists(), "backup deve existir in {}", path.display());
-    assert_eq!(removidos, 0, "nada a rotacionar in primeiro backup");
+    assert_eq!(removed, 0, "nada a rotacionar in primeiro backup");
     assert_eq!(contar_backups(destination.path()), 1);
 
-    let copia = db::init(path.to_str().unwrap())
+    let copy = db::init(path.to_str().unwrap())
         .await
         .expect("abrindo o backup como sqlite");
-    let topics = db::contar(&copia, "SELECT COUNT(*) FROM topics")
+    let topics = db::count(&copy, "SELECT COUNT(*) FROM topics")
         .await
         .expect("contando topics in backup");
     assert_eq!(topics, 1, "o backup deve conter os dados");
@@ -178,7 +178,7 @@ fn backoff_grows_e_respects_o_cap() {
     assert_eq!(backoff_ms(1_000, 1), 1_000);
     assert_eq!(backoff_ms(1_000, 2), 2_000);
     assert_eq!(backoff_ms(1_000, 3), 4_000);
-    assert!(backoff_ms(1_000, 20) <= HORA);
-    assert_eq!(backoff_ms(30_000, 8), HORA);
-    assert_eq!(backoff_ms(30_000, 50), HORA);
+    assert!(backoff_ms(1_000, 20) <= HOUR);
+    assert_eq!(backoff_ms(30_000, 8), HOUR);
+    assert_eq!(backoff_ms(30_000, 50), HOUR);
 }

@@ -64,24 +64,24 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: routes.map(|texto| Arc::new(serde_json::from_str::<EventsConfig>(texto).expect("routes"))),
+        routes: routes.map(|text| Arc::new(serde_json::from_str::<EventsConfig>(text).expect("routes"))),
     }
 }
 
 async fn post_json(app: Router, uri: &str, body: &str) -> (StatusCode, Value) {
-    let requisicao = Request::builder()
+    let request = Request::builder()
         .method("POST")
         .uri(uri)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
-        .expect("requisicao");
-    let resposta = app.oneshot(requisicao).await.expect("resposta");
-    let status = resposta.status();
-    let bytes = axum::body::to_bytes(resposta.into_body(), usize::MAX)
+        .expect("request");
+    let response = app.oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body");
-    let valor = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    (status, valor)
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
 }
 
 async fn payloads(pool: &SqlitePool) -> Vec<Value> {
@@ -96,17 +96,17 @@ async fn payloads(pool: &SqlitePool) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn payload_do_sonarr_vira_event_com_fields_mapeados() {
+async fn sonarr_payload_becomes_event_with_mapped_fields() {
     let (pool, _dir) = pool_temporario().await;
     db::create_topic(&pool, "media.imported", None).await.unwrap();
     db::create_topic(&pool, "not.classified", None).await.unwrap();
 
     let app = router(estado(pool.clone(), Some(ROTAS)));
-    let (status, resposta) = post_json(app, "/ingest", PAYLOAD_DOWNLOAD).await;
+    let (status, response) = post_json(app, "/ingest", PAYLOAD_DOWNLOAD).await;
 
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(resposta["topics"], json!(["media.imported"]));
-    assert_eq!(resposta["event_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(response["topics"], json!(["media.imported"]));
+    assert_eq!(response["event_ids"].as_array().unwrap().len(), 1);
 
     let events = payloads(&pool).await;
     assert_eq!(events.len(), 1, "a event by topic");
@@ -132,7 +132,7 @@ async fn uma_route_publica_um_event_por_topic_com_o_same_conteudo() {
     db::create_topic(&pool, "cleanup", None).await.unwrap();
 
     let app = router(estado(pool.clone(), Some(ROTAS)));
-    let (status, resposta) = post_json(
+    let (status, response) = post_json(
         app,
         "/ingest",
         r#"{"eventType":"SeriesDelete","series":{"id":7,"title":"Some Show","tvdbId":9}}"#,
@@ -140,8 +140,8 @@ async fn uma_route_publica_um_event_por_topic_com_o_same_conteudo() {
     .await;
 
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(resposta["topics"], json!(["series.removed", "cleanup"]));
-    assert_eq!(resposta["event_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(response["topics"], json!(["series.removed", "cleanup"]));
+    assert_eq!(response["event_ids"].as_array().unwrap().len(), 2);
 
     let events = payloads(&pool).await;
     assert_eq!(events.len(), 2, "N topics -> N events");
@@ -156,10 +156,10 @@ async fn event_unknown_cai_no_default_topic() {
     db::create_topic(&pool, "not.classified", None).await.unwrap();
 
     let app = router(estado(pool.clone(), Some(ROTAS)));
-    let (status, resposta) = post_json(app, "/ingest", r#"{"eventType":"Test"}"#).await;
+    let (status, response) = post_json(app, "/ingest", r#"{"eventType":"Test"}"#).await;
 
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(resposta["topics"], json!(["not.classified"]));
+    assert_eq!(response["topics"], json!(["not.classified"]));
     assert_eq!(payloads(&pool).await.len(), 1);
 }
 
@@ -167,10 +167,10 @@ async fn event_unknown_cai_no_default_topic() {
 async fn sem_flag_de_routes_o_ingest_responde_404() {
     let (pool, _dir) = pool_temporario().await;
     let app = router(estado(pool, None));
-    let (status, resposta) = post_json(app, "/ingest", PAYLOAD_DOWNLOAD).await;
+    let (status, response) = post_json(app, "/ingest", PAYLOAD_DOWNLOAD).await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(resposta["error"].as_str().unwrap().contains("--config"));
+    assert!(response["error"].as_str().unwrap().contains("--config"));
 }
 
 #[tokio::test]

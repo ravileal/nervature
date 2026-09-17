@@ -57,7 +57,7 @@ struct Args {
     #[arg(long = "executor-env", value_name = "NAME")]
     executor_env: Vec<String>,
 
-    /// Timeout padrao of the deliveries by command (ms)
+    /// Timeout default of the deliveries by command (ms)
     #[arg(long, default_value_t = 60000)]
     executor_timeout_ms: u64,
 
@@ -94,17 +94,17 @@ async fn main() -> Result<()> {
     } else {
         let config = EventsConfig::load(PathBuf::from(&args.routes).as_path())?;
         // Recusa subir if the file citar topic that not exists in the secao `topics`.
-        config.validar().map_err(anyhow::Error::msg)?;
+        config.validate().map_err(anyhow::Error::msg)?;
         if !config.topics.is_empty() {
             let summary =
                 provision::aplicar(&pool, &config, args.config_dry_run, args.config_prune)
                     .await?;
-            let declarados: usize = config.topics.values().map(|t| t.subscribers.len()).sum();
+            let declared: usize = config.topics.values().map(|t| t.subscribers.len()).sum();
             if !summary.mudou() {
                 info!(
-                    "topologia of file confere with o banco ({} topic(s), {} subscriber(s) declarados)",
+                    "topologia of file confere with o banco ({} topic(s), {} subscriber(s) declared)",
                     config.topics.len(),
-                    declarados
+                    declared
                 );
             } else if args.config_dry_run {
                 warn!(
@@ -133,11 +133,11 @@ async fn main() -> Result<()> {
         Some(Arc::new(config))
     };
 
-    let recuperadas = db::recover_delivering(&pool).await?;
-    if recuperadas > 0 {
+    let recovered = db::recover_delivering(&pool).await?;
+    if recovered > 0 {
         warn!(
-            "boot: {} deliveries presas in 'delivering' devolvidas para 'pending'",
-            recuperadas
+            "boot: {} deliveries presas in 'delivering' returned para 'pending'",
+            recovered
         );
     } else {
         info!("boot: no stuck delivery in 'delivering'");
@@ -204,13 +204,13 @@ async fn main() -> Result<()> {
     let pool_dispatcher = pool.clone();
     let cache_dispatcher = cache.clone();
     let mut dispatcher_task = tokio::spawn(async move {
-        dispatcher::executar(pool_dispatcher, cache_dispatcher, ctx, recarga_rx, encerrar_rx).await;
+        dispatcher::run(pool_dispatcher, cache_dispatcher, ctx, recarga_rx, encerrar_rx).await;
     });
 
     let pool_retention = pool.clone();
     let days = args.retention_days;
     let retention_task = tokio::spawn(async move {
-        retention::executar(pool_retention, days).await;
+        retention::run(pool_retention, days).await;
     });
 
     let backup_task = if args.backup_dir.is_empty() {
@@ -225,7 +225,7 @@ async fn main() -> Result<()> {
             keep
         );
         Some(tokio::spawn(async move {
-            backup::executar(pool_backup, dir, keep).await;
+            backup::run(pool_backup, dir, keep).await;
         }))
     };
 
@@ -244,7 +244,7 @@ async fn main() -> Result<()> {
 
     let encerrar_http = encerrar_tx.clone();
     let shutdown = async move {
-        aguardar_encerramento().await;
+        wait_shutdown().await;
         let _ = encerrar_http.send(true);
     };
 
@@ -269,18 +269,18 @@ async fn main() -> Result<()> {
         tarefa.abort();
     }
 
-    let devolvidas = db::recover_delivering(&pool).await.unwrap_or(0);
-    info!("encerrando: {} deliveries devolvidas para pending", devolvidas);
+    let returned = db::recover_delivering(&pool).await.unwrap_or(0);
+    info!("encerrando: {} deliveries returned para pending", returned);
 
     Ok(())
 }
 
-async fn aguardar_encerramento() {
-    let mut terminar = signal(SignalKind::terminate()).expect("instalando handler of SIGTERM");
+async fn wait_shutdown() {
+    let mut finish = signal(SignalKind::terminate()).expect("instalando handler of SIGTERM");
     let mut interromper = signal(SignalKind::interrupt()).expect("instalando handler of SIGINT");
 
     tokio::select! {
-        _ = terminar.recv() => info!("SIGTERM received, encerrando"),
+        _ = finish.recv() => info!("SIGTERM received, encerrando"),
         _ = interromper.recv() => info!("SIGINT received, encerrando"),
     }
 }

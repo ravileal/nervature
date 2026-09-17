@@ -18,7 +18,7 @@ use crate::cache::CachedSubscriber;
 use crate::models::Event;
 
 /// Tamanho maximo of stdout+stderr persistido in `attempts.output`.
-pub const LIMITE_SAIDA: usize = 2000;
+pub const OUTPUT_LIMIT: usize = 2000;
 
 pub async fn deliver(
     ctx: &DeliveryContext,
@@ -64,7 +64,7 @@ async fn docker_deliver(
     env: &[(String, String)],
     timeout: Duration,
 ) -> Outcome {
-    let inicio = Instant::now();
+    let start = Instant::now();
 
     let host_config = HostConfig {
         auto_remove: Some(false),
@@ -80,7 +80,7 @@ async fn docker_deliver(
         cmd: Some(vec![command.to_string()]),
         env: Some(
             env.iter()
-                .map(|(key, valor)| format!("{key}={valor}"))
+                .map(|(key, value)| format!("{key}={value}"))
                 .collect(),
         ),
         attach_stdout: Some(true),
@@ -97,11 +97,11 @@ async fn docker_deliver(
         .create_container(None::<CreateContainerOptions<String>>, body)
         .await
     {
-        Ok(resposta) => resposta.id,
-        Err(e) => return failure_ms(&format!("docker create: {e}"), inicio),
+        Ok(response) => response.id,
+        Err(e) => return failure_ms(&format!("docker create: {e}"), start),
     };
 
-    let espera = async {
+    let wait = async {
         docker
             .start_container(&id, None::<StartContainerOptions<String>>)
             .await?;
@@ -109,7 +109,7 @@ async fn docker_deliver(
         let mut stream = docker.wait_container(&id, None::<WaitContainerOptions<String>>);
         while let Some(item) = stream.next().await {
             match item {
-                Ok(resposta) => return Ok::<Option<i64>, anyhow::Error>(Some(resposta.status_code)),
+                Ok(response) => return Ok::<Option<i64>, anyhow::Error>(Some(response.status_code)),
                 Err(ErrorDocker::DockerContainerWaitError { code, .. }) => return Ok(Some(code)),
                 Err(e) => return Err(e.into()),
             }
@@ -117,7 +117,7 @@ async fn docker_deliver(
         Ok(None)
     };
 
-    let (code, estourou, error) = match tokio::time::timeout(timeout, espera).await {
+    let (code, estourou, error) = match tokio::time::timeout(timeout, wait).await {
         Ok(Ok(Some(code))) => (Some(code), false, None),
         Ok(Ok(None)) => (None, false, None),
         Ok(Err(e)) => (None, false, Some(e.to_string())),
@@ -141,7 +141,7 @@ async fn docker_deliver(
         )
         .await;
 
-    let ms = inicio.elapsed().as_millis() as u64;
+    let ms = start.elapsed().as_millis() as u64;
 
     if estourou {
         return Outcome {
@@ -188,11 +188,11 @@ async fn docker_logs(docker: &Docker, id: &str) -> String {
 }
 
 async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duration) -> Outcome {
-    let inicio = Instant::now();
+    let start = Instant::now();
 
     let mut cmd = Command::new(command);
-    for (key, valor) in env {
-        cmd.env(key, valor);
+    for (key, value) in env {
+        cmd.env(key, value);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -201,23 +201,23 @@ async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duratio
 
     let filho = match cmd.spawn() {
         Ok(filho) => filho,
-        Err(e) => return failure_ms(&format!("executando command local: {e}"), inicio),
+        Err(e) => return failure_ms(&format!("executando command local: {e}"), start),
     };
 
     match tokio::time::timeout(timeout, filho.wait_with_output()).await {
         Ok(Ok(output)) => {
-            let ms = inicio.elapsed().as_millis() as u64;
-            let mut texto = String::from_utf8_lossy(&output.stdout).to_string();
+            let ms = start.elapsed().as_millis() as u64;
+            let mut text = String::from_utf8_lossy(&output.stdout).to_string();
             let error = String::from_utf8_lossy(&output.stderr);
             if !error.is_empty() {
-                if !texto.is_empty() {
-                    texto.push('\n');
+                if !text.is_empty() {
+                    text.push('\n');
                 }
-                texto.push_str(&error);
+                text.push_str(&error);
             }
 
             let code = output.status.code();
-            let mut detail = truncate(&texto);
+            let mut detail = truncate(&text);
             if code != Some(0) && detail.trim().is_empty() {
                 detail = match code {
                     Some(code) => format!("exit {code}"),
@@ -232,20 +232,20 @@ async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duratio
                 ms,
             }
         }
-        Ok(Err(e)) => failure_ms(&format!("executando command local: {e}"), inicio),
+        Ok(Err(e)) => failure_ms(&format!("executando command local: {e}"), start),
         Err(_) => Outcome {
             ok: false,
             code: None,
             detail: format!("timeout of {}ms", timeout.as_millis()),
-            ms: inicio.elapsed().as_millis() as u64,
+            ms: start.elapsed().as_millis() as u64,
         },
     }
 }
 
-fn duracao_timeout(do_subscriber: Option<i64>, padrao: u64) -> Duration {
+fn duracao_timeout(do_subscriber: Option<i64>, default: u64) -> Duration {
     let ms = match do_subscriber {
-        Some(valor) if valor > 0 => valor as u64,
-        _ => padrao,
+        Some(value) if value > 0 => value as u64,
+        _ => default,
     };
     Duration::from_millis(ms.max(1))
 }
@@ -259,28 +259,28 @@ fn montar_env(event: &Event, attempt_number: i64) -> Vec<(String, String)> {
 }
 
 /// Repassa of the environment of the hub the variables pedidas in `--executor-env`
-/// (same contrato of `docker run -e NOME`). Name without valor in the hub not enters
+/// (same contrato of `docker run -e NOME`). Name without value in the hub not enters
 /// in the delivery; the ausencia and devolvida for ser registrada in the log.
 fn coletar_env_executor(
-    nomes: &[String],
+    names: &[String],
     obter: impl Fn(&str) -> Option<String>,
 ) -> (Vec<(String, String)>, Vec<String>) {
     let mut presentes = Vec::new();
     let mut ausentes = Vec::new();
-    for name in nomes {
+    for name in names {
         match obter(name) {
-            Some(valor) => presentes.push((name.clone(), valor)),
+            Some(value) => presentes.push((name.clone(), value)),
             None => ausentes.push(name.clone()),
         }
     }
     (presentes, ausentes)
 }
 
-fn truncate(texto: &str) -> String {
-    if texto.chars().count() <= LIMITE_SAIDA {
-        return texto.to_string();
+fn truncate(text: &str) -> String {
+    if text.chars().count() <= OUTPUT_LIMIT {
+        return text.to_string();
     }
-    let cortado: String = texto.chars().take(LIMITE_SAIDA).collect();
+    let cortado: String = text.chars().take(OUTPUT_LIMIT).collect();
     format!("{cortado}...[truncado]")
 }
 
@@ -301,12 +301,12 @@ fn failure(motivo: &str) -> Outcome {
     }
 }
 
-fn failure_ms(motivo: &str, inicio: Instant) -> Outcome {
+fn failure_ms(motivo: &str, start: Instant) -> Outcome {
     Outcome {
         ok: false,
         code: None,
         detail: motivo.to_string(),
-        ms: inicio.elapsed().as_millis() as u64,
+        ms: start.elapsed().as_millis() as u64,
     }
 }
 
@@ -316,9 +316,9 @@ mod tests {
 
     #[test]
     fn executor_env_repassa_presentes_e_lista_ausentes() {
-        let nomes = vec!["SONARR_API_KEY".to_string(), "FALTA".to_string()];
+        let names = vec!["SONARR_API_KEY".to_string(), "FALTA".to_string()];
         let (presentes, ausentes) =
-            coletar_env_executor(&nomes, |n| (n == "SONARR_API_KEY").then(|| "secret".to_string()));
+            coletar_env_executor(&names, |n| (n == "SONARR_API_KEY").then(|| "secret".to_string()));
 
         assert_eq!(
             presentes,
@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn executor_env_empty_nao_repassa_nada() {
+    fn executor_env_empty_forwards_nothing() {
         let (presentes, ausentes) = coletar_env_executor(&[], |_| Some("x".to_string()));
         assert!(presentes.is_empty());
         assert!(ausentes.is_empty());

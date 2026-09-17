@@ -10,8 +10,8 @@ pub async fn create_deliveries_para_event(
     topic_id: i64,
 ) -> Result<u64> {
     let now = now();
-    let resultado = sqlx::query(
-        "INSERT INTO deliveries (event_id, subscriber_id, status, attempts, proxima_attempt_em, created_at, updated_at) \
+    let result = sqlx::query(
+        "INSERT INTO deliveries (event_id, subscriber_id, status, attempts, next_attempt_at, created_at, updated_at) \
          SELECT ?, id, 'pending', 0, ?, ?, ? FROM subscribers WHERE topic_id = ? AND active = 1",
     )
     .bind(event_id)
@@ -23,7 +23,7 @@ pub async fn create_deliveries_para_event(
     .await
     .context("criando deliveries")?;
 
-    Ok(resultado.rows_affected())
+    Ok(result.rows_affected())
 }
 
 pub async fn fetch_lote_deliveries(pool: &SqlitePool) -> Result<Vec<Delivery>> {
@@ -32,14 +32,14 @@ pub async fn fetch_lote_deliveries(pool: &SqlitePool) -> Result<Vec<Delivery>> {
 
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
-    let resultado = sqlx::query_as::<_, Delivery>(
+    let result = sqlx::query_as::<_, Delivery>(
         "UPDATE deliveries \
          SET status = 'delivering', updated_at = ? \
          WHERE id IN ( \
              SELECT id FROM deliveries \
              WHERE status IN ('pending', 'temporary_failure') \
-               AND (proxima_attempt_em IS NULL OR proxima_attempt_em <= ?) \
-             ORDER BY proxima_attempt_em \
+               AND (next_attempt_at IS NULL OR next_attempt_at <= ?) \
+             ORDER BY next_attempt_at \
              LIMIT 20 \
          ) \
          RETURNING *",
@@ -49,7 +49,7 @@ pub async fn fetch_lote_deliveries(pool: &SqlitePool) -> Result<Vec<Delivery>> {
     .fetch_all(&mut *conn)
     .await;
 
-    match resultado {
+    match result {
         Ok(lote) => {
             sqlx::query("COMMIT").execute(&mut *conn).await?;
             Ok(lote)
@@ -63,9 +63,9 @@ pub async fn fetch_lote_deliveries(pool: &SqlitePool) -> Result<Vec<Delivery>> {
 
 pub async fn recover_delivering(pool: &SqlitePool) -> Result<u64> {
     let now = now();
-    let resultado = sqlx::query(
+    let result = sqlx::query(
         "UPDATE deliveries \
-         SET status = 'pending', proxima_attempt_em = ?, updated_at = ? \
+         SET status = 'pending', next_attempt_at = ?, updated_at = ? \
          WHERE status = 'delivering'",
     )
     .bind(&now)
@@ -74,7 +74,7 @@ pub async fn recover_delivering(pool: &SqlitePool) -> Result<u64> {
     .await
     .context("recuperando deliveries presas in 'delivering'")?;
 
-    Ok(resultado.rows_affected())
+    Ok(result.rows_affected())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -110,7 +110,7 @@ pub async fn registrar_attempt(
 pub async fn marcar_delivered(pool: &SqlitePool, delivery_id: i64, attempts: i64) -> Result<()> {
     sqlx::query(
         "UPDATE deliveries \
-         SET status = 'delivered', attempts = ?, proxima_attempt_em = NULL, ultimo_error = NULL, updated_at = ? \
+         SET status = 'delivered', attempts = ?, next_attempt_at = NULL, last_error = NULL, updated_at = ? \
          WHERE id = ?",
     )
     .bind(attempts)
@@ -127,18 +127,18 @@ pub async fn marcar_failure(
     delivery_id: i64,
     status: &str,
     attempts: i64,
-    proxima_attempt_em: Option<&str>,
-    ultimo_error: Option<&str>,
+    next_attempt_at: Option<&str>,
+    last_error: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE deliveries \
-         SET status = ?, attempts = ?, proxima_attempt_em = ?, ultimo_error = ?, updated_at = ? \
+         SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? \
          WHERE id = ?",
     )
     .bind(status)
     .bind(attempts)
-    .bind(proxima_attempt_em)
-    .bind(ultimo_error)
+    .bind(next_attempt_at)
+    .bind(last_error)
     .bind(now())
     .bind(delivery_id)
     .execute(pool)
@@ -154,7 +154,7 @@ pub async fn list_deliveries(
     limite: i64,
 ) -> Result<Vec<DeliveryResumo>> {
     let mut qb = QueryBuilder::<Sqlite>::new(
-        "SELECT d.id, d.status, d.attempts, d.proxima_attempt_em, d.ultimo_error, \
+        "SELECT d.id, d.status, d.attempts, d.next_attempt_at, d.last_error, \
                 e.id AS event_id, t.name AS topic, a.name AS subscriber, a.url AS url, \
                 a.kind AS kind, ut.exit_code AS exit_code, \
                 substr(ut.output, 1, 2000) AS output \
@@ -185,9 +185,9 @@ pub async fn list_deliveries(
 
 pub async fn retry_delivery(pool: &SqlitePool, id: i64) -> Result<bool> {
     let now = now();
-    let resultado = sqlx::query(
+    let result = sqlx::query(
         "UPDATE deliveries \
-         SET status = 'pending', attempts = 0, proxima_attempt_em = ?, ultimo_error = NULL, updated_at = ? \
+         SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error = NULL, updated_at = ? \
          WHERE id = ?",
     )
     .bind(&now)
@@ -197,7 +197,7 @@ pub async fn retry_delivery(pool: &SqlitePool, id: i64) -> Result<bool> {
     .await
     .context("reenviando delivery")?;
 
-    Ok(resultado.rows_affected() > 0)
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn deliveries_por_status(pool: &SqlitePool) -> Result<Vec<(String, i64)>> {

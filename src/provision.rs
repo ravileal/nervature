@@ -152,13 +152,13 @@ pub async fn aplicar(
                 );
                 continue;
             };
-            let nomes: BTreeSet<&str> = no_file
+            let names: BTreeSet<&str> = no_file
                 .subscribers
                 .iter()
                 .map(|a| a.name.as_str())
                 .collect();
             for subscriber in &topic.subscribers {
-                if nomes.contains(subscriber.name.as_str()) {
+                if names.contains(subscriber.name.as_str()) {
                     continue;
                 }
                 if dry_run {

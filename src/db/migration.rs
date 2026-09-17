@@ -38,8 +38,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
     subscriber_id INTEGER NOT NULL REFERENCES subscribers(id),
     status TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
-    proxima_attempt_em TEXT,
-    ultimo_error TEXT,
+    next_attempt_at TEXT,
+    last_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     ms INTEGER,
     created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_deliveries_status_proxima ON deliveries(status, proxima_attempt_em);
+CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_deliveries_updated ON deliveries(updated_at);
 CREATE INDEX IF NOT EXISTS idx_deliveries_subscriber ON deliveries(subscriber_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_delivery ON attempts(delivery_id);
@@ -106,46 +106,76 @@ pub async fn init(path: &str) -> Result<SqlitePool> {
         .await
         .context("aplicando schema")?;
 
-    migrar(&pool).await?;
+    migrate(&pool).await?;
 
     Ok(pool)
 }
 
 /// Migracoes aditivas, idempotentes: bancos novos already nascem in the formato final
 /// (the schema acima) and bancos antigos ganham the colunas/variacoes abaixo.
-async fn migrar(pool: &SqlitePool) -> Result<()> {
-    adicionar_coluna(pool, "subscribers", "kind", "TEXT NOT NULL DEFAULT 'webhook'").await?;
-    adicionar_coluna(pool, "subscribers", "command", "TEXT").await?;
-    adicionar_coluna(pool, "subscribers", "timeout_ms", "INTEGER").await?;
-    adicionar_coluna(pool, "attempts", "exit_code", "INTEGER").await?;
-    adicionar_coluna(pool, "attempts", "output", "TEXT").await?;
-    tornar_url_opcional(pool).await?;
+async fn migrate(pool: &SqlitePool) -> Result<()> {
+    add_column(pool, "subscribers", "kind", "TEXT NOT NULL DEFAULT 'webhook'").await?;
+    add_column(pool, "subscribers", "command", "TEXT").await?;
+    add_column(pool, "subscribers", "timeout_ms", "INTEGER").await?;
+    add_column(pool, "attempts", "exit_code", "INTEGER").await?;
+    add_column(pool, "attempts", "output", "TEXT").await?;
+    make_url_optional(pool).await?;
+    rename_legacy_columns(pool).await?;
     Ok(())
 }
 
-async fn adicionar_coluna(
+/// Renomeia as colunas que nasceram em PT na primeira versao do schema (a nomenclatura do
+/// projeto e ingles). Idempotente e restrito a bancos antigos: so age quando a coluna velha
+/// ainda existe, entao banco novo (que ja nasce com os nomes novos) nao faz nada.
+async fn rename_legacy_columns(pool: &SqlitePool) -> Result<()> {
+    for (table, old, new) in [
+        ("deliveries", "proxima_attempt_em", "next_attempt_at"),
+        ("deliveries", "ultimo_error", "last_error"),
+    ] {
+        if !column_exists(pool, table, old).await? {
+            continue;
+        }
+        let sql = format!("ALTER TABLE {table} RENAME COLUMN {old} TO {new}");
+        sqlx::raw_sql(&sql)
+            .execute(pool)
+            .await
+            .with_context(|| format!("renaming {table}.{old} -> {new}"))?;
+    }
+    // o indice antigo carregava o nome da coluna velha; recria com o nome novo
+    sqlx::raw_sql(
+        "DROP INDEX IF EXISTS idx_deliveries_status_proxima;
+         CREATE INDEX IF NOT EXISTS idx_deliveries_status_next
+             ON deliveries(status, next_attempt_at);",
+    )
+    .execute(pool)
+    .await
+    .context("recriando o indice idx_deliveries_status_next")?;
+    Ok(())
+}
+
+async fn add_column(
     pool: &SqlitePool,
     table: &str,
-    coluna: &str,
+    column: &str,
     definicao: &str,
 ) -> Result<()> {
-    if coluna_exists(pool, table, coluna).await? {
+    if column_exists(pool, table, column).await? {
         return Ok(());
     }
-    let sql = format!("ALTER TABLE {table} ADD COLUMN {coluna} {definicao}");
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definicao}");
     sqlx::raw_sql(&sql)
         .execute(pool)
         .await
-        .with_context(|| format!("adicionando coluna {table}.{coluna}"))?;
+        .with_context(|| format!("adicionando column {table}.{column}"))?;
     Ok(())
 }
 
-async fn coluna_exists(pool: &SqlitePool, table: &str, coluna: &str) -> Result<bool> {
+async fn column_exists(pool: &SqlitePool, table: &str, column: &str) -> Result<bool> {
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
     )
     .bind(table)
-    .bind(coluna)
+    .bind(column)
     .fetch_one(pool)
     .await
     .with_context(|| format!("inspecionando colunas of {table}"))?;
@@ -162,7 +192,7 @@ async fn url_e_obrigatoria(pool: &SqlitePool) -> Result<bool> {
     Ok(notnull != 0)
 }
 
-async fn tornar_url_opcional(pool: &SqlitePool) -> Result<()> {
+async fn make_url_optional(pool: &SqlitePool) -> Result<()> {
     if !url_e_obrigatoria(pool).await? {
         return Ok(());
     }
@@ -170,7 +200,7 @@ async fn tornar_url_opcional(pool: &SqlitePool) -> Result<()> {
     let mut conn = pool.acquire().await?;
     conn.execute("PRAGMA foreign_keys = OFF").await?;
 
-    let resultado = async {
+    let result = async {
         let mut tx = conn.begin().await?;
         sqlx::raw_sql(RECRIAR_ASSINANTES)
             .execute(&mut *tx)
@@ -183,5 +213,5 @@ async fn tornar_url_opcional(pool: &SqlitePool) -> Result<()> {
 
     let _ = conn.execute("PRAGMA foreign_keys = ON").await;
 
-    resultado.context("tornando subscribers.url opcional")
+    result.context("tornando subscribers.url opcional")
 }

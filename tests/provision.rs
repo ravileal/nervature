@@ -56,7 +56,7 @@ async fn pool_test(name: &str) -> SqlitePool {
 
 fn config() -> EventsConfig {
     let cfg: EventsConfig = serde_json::from_str(CONFIG).expect("config");
-    cfg.validar().expect("config valida");
+    cfg.validate().expect("config valida");
     cfg
 }
 
@@ -93,7 +93,7 @@ async fn banco_empty_receives_a_topologia_do_file() {
 }
 
 #[tokio::test]
-async fn segunda_passada_nao_muda_nada() {
+async fn second_pass_changes_nothing() {
     let pool = pool_test("idempotente").await;
     let cfg = config();
     provision::aplicar(&pool, &cfg, false, false).await.expect("1a");
@@ -135,7 +135,7 @@ async fn divergencia_no_file_atualiza_o_subscriber() {
 }
 
 #[tokio::test]
-async fn dry_run_nao_writes_nada() {
+async fn dry_run_writes_nothing() {
     let pool = pool_test("dry_run").await;
     let r = provision::aplicar(&pool, &config(), true, false)
         .await
@@ -149,7 +149,7 @@ async fn dry_run_nao_writes_nada() {
 async fn validacao_recusa_topic_missing() {
     let mut cfg = config();
     cfg.topics.remove("file.renamed");
-    let error = cfg.validar().expect_err("deveria recusar");
+    let error = cfg.validate().expect_err("deveria recusar");
     assert!(error.contains("file.renamed"), "mensagem: {error}");
 }
 

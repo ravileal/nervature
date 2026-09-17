@@ -29,7 +29,7 @@ Hoje `src/api.rs` faz `use crate::dispatcher::verify_signature;` — uma depend�
 ## 3. Quebrar the `db.rs` by agregado + tests of integraçãthe
 
 - `src/db.rs` (468 lines, 22 funções) vira `src/db/mod.rs` reexportando:
-  `db/topics.rs`, `db/subscribers.rs`, `db/events.rs`, `db/deliveries.rs` (e `db/migracao.rs` para o
+  `db/topics.rs`, `db/subscribers.rs`, `db/events.rs`, `db/deliveries.rs` (e `db/migration.rs` para o
   schema/`init` se ajudar). **Mantenha os names públicos idênticos** (ex.: `db::create_topic(...)`)
   para não tocar nos chamadores.
 - Adicionar `tests/integracao.rs` com 2–4 tests usando um SQLite temporário (dev-dependency `tempfile`),

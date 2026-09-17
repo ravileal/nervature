@@ -1,4 +1,10 @@
 FROM rust:1-slim AS build
+
+# Quantos jobs paralelos o cargo usa. Build com -j livre satura a maquina inteira
+# (12 nucleos aqui) e trava o uso interativo; 3 mantem o build andando rapido o
+# bastante sem monopolizar a CPU. Para mudar: docker build --build-arg CARGO_BUILD_JOBS=N
+ARG CARGO_BUILD_JOBS=3
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /app
 
 COPY Cargo.toml Cargo.lock* ./

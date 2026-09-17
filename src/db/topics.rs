@@ -43,9 +43,9 @@ pub async fn list_topics(pool: &SqlitePool) -> Result<Vec<TopicComAssinantes>> {
         .fetch_all(pool)
         .await?;
 
-    let mut resposta = Vec::with_capacity(topics.len());
+    let mut response = Vec::with_capacity(topics.len());
     for topic in topics {
-        let lista = subscribers
+        let list = subscribers
             .iter()
             .filter(|a| a.topic_id == topic.id)
             .map(|a| SubscriberSummary {
@@ -61,14 +61,14 @@ pub async fn list_topics(pool: &SqlitePool) -> Result<Vec<TopicComAssinantes>> {
             })
             .collect();
 
-        resposta.push(TopicComAssinantes {
+        response.push(TopicComAssinantes {
             id: topic.id,
             name: topic.name,
             description: topic.description,
             created_at: topic.created_at,
-            subscribers: lista,
+            subscribers: list,
         });
     }
 
-    Ok(resposta)
+    Ok(response)
 }

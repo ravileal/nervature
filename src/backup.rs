@@ -10,19 +10,19 @@ const PREFIXO: &str = "bus-";
 
 /// Loop periodic: gera the backup consistente via `VACUUM INTO` and rotaciona the
 /// copias antigas. Failures sao logadas and not derrubam the service.
-pub async fn executar(pool: SqlitePool, dir: PathBuf, keep: usize) {
+pub async fn run(pool: SqlitePool, dir: PathBuf, keep: usize) {
     let mut intervalo = tokio::time::interval(INTERVALO);
     loop {
         intervalo.tick().await;
         match backup_uma_vez(&pool, &dir, keep).await {
-            Ok((path, removidos)) => {
+            Ok((path, removed)) => {
                 info!(
                     "backup: {} ({})",
                     path.display(),
                     tamanho_readable(tamanho_em_bytes(&path))
                 );
-                if removidos > 0 {
-                    info!("rotation: {} old backups removed", removidos);
+                if removed > 0 {
+                    info!("rotation: {} old backups removed", removed);
                 }
             }
             Err(e) => error!("failure in backup: {:#}", e),
@@ -32,7 +32,7 @@ pub async fn executar(pool: SqlitePool, dir: PathBuf, keep: usize) {
 
 /// Gera the unico backup of `pool` inside of `dir` and rotaciona mantendo the
 /// `keep` copias more recentes. Retorna the path gerado and quantos files
-/// foram removidos.
+/// foram removed.
 pub async fn backup_uma_vez(pool: &SqlitePool, dir: &Path, keep: usize) -> Result<(PathBuf, usize)> {
     let keep = keep.max(1);
     std::fs::create_dir_all(dir)
@@ -53,8 +53,8 @@ pub async fn backup_uma_vez(pool: &SqlitePool, dir: &Path, keep: usize) -> Resul
         bail!("VACUUM INTO not gerou o file {}", destination.display());
     }
 
-    let removidos = rotacionar(dir, keep)?;
-    Ok((destination, removidos))
+    let removed = rotacionar(dir, keep)?;
+    Ok((destination, removed))
 }
 
 /// Mantem the `keep` copias `bus-*.db` more recentes (by mtime) and remove the
@@ -63,22 +63,22 @@ fn rotacionar(dir: &Path, keep: usize) -> Result<usize> {
     let mut backups = list_backups(dir)?;
     backups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
-    let mut removidos = 0;
+    let mut removed = 0;
     for (path, _) in backups.into_iter().skip(keep) {
         match std::fs::remove_file(&path) {
-            Ok(()) => removidos += 1,
+            Ok(()) => removed += 1,
             Err(e) => warn!("rotation: failure to remover {}: {}", path.display(), e),
         }
     }
-    Ok(removidos)
+    Ok(removed)
 }
 
 fn list_backups(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>> {
-    let entradas = std::fs::read_dir(dir)
+    let entries = std::fs::read_dir(dir)
         .with_context(|| format!("lendo diretorio of backup {}", dir.display()))?;
 
     let mut backups = Vec::new();
-    for input in entradas {
+    for input in entries {
         let input = input?;
         let path = input.path();
         let name = input.file_name();

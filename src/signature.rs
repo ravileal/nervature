@@ -6,7 +6,7 @@ type HmacSha256 = Hmac<Sha256>;
 const PREFIXO: &str = "sha256=";
 
 pub fn sign(secret: &[u8], body: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC aceita any tamanho of key");
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC aceita any size of key");
     mac.update(body);
     format!("{PREFIXO}{}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -18,7 +18,7 @@ pub fn verify_signature(secret: &[u8], body: &[u8], header: &str) -> bool {
     let Ok(expected) = hex::decode(hex_str) else {
         return false;
     };
-    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC aceita any tamanho of key");
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC aceita any size of key");
     mac.update(body);
     mac.verify_slice(&expected).is_ok()
 }
@@ -36,13 +36,13 @@ mod tests {
     }
 
     #[test]
-    fn signature_rejeita_body_alterado() {
+    fn signature_rejects_changed_body() {
         let header = sign(b"k", b"original");
         assert!(!verify_signature(b"k", b"alterado", &header));
     }
 
     #[test]
-    fn signature_rejeita_secret_errado() {
+    fn signature_rejects_wrong_secret() {
         let header = sign(b"k", b"body");
         assert!(!verify_signature(b"another", b"body", &header));
     }

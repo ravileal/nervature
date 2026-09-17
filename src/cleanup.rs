@@ -5,7 +5,7 @@
 //! like this, parados with exit 0 and without ninguem pra remove-los.
 //!
 //! Filtra by the **rotulo** `webhook-bus.executor=1` (not by the image: the image also roda
-//! outside of the hub) and so remove the that **not is rodando**. Um container in execucao can ser
+//! outside of the hub) and so remove the that **not is running**. Um container in execucao can ser
 //! of other hub subindo in paralelo; of any forma it tem cap proprio (the timeout of_the
 //! command), then in the proximo boot it already estara parado and cai in the faxina.
 use anyhow::Result;
@@ -27,7 +27,7 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
     };
 
     let containers = docker.list_containers(Some(opcoes)).await?;
-    let mut removidos = 0u64;
+    let mut removed = 0u64;
 
     for container in containers {
         let Some(id) = container.id.clone() else {
@@ -40,11 +40,11 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
             .next()
             .unwrap_or_else(|| "(without name)".to_string());
         let name = name.trim_start_matches('/').to_string();
-        // O summary of the `list_containers` not traz estado confiavel nessa versao of the bollard
+        // O summary of the `list_containers` not traz estado confiavel nessa version of the bollard
         // (the enum and privado and the `status` volta empty): quem responde and the `inspect`, and it
         // responde the booleano. Na duvida (error in the inspect) the container fica — errar pro lado
         // of not remover and the lado right.
-        let rodando = match docker
+        let running = match docker
             .inspect_container(&id, None::<bollard::container::InspectContainerOptions>)
             .await
         {
@@ -58,10 +58,10 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
             }
         };
 
-        if rodando {
+        if running {
             warn!(
                 "cleanup: executor {name} ({:.12}) still running — left alone (may belong to another hub; \
-                 ele tem cap proprio e cai na proxima faxina)",
+                 ele tem cap proprio e cai na next faxina)",
                 id
             );
             continue;
@@ -79,11 +79,11 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
         {
             Ok(()) => {
                 info!("cleanup: executor {name} ({:.12}) removed (parado)", id);
-                removidos += 1;
+                removed += 1;
             }
             Err(e) => warn!("faxina: failure removendo o executor {name}: {e}"),
         }
     }
 
-    Ok(removidos)
+    Ok(removed)
 }

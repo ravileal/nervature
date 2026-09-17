@@ -22,7 +22,7 @@ pub fn backoff_ms(base: u64, attempt: u32) -> u64 {
     base.saturating_mul(fator).min(TETO_BACKOFF_MS)
 }
 
-pub async fn executar(
+pub async fn run(
     pool: SqlitePool,
     cache: Arc<SubscriberCache>,
     ctx: Arc<DeliveryContext>,
@@ -104,20 +104,20 @@ async fn process(
     };
 
     let attempt_number = delivery.attempts + 1;
-    let resultado = destinations::dispatch(ctx, &event, &subscriber, attempt_number).await;
+    let result = destinations::dispatch(ctx, &event, &subscriber, attempt_number).await;
 
-    let code = resultado.code.map(|c| c as i64);
-    let ms = resultado.ms as i64;
+    let code = result.code.map(|c| c as i64);
+    let ms = result.ms as i64;
     let (status_http, exit_code) = match subscriber.kind {
         DestinationKind::Webhook => (code, None),
         DestinationKind::Command => (None, code),
     };
     let output = match subscriber.kind {
-        DestinationKind::Command => Some(resultado.detail.as_str()),
+        DestinationKind::Command => Some(result.detail.as_str()),
         DestinationKind::Webhook => None,
     };
 
-    if resultado.ok {
+    if result.ok {
         db::registrar_attempt(
             pool,
             delivery.id,
@@ -147,7 +147,7 @@ async fn process(
             status_http,
             exit_code,
             output,
-            &resultado.detail,
+            &result.detail,
             ms,
         )
         .await?;
@@ -181,22 +181,22 @@ async fn agendar_ou_falhar(
     .await?;
 
     if attempts < subscriber.max_attempts {
-        let atraso = backoff_ms(subscriber.backoff_ms.max(0) as u64, attempts as u32);
-        let proxima =
-            db::formatar(Utc::now() + Duration::milliseconds(atraso.min(i64::MAX as u64) as i64));
+        let delay = backoff_ms(subscriber.backoff_ms.max(0) as u64, attempts as u32);
+        let next =
+            db::formatar(Utc::now() + Duration::milliseconds(delay.min(i64::MAX as u64) as i64));
         db::marcar_failure(
             pool,
             delivery.id,
             "temporary_failure",
             attempts,
-            Some(&proxima),
+            Some(&next),
             Some(error),
         )
         .await?;
         info!(
             delivery = delivery.id,
             attempt = attempts,
-            atraso_ms = atraso,
+            atraso_ms = delay,
             "failure temporaria: {}",
             error
         );

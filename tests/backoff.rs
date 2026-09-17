@@ -1,6 +1,6 @@
 use webhook_bus::dispatcher::backoff_ms;
 
-const HORA: u64 = 3_600_000;
+const HOUR: u64 = 3_600_000;
 
 #[test]
 fn progressao_exponencial() {
@@ -14,14 +14,14 @@ fn progressao_exponencial() {
 #[test]
 fn respects_cap_de_uma_hora() {
     assert_eq!(backoff_ms(30_000, 7), 1_920_000);
-    assert_eq!(backoff_ms(30_000, 8), HORA);
-    assert_eq!(backoff_ms(30_000, 20), HORA);
+    assert_eq!(backoff_ms(30_000, 8), HOUR);
+    assert_eq!(backoff_ms(30_000, 20), HOUR);
 }
 
 #[test]
 fn base_ja_no_cap() {
-    assert_eq!(backoff_ms(HORA, 1), HORA);
-    assert_eq!(backoff_ms(HORA, 3), HORA);
+    assert_eq!(backoff_ms(HOUR, 1), HOUR);
+    assert_eq!(backoff_ms(HOUR, 3), HOUR);
 }
 
 #[test]

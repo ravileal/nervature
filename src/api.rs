@@ -55,23 +55,23 @@ fn error_internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
     )
 }
 
-fn json_status<T: Serialize>(status: StatusCode, valor: &T) -> (StatusCode, Json<Value>) {
-    match serde_json::to_value(valor) {
-        Ok(valor) => (status, Json(valor)),
+fn json_status<T: Serialize>(status: StatusCode, value: &T) -> (StatusCode, Json<Value>) {
+    match serde_json::to_value(value) {
+        Ok(value) => (status, Json(value)),
         Err(e) => {
-            error!("failure to serializar resposta: {}", e);
+            error!("failure to serializar response: {}", e);
             error_internal(&e)
         }
     }
 }
 
 async fn health() -> impl IntoResponse {
-    Json(json!({ "ok": true, "versao": env!("CARGO_PKG_VERSION") }))
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     match coletar_metrics(&state.pool).await {
-        Ok(valor) => (StatusCode::OK, Json(valor)),
+        Ok(value) => (StatusCode::OK, Json(value)),
         Err(e) => {
             error!("failure to coletar metrics: {}", e);
             error_internal(&e)
@@ -80,10 +80,10 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn coletar_metrics(pool: &SqlitePool) -> anyhow::Result<Value> {
-    let events_total = db::contar(pool, "SELECT COUNT(*) FROM events").await?;
-    let attempts_total = db::contar(pool, "SELECT COUNT(*) FROM attempts").await?;
-    let topics = db::contar(pool, "SELECT COUNT(*) FROM topics").await?;
-    let subscribers = db::contar(pool, "SELECT COUNT(*) FROM subscribers").await?;
+    let events_total = db::count(pool, "SELECT COUNT(*) FROM events").await?;
+    let attempts_total = db::count(pool, "SELECT COUNT(*) FROM attempts").await?;
+    let topics = db::count(pool, "SELECT COUNT(*) FROM topics").await?;
+    let subscribers = db::count(pool, "SELECT COUNT(*) FROM subscribers").await?;
 
     let mut deliveries = Map::new();
     for (status, total) in db::deliveries_por_status(pool).await? {
@@ -212,7 +212,7 @@ async fn receber_event(
         .map(|s| s.to_string());
     let headers = serializar_headers(&headers);
 
-    let resultado = service::ingest_event(
+    let result = service::ingest_event(
         &state.pool,
         &state.cache,
         state.hmac_secret.as_deref().map(|s| s.as_str()),
@@ -224,7 +224,7 @@ async fn receber_event(
     )
     .await;
 
-    match resultado {
+    match result {
         Ok(accepted) if accepted.duplicado => json_status(StatusCode::OK, &accepted),
         Ok(accepted) => json_status(StatusCode::ACCEPTED, &accepted),
         Err(ErrorIngestao::InvalidSignature) => (
@@ -261,7 +261,7 @@ async fn ingest(
     )
     .await
     {
-        Ok(resposta) => json_status(StatusCode::ACCEPTED, &resposta),
+        Ok(response) => json_status(StatusCode::ACCEPTED, &response),
         Err(ErrorIngest::Disabled) => (
             StatusCode::NOT_FOUND,
             Json(json!({
@@ -306,9 +306,9 @@ fn serializar_headers(headers: &HeaderMap) -> Option<String> {
         return None;
     }
     let mut mapa = Map::new();
-    for (name, valor) in headers.iter() {
-        if let Ok(texto) = valor.to_str() {
-            mapa.insert(name.as_str().to_string(), json!(texto));
+    for (name, value) in headers.iter() {
+        if let Ok(text) = value.to_str() {
+            mapa.insert(name.as_str().to_string(), json!(text));
         }
     }
     serde_json::to_string(&mapa).ok()

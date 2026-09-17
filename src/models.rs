@@ -42,8 +42,8 @@ pub struct Delivery {
     pub subscriber_id: i64,
     pub status: String,
     pub attempts: i64,
-    pub proxima_attempt_em: Option<String>,
-    pub ultimo_error: Option<String>,
+    pub next_attempt_at: Option<String>,
+    pub last_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -67,7 +67,7 @@ pub struct NewTipoRequest {
     pub description: Option<String>,
 }
 
-fn kind_padrao() -> String {
+fn default_kind() -> String {
     String::from("webhook")
 }
 
@@ -78,7 +78,7 @@ pub struct NewSubscriberRequest {
     pub secret: Option<String>,
     pub max_attempts: Option<i64>,
     pub backoff_ms: Option<i64>,
-    #[serde(default = "kind_padrao")]
+    #[serde(default = "default_kind")]
     pub kind: String,
     pub command: Option<String>,
     pub timeout_ms: Option<i64>,
@@ -111,8 +111,8 @@ pub struct DeliveryResumo {
     pub id: i64,
     pub status: String,
     pub attempts: i64,
-    pub proxima_attempt_em: Option<String>,
-    pub ultimo_error: Option<String>,
+    pub next_attempt_at: Option<String>,
+    pub last_error: Option<String>,
     pub event_id: i64,
     pub topic: String,
     pub subscriber: String,

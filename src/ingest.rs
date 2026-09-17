@@ -52,10 +52,10 @@ pub async fn process(
     let body: Value = serde_json::from_slice(body)
         .map_err(|e| ErrorIngest::JsonInvalido(e.to_string()))?;
 
-    let resolucao = routes.resolver(origem, &body)?;
+    let resolution = routes.resolver(origem, &body)?;
 
     // Valida all the topics before of publicar for not deixar estado parcial.
-    for topic in &resolucao.topics {
+    for topic in &resolution.topics {
         let exists = db::find_topic_por_name(pool, topic)
             .await
             .map_err(ErrorIngest::Internal)?;
@@ -64,11 +64,11 @@ pub async fn process(
         }
     }
 
-    let payload = serde_json::to_string(&resolucao.payload)
+    let payload = serde_json::to_string(&resolution.payload)
         .map_err(|e| ErrorIngest::Internal(anyhow!(e)))?;
 
-    let mut event_ids = Vec::with_capacity(resolucao.topics.len());
-    for topic in &resolucao.topics {
+    let mut event_ids = Vec::with_capacity(resolution.topics.len());
+    for topic in &resolution.topics {
         let accepted = service::ingest_event(
             pool,
             cache,
@@ -92,6 +92,6 @@ pub async fn process(
 
     Ok(RespostaIngest {
         event_ids,
-        topics: resolucao.topics,
+        topics: resolution.topics,
     })
 }

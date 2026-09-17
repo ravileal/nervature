@@ -21,7 +21,7 @@ pub struct EventsConfig {
 pub struct Producer {
     /// JSON Pointer in the body that decide the route (ex.: `/eventType`).
     pub selector: String,
-    /// valor of the selector -> lista of topics.
+    /// value of the selector -> list of topics.
     #[serde(default)]
     pub routes: BTreeMap<String, Vec<String>>,
     /// name of the campo of output -> JSON Pointer in the body of input.
@@ -44,7 +44,7 @@ pub struct TopicConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SubscriberConfig {
     pub name: String,
-    #[serde(default = "kind_padrao")]
+    #[serde(default = "default_kind")]
     pub kind: String,
     #[serde(default)]
     pub url: Option<String>,
@@ -60,7 +60,7 @@ pub struct SubscriberConfig {
     pub timeout_ms: Option<i64>,
 }
 
-fn kind_padrao() -> String {
+fn default_kind() -> String {
     String::from("webhook")
 }
 
@@ -72,7 +72,7 @@ pub enum ErrorRotas {
     SemTopicoPadrao,
 }
 
-/// Outcome of the resolucao: the topics, the origem and the payload already mapeado.
+/// Outcome of the resolution: the topics, the origem and the payload already mapeado.
 #[derive(Debug, PartialEq)]
 pub struct Resolution {
     pub source: String,
@@ -97,28 +97,28 @@ impl EventsConfig {
             .and_then(key_do_selector);
 
         let topics = match key.as_deref().and_then(|k| producer.routes.get(k)) {
-            Some(lista) if !lista.is_empty() => lista.clone(),
+            Some(list) if !list.is_empty() => list.clone(),
             _ => {
-                let padrao = self
+                let default = self
                     .default_topic
                     .as_deref()
                     .map(str::trim)
                     .unwrap_or_default();
-                if padrao.is_empty() {
+                if default.is_empty() {
                     return Err(ErrorRotas::SemTopicoPadrao);
                 }
-                vec![padrao.to_string()]
+                vec![default.to_string()]
             }
         };
 
         let mut payload = Map::new();
         payload.insert("source".to_string(), json!(source));
         for (campo, ponteiro) in &producer.fields {
-            let valor = body
+            let value = body
                 .pointer(ponteiro)
                 .cloned()
                 .unwrap_or_else(|| Value::String(String::new()));
-            payload.insert(campo.clone(), valor);
+            payload.insert(campo.clone(), value);
         }
         payload.insert("raw".to_string(), body.clone());
 
@@ -134,7 +134,7 @@ impl EventsConfig {
     /// O producer and fire-and-forget: publicar in topic not_found returns 404 and the event
     /// if perde. Melhor not subir of the that subir cego (foi like this that the event `Rename` if
     /// perdia before of the topic `file.renamed` existir).
-    pub fn validar(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.topics.is_empty() {
             return Ok(());
         }
@@ -148,14 +148,14 @@ impl EventsConfig {
                 }
             }
         }
-        if let Some(padrao) = self
+        if let Some(default) = self
             .default_topic
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !self.topics.contains_key(padrao) {
-                faltando.insert(padrao);
+            if !self.topics.contains_key(default) {
+                faltando.insert(default);
             }
         }
         if faltando.is_empty() {
@@ -188,9 +188,9 @@ impl EventsConfig {
     }
 }
 
-/// Converte the valor apontado by the selector numa key of route.
-fn key_do_selector(valor: &Value) -> Option<String> {
-    match valor {
+/// Converte the value apontado by the selector numa key of route.
+fn key_do_selector(value: &Value) -> Option<String> {
+    match value {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         Value::Bool(b) => Some(b.to_string()),
@@ -274,14 +274,14 @@ mod tests {
     #[test]
     fn validar_aprova_when_todo_topic_citado_exists() {
         let c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
-        assert!(c.validar().is_ok());
+        assert!(c.validate().is_ok());
     }
 
     #[test]
     fn validar_recusa_topic_citado_in_the_routes_e_missing() {
         let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.topics.remove("file.renamed");
-        let error = c.validar().expect_err("deveria recusar");
+        let error = c.validate().expect_err("deveria recusar");
         assert!(error.contains("file.renamed"), "mensagem: {error}");
     }
 
@@ -289,13 +289,13 @@ mod tests {
     fn validar_recusa_default_topic_missing() {
         let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.topics.remove("not.classified");
-        assert!(c.validar().is_err());
+        assert!(c.validate().is_err());
     }
 
     #[test]
     fn validar_ignora_file_sem_secao_topics() {
         let c: EventsConfig = serde_json::from_str(EXEMPLO).expect("config");
-        assert!(c.validar().is_ok());
+        assert!(c.validate().is_ok());
     }
 
     #[test]
@@ -366,11 +366,11 @@ mod tests {
 
     #[test]
     fn sem_producers_e_ambiguous() {
-        let empty: EventsConfig = serde_json::from_str(r#"{"producers":{},"topico_padrao":"x"}"#).unwrap();
+        let empty: EventsConfig = serde_json::from_str(r#"{"producers":{},"default_topic":"x"}"#).unwrap();
         assert_eq!(empty.resolver(None, &json!({})), Err(ErrorRotas::SemProdutores));
 
         let two: EventsConfig = serde_json::from_str(
-            r#"{"producers":{"a":{"selector":"/e"},"b":{"selector":"/e"}},"topico_padrao":"x"}"#,
+            r#"{"producers":{"a":{"selector":"/e"},"b":{"selector":"/e"}},"default_topic":"x"}"#,
         )
         .unwrap();
         assert_eq!(two.resolver(None, &json!({})), Err(ErrorRotas::ProdutorAmbiguo));

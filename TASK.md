@@ -45,7 +45,7 @@ attempts(id INTEGER PRIMARY KEY, delivery_id INTEGER NOT NULL REFERENCES deliver
 ```
 
 ## HTTP (port padrãthe 8095, flag --port; db padrãthe ./bus.db, flag --db)
-- `POST /events/{topic}` — body = JSON livre. Headers opcionais: `X-Idempotencia`
+- `POST /events/{topic}` — body = JSON livre. Headers opcionais: `X-Idempotency`
   (se repetido, responde 200 com `duplicado: true` e não creates delivery new).
   Se `--hmac-secret` estiver setado, exigir `X-Signature: sha256=<hex>` (HMAC-SHA256 do body
   cru); inválida/missing → 401. Creates o event e **uma delivery pending por subscriber active**.

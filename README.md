@@ -69,7 +69,7 @@ Publicar event:
 ```bash
 curl -s -X POST localhost:8095/events/pedidos \
   -H 'content-type: application/json' \
-  -H 'X-Idempotencia: pedido-123' \
+  -H 'X-Idempotency: pedido-123' \
   -d '{"pedido_id":123,"status":"created"}'
 ```
 

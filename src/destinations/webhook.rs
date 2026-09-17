@@ -6,7 +6,7 @@ use crate::models::Event;
 
 use super::Outcome;
 
-/// Delivery HTTP identica the versao anterior: same `reqwest` (timeout of 10s,
+/// Delivery HTTP identica the version anterior: same `reqwest` (timeout of 10s,
 /// configurado in `dispatcher`), mesmos headers `X-Webhook-Bus-*` and same HMAC.
 pub async fn deliver(
     cliente: &reqwest::Client,
@@ -23,7 +23,7 @@ pub async fn deliver(
         };
     };
 
-    let mut requisicao = cliente
+    let mut request = cliente
         .post(url)
         .header("Content-Type", "application/json")
         .header("X-Webhook-Bus-Event", event.id.to_string())
@@ -32,20 +32,20 @@ pub async fn deliver(
 
     if let Some(secret) = subscriber.secret.as_deref() {
         if !secret.is_empty() {
-            requisicao = requisicao.header(
+            request = request.header(
                 "X-Webhook-Bus-Signature",
                 sign(secret.as_bytes(), event.payload.as_bytes()),
             );
         }
     }
 
-    let inicio = Instant::now();
-    let resposta = requisicao.send().await;
-    let ms = inicio.elapsed().as_millis() as u64;
+    let start = Instant::now();
+    let response = request.send().await;
+    let ms = start.elapsed().as_millis() as u64;
 
-    match resposta {
-        Ok(resposta) => {
-            let status = resposta.status();
+    match response {
+        Ok(response) => {
+            let status = response.status();
             let code = status.as_u16() as i32;
             if status.is_success() {
                 Outcome {

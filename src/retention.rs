@@ -7,7 +7,7 @@ use crate::db;
 
 const INTERVALO: StdDuration = StdDuration::from_secs(6 * 60 * 60);
 
-pub async fn executar(pool: SqlitePool, retention_days: i64) {
+pub async fn run(pool: SqlitePool, retention_days: i64) {
     if retention_days <= 0 {
         info!("retention desligada (--retention-days 0)");
         return;
