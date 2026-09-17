@@ -54,7 +54,6 @@ CREATE TABLE IF NOT EXISTS attempts (
     ms INTEGER,
     created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_deliveries_status_next ON deliveries(status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_deliveries_updated ON deliveries(updated_at);
 CREATE INDEX IF NOT EXISTS idx_deliveries_subscriber ON deliveries(subscriber_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_delivery ON attempts(delivery_id);
@@ -127,6 +126,10 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
 /// Renomeia as colunas que nasceram em PT na primeira versao do schema (a nomenclatura do
 /// projeto e ingles). Idempotente e restrito a bancos antigos: so age quando a coluna velha
 /// ainda existe, entao banco novo (que ja nasce com os nomes novos) nao faz nada.
+///
+/// O indice `idx_deliveries_status_next` tambem mora aqui, e NAO no schema acima: ele cita
+/// `next_attempt_at`, uma coluna renomeada. No schema ele rodaria antes deste rename e um
+/// banco antigo (com `proxima_attempt_em`) quebraria o boot com "no such column".
 async fn rename_legacy_columns(pool: &SqlitePool) -> Result<()> {
     for (table, old, new) in [
         ("deliveries", "proxima_attempt_em", "next_attempt_at"),
