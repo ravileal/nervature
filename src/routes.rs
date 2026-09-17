@@ -209,7 +209,7 @@ mod tests {
           "selector": "/eventType",
           "routes": {
             "Download":          ["media.imported"],
-            "Grab":              ["episode.priority"],
+            "Grab":              ["episode.grabbed"],
             "SeriesAdd":         ["media.added"],
             "SeriesDelete":      ["series.removed", "cleanup"],
             "EpisodeFileDelete": ["file.removed"],
@@ -247,7 +247,7 @@ mod tests {
       "topics": {
         "media.imported": {"description": "Imported", "subscribers": [
           {"name": "ptbr-subs", "kind": "webhook", "url": "http://ptbr-subs:8080/events"}]},
-        "episode.priority": {"subscribers": []},
+        "episode.grabbed": {"subscribers": []},
         "media.added": {"subscribers": []},
         "series.removed": {"subscribers": []},
         "file.removed": {"subscribers": []},
@@ -259,7 +259,7 @@ mod tests {
           "selector": "/eventType",
           "routes": {
             "Download": ["media.imported"],
-            "Grab": ["episode.priority"],
+            "Grab": ["episode.grabbed"],
             "SeriesAdd": ["media.added"],
             "SeriesDelete": ["series.removed"],
             "EpisodeFileDelete": ["file.removed"],
@@ -361,7 +361,7 @@ mod tests {
         );
         let r = c.resolver(Some("sonarr"), &json!({"eventType": "Grab"})).expect("resolve");
         assert_eq!(r.source, "sonarr");
-        assert_eq!(r.topics, vec!["episode.priority"]);
+        assert_eq!(r.topics, vec!["episode.grabbed"]);
     }
 
     #[test]

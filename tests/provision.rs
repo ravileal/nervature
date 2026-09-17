@@ -16,7 +16,7 @@ const CONFIG: &str = r#"{
        "timeout_ms": 300000},
       {"name": "jellyfin-refresh", "kind": "command", "command": "jellyfin-refresh",
        "timeout_ms": 120000}]},
-    "episode.priority": {"subscribers": [
+    "episode.grabbed": {"subscribers": [
       {"name": "prioriza-eps", "kind": "command", "command": "prioriza-eps", "timeout_ms": 120000}]},
     "media.added": {"subscribers": [
       {"name": "licenca-br", "kind": "command", "command": "licenca-br", "timeout_ms": 120000}]},
@@ -35,7 +35,7 @@ const CONFIG: &str = r#"{
       "selector": "/eventType",
       "routes": {
         "Download": ["media.imported"],
-        "Grab": ["episode.priority"],
+        "Grab": ["episode.grabbed"],
         "SeriesAdd": ["media.added"],
         "SeriesDelete": ["series.removed"],
         "EpisodeFileDelete": ["file.removed"],

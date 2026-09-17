@@ -20,7 +20,7 @@ publica o event com os fields no **mesmo formato de hoje** — os consumidores n
       "routes": {
         "Download":          ["media.imported"],
         "Upgrade":           ["media.imported"],
-        "Grab":              ["episode.priority"],
+        "Grab":              ["episode.grabbed"],
         "SeriesAdd":         ["media.added"],
         "SeriesDelete":      ["series.removed"],
         "EpisodeFileDelete": ["file.removed"],

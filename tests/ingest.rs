@@ -19,7 +19,7 @@ const ROTAS: &str = r#"{
       "selector": "/eventType",
       "routes": {
         "Download":          ["media.imported"],
-        "Grab":              ["episode.priority"],
+        "Grab":              ["episode.grabbed"],
         "SeriesAdd":         ["media.added"],
         "SeriesDelete":      ["series.removed", "cleanup"],
         "EpisodeFileDelete": ["file.removed"],

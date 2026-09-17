@@ -163,6 +163,19 @@ async fn main() -> Result<()> {
                 Ok(n) => info!("faxina: {n} executor(es) orphan(s) removed(s)"),
                 Err(e) => warn!("faxina of executors orphans falhou: {e}"),
             }
+            // A image do executor e pre-requisito dos subscribers de `command`: sem ela cada
+            // entrega morre no create do container (404) e o evento ja foi consumido. Avisa no
+            // boot e segue — a entrega por webhook nao depende dela, e derrubar o hub seria pior.
+            if !args.executor_image.trim().is_empty() {
+                match docker.inspect_image(&args.executor_image).await {
+                    Ok(_) => info!("executor: image '{}' disponivel", args.executor_image),
+                    Err(_) => warn!(
+                        "executor: image '{}' NAO encontrada — as entregas por `command` vao falhar \
+                         (rode o setup ou: docker build -t {} ./executor)",
+                        args.executor_image, args.executor_image
+                    ),
+                }
+            }
             Executor::Docker(docker)
         }
         Err(e) => {

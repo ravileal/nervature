@@ -252,9 +252,9 @@ fn duracao_timeout(do_subscriber: Option<i64>, padrao: u64) -> Duration {
 
 fn montar_env(event: &Event, attempt_number: i64) -> Vec<(String, String)> {
     vec![
-        ("WEBHOOK_BUS_AndVENTO_ID".to_string(), event.id.to_string()),
-        ("WEBHOOK_BUS_TENTATIVA".to_string(), attempt_number.to_string()),
-        ("WEBHOOK_BUS_AndVENTO".to_string(), event.payload.clone()),
+        ("WEBHOOK_BUS_EVENT_ID".to_string(), event.id.to_string()),
+        ("WEBHOOK_BUS_ATTEMPT".to_string(), attempt_number.to_string()),
+        ("WEBHOOK_BUS_EVENT".to_string(), event.payload.clone()),
     ]
 }
 

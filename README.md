@@ -123,7 +123,7 @@ Table de routes:
       "selector": "/eventType",
       "routes": {
         "Download":          ["media.imported"],
-        "Grab":              ["episode.priority"],
+        "Grab":              ["episode.grabbed"],
         "SeriesAdd":         ["media.added"],
         "SeriesDelete":      ["series.removed"],
         "EpisodeFileDelete": ["file.removed"],

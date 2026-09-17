@@ -25,7 +25,7 @@ selector: /eventType                 # JSON Pointer in_the body (the Sonarr mand
 routes:
   Download:          [media.imported]
   Upgrade:           [media.imported]
-  Grab:              [episode.priority]
+  Grab:              [episode.grabbed]
   SeriesAdd:         [media.added]
   SeriesDelete:      [series.removed]
   EpisodeFileDelete: [file.removed]
