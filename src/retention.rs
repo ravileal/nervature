@@ -21,7 +21,7 @@ pub async fn executar(pool: SqlitePool, retention_days: i64) {
         match db::limpar_retention(&pool, &corte).await {
             Ok((deliveries, attempts, events)) => {
                 info!(
-                    "retention: {} deliveries, {} attempts and {} events removidos",
+                    "retention: {} deliveries, {} attempts and {} events removed",
                     deliveries, attempts, events
                 );
             }

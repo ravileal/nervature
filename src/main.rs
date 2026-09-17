@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
             }
         }
         info!(
-            "table carregada of {} ({} producer(es), {} topic(s))",
+            "table loaded from {} ({} producer(es), {} topic(s))",
             args.routes,
             config.producers.len(),
             config.topics.len()
@@ -140,12 +140,12 @@ async fn main() -> Result<()> {
             recuperadas
         );
     } else {
-        info!("boot: nenhuma delivery presa in 'delivering'");
+        info!("boot: no stuck delivery in 'delivering'");
     }
 
     let cache = Arc::new(SubscriberCache::new());
     let total = cache.load(&pool).await?;
-    tracing::info!("{} subscribers ativos carregados in cache", total);
+    tracing::info!("{} active subscribers loaded into cache", total);
 
     let (recarga_tx, recarga_rx) = watch::channel(0u64);
     let (encerrar_tx, encerrar_rx) = watch::channel(false);
@@ -159,7 +159,7 @@ async fn main() -> Result<()> {
             // Antes of any delivery: faxina of the containers of the executor that sobraram of the
             // hub that morreu in the meio. Roda here because and onde the conexao with the Docker exists.
             match cleanup::orphans(&docker).await {
-                Ok(0) => info!("faxina: nenhum executor orphan"),
+                Ok(0) => info!("faxina: nenhum orphan executor"),
                 Ok(n) => info!("faxina: {n} executor(es) orphan(s) removed(s)"),
                 Err(e) => warn!("faxina of executors orphans falhou: {e}"),
             }
@@ -207,7 +207,7 @@ async fn main() -> Result<()> {
         let dir = PathBuf::from(&args.backup_dir);
         let keep = args.backup_keep;
         info!(
-            "backup periodic ligado: dir={} keep={}",
+            "periodic backup enabled: dir={} keep={}",
             dir.display(),
             keep
         );

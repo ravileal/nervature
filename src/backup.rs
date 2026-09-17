@@ -22,7 +22,7 @@ pub async fn executar(pool: SqlitePool, dir: PathBuf, keep: usize) {
                     tamanho_readable(tamanho_em_bytes(&path))
                 );
                 if removidos > 0 {
-                    info!("rotacao: {} backups antigos removidos", removidos);
+                    info!("rotation: {} old backups removed", removidos);
                 }
             }
             Err(e) => error!("failure in backup: {:#}", e),
@@ -67,7 +67,7 @@ fn rotacionar(dir: &Path, keep: usize) -> Result<usize> {
     for (path, _) in backups.into_iter().skip(keep) {
         match std::fs::remove_file(&path) {
             Ok(()) => removidos += 1,
-            Err(e) => warn!("rotacao: failure to remover {}: {}", path.display(), e),
+            Err(e) => warn!("rotation: failure to remover {}: {}", path.display(), e),
         }
     }
     Ok(removidos)

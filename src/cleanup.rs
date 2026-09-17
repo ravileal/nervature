@@ -60,7 +60,7 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
 
         if rodando {
             warn!(
-                "faxina: executor {name} ({:.12}) ainda rodando — deixado (pode ser de outro hub; \
+                "cleanup: executor {name} ({:.12}) still running — left alone (may belong to another hub; \
                  ele tem cap proprio e cai na proxima faxina)",
                 id
             );
@@ -78,7 +78,7 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
             .await
         {
             Ok(()) => {
-                info!("faxina: executor {name} ({:.12}) removed (parado)", id);
+                info!("cleanup: executor {name} ({:.12}) removed (parado)", id);
                 removidos += 1;
             }
             Err(e) => warn!("faxina: failure removendo o executor {name}: {e}"),

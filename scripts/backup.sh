@@ -62,6 +62,6 @@ mapfile -t backups < <(ls -1t "$destination"/bus-*.db 2>/dev/null || true)
 if [ "${#backups[@]}" -gt "$keep" ]; then
     for antigo in "${backups[@]:$keep}"; do
         rm -f -- "$antigo"
-        echo "rotacao: removed $antigo"
+        echo "rotation: removed $antigo"
     done
 fi

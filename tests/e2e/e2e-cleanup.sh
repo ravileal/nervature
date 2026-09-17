@@ -2,7 +2,7 @@
 # e2e-cleanup.sh — the faxina of the containers orphans of the executor in the boot of the hub.
 #
 # Monta the cenario: the container with the ROTULO of the executor already parado (the orphan tipico, that sai
-# with exit 0 and ninguem remove), the with the rotulo ainda rodando, and the vizinho SEM the rotulo mas
+# with exit 0 and ninguem remove), the with the rotulo still running, and the vizinho SEM the rotulo mas
 # with the MESMA imagem (prova that the filtro and by rotulo, not by imagem). Sobe the hub contra the
 # banco temporario and confere: the parado sai, the rodando and the vizinho ficam.
 set -uo pipefail
@@ -51,9 +51,9 @@ linha "hub de pe (port $PORTA)" "$(curl -s --max-time 5 "http://127.0.0.1:$PORTA
 
 echo
 echo "  checagens:"
-grep -q "faxina: executor e2e-orphan-parado" "$LOG" && linha "log da faxina no orphan parado" "ok" \
+grep -q "cleanup: executor e2e-orphan-parado" "$LOG" && linha "log da faxina no orphan parado" "ok" \
   || failure "o log nao citou a remocao do orphan parado"
-grep -q "e2e-orphan-rodando.*ainda rodando" "$LOG" && linha "aviso do orphan rodando" "ok" \
+grep -q "e2e-orphan-rodando.*still running" "$LOG" && linha "aviso do orphan rodando" "ok" \
   || failure "faltou o aviso do container rodando"
 
 exists e2e-orphan-parado  && failure "o orphan parado NAO foi removed" || linha "orphan parado removed" "ok"
