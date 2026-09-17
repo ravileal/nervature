@@ -1,13 +1,13 @@
-//! Faxina of_the containers orphans of_the executor, in_the boot.
+//! Faxina of the containers orphans of the executor, in the boot.
 //!
-//! O container of_the command and descartavel: the hub creates, roda, le the output and remove. Se the hub
-//! morre in_the meio (restart, kill, queda), the container fica pra tras — already achamos 3 orphans
-//! like_this, parados with exit 0 and without ninguem pra remove-los.
+//! O container of the command and descartavel: the hub creates, roda, le the output and remove. Se the hub
+//! morre in the meio (restart, kill, queda), the container fica pra tras — already achamos 3 orphans
+//! like this, parados with exit 0 and without ninguem pra remove-los.
 //!
-//! Filtra by_the **rotulo** `webhook-bus.executor=1` (not by_the image: the image also roda
-//! outside of_the hub) and so remove the that **not is rodando**. Um container in execucao can ser
+//! Filtra by the **rotulo** `webhook-bus.executor=1` (not by the image: the image also roda
+//! outside of the hub) and so remove the that **not is rodando**. Um container in execucao can ser
 //! of other hub subindo in paralelo; of any forma it tem cap proprio (the timeout of_the
-//! command), then in_the proximo boot it already estara parado and cai in_the faxina.
+//! command), then in the proximo boot it already estara parado and cai in the faxina.
 use anyhow::Result;
 use bollard::container::{ListContainersOptions, RemoveContainerOptions};
 use bollard::Docker;
@@ -16,7 +16,7 @@ use tracing::{info, warn};
 
 use crate::destinations::command::ROTULO_EXECUTOR;
 
-/// Remove the containers of_the executor that ficaram pra tras. Returns quantos removeu.
+/// Remove the containers of the executor that ficaram pra tras. Returns quantos removeu.
 pub async fn orphans(docker: &Docker) -> Result<u64> {
     let mut filtros: HashMap<String, Vec<String>> = HashMap::new();
     filtros.insert("label".to_string(), vec![format!("{ROTULO_EXECUTOR}=1")]);
@@ -40,9 +40,9 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
             .next()
             .unwrap_or_else(|| "(without name)".to_string());
         let name = name.trim_start_matches('/').to_string();
-        // O summary of_the `list_containers` not traz estado confiavel nessa versao of_the bollard
+        // O summary of the `list_containers` not traz estado confiavel nessa versao of the bollard
         // (the enum and privado and the `status` volta empty): quem responde and the `inspect`, and it
-        // responde the booleano. Na duvida (error in_the inspect) the container fica — errar pro lado
+        // responde the booleano. Na duvida (error in the inspect) the container fica — errar pro lado
         // of not remover and the lado right.
         let rodando = match docker
             .inspect_container(&id, None::<bollard::container::InspectContainerOptions>)

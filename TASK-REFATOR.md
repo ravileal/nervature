@@ -22,20 +22,20 @@ Hoje `src/api.rs` faz `use crate::dispatcher::verify_signature;` — uma depend�
   dedupe por key de idempotência, inserir o event e create as deliveries (fan-out).
 - O handler fica fino: extrai do request, chama o serviço, mapeia o resultado para o status HTTP
   (202 / 200 duplicado / 401 signature inválida / 404 tópico not_found / 500).
-- **Corrigir o `/metrics`**: hoje usa `unwrap_or(0)`, então erro de banco vira "0" silencioso — uma
-  métrica que mente. Logar o erro e responder 500 quando a contagem falhar, em vez de mascarar.
-- Trocar os `serde_json::to_value(...).unwrap()` dos handlers por tratamento de erro sem panic.
+- **Corrigir o `/metrics`**: hoje usa `unwrap_or(0)`, então error de banco vira "0" silencioso — uma
+  métrica que mente. Logar o error e responder 500 quando a contagem falhar, em vez de mascarar.
+- Trocar os `serde_json::to_value(...).unwrap()` dos handlers por tratamento de error sem panic.
 
 ## 3. Quebrar the `db.rs` by agregado + tests of integraçãthe
 
-- `src/db.rs` (468 linhas, 22 funções) vira `src/db/mod.rs` reexportando:
+- `src/db.rs` (468 lines, 22 funções) vira `src/db/mod.rs` reexportando:
   `db/topics.rs`, `db/subscribers.rs`, `db/events.rs`, `db/deliveries.rs` (e `db/migracao.rs` para o
-  schema/`init` se ajudar). **Mantenha os nomes públicos idênticos** (ex.: `db::create_topic(...)`)
+  schema/`init` se ajudar). **Mantenha os names públicos idênticos** (ex.: `db::create_topic(...)`)
   para não tocar nos chamadores.
 - Adicionar `tests/integracao.rs` com 2–4 tests usando um SQLite temporário (dev-dependency `tempfile`),
   cobrindo:
-  a) ingest cria uma delivery por subscriber active do tópico;
-  b) `pegar_lote_deliveries` pega o vencido e deixa `delivering`;
+  a) ingest creates uma delivery por subscriber active do tópico;
+  b) `fetch_lote_deliveries` pega o vencido e deixa `delivering`;
   c) `recover_delivering` devolve `delivering` → `pending`;
   d) `backoff_ms` cresce e respeita o teto de 1h.
 
@@ -43,4 +43,4 @@ Hoje `src/api.rs` faz `use crate::dispatcher::verify_signature;` — uma depend�
 
 - `cargo test` passa (os 5 atuais + os novos) e `cargo build --release` passa.
 - `grep -n "dispatcher" src/api.rs` não retorna nada.
-- Nenhuma dependência de produção nova (só dev-dependency).
+- Nenhuma dependência de produção new (só dev-dependency).

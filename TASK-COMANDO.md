@@ -1,12 +1,12 @@
 # TASK: delivery by command — execuçãthe direta in container descartável
 
 Objetivo: um subscriber pode ser do kind `webhook` (o que já exists) ou `command`. Na delivery por
-command, o hub **cria um container descartável** da imagem configurada, roda o command com o event
+command, o hub **creates um container descartável** da image configurada, roda o command com o event
 no ambiente, espera (com timeout), **lê stdout+stderr**, remove o container e registra o resultado.
-Retry, retenção e reenvio existentes valem igual, sem código novo.
+Retry, retenção e reenvio existentes valem igual, sem código new.
 
 **Sem token de API nesta fase** (uso internal). Sem UI. Sem allowlist no hub (a allowlist é o
-diretório de scripts da imagem do executor).
+diretório de scripts da image do executor).
 
 ## 1. Refactor: `destinations/`
 
@@ -18,7 +18,7 @@ diretório de scripts da imagem do executor).
   pub struct Resultado { pub ok: bool, pub code: Option<i32>, pub detail: String, pub ms: u64 }
   ```
   e a função que despacha por kind (enum + `match`; **sem** trait objects).
-- `dispatcher.rs` fica só com o loop: pegar lote → despachar por kind → registrar attempt.
+- `dispatcher.rs` fica só com o loop: fetch lote → despachar por kind → registrar attempt.
 
 ## 2. Schema (migraçãthe aditiva)
 
@@ -30,25 +30,25 @@ ALTER TABLE attempts ADD COLUMN exit_code INTEGER;
 ALTER TABLE attempts ADD COLUMN output TEXT;
 ```
 
-- `url` passa a ser opcional — obrigatória só em `kind=webhook`; `command` obrigatório em
-  `kind=command`. Validar na criação do subscriber e responder 400 explicando.
+- `url` passa a ser optional — obrigatória só em `kind=webhook`; `command` obrigatório em
+  `kind=command`. Validar na createsção do subscriber e responder 400 explicando.
 
 ## 3. Delivery by command (`src/destinations/command.rs`)
 
 - Cliente Docker em Rust: crate **`bollard`** (o `tokio` já está no projeto). **Não** usar o CLI docker.
 - Flags novas:
   - `--docker-socket` (default `/var/run/docker.sock`)
-  - `--executor-imagem` (default `bus-executor:local`)
-  - `--executor-rede` (default vazio = sem rede)
+  - `--executor-image` (default `bus-executor:local`)
+  - `--executor-network` (default empty = sem network)
   - `--executor-timeout-ms` (default 60000)
 - Cada delivery:
-  1. cria o container (imagem do `--executor-imagem`; cmd = o `command` do subscriber; env
+  1. creates o container (image do `--executor-image`; cmd = o `command` do subscriber; env
      `WEBHOOK_BUS_EVENTO_ID`, `WEBHOOK_BUS_TENTATIVA`, `WEBHOOK_BUS_EVENTO` = payload JSON)
   2. `start` — **sem AutoRemove**: os logs precisam ser lidos antes de remover
   3. espera terminar, com o timeout (estourou → mata o container e failure a attempt)
   4. lê stdout+stderr (truncate em ~2000 chars) → `attempts.output`; exit code → `exit_code`
-  5. remove o container — sempre, inclusive nos caminhos de erro
-- Sucesso = **exit code 0**; senão failure (mesmo retry por subscriber).
+  5. remove o container — sempre, inclusive nos caminhos de error
+- Success = **exit code 0**; senão failure (mesmo retry por subscriber).
 - **Nunca** interpolar o payload no command — só env.
 
 ## 4. Visibilidade

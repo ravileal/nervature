@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# E2E of_the delivery by COMANDO: the hub cria the container descartavel of_the imagem informada,
-# roda the command with the event in_the ambiente, le stdout/stderr, REMOVE the container and registra
-# exit_code + output in_the /deliveries.
+# E2E of the delivery by COMANDO: the hub cria the container descartavel of the imagem informada,
+# roda the command with the event in the ambiente, le stdout/stderr, REMOVE the container and registra
+# exit_code + output in the /deliveries.
 set -uo pipefail
 
 BIN="$(cd "$(dirname "$0")/../.." && pwd)/target/release/webhook-bus"
@@ -61,7 +61,7 @@ falho=next((e for e in i if e["subscriber"]=="executor-falho"), None)
 ok = bool(eco) and eco["status"]=="delivered" and eco.get("exit_code")==0 \
      and "test de command" in (eco.get("output") or "")
 ok2 = bool(falho) and falho["status"]=="permanent_failure" \
-      and "desconhecido" in (falho.get("output") or "")
+      and "unknown" in (falho.get("output") or "")
 print("  command rodou e a output foi capturada:", "OK" if ok else "FALHOU")
 print("  command not_found -> failure permanente com output:", "OK" if ok2 else "FALHOU")
 sys.exit(0 if ok and ok2 else 1)

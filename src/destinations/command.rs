@@ -51,10 +51,10 @@ pub async fn deliver(
     }
 }
 
-/// Rotulo that the hub poe in every container of_the executor — and the that the faxina of_the boot filtra.
+/// Rotulo that the hub poe in every container of the executor — and the that the faxina of the boot filtra.
 ///
-/// Filtrar by rotulo (and not by_the image) importa: the image of_the executor also roda outside
-/// of_the hub, and the filtro by image levaria container alheio junto.
+/// Filtrar by rotulo (and not by the image) importa: the image of the executor also roda outside
+/// of the hub, and the filtro by image levaria container alheio junto.
 pub const ROTULO_EXECUTOR: &str = "webhook-bus.executor";
 
 async fn docker_deliver(
@@ -258,9 +258,9 @@ fn montar_env(event: &Event, attempt_number: i64) -> Vec<(String, String)> {
     ]
 }
 
-/// Repassa of_the environment of_the hub the variables pedidas in `--executor-env`
-/// (same contrato of `docker run -and NOME`). Name without valor in_the hub not enters
-/// in_the delivery; the ausencia and devolvida for ser registrada in_the log.
+/// Repassa of the environment of the hub the variables pedidas in `--executor-env`
+/// (same contrato of `docker run -e NOME`). Name without valor in the hub not enters
+/// in the delivery; the ausencia and devolvida for ser registrada in the log.
 fn coletar_env_executor(
     nomes: &[String],
     obter: impl Fn(&str) -> Option<String>,

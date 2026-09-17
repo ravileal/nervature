@@ -47,9 +47,9 @@ pub async fn deactivate_subscriber(pool: &SqlitePool, id: i64) -> Result<u64> {
     Ok(r.rows_affected())
 }
 
-/// Atualiza the campos declaraveis of_the subscriber.
+/// Atualiza the fields declaraveis of the subscriber.
 ///
-/// `secret` fica of outside of proposito: it not vem of_the repo (the file of routes not
+/// `secret` fica of outside of proposito: it not vem of the repo (the file of routes not
 /// guarda key), then not can ser apagado by the reconcile.
 pub async fn update_subscriber(
     pool: &SqlitePool,

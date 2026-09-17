@@ -111,7 +111,7 @@ pub async fn init(path: &str) -> Result<SqlitePool> {
     Ok(pool)
 }
 
-/// Migracoes aditivas, idempotentes: bancos novos already nascem in_the formato final
+/// Migracoes aditivas, idempotentes: bancos novos already nascem in the formato final
 /// (the schema acima) and bancos antigos ganham the colunas/variacoes abaixo.
 async fn migrar(pool: &SqlitePool) -> Result<()> {
     adicionar_coluna(pool, "subscribers", "kind", "TEXT NOT NULL DEFAULT 'webhook'").await?;

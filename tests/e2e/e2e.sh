@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# E2E of_the POC webhook-bus (Rust + SQLite + cache in memoria).
+# E2E of the POC webhook-bus (Rust + SQLite + cache in memoria).
 # Cobre the 6 requisitos: ingest by webhook, fan-out 1->N, retry configuravel POR
-# ASSINANTE, log of_the attempts, retention with cleanup automatica and reenvio manual.
+# ASSINANTE, log of the attempts, retention with cleanup automatica and reenvio manual.
 set -uo pipefail
 
 BASE="http://127.0.0.1:8095"
@@ -18,7 +18,7 @@ sleep 1
 rm -f "$DIR/bus.db" "$DIR/bus.db-wal" "$DIR/bus.db-shm"
 : > "$DIR/bus.log"
 
-# 3 consumidores: ok (200) | instavel (500 in_the 2 primeiras, after 200) | quebrado (500 always)
+# 3 consumidores: ok (200) | instavel (500 in the 2 primeiras, after 200) | quebrado (500 always)
 python3 "$DIR/consumidor-de-test.py" 9100 consumidor-ok        > "$DIR/consumidor-ok.log" 2>&1 &
 python3 "$DIR/consumidor-de-test.py" 9101 consumidor-instavel 2 > "$DIR/consumidor-instavel.log" 2>&1 &
 python3 "$DIR/consumidor-de-test.py" 9102 consumidor-quebrado 0 falhar_sempre > "$DIR/consumidor-quebrado.log" 2>&1 &
@@ -46,7 +46,7 @@ c4=$(api -o /dev/null -w '%{http_code}' -X POST "$BASE/topics/onAddMedia/subscri
 linha "2) topic + 3 subscribers" "HTTP $c1 / $c2 / $c3 / $c4 [expected 201]"
 [ "$c1" = "201" ] && [ "$c2" = "201" ] && [ "$c3" = "201" ] && [ "$c4" = "201" ] || failure "criacao de topic/subscriber falhou"
 
-# ---------- 3. ingest of_the event ----------
+# ---------- 3. ingest of the event ----------
 COD=$(api -o "$DIR/ev.json" -w '%{http_code}' -X POST "$BASE/events/onAddMedia" -H 'Content-Type: application/json' \
       -d '{"title":"Mushoku Tensei S03E12","path":"/animes/Mushoku/","source":"sonarr","tamanho_gb":1.4}')
 linha "3) POST /events/onAddMedia" "HTTP $COD [expected 202]"
@@ -54,7 +54,7 @@ linha "3) POST /events/onAddMedia" "HTTP $COD [expected 202]"
 EV=$(python3 -c "import json;print(json.load(open('$DIR/ev.json')).get('id',''))" 2>/dev/null)
 linha "   event created" "id=$EV deliveries=$(python3 -c "import json;print(json.load(open('$DIR/ev.json')).get('deliveries_created',''))" 2>/dev/null)"
 
-# ---------- 4. retry by subscriber (the instavel failure 2x and delivery in_the 3the) ----------
+# ---------- 4. retry by subscriber (the instavel failure 2x and delivery in the 3the) ----------
 for _ in $(seq 1 15); do
   grep -q 'attempt=3' "$DIR/consumidor-instavel.log" && break
   sleep 2
@@ -76,7 +76,7 @@ QTD=$(grep -c 'event=' "$DIR/consumidor-quebrado.log" 2>/dev/null || echo 0)
 linha "5) consumidor-quebrado -> failure permanente" "$QTD attempts, status=permanent_failure"
 [ "$QTD" = "2" ] || failure "esperava 2 attempts no quebrado (max_attempts=2), veio $QTD"
 
-# ---------- 6. log of_the deliveries + metrics ----------
+# ---------- 6. log of the deliveries + metrics ----------
 api "$BASE/deliveries" > "$DIR/deliveries.json"
 echo "     payload do /deliveries: $(head -c 150 "$DIR/deliveries.json")"
 echo "     deliveries (lidas direto do SQLite):"

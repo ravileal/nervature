@@ -6,12 +6,12 @@ componente fora do docker-compose.
 
 ## O that implementar
 
-- Flag nova `--backup-dir <dir>` (default: vazio = disabled) e `--backup-keep <n>` (default 7).
+- Flag new `--backup-dir <dir>` (default: empty = disabled) e `--backup-keep <n>` (default 7).
 - Com `--backup-dir` setado:
   - rodar `VACUUM INTO '<dir>/bus-<AAAAMMDD-HHMMSS>.db'` — cópia consistente mesmo com WAL active
   - keep as `n` cópias mais recentes e apagar as mais antigas
-  - logar `backup: <path> (<tamanho>)` e, em routeção, quantas removeu
-  - failure no backup loga erro e **não** derruba o serviço
+  - logar `backup: <path> (<size>)` e, em routeção, quantas removeu
+  - failure no backup loga error e **não** derruba o serviço
 - Rodar no mesmo tick periódico da retenção (ou num intervalo próprio, ex. a cada 6h).
 - `scripts/backup.sh` continua no repo (uso manual/emergência), mas o path normal passa a ser
   o próprio hub.

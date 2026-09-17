@@ -16,7 +16,7 @@ use crate::cache::SubscriberCache;
 use crate::db;
 use crate::ingest::{self, ErrorIngest};
 use crate::models::{NewSubscriberRequest, NewTipoRequest};
-use crate::routes::ConfigRotas;
+use crate::routes::EventsConfig;
 use crate::service::{self, ErrorIngestao};
 
 #[derive(Clone)]
@@ -25,7 +25,7 @@ pub struct AppState {
     pub cache: Arc<SubscriberCache>,
     pub recarga: watch::Sender<u64>,
     pub hmac_secret: Option<Arc<String>>,
-    pub routes: Option<Arc<ConfigRotas>>,
+    pub routes: Option<Arc<EventsConfig>>,
 }
 
 impl AppState {
@@ -229,7 +229,7 @@ async fn receber_event(
         Ok(accepted) => json_status(StatusCode::ACCEPTED, &accepted),
         Err(ErrorIngestao::InvalidSignature) => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "signature invalida" })),
+            Json(json!({ "error": "signature invalid" })),
         ),
         Err(ErrorIngestao::TopicNotFound) => (
             StatusCode::NOT_FOUND,
@@ -265,7 +265,7 @@ async fn ingest(
         Err(ErrorIngest::Disabled) => (
             StatusCode::NOT_FOUND,
             Json(json!({
-                "error": "roteamento disabled: suba o hub with --config <file.json>"
+                "error": "routing disabled: suba o hub with --config <file.json>"
             })),
         ),
         Err(ErrorIngest::JsonInvalido(e)) => (
@@ -274,16 +274,16 @@ async fn ingest(
         ),
         Err(ErrorIngest::SemProdutores) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "table of routes without produtores" })),
+            Json(json!({ "error": "table of routes without producers" })),
         ),
         Err(ErrorIngest::ProdutorDesconhecido(name)) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("produtor desconhecido: {name}") })),
+            Json(json!({ "error": format!("producer unknown: {name}") })),
         ),
         Err(ErrorIngest::ProdutorAmbiguo) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
-                "error": "table with varios produtores: informe ?origem=<name>"
+                "error": "table with varios producers: informe ?origem=<name>"
             })),
         ),
         Err(ErrorIngest::SemTopicoPadrao) => (

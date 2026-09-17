@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# and2and-cleanup.sh — the faxina of_the containers orphans of_the executor in_the boot of_the hub.
+# e2e-cleanup.sh — the faxina of the containers orphans of the executor in the boot of the hub.
 #
-# Monta the cenario: the container with the ROTULO of_the executor already parado (the orphan tipico, that sai
+# Monta the cenario: the container with the ROTULO of the executor already parado (the orphan tipico, that sai
 # with exit 0 and ninguem remove), the with the rotulo ainda rodando, and the vizinho SEM the rotulo mas
 # with the MESMA imagem (prova that the filtro and by rotulo, not by imagem). Sobe the hub contra the
 # banco temporario and confere: the parado sai, the rodando and the vizinho ficam.
@@ -31,7 +31,7 @@ echo "== E2E da faxina de executors orphans"
 limpar
 
 echo "  montando o cenario (imagem $IMG):"
-# `--entrypoint` porque the imagem of_the executor tem ENTRYPOINT proprio (python3 /runner.py):
+# `--entrypoint` porque the imagem of the executor tem ENTRYPOINT proprio (python3 /runner.py):
 # without the override the command nem roda (the runner not conhece "sleep") and the container already nasce parado.
 docker run -d --name e2e-orphan-parado  --label webhook-bus.executor=1 --entrypoint /bin/true "$IMG" >/dev/null
 docker run -d --name e2e-orphan-rodando --label webhook-bus.executor=1 --entrypoint sleep "$IMG" 120 >/dev/null

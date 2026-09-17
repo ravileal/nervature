@@ -23,12 +23,12 @@ destination=$2
 keep=${3:-7}
 
 if [ ! -f "$origem" ]; then
-    echo "erro: banco de origem nao encontrado: $origem" >&2
+    echo "erro: banco de origem nao found: $origem" >&2
     exit 1
 fi
 
 if ! command -v sqlite3 >/dev/null 2>&1; then
-    echo "erro: 'sqlite3' nao encontrado no PATH" >&2
+    echo "erro: 'sqlite3' nao found no PATH" >&2
     exit 1
 fi
 

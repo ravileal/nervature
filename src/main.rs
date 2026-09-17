@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 use webhook_bus::api::{self, AppState};
 use webhook_bus::cache::SubscriberCache;
 use webhook_bus::destinations::{ExecutorConfig, DeliveryContext, Executor};
-use webhook_bus::routes::ConfigRotas;
+use webhook_bus::routes::EventsConfig;
 use webhook_bus::{backup, db, dispatcher, cleanup, provision, retention};
 #[derive(Debug, Parser)]
 #[command(name = "webhook-bus", version, about = "Hub of events by webhook")]
@@ -20,58 +20,58 @@ struct Args {
     #[arg(long, default_value_t = 8095)]
     port: u16,
 
-    /// Path of_the banco SQLite
+    /// Path of the banco SQLite
     #[arg(long, default_value = "./bus.db")]
     db: String,
 
-    /// Secret global for exigir HMAC-SHA256 (X-Signature) in_the POST /events
+    /// Secret global for exigir HMAC-SHA256 (X-Signature) in the POST /events
     #[arg(long)]
     hmac_secret: Option<String>,
 
-    /// Days of retention of_the deliveries (0 = disabled)
+    /// Days of retention of the deliveries (0 = disabled)
     #[arg(long, default_value_t = 30)]
     retention_days: i64,
 
-    /// Diretorio for backups periodicos of_the SQLite (empty = disabled)
+    /// Diretorio for backups periodicos of the SQLite (empty = disabled)
     #[arg(long, default_value = "")]
     backup_dir: String,
 
-    /// Quantas copias of backup keep in_the rotacao
+    /// Quantas copias of backup keep in the rotacao
     #[arg(long, default_value_t = 7)]
     backup_keep: usize,
 
-    /// Socket of_the Docker for the deliveries by command
+    /// Socket of the Docker for the deliveries by command
     #[arg(long, default_value = "/var/run/docker.sock")]
     docker_socket: String,
 
-    /// Imagem of_the executor usada in_the deliveries by command
+    /// Imagem of the executor usada in the deliveries by command
     #[arg(long, default_value = "bus-executor:local")]
-    executor_imagem: String,
+    executor_image: String,
 
-    /// Rede of_the container of_the executor (empty = without network)
+    /// Rede of the container of the executor (empty = without network)
     #[arg(long, default_value = "")]
-    executor_rede: String,
+    executor_network: String,
 
-    /// Name of variavel of environment of_the hub repassada to_the container of_the executor
-    /// (repetivel; same contrato of `docker run -and NOME`)
-    #[arg(long = "executor-env", value_name = "NOME")]
+    /// Name of variavel of environment of the hub repassada to the container of the executor
+    /// (repetivel; same contrato of `docker run -e NOME`)
+    #[arg(long = "executor-env", value_name = "NAME")]
     executor_env: Vec<String>,
 
-    /// Timeout padrao of_the deliveries by command (ms)
+    /// Timeout padrao of the deliveries by command (ms)
     #[arg(long, default_value_t = 60000)]
     executor_timeout_ms: u64,
 
-    /// Config of_the fluxo of events: routes of_the POST /ingest + secao `topics`, that the hub
-    /// reconcilia in_the boot (empty = roteamento and provisioning desligados)
+    /// Config of the fluxo of events: routes of the POST /ingest + secao `topics`, that the hub
+    /// reconcilia in the boot (empty = routing and provisioning desligados)
     #[arg(long = "config", default_value = "")]
     routes: String,
 
-    /// Nao writes nada: so relata the that the reconcile of_the topologia faria (dry-run)
+    /// Nao writes nada: so relata the that the reconcile of the topologia faria (dry-run)
     #[arg(long, default_value_t = false)]
     config_dry_run: bool,
 
-    /// Aposenta (`active = 0`) the subscriber that not is in_the file. Explicito of proposito:
-    /// never and automatico, and the typo in_the file not can tirar delivery of_the ar.
+    /// Aposenta (`active = 0`) the subscriber that not is in the file. Explicito of proposito:
+    /// never and automatico, and the typo in the file not can tirar delivery of the ar.
     #[arg(long, default_value_t = false)]
     config_prune: bool,
 }
@@ -86,14 +86,14 @@ async fn main() -> Result<()> {
 
     let pool = db::init(&args.db).await?;
 
-    // A table (with the secao `topics`) and lida ANTES of_the cache: the reconcile creates the topics
+    // A table (with the secao `topics`) and lida ANTES of the cache: the reconcile creates the topics
     // and the subscribers that faltam, and the `cache.load` logo abaixo already the fetches.
     let routes = if args.routes.trim().is_empty() {
-        info!("roteamento of /ingest disabled (without --routes)");
+        info!("routing of /ingest disabled (without --routes)");
         None
     } else {
-        let config = ConfigRotas::load(PathBuf::from(&args.routes).as_path())?;
-        // Recusa subir if the file citar topic that not exists in_the secao `topics`.
+        let config = EventsConfig::load(PathBuf::from(&args.routes).as_path())?;
+        // Recusa subir if the file citar topic that not exists in the secao `topics`.
         config.validar().map_err(anyhow::Error::msg)?;
         if !config.topics.is_empty() {
             let summary =
@@ -125,9 +125,9 @@ async fn main() -> Result<()> {
             }
         }
         info!(
-            "table carregada of {} ({} produtor(es), {} topic(s))",
+            "table carregada of {} ({} producer(es), {} topic(s))",
             args.routes,
-            config.produtores.len(),
+            config.producers.len(),
             config.topics.len()
         );
         Some(Arc::new(config))
@@ -156,8 +156,8 @@ async fn main() -> Result<()> {
         bollard::API_DEFAULT_VERSION,
     ) {
         Ok(docker) => {
-            // Antes of any delivery: faxina of_the containers of_the executor that sobraram of the
-            // hub that morreu in_the meio. Roda here because and onde the conexao with the Docker exists.
+            // Antes of any delivery: faxina of the containers of the executor that sobraram of the
+            // hub that morreu in the meio. Roda here because and onde the conexao with the Docker exists.
             match cleanup::orphans(&docker).await {
                 Ok(0) => info!("faxina: nenhum executor orphan"),
                 Ok(n) => info!("faxina: {n} executor(es) orphan(s) removed(s)"),
@@ -181,8 +181,8 @@ async fn main() -> Result<()> {
         executor,
         config: ExecutorConfig {
             socket: args.docker_socket.clone(),
-            image: args.executor_imagem.clone(),
-            network: args.executor_rede.clone(),
+            image: args.executor_image.clone(),
+            network: args.executor_network.clone(),
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
         },

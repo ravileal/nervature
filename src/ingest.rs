@@ -5,7 +5,7 @@ use sqlx::SqlitePool;
 
 use crate::cache::SubscriberCache;
 use crate::db;
-use crate::routes::{ConfigRotas, ErrorRotas};
+use crate::routes::{EventsConfig, ErrorRotas};
 use crate::service::{self, ErrorIngestao};
 
 #[derive(Debug)]
@@ -38,12 +38,12 @@ impl From<ErrorRotas> for ErrorIngest {
     }
 }
 
-/// Receives the payload cru of_the produtor, decide the topics by_the table of routes and
-/// publica the event by topic with the same conteudo (campos mapeados + raw).
+/// Receives the payload cru of the producer, decide the topics by the table of routes and
+/// publica the event by topic with the same conteudo (fields mapeados + raw).
 pub async fn process(
     pool: &SqlitePool,
     cache: &SubscriberCache,
-    routes: Option<&ConfigRotas>,
+    routes: Option<&EventsConfig>,
     origem: Option<&str>,
     body: &[u8],
 ) -> Result<RespostaIngest, ErrorIngest> {
@@ -83,7 +83,7 @@ pub async fn process(
         .map_err(|e| match e {
             ErrorIngestao::TopicNotFound => ErrorIngest::TopicNotFound(topic.clone()),
             ErrorIngestao::InvalidSignature => {
-                ErrorIngest::Internal(anyhow!("signature invalida inesperada in /ingest"))
+                ErrorIngest::Internal(anyhow!("signature invalid inesperada in /ingest"))
             }
             ErrorIngestao::Internal(e) => ErrorIngest::Internal(e),
         })?;

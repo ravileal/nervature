@@ -4,32 +4,32 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Table declarativa of routes of_the `POST /ingest`, lida the vez in_the boot.
+/// Table declarativa of routes of the `POST /ingest`, lida the vez in the boot.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ConfigRotas {
+pub struct EventsConfig {
     #[serde(default)]
-    pub produtores: BTreeMap<String, Produtor>,
+    pub producers: BTreeMap<String, Producer>,
     #[serde(default)]
     pub default_topic: Option<String>,
-    /// Topics + subscribers (secao `topics`): the hub reconcilia isso in_the boot.
+    /// Topics + subscribers (secao `topics`): the hub reconcilia isso in the boot.
     /// Empty = modo antigo, without provisioning.
     #[serde(default)]
     pub topics: BTreeMap<String, TopicConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Produtor {
-    /// JSON Pointer in_the body that decide the route (ex.: `/eventType`).
-    pub seletor: String,
-    /// valor of_the seletor -> lista of topics.
+pub struct Producer {
+    /// JSON Pointer in the body that decide the route (ex.: `/eventType`).
+    pub selector: String,
+    /// valor of the selector -> lista of topics.
     #[serde(default)]
     pub routes: BTreeMap<String, Vec<String>>,
-    /// name of_the campo of output -> JSON Pointer in_the body of input.
+    /// name of the campo of output -> JSON Pointer in the body of input.
     #[serde(default)]
-    pub campos: BTreeMap<String, String>,
+    pub fields: BTreeMap<String, String>,
 }
 
-/// Um topic of_the secao `topics`: the that the hub creates in_the boot.
+/// Um topic of the secao `topics`: the that the hub creates in the boot.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TopicConfig {
     #[serde(default)]
@@ -38,7 +38,7 @@ pub struct TopicConfig {
     pub subscribers: Vec<SubscriberConfig>,
 }
 
-/// Um subscriber declarado in_the file. Os campos opcionais caem in_the MESMO default of_the
+/// Um subscriber declarado in the file. Os fields opcionais caem in the MESMO default of_the
 /// `NewSubscriberRequest` (ver `db::subscribers::create_subscriber`), senao the reconcile
 /// acusaria divergencia falsa in every boot.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -72,31 +72,31 @@ pub enum ErrorRotas {
     SemTopicoPadrao,
 }
 
-/// Outcome of_the resolucao: the topics, the origem and the payload already mapeado.
+/// Outcome of the resolucao: the topics, the origem and the payload already mapeado.
 #[derive(Debug, PartialEq)]
-pub struct Resolucao {
+pub struct Resolution {
     pub source: String,
     pub topics: Vec<String>,
     pub payload: Value,
 }
 
-impl ConfigRotas {
+impl EventsConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("lendo table of routes in {}", path.display()))?;
-        let config: ConfigRotas = serde_json::from_str(&raw)
+        let config: EventsConfig = serde_json::from_str(&raw)
             .with_context(|| format!("interpretando table of routes in {}", path.display()))?;
         Ok(config)
     }
 
-    pub fn resolver(&self, origem: Option<&str>, body: &Value) -> Result<Resolucao, ErrorRotas> {
-        let (source, produtor) = self.escolher_produtor(origem)?;
+    pub fn resolver(&self, origem: Option<&str>, body: &Value) -> Result<Resolution, ErrorRotas> {
+        let (source, producer) = self.escolher_producer(origem)?;
 
         let key = body
-            .pointer(&produtor.seletor)
-            .and_then(key_do_seletor);
+            .pointer(&producer.selector)
+            .and_then(key_do_selector);
 
-        let topics = match key.as_deref().and_then(|k| produtor.routes.get(k)) {
+        let topics = match key.as_deref().and_then(|k| producer.routes.get(k)) {
             Some(lista) if !lista.is_empty() => lista.clone(),
             _ => {
                 let padrao = self
@@ -113,7 +113,7 @@ impl ConfigRotas {
 
         let mut payload = Map::new();
         payload.insert("source".to_string(), json!(source));
-        for (campo, ponteiro) in &produtor.campos {
+        for (campo, ponteiro) in &producer.fields {
             let valor = body
                 .pointer(ponteiro)
                 .cloned()
@@ -122,25 +122,25 @@ impl ConfigRotas {
         }
         payload.insert("raw".to_string(), body.clone());
 
-        Ok(Resolucao {
+        Ok(Resolution {
             source,
             topics,
             payload: Value::Object(payload),
         })
     }
 
-    /// Recusa the subida when the file cita topic that not exists in_the secao `topics`.
+    /// Recusa the subida when the file cita topic that not exists in the secao `topics`.
     ///
-    /// O produtor and fire-and-forget: publicar in topic not_found returns 404 and the event
-    /// if perde. Melhor not subir of_the that subir cego (foi like_this that the event `Rename` if
+    /// O producer and fire-and-forget: publicar in topic not_found returns 404 and the event
+    /// if perde. Melhor not subir of the that subir cego (foi like this that the event `Rename` if
     /// perdia before of the topic `file.renamed` existir).
     pub fn validar(&self) -> Result<(), String> {
         if self.topics.is_empty() {
             return Ok(());
         }
         let mut faltando: BTreeSet<&str> = BTreeSet::new();
-        for produtor in self.produtores.values() {
-            for topics in produtor.routes.values() {
+        for producer in self.producers.values() {
+            for topics in producer.routes.values() {
                 for topic in topics {
                     if !self.topics.contains_key(topic) {
                         faltando.insert(topic);
@@ -162,34 +162,34 @@ impl ConfigRotas {
             Ok(())
         } else {
             Err(format!(
-                "topics citados in_the routes but ausentes of secao `topics`: {}",
+                "topics citados in the routes but ausentes of secao `topics`: {}",
                 faltando.into_iter().collect::<Vec<_>>().join(", ")
             ))
         }
     }
 
-    fn escolher_produtor(&self, origem: Option<&str>) -> Result<(String, &Produtor), ErrorRotas> {
+    fn escolher_producer(&self, origem: Option<&str>) -> Result<(String, &Producer), ErrorRotas> {
         if let Some(origem) = origem.map(str::trim).filter(|s| !s.is_empty()) {
-            let produtor = self
-                .produtores
+            let producer = self
+                .producers
                 .get(origem)
                 .ok_or_else(|| ErrorRotas::ProdutorDesconhecido(origem.to_string()))?;
-            return Ok((origem.to_string(), produtor));
+            return Ok((origem.to_string(), producer));
         }
 
-        match self.produtores.len() {
+        match self.producers.len() {
             0 => Err(ErrorRotas::SemProdutores),
             1 => {
-                let (name, produtor) = self.produtores.iter().next().expect("a produtor");
-                Ok((name.clone(), produtor))
+                let (name, producer) = self.producers.iter().next().expect("a producer");
+                Ok((name.clone(), producer))
             }
             _ => Err(ErrorRotas::ProdutorAmbiguo),
         }
     }
 }
 
-/// Converte the valor apontado by_the seletor numa key of route.
-fn key_do_seletor(valor: &Value) -> Option<String> {
+/// Converte the valor apontado by the selector numa key of route.
+fn key_do_selector(valor: &Value) -> Option<String> {
     match valor {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -204,9 +204,9 @@ mod tests {
     use super::*;
 
     const EXEMPLO: &str = r#"{
-      "produtores": {
+      "producers": {
         "sonarr": {
-          "seletor": "/eventType",
+          "selector": "/eventType",
           "routes": {
             "Download":          ["media.imported"],
             "Grab":              ["episode.priority"],
@@ -215,7 +215,7 @@ mod tests {
             "EpisodeFileDelete": ["file.removed"],
             "Rename":            ["file.renamed"]
           },
-          "campos": {
+          "fields": {
             "event":      "/eventType",
             "title":      "/series/title",
             "series_id":   "/series/id",
@@ -229,7 +229,7 @@ mod tests {
       "default_topic": "not.classified"
     }"#;
 
-    fn config() -> ConfigRotas {
+    fn config() -> EventsConfig {
         serde_json::from_str(EXEMPLO).expect("config of exemplo")
     }
 
@@ -254,9 +254,9 @@ mod tests {
         "file.renamed": {"subscribers": []},
         "not.classified": {"subscribers": []}
       },
-      "produtores": {
+      "producers": {
         "sonarr": {
-          "seletor": "/eventType",
+          "selector": "/eventType",
           "routes": {
             "Download": ["media.imported"],
             "Grab": ["episode.priority"],
@@ -265,7 +265,7 @@ mod tests {
             "EpisodeFileDelete": ["file.removed"],
             "Rename": ["file.renamed"]
           },
-          "campos": {}
+          "fields": {}
         }
       },
       "default_topic": "not.classified"
@@ -273,13 +273,13 @@ mod tests {
 
     #[test]
     fn validar_aprova_when_todo_topic_citado_exists() {
-        let c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        let c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         assert!(c.validar().is_ok());
     }
 
     #[test]
     fn validar_recusa_topic_citado_in_the_routes_e_missing() {
-        let mut c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.topics.remove("file.renamed");
         let error = c.validar().expect_err("deveria recusar");
         assert!(error.contains("file.renamed"), "mensagem: {error}");
@@ -287,26 +287,26 @@ mod tests {
 
     #[test]
     fn validar_recusa_default_topic_missing() {
-        let mut c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.topics.remove("not.classified");
         assert!(c.validar().is_err());
     }
 
     #[test]
     fn validar_ignora_file_sem_secao_topics() {
-        let c: ConfigRotas = serde_json::from_str(EXEMPLO).expect("config");
+        let c: EventsConfig = serde_json::from_str(EXEMPLO).expect("config");
         assert!(c.validar().is_ok());
     }
 
     #[test]
-    fn seletor_por_json_pointer_decide_a_route() {
+    fn selector_por_json_pointer_decide_a_route() {
         let r = config().resolver(None, &payload_download()).expect("resolve");
         assert_eq!(r.source, "sonarr");
         assert_eq!(r.topics, vec!["media.imported"]);
     }
 
     #[test]
-    fn campos_usam_json_pointer_e_missing_vira_string_vazia() {
+    fn fields_usam_json_pointer_e_missing_vira_string_vazia() {
         let r = config().resolver(None, &payload_download()).expect("resolve");
         assert_eq!(r.payload["event"], json!("Download"));
         assert_eq!(r.payload["title"], json!("Test Hub"));
@@ -353,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn origem_escolhe_o_produtor() {
+    fn origem_escolhe_o_producer() {
         let c = config();
         assert_eq!(
             c.resolver(Some("nope"), &json!({})),
@@ -365,12 +365,12 @@ mod tests {
     }
 
     #[test]
-    fn sem_produtores_e_ambiguo() {
-        let empty: ConfigRotas = serde_json::from_str(r#"{"produtores":{},"topico_padrao":"x"}"#).unwrap();
+    fn sem_producers_e_ambiguous() {
+        let empty: EventsConfig = serde_json::from_str(r#"{"producers":{},"topico_padrao":"x"}"#).unwrap();
         assert_eq!(empty.resolver(None, &json!({})), Err(ErrorRotas::SemProdutores));
 
-        let two: ConfigRotas = serde_json::from_str(
-            r#"{"produtores":{"a":{"seletor":"/e"},"b":{"seletor":"/e"}},"topico_padrao":"x"}"#,
+        let two: EventsConfig = serde_json::from_str(
+            r#"{"producers":{"a":{"selector":"/e"},"b":{"selector":"/e"}},"topico_padrao":"x"}"#,
         )
         .unwrap();
         assert_eq!(two.resolver(None, &json!({})), Err(ErrorRotas::ProdutorAmbiguo));

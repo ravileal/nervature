@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # E2E of recuperacao: prova that the delivery EM VOO not if perde nem with kill -9
-# (morte suja in_the meio of_the POST) nem with SIGTERM (encerramento gracioso).
+# (morte suja in the meio of the POST) nem with SIGTERM (encerramento gracioso).
 set -uo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -29,8 +29,8 @@ rm -f "$DIR/rec.db" "$DIR/rec.db-wal" "$DIR/rec.db-shm"
 echo "== E2E de recuperacao (delivery em voo + morte do processo)"
 echo
 
-# coletor LENTO: dorme 6s (less that the timeout of 10s of_the bus, for the delivery poder concluir
-# after of_the recuperacao) -> the janela of 0-6s and onde matamos the processo in_the meio
+# coletor LENTO: dorme 6s (less that the timeout of 10s of the bus, for the delivery poder concluir
+# after of the recuperacao) -> the janela of 0-6s and onde matamos the processo in the meio
 SINK_ATRASO=6 python3 "$DIR/consumidor-de-test.py" 9110 consumidor-lento > "$DIR/consumidor-lento.log" 2>&1 &
 sleep 2
 "$BIN" --db "$DIR/rec.db" --port 8097 --retention-days 30 >> "$DIR/rec.log" 2>&1 &
@@ -46,7 +46,7 @@ S1=$(status_banco)
 linha "1) delivery em voo (coletor dormindo 12s)" "$S1 [expected delivering/0]"
 case "$S1" in delivering*) ;; *) failure "a delivery nao ficou delivering (veio $S1)";; esac
 
-# ---------- morte suja in_the meio of_the delivery ----------
+# ---------- morte suja in the meio of the delivery ----------
 PID=$(pgrep -f "webhook-bus --db $DIR/rec.db" | head -1)
 kill -9 "$PID" 2>/dev/null
 sleep 1

@@ -1,13 +1,13 @@
-//! Reconcile of_the topologia in_the boot: aplica the secao `topics` of_the file in_the banco.
+//! Reconcile of the topologia in the boot: aplica the secao `topics` of the file in the banco.
 //!
 //! **Aditivo by desenho**: creates the that falta and atualiza the that divergiu. Com `dry_run=true`
 //! nada and escrito: so relata the that faria (dry-run).
 //!
 //! Com `prune=true` (flag `--config-prune`, explicita of proposito, never automatica) the
-//! subscriber that **not is in_the file** and retired (`active = 0`): the cache so carrega
+//! subscriber that **not is in the file** and retired (`active = 0`): the cache so carrega
 //! `active = 1`, then it for of receber, mas the historico of deliveries fica and desfazer and the
-//! UPDATE. Topic outside of_the file **not and removed** — it can ter events (FK) and the topic
-//! orphan and inerte: quem decide the that and valido and the validacao of_the routes, not the poda.
+//! UPDATE. Topic outside of the file **not and removed** — it can ter events (FK) and the topic
+//! orphan and inerte: quem decide the that and valido and the validacao of the routes, not the poda.
 use anyhow::Result;
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,14 +15,14 @@ use tracing::{info, warn};
 
 use crate::db;
 use crate::models::{SubscriberSummary, NewSubscriberRequest};
-use crate::routes::{SubscriberConfig, ConfigRotas};
+use crate::routes::{SubscriberConfig, EventsConfig};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     pub topics_criados: u64,
     pub subscribers_criados: u64,
     pub subscribers_atualizados: u64,
-    /// Aposentados by_the flag `--config-prune` (so the that not is in_the file).
+    /// Aposentados by the flag `--config-prune` (so the that not is in the file).
     pub subscribers_pruned: u64,
 }
 
@@ -49,9 +49,9 @@ fn para_request(cfg: &SubscriberConfig) -> NewSubscriberRequest {
     }
 }
 
-/// Compara the that the file pede with the that is in_the banco.
+/// Compara the that the file pede with the that is in the banco.
 ///
-/// `secret` fica of outside of proposito: it not vem of_the repo (the file not guarda key),
+/// `secret` fica of outside of proposito: it not vem of the repo (the file not guarda key),
 /// then not can ser motivo pra "update" — senao every boot reescreveria the subscriber.
 fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
     atual.kind != req.kind
@@ -62,10 +62,10 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
 }
 
-/// Aplica the table in_the banco. Returns the that criou/atualizou/aposentou.
+/// Aplica the table in the banco. Returns the that criou/atualizou/aposentou.
 pub async fn aplicar(
     pool: &SqlitePool,
-    config: &ConfigRotas,
+    config: &EventsConfig,
     dry_run: bool,
     prune: bool,
 ) -> Result<Summary> {
@@ -92,7 +92,7 @@ pub async fn aplicar(
         summary.topics_criados += 1;
     }
 
-    // 2) subscribers, casando by name DENTRO of_the topic
+    // 2) subscribers, casando by name DENTRO of the topic
     let com_subscribers = db::topics::list_topics(pool).await?;
     for (name, topic) in &config.topics {
         let Some(topic_id) = ids.get(name).copied() else {
@@ -142,7 +142,7 @@ pub async fn aplicar(
         }
     }
 
-    // 3) prune (so with the flag explicita): aposenta the subscriber that not is in_the file
+    // 3) prune (so with the flag explicita): aposenta the subscriber that not is in the file
     if prune {
         for topic in &com_subscribers {
             let Some(no_file) = config.topics.get(&topic.name) else {

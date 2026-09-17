@@ -19,7 +19,7 @@ FALHAR_ATE = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 FALHAR_SEMPRE = len(sys.argv) > 4 and sys.argv[4] == "falhar_sempre"
 # SINK_ATRASO=n: demora n segundos before of responder (segura the delivery in 'delivering')
 ATRASO = int(os.environ.get("SINK_ATRASO", "0"))
-# SINK_HOST: interface of escuta. 127.0.0.1 for test rodando in_the host of_the bus;
+# SINK_HOST: interface of escuta. 127.0.0.1 for test rodando in the host of the bus;
 # 0.0.0.0 quando the coletor roda in OUTRO container (senao the bus not the alcanca).
 HOST = os.environ.get("SINK_HOST", "127.0.0.1")
 contador = defaultdict(int)

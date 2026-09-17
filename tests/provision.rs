@@ -1,11 +1,11 @@
-//! Fase 2: the hub aplica the secao `topics` of_the file in_the boot.
+//! Fase 2: the hub aplica the secao `topics` of the file in the boot.
 //!
 //! O reconcile and **aditivo**: creates the that falta and atualiza the that divergiu. A poda
-//! (`prune=true`) so aposenta subscriber that not is in_the file — never remove topic.
+//! (`prune=true`) so aposenta subscriber that not is in the file — never remove topic.
 use sqlx::SqlitePool;
 use webhook_bus::db;
 use webhook_bus::provision;
-use webhook_bus::routes::ConfigRotas;
+use webhook_bus::routes::EventsConfig;
 
 const CONFIG: &str = r#"{
   "topics": {
@@ -30,9 +30,9 @@ const CONFIG: &str = r#"{
     "subtitle.status": {"subscribers": []},
     "not.classified": {"subscribers": []}
   },
-  "produtores": {
+  "producers": {
     "sonarr": {
-      "seletor": "/eventType",
+      "selector": "/eventType",
       "routes": {
         "Download": ["media.imported"],
         "Grab": ["episode.priority"],
@@ -41,7 +41,7 @@ const CONFIG: &str = r#"{
         "EpisodeFileDelete": ["file.removed"],
         "Rename": ["file.renamed"]
       },
-      "campos": {"event": "/eventType"}
+      "fields": {"event": "/eventType"}
     }
   },
   "default_topic": "not.classified"
@@ -54,13 +54,13 @@ async fn pool_test(name: &str) -> SqlitePool {
     db::init(path.to_str().expect("path")).await.expect("db")
 }
 
-fn config() -> ConfigRotas {
-    let cfg: ConfigRotas = serde_json::from_str(CONFIG).expect("config");
+fn config() -> EventsConfig {
+    let cfg: EventsConfig = serde_json::from_str(CONFIG).expect("config");
     cfg.validar().expect("config valida");
     cfg
 }
 
-fn sem_subscriber(cfg: &mut ConfigRotas, topic: &str, subscriber: &str) {
+fn sem_subscriber(cfg: &mut EventsConfig, topic: &str, subscriber: &str) {
     let t = cfg.topics.get_mut(topic).expect("topic");
     t.subscribers.retain(|a| a.name != subscriber);
 }
@@ -199,14 +199,14 @@ async fn prune_aposenta_so_o_que_left_do_file() {
         .find(|a| a.name == "jellyfin-refresh")
         .expect("jellyfin-refresh");
     assert_eq!(retired.active, 0, "deveria be retired");
-    // the vizinho that continua in_the file not foi tocado
+    // the vizinho that continua in the file not foi tocado
     let intacto = media
         .subscribers
         .iter()
         .find(|a| a.name == "ptbr-subs")
         .expect("ptbr-subs");
     assert_eq!(intacto.active, 1);
-    // and the outros subscribers of_the outros topics seguem ativos
+    // and the outros subscribers of the outros topics seguem ativos
     let series = topics.iter().find(|t| t.name == "series.removed").expect("series.removed");
     assert_eq!(series.subscribers[0].active, 1);
 }

@@ -9,14 +9,14 @@ use tower::ServiceExt;
 use webhook_bus::api::{router, AppState};
 use webhook_bus::cache::SubscriberCache;
 use webhook_bus::db;
-use webhook_bus::routes::ConfigRotas;
+use webhook_bus::routes::EventsConfig;
 
-/// Table of routes of_the tests: paths conferidos contra the webhook real of_the Sonarr
+/// Table of routes of the tests: paths conferidos contra the webhook real of the Sonarr
 /// v4 (`episodeFile` not tem `seasonNumber`; season/episode vem of `episodes`).
 const ROTAS: &str = r#"{
-  "produtores": {
+  "producers": {
     "sonarr": {
-      "seletor": "/eventType",
+      "selector": "/eventType",
       "routes": {
         "Download":          ["media.imported"],
         "Grab":              ["episode.priority"],
@@ -25,7 +25,7 @@ const ROTAS: &str = r#"{
         "EpisodeFileDelete": ["file.removed"],
         "Rename":            ["file.renamed"]
       },
-      "campos": {
+      "fields": {
         "event":      "/eventType",
         "title":      "/series/title",
         "series_id":   "/series/id",
@@ -64,7 +64,7 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: routes.map(|texto| Arc::new(serde_json::from_str::<ConfigRotas>(texto).expect("routes"))),
+        routes: routes.map(|texto| Arc::new(serde_json::from_str::<EventsConfig>(texto).expect("routes"))),
     }
 }
 
@@ -96,7 +96,7 @@ async fn payloads(pool: &SqlitePool) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn payload_do_sonarr_vira_event_com_campos_mapeados() {
+async fn payload_do_sonarr_vira_event_com_fields_mapeados() {
     let (pool, _dir) = pool_temporario().await;
     db::create_topic(&pool, "media.imported", None).await.unwrap();
     db::create_topic(&pool, "not.classified", None).await.unwrap();
@@ -120,7 +120,7 @@ async fn payload_do_sonarr_vira_event_com_campos_mapeados() {
     assert_eq!(event["season"], json!(1));
     assert_eq!(event["episodes"], json!(3));
     assert_eq!(event["download_id"], json!("ABC123"));
-    // the body cru inteiro vai in_the event for dry_run the paths in producao
+    // the body cru inteiro vai in the event for dry_run the paths in producao
     assert_eq!(event["raw"]["eventType"], json!("Download"));
     assert_eq!(event["raw"]["series"]["title"], json!("Test Hub"));
 }
@@ -151,7 +151,7 @@ async fn uma_route_publica_um_event_por_topic_com_o_same_conteudo() {
 }
 
 #[tokio::test]
-async fn event_desconhecido_cai_no_default_topic() {
+async fn event_unknown_cai_no_default_topic() {
     let (pool, _dir) = pool_temporario().await;
     db::create_topic(&pool, "not.classified", None).await.unwrap();
 

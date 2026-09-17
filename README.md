@@ -1,8 +1,8 @@
 # webhook-bus
 
-POC de um hub de events por webhook em Rust + SQLite. Recebe events, faz
+POC de um hub de events por webhook em Rust + SQLite. Receives events, faz
 fan-out para N subscribers, delivery por HTTP com retry/backoff configurável por
-subscriber, registra attempts, e aplica retenção com cleanup periódica.
+subscriber, registra attempts, e applies retenção com cleanup periódica.
 
 ## Stack
 
@@ -23,9 +23,9 @@ Flags:
 | `--db`            | `./bus.db`| Path do SQLite                                     |
 | `--hmac-secret`  | —         | Exige `X-Signature: sha256=<hex>` no `POST /events` |
 | `--retention-days` | `30`      | Days de retenção (`0` desliga)                        |
-| `--backup-dir`    | —         | Diretório dos backups do SQLite (vazio desliga)       |
+| `--backup-dir`    | —         | Diretório dos backups do SQLite (empty desliga)       |
 | `--backup-keep` | `7`       | Quantas cópias de backup keep na routeção            |
-| `--routes`         | —         | Table JSON de routes do `POST /ingest` (vazio desliga) |
+| `--routes`         | —         | Table JSON de routes do `POST /ingest` (empty desliga) |
 
 Docker:
 
@@ -37,10 +37,10 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" webhook-bus
 ## Endpoints
 
 - `POST /events/{topic}` — publica um event (JSON livre)
-- `POST /ingest?origem=<name>` — recebe o payload cru do produtor e roteia pelos tópicos (precisa de `--routes`; sem auth)
-- `POST /topics` — cria tópico
+- `POST /ingest?origem=<name>` — receives o payload cru do producer e roteia pelos tópicos (precisa de `--routes`; sem auth)
+- `POST /topics` — creates tópico
 - `GET  /topics` — lista tópicos com subscribers
-- `POST /topics/{topic}/subscribers` — cria subscriber
+- `POST /topics/{topic}/subscribers` — creates subscriber
 - `GET  /deliveries?status=&topic=&limite=` — lista deliveries
 - `POST /deliveries/{id}/retry` — reagenda uma delivery
 - `GET  /health` — health check
@@ -104,12 +104,12 @@ curl -s -X POST localhost:8095/events/pedidos \
   -d "$CORPO"
 ```
 
-## Ingest with roteamento (`POST /ingest`)
+## Ingest with routing (`POST /ingest`)
 
-Com `--routes <file.json>`, o hub recebe o **payload cru** de um produtor (ex.:
+Com `--routes <file.json>`, o hub receives o **payload cru** de um producer (ex.:
 o webhook nativo do Sonarr) num endpoint único, decide os tópicos pela table
 declarativa e publica **um event por tópico** (mesmo conteúdo). Sem a flag, o
-`/ingest` responde `404` — o roteamento fica disabled.
+`/ingest` responde `404` — o routing fica disabled.
 
 Não há autenticação no `/ingest` (uso internal, igual ao `POST /events/{topic}`
 de hoje).
@@ -118,9 +118,9 @@ Table de routes:
 
 ```json
 {
-  "produtores": {
+  "producers": {
     "sonarr": {
-      "seletor": "/eventType",
+      "selector": "/eventType",
       "routes": {
         "Download":          ["media.imported"],
         "Grab":              ["episode.priority"],
@@ -129,7 +129,7 @@ Table de routes:
         "EpisodeFileDelete": ["file.removed"],
         "Rename":            ["file.renamed"]
       },
-      "campos": {
+      "fields": {
         "event":      "/eventType",
         "title":      "/series/title",
         "series_id":   "/series/id",
@@ -145,14 +145,14 @@ Table de routes:
 }
 ```
 
-- `seletor` e cada valor de `campos` são **JSON Pointers** no body de input.
+- `selector` e cada value de `fields` são **JSON Pointers** no body de input.
 - Uma route pode apontar para **N tópicos** (`"SeriesDelete": ["series.removed", "cleanup"]`).
-- **Campo ausente não é erro**: vira string vazia no payload de saída.
-- Nada casou → publica em `default_topic` (vazio na config → `400`).
-- O payload de saída leva `source` (a origem), os campos mapeados e `raw` (o
+- **Campo missing não é error**: vira string vazia no payload de saída.
+- Nada casou → publica em `default_topic` (empty na config → `400`).
+- O payload de saída leva `source` (a origem), os fields mapeados e `raw` (o
   body original inteiro) — é o que permite dry_run os paths em produção.
-- `?origem=<name>` escolhe o produtor quando a table tem mais de um; com um só,
-  é opcional.
+- `?origem=<name>` escolhe o producer quando a table tem mais de um; com um só,
+  é optional.
 - Resposta: `202` com `{"event_ids":[...],"topics":[...]}`.
 
 Paths conferidos contra o **webhook real do Sonarr v4**: `episodeFile` não tem
@@ -170,7 +170,7 @@ curl -s -X POST 'localhost:8095/ingest?origem=sonarr' \
 
 ## Comportamento
 
-- Cada event cria uma delivery `pending` por subscriber active.
+- Cada event creates uma delivery `pending` por subscriber active.
 - O dispatcher roda a cada 500 ms, pega até 20 deliveries devidas em uma
   transação `BEGIN IMMEDIATE` e faz POST com timeout de 10 s.
 - Failure: incrementa attempts, agenda `backoff_ms * 2^(n-1)` com teto de 1 h
@@ -222,7 +222,7 @@ cargo run --release -- --db ./bus.db --backup-dir ./backups --backup-keep 7
 ```
 
 O hub mantém as N cópias mais recentes e remove as antigas. Failure no backup
-apenas loga o erro, sem derrubar o serviço.
+apenas loga o error, sem derrubar o serviço.
 
 `scripts/backup.sh` continua no repositório para uso manual/emergência
 (fora do path normal), com a mesma semântica:
