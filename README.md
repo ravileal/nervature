@@ -1,8 +1,8 @@
 # webhook-bus
 
-POC de um hub de eventos por webhook em Rust + SQLite. Recebe eventos, faz
-fan-out para N assinantes, entrega por HTTP com retry/backoff configurável por
-assinante, registra tentativas, e aplica retenção com limpeza periódica.
+POC de um hub de events por webhook em Rust + SQLite. Recebe events, faz
+fan-out para N subscribers, delivery por HTTP com retry/backoff configurável por
+subscriber, registra attempts, e aplica retenção com cleanup periódica.
 
 ## Stack
 
@@ -12,20 +12,20 @@ tracing, hmac/sha2/hex, chrono.
 ## Rodando
 
 ```bash
-cargo run --release -- --porta 8095 --db ./bus.db
+cargo run --release -- --port 8095 --db ./bus.db
 ```
 
 Flags:
 
 | Flag              | Padrão    | Descrição                                             |
 | ----------------- | --------- | ----------------------------------------------------- |
-| `--porta`         | `8095`    | Porta HTTP                                            |
-| `--db`            | `./bus.db`| Caminho do SQLite                                     |
-| `--hmac-segredo`  | —         | Exige `X-Assinatura: sha256=<hex>` no `POST /eventos` |
-| `--retencao-dias` | `30`      | Dias de retenção (`0` desliga)                        |
+| `--port`         | `8095`    | Port HTTP                                            |
+| `--db`            | `./bus.db`| Path do SQLite                                     |
+| `--hmac-secret`  | —         | Exige `X-Signature: sha256=<hex>` no `POST /events` |
+| `--retention-days` | `30`      | Days de retenção (`0` desliga)                        |
 | `--backup-dir`    | —         | Diretório dos backups do SQLite (vazio desliga)       |
-| `--backup-manter` | `7`       | Quantas cópias de backup manter na rotação            |
-| `--rotas`         | —         | Tabela JSON de rotas do `POST /ingest` (vazio desliga) |
+| `--backup-keep` | `7`       | Quantas cópias de backup keep na routeção            |
+| `--routes`         | —         | Table JSON de routes do `POST /ingest` (vazio desliga) |
 
 Docker:
 
@@ -36,127 +36,127 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" webhook-bus
 
 ## Endpoints
 
-- `POST /eventos/{topico}` — publica um evento (JSON livre)
-- `POST /ingest?origem=<nome>` — recebe o payload cru do produtor e roteia pelos tópicos (precisa de `--rotas`; sem auth)
-- `POST /topicos` — cria tópico
-- `GET  /topicos` — lista tópicos com assinantes
-- `POST /topicos/{topico}/assinantes` — cria assinante
-- `GET  /entregas?status=&topico=&limite=` — lista entregas
-- `POST /entregas/{id}/reenviar` — reagenda uma entrega
-- `GET  /saude` — health check
-- `GET  /metricas` — contadores
+- `POST /events/{topic}` — publica um event (JSON livre)
+- `POST /ingest?origem=<name>` — recebe o payload cru do produtor e roteia pelos tópicos (precisa de `--routes`; sem auth)
+- `POST /topics` — cria tópico
+- `GET  /topics` — lista tópicos com subscribers
+- `POST /topics/{topic}/subscribers` — cria subscriber
+- `GET  /deliveries?status=&topic=&limite=` — lista deliveries
+- `POST /deliveries/{id}/retry` — reagenda uma delivery
+- `GET  /health` — health check
+- `GET  /metrics` — contadores
 
-## Exemplos com curl
+## Exemplos with curl
 
-Criar tópico:
+Create tópico:
 
 ```bash
-curl -s -X POST localhost:8095/topicos \
+curl -s -X POST localhost:8095/topics \
   -H 'content-type: application/json' \
-  -d '{"nome":"pedidos","descricao":"Eventos de pedido"}'
+  -d '{"name":"pedidos","description":"Events de pedido"}'
 ```
 
-Criar assinante:
+Create subscriber:
 
 ```bash
-curl -s -X POST localhost:8095/topicos/pedidos/assinantes \
+curl -s -X POST localhost:8095/topics/pedidos/subscribers \
   -H 'content-type: application/json' \
-  -d '{"nome":"crm","url":"http://localhost:9000/hook","segredo":"s3cr3t","max_tentativas":5,"backoff_ms":30000}'
+  -d '{"name":"crm","url":"http://localhost:9000/hook","secret":"s3cr3t","max_attempts":5,"backoff_ms":30000}'
 ```
 
-Publicar evento:
+Publicar event:
 
 ```bash
-curl -s -X POST localhost:8095/eventos/pedidos \
+curl -s -X POST localhost:8095/events/pedidos \
   -H 'content-type: application/json' \
   -H 'X-Idempotencia: pedido-123' \
-  -d '{"pedido_id":123,"status":"criado"}'
+  -d '{"pedido_id":123,"status":"created"}'
 ```
 
-Listar entregas:
+List deliveries:
 
 ```bash
-curl -s 'localhost:8095/entregas?status=pendente&limite=10'
-curl -s 'localhost:8095/entregas?topico=pedidos'
+curl -s 'localhost:8095/deliveries?status=pending&limite=10'
+curl -s 'localhost:8095/deliveries?topic=pedidos'
 ```
 
-Reenviar uma entrega:
+Retry uma delivery:
 
 ```bash
-curl -s -X POST localhost:8095/entregas/1/reenviar
+curl -s -X POST localhost:8095/deliveries/1/retry
 ```
 
 Métricas e saúde:
 
 ```bash
-curl -s localhost:8095/metricas
-curl -s localhost:8095/saude
+curl -s localhost:8095/metrics
+curl -s localhost:8095/health
 ```
 
-Com segredo global (`--hmac-segredo`), assine o corpo cru:
+Com secret global (`--hmac-secret`), assine o body cru:
 
 ```bash
 CORPO='{"pedido_id":123}'
-ASSINATURA="sha256=$(printf '%s' "$CORPO" | openssl dgst -sha256 -hmac 'meu-segredo' -r | cut -d' ' -f1)"
-curl -s -X POST localhost:8095/eventos/pedidos \
-  -H "X-Assinatura: $ASSINATURA" \
+ASSINATURA="sha256=$(printf '%s' "$CORPO" | openssl dgst -sha256 -hmac 'meu-secret' -r | cut -d' ' -f1)"
+curl -s -X POST localhost:8095/events/pedidos \
+  -H "X-Signature: $ASSINATURA" \
   -H 'content-type: application/json' \
   -d "$CORPO"
 ```
 
-## Ingest com roteamento (`POST /ingest`)
+## Ingest with roteamento (`POST /ingest`)
 
-Com `--rotas <arquivo.json>`, o hub recebe o **payload cru** de um produtor (ex.:
-o webhook nativo do Sonarr) num endpoint único, decide os tópicos pela tabela
-declarativa e publica **um evento por tópico** (mesmo conteúdo). Sem a flag, o
-`/ingest` responde `404` — o roteamento fica desligado.
+Com `--routes <file.json>`, o hub recebe o **payload cru** de um produtor (ex.:
+o webhook nativo do Sonarr) num endpoint único, decide os tópicos pela table
+declarativa e publica **um event por tópico** (mesmo conteúdo). Sem a flag, o
+`/ingest` responde `404` — o roteamento fica disabled.
 
-Não há autenticação no `/ingest` (uso interno, igual ao `POST /eventos/{topico}`
+Não há autenticação no `/ingest` (uso internal, igual ao `POST /events/{topic}`
 de hoje).
 
-Tabela de rotas:
+Table de routes:
 
 ```json
 {
   "produtores": {
     "sonarr": {
       "seletor": "/eventType",
-      "rotas": {
-        "Download":          ["midia.importada"],
-        "Grab":              ["episodio.prioridade"],
-        "SeriesAdd":         ["midia.adicionada"],
-        "SeriesDelete":      ["serie.removida"],
-        "EpisodeFileDelete": ["arquivo.removido"],
-        "Rename":            ["arquivo.renomeado"]
+      "routes": {
+        "Download":          ["media.imported"],
+        "Grab":              ["episode.priority"],
+        "SeriesAdd":         ["media.added"],
+        "SeriesDelete":      ["series.removed"],
+        "EpisodeFileDelete": ["file.removed"],
+        "Rename":            ["file.renamed"]
       },
       "campos": {
-        "evento":      "/eventType",
-        "titulo":      "/series/title",
+        "event":      "/eventType",
+        "title":      "/series/title",
         "series_id":   "/series/id",
         "tvdb_id":     "/series/tvdbId",
-        "caminho":     "/episodeFile/path",
-        "temporada":   "/episodes/0/seasonNumber",
-        "episodios":   "/episodes/0/episodeNumber",
+        "path":     "/episodeFile/path",
+        "season":   "/episodes/0/seasonNumber",
+        "episodes":   "/episodes/0/episodeNumber",
         "download_id": "/downloadId"
       }
     }
   },
-  "topico_padrao": "nao.classificado"
+  "default_topic": "nao.classified"
 }
 ```
 
-- `seletor` e cada valor de `campos` são **JSON Pointers** no corpo de entrada.
-- Uma rota pode apontar para **N tópicos** (`"SeriesDelete": ["serie.removida", "limpeza"]`).
+- `seletor` e cada valor de `campos` são **JSON Pointers** no body de input.
+- Uma route pode apontar para **N tópicos** (`"SeriesDelete": ["series.removed", "cleanup"]`).
 - **Campo ausente não é erro**: vira string vazia no payload de saída.
-- Nada casou → publica em `topico_padrao` (vazio na config → `400`).
-- O payload de saída leva `fonte` (a origem), os campos mapeados e `bruto` (o
-  corpo original inteiro) — é o que permite conferir os paths em produção.
-- `?origem=<nome>` escolhe o produtor quando a tabela tem mais de um; com um só,
+- Nada casou → publica em `default_topic` (vazio na config → `400`).
+- O payload de saída leva `source` (a origem), os campos mapeados e `raw` (o
+  body original inteiro) — é o que permite dry_run os paths em produção.
+- `?origem=<name>` escolhe o produtor quando a table tem mais de um; com um só,
   é opcional.
-- Resposta: `202` com `{"evento_ids":[...],"topicos":[...]}`.
+- Resposta: `202` com `{"event_ids":[...],"topics":[...]}`.
 
 Paths conferidos contra o **webhook real do Sonarr v4**: `episodeFile` não tem
-`seasonNumber` (a temporada vem de `episodes[0].seasonNumber`) e não existe
+`seasonNumber` (a season vem de `episodes[0].seasonNumber`) e não exists
 `release.episodeNumbers` (o número do episódio vem de
 `episodes[0].episodeNumber`). O `eventType` chega em PascalCase (`Download`,
 `Grab`, `SeriesAdd`, …) — um upgrade é `Download` com `isUpgrade: true`, não um
@@ -165,67 +165,67 @@ Paths conferidos contra o **webhook real do Sonarr v4**: `episodeFile` não tem
 ```bash
 curl -s -X POST 'localhost:8095/ingest?origem=sonarr' \
   -H 'content-type: application/json' \
-  -d '{"eventType":"Download","series":{"id":42,"title":"Teste"},"episodes":[{"seasonNumber":1,"episodeNumber":3}],"episodeFile":{"path":"/tv/Teste/S01E03.mkv"},"downloadId":"ABC123"}'
+  -d '{"eventType":"Download","series":{"id":42,"title":"Test"},"episodes":[{"seasonNumber":1,"episodeNumber":3}],"episodeFile":{"path":"/tv/Test/S01E03.mkv"},"downloadId":"ABC123"}'
 ```
 
 ## Comportamento
 
-- Cada evento cria uma entrega `pendente` por assinante ativo.
-- O dispatcher roda a cada 500 ms, pega até 20 entregas devidas em uma
+- Cada event cria uma delivery `pending` por subscriber active.
+- O dispatcher roda a cada 500 ms, pega até 20 deliveries devidas em uma
   transação `BEGIN IMMEDIATE` e faz POST com timeout de 10 s.
-- Falha: incrementa tentativas, agenda `backoff_ms * 2^(n-1)` com teto de 1 h
-  (`falha_temporaria`) até `max_tentativas`; depois vira `falha_permanente`.
-- Assinatura de entrega: `X-Webhook-Bus-Assinatura: sha256=<hmac do payload>`.
-- Retenção remove entregas antigas, tentativas órfãs e eventos sem entregas,
+- Failure: incrementa attempts, agenda `backoff_ms * 2^(n-1)` com teto de 1 h
+  (`temporary_failure`) até `max_attempts`; depois vira `permanent_failure`.
+- Signature de delivery: `X-Webhook-Bus-Signature: sha256=<hmac do payload>`.
+- Retenção remove deliveries antigas, attempts órfãs e events sem deliveries,
   a cada 6 h e no boot, seguida de `PRAGMA wal_checkpoint(TRUNCATE)`.
 
-## Operação
+## Operaçãthe
 
-### Criar tópico e assinante
+### Create tópico and subscriber
 
 ```bash
-curl -s -X POST localhost:8095/topicos \
+curl -s -X POST localhost:8095/topics \
   -H 'content-type: application/json' \
-  -d '{"nome":"pedidos","descricao":"Eventos de pedido"}'
+  -d '{"name":"pedidos","description":"Events de pedido"}'
 
-curl -s -X POST localhost:8095/topicos/pedidos/assinantes \
+curl -s -X POST localhost:8095/topics/pedidos/subscribers \
   -H 'content-type: application/json' \
-  -d '{"nome":"crm","url":"http://localhost:9000/hook","segredo":"s3cr3t","max_tentativas":5,"backoff_ms":30000}'
+  -d '{"name":"crm","url":"http://localhost:9000/hook","secret":"s3cr3t","max_attempts":5,"backoff_ms":30000}'
 ```
 
-### Listar entregas que falharam
+### List deliveries that falharam
 
 ```bash
-curl -s 'localhost:8095/entregas?status=falha_permanente&limite=50'
+curl -s 'localhost:8095/deliveries?status=permanent_failure&limite=50'
 ```
 
-Outros status úteis: `pendente`, `em_entrega`, `falha_temporaria`, `entregue`.
-Filtre também por tópico com `&topico=pedidos`.
+Outros status úteis: `pending`, `delivering`, `temporary_failure`, `delivered`.
+Filtre também por tópico com `&topic=pedidos`.
 
-### Reenviar uma entrega
+### Retry the delivery
 
 ```bash
-curl -s -X POST localhost:8095/entregas/1/reenviar
+curl -s -X POST localhost:8095/deliveries/1/retry
 ```
 
-Isso zera as tentativas e recoloca a entrega como `pendente`.
+Isso zera as attempts e recoloca a delivery como `pending`.
 
-### Backup e restauração
+### Backup and restauraçãthe
 
-O próprio hub faz backup consistente (usa `VACUUM INTO`, seguro com WAL ativo) a
-cada 6 h, no mesmo tick da retenção. Ligue com `--backup-dir` (desligado por
-padrão) e ajuste quantas cópias manter com `--backup-manter` (padrão 7):
+O próprio hub faz backup consistente (usa `VACUUM INTO`, seguro com WAL active) a
+cada 6 h, no mesmo tick da retenção. Ligue com `--backup-dir` (disabled por
+padrão) e ajuste quantas cópias keep com `--backup-keep` (padrão 7):
 
 ```bash
-cargo run --release -- --db ./bus.db --backup-dir ./backups --backup-manter 7
+cargo run --release -- --db ./bus.db --backup-dir ./backups --backup-keep 7
 # backup: ./backups/bus-20260915-101530.db (128K)
 ```
 
-O hub mantém as N cópias mais recentes e remove as antigas. Falha no backup
+O hub mantém as N cópias mais recentes e remove as antigas. Failure no backup
 apenas loga o erro, sem derrubar o serviço.
 
 `scripts/backup.sh` continua no repositório para uso manual/emergência
-(fora do caminho normal), com a mesma semântica:
+(fora do path normal), com a mesma semântica:
 
 ```bash
 scripts/backup.sh ./bus.db ./backups 7
@@ -235,8 +235,8 @@ scripts/backup.sh ./bus.db ./backups 7
 Para restaurar:
 
 1. pare o serviço (`docker compose stop webhook-bus` ou `Ctrl+C`/`SIGTERM`);
-2. substitua o arquivo do banco pelo backup escolhido;
-3. remova os arquivos WAL/SHM remanescentes (`rm -f bus.db-wal bus.db-shm`);
+2. substitua o file do banco pelo backup escolhido;
+3. remova os files WAL/SHM remanescentes (`rm -f bus.db-wal bus.db-shm`);
 4. suba o serviço novamente (`docker compose up -d webhook-bus`).
 
 ```bash
@@ -244,29 +244,29 @@ cp ./backups/bus-20260915-101530.db ./bus.db
 rm -f ./bus.db-wal ./bus.db-shm
 ```
 
-### Contrato do consumidor
+### Contrato of_the consumidor
 
-Cada POST entregue leva estes headers:
+Cada POST delivered leva estes headers:
 
 | Header                     | Descrição                                              |
 | -------------------------- | ------------------------------------------------------ |
-| `X-Webhook-Bus-Evento`     | ID estável do evento (`eventos.id`). Use para deduplicar. |
-| `X-Webhook-Bus-Tentativa`  | Número da tentativa atual (1, 2, 3...).                |
-| `X-Webhook-Bus-Assinatura` | `sha256=<hex>` do HMAC-SHA256 do corpo cru com o `segredo` do assinante. |
+| `X-Webhook-Bus-Event`     | ID estável do event (`events.id`). Use para deduplicar. |
+| `X-Webhook-Bus-Attempt`  | Número da attempt atual (1, 2, 3...).                |
+| `X-Webhook-Bus-Signature` | `sha256=<hex>` do HMAC-SHA256 do body cru com o `secret` do subscriber. |
 
-Validar a assinatura (comparação em tempo constante):
+Validar a signature (comparação em tempo constante):
 
 ```bash
-CORPO=$(cat corpo.json)   # corpo cru, byte a byte
+CORPO=$(cat body.json)   # body cru, byte the byte
 ESPERADO="sha256=$(printf '%s' "$CORPO" | openssl dgst -sha256 -hmac 's3cr3t' -r | cut -d' ' -f1)"
-test "$ESPERADO" = "$(cat header-assinatura.txt)" && echo "assinatura ok"
+test "$ESPERADO" = "$(cat header-signature.txt)" && echo "signature ok"
 ```
 
-A entrega é **at-least-once**: um mesmo evento pode chegar mais de uma vez
-(retry, reenvio manual ou recuperação após restart). Deduplique pela chave
-`X-Webhook-Bus-Evento`, **nunca** pelo número da tentativa.
+A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
+(retry, reenvio manual ou recuperação após restart). Deduplique pela key
+`X-Webhook-Bus-Event`, **nunca** pelo número da attempt.
 
-## Testes
+## Tests
 
 ```bash
 cargo test

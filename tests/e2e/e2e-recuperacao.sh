@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# E2E de recuperacao: prova que uma entrega EM VOO nao se perde nem com kill -9
-# (morte suja no meio do POST) nem com SIGTERM (encerramento gracioso).
+# E2E of recuperacao: prova that the delivery EM VOO not if perde nem with kill -9
+# (morte suja in_the meio of_the POST) nem with SIGTERM (encerramento gracioso).
 set -uo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -8,69 +8,69 @@ BIN="$(cd "$DIR/../.." && pwd)/target/release/webhook-bus"
 BASE=http://127.0.0.1:8097
 FALHAS=0
 linha(){ printf '  %-46s %s\n' "$1" "$2"; }
-falha(){ echo "  !! FALHOU: $1"; FALHAS=$((FALHAS+1)); }
+failure(){ echo "  !! FALHOU: $1"; FALHAS=$((FALHAS+1)); }
 status_banco(){ python3 -c "
 import sqlite3
 c = sqlite3.connect('$DIR/rec.db')
-r = c.execute('select status,tentativas from entregas order by id desc limit 1').fetchone()
-print(f'{r[0]}/{r[1]}' if r else 'sem-entrega')"; }
-status_api(){ curl -sS --max-time 10 "$BASE/entregas" | python3 -c "
+r = c.execute('select status,attempts from deliveries order by id desc limit 1').fetchone()
+print(f'{r[0]}/{r[1]}' if r else 'sem-delivery')"; }
+status_api(){ curl -sS --max-time 10 "$BASE/deliveries" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
-i = d if isinstance(d,list) else d.get('entregas',[])
+i = d if isinstance(d,list) else d.get('deliveries',[])
 print(i[0].get('status') if i else '?')" 2>/dev/null; }
 
-pkill -f 'consumidor-de-teste.py' >/dev/null 2>&1
+pkill -f 'consumidor-de-test.py' >/dev/null 2>&1
 pkill -f "webhook-bus --db $DIR/rec.db" >/dev/null 2>&1
 sleep 1
 rm -f "$DIR/rec.db" "$DIR/rec.db-wal" "$DIR/rec.db-shm"
 : > "$DIR/rec.log"
 
-echo "== E2E de recuperacao (entrega em voo + morte do processo)"
+echo "== E2E de recuperacao (delivery em voo + morte do processo)"
 echo
 
-# coletor LENTO: dorme 6s (menos que o timeout de 10s do bus, para a entrega poder concluir
-# depois da recuperacao) -> a janela de 0-6s e onde matamos o processo no meio
-SINK_ATRASO=6 python3 "$DIR/consumidor-de-teste.py" 9110 consumidor-lento > "$DIR/consumidor-lento.log" 2>&1 &
+# coletor LENTO: dorme 6s (less that the timeout of 10s of_the bus, for the delivery poder concluir
+# after of_the recuperacao) -> the janela of 0-6s and onde matamos the processo in_the meio
+SINK_ATRASO=6 python3 "$DIR/consumidor-de-test.py" 9110 consumidor-lento > "$DIR/consumidor-lento.log" 2>&1 &
 sleep 2
-"$BIN" --db "$DIR/rec.db" --porta 8097 --retencao-dias 30 >> "$DIR/rec.log" 2>&1 &
+"$BIN" --db "$DIR/rec.db" --port 8097 --retention-days 30 >> "$DIR/rec.log" 2>&1 &
 sleep 3
-curl -sS -o /dev/null -X POST "$BASE/topicos" -H 'Content-Type: application/json' -d '{"nome":"onAddMedia"}'
-curl -sS -o /dev/null -X POST "$BASE/topicos/onAddMedia/assinantes" -H 'Content-Type: application/json' \
-  -d '{"nome":"consumidor-lento","url":"http://127.0.0.1:9110/","max_tentativas":3,"backoff_ms":1000}'
-curl -sS -o /dev/null -X POST "$BASE/eventos/onAddMedia" -H 'Content-Type: application/json' \
-  -d '{"titulo":"teste de recuperacao","fonte":"e2e"}'
+curl -sS -o /dev/null -X POST "$BASE/topics" -H 'Content-Type: application/json' -d '{"name":"onAddMedia"}'
+curl -sS -o /dev/null -X POST "$BASE/topics/onAddMedia/subscribers" -H 'Content-Type: application/json' \
+  -d '{"name":"consumidor-lento","url":"http://127.0.0.1:9110/","max_attempts":3,"backoff_ms":1000}'
+curl -sS -o /dev/null -X POST "$BASE/events/onAddMedia" -H 'Content-Type: application/json' \
+  -d '{"title":"test de recuperacao","source":"e2e"}'
 sleep 4
 
 S1=$(status_banco)
-linha "1) entrega em voo (coletor dormindo 12s)" "$S1 [esperado em_entrega/0]"
-case "$S1" in em_entrega*) ;; *) falha "a entrega nao ficou em_entrega (veio $S1)";; esac
+linha "1) delivery em voo (coletor dormindo 12s)" "$S1 [expected delivering/0]"
+case "$S1" in delivering*) ;; *) failure "a delivery nao ficou delivering (veio $S1)";; esac
 
-# ---------- morte suja no meio da entrega ----------
+# ---------- morte suja in_the meio of_the delivery ----------
 PID=$(pgrep -f "webhook-bus --db $DIR/rec.db" | head -1)
 kill -9 "$PID" 2>/dev/null
 sleep 1
-linha "2) kill -9 no meio da entrega" "pid $PID morto"
+linha "2) kill -9 no meio da delivery" "pid $PID morto"
 S2=$(status_banco)
-linha "   status no banco apos a morte" "$S2 [preso em_entrega]"
+linha "   status no banco apos a morte" "$S2 [preso delivering]"
 
-# ---------- reinicia: o boot recupera ----------
-"$BIN" --db "$DIR/rec.db" --porta 8097 --retencao-dias 30 >> "$DIR/rec.log" 2>&1 &
+# ---------- reinicia: the boot recupera ----------
+"$BIN" --db "$DIR/rec.db" --port 8097 --retention-days 30 >> "$DIR/rec.log" 2>&1 &
 sleep 6
-REC=$(grep -oE "boot: [0-9]+ entregas presas em 'em_entrega' devolvidas para 'pendente'" "$DIR/rec.log" | tail -1)
-linha "3) log do boot" "'${REC:-nada}' [esperado recuperar 1]"
-grep -qE "boot: 1 entregas presas em 'em_entrega'" "$DIR/rec.log" || falha "o boot nao recuperou a entrega presa"
+REC=$(grep -oE "boot: [0-9]+ deliveries presas em 'delivering' devolvidas para 'pending'" "$DIR/rec.log" | tail -1)
+linha "3) log do boot" "'${REC:-nada}' [expected recover 1]"
+grep -qE "boot: 1 deliveries presas em 'delivering'" "$DIR/rec.log" || failure "o boot nao recuperou a delivery presa"
 
-for _ in $(seq 1 14); do [ "$(status_api)" = "entregue" ] && break; sleep 2; done
+for _ in $(seq 1 14); do [ "$(status_api)" = "delivered" ] && break; sleep 2; done
 ENTR=$(status_api)
-linha "4) entrega apos o restart" "status=$ENTR [esperado entregue]"
-[ "$ENTR" = "entregue" ] || falha "a entrega nao foi concluida depois do restart"
-POSTS=$(grep -c 'evento=' "$DIR/consumidor-lento.log" 2>/dev/null || echo 0)
+linha "4) delivery apos o restart" "status=$ENTR [expected delivered]"
+[ "$ENTR" = "delivered" ] || failure "a delivery nao foi concluida depois do restart"
+POSTS=$(grep -c 'event=' "$DIR/consumidor-lento.log" 2>/dev/null || echo 0)
 linha "   POSTs recebidos pelo coletor" "$POSTS (at-least-once: 2 e normal)"
 
 # ---------- encerramento gracioso (SIGTERM) ----------
-curl -sS -o /dev/null -X POST "$BASE/eventos/onAddMedia" -H 'Content-Type: application/json' \
-  -d '{"titulo":"teste de SIGTERM","fonte":"e2e"}'
+curl -sS -o /dev/null -X POST "$BASE/events/onAddMedia" -H 'Content-Type: application/json' \
+  -d '{"title":"test de SIGTERM","source":"e2e"}'
 sleep 4
 PID=$(pgrep -f "webhook-bus --db $DIR/rec.db" | head -1)
 kill -TERM "$PID" 2>/dev/null
@@ -79,24 +79,24 @@ if grep -q "encerrando:" "$DIR/rec.log"; then
   linha "5) SIGTERM: log de encerramento" "$(grep -o 'encerrando:.*' "$DIR/rec.log" | tail -1 | cut -c1-52)"
 else
   linha "5) SIGTERM: log de encerramento" "NAO apareceu"
-  falha "sem log 'encerrando:' no SIGTERM"
+  failure "sem log 'encerrando:' no SIGTERM"
 fi
 pgrep -f "webhook-bus --db $DIR/rec.db" >/dev/null \
-  && falha "o processo nao encerrou com SIGTERM" \
+  && failure "o processo nao encerrou com SIGTERM" \
   || linha "   processo encerrou" "OK"
 
-# sobe de novo: o que ficou pendente tem que ser entregue
-"$BIN" --db "$DIR/rec.db" --porta 8097 --retencao-dias 30 >> "$DIR/rec.log" 2>&1 &
+# sobe of novo: the that ficou pending tem that ser delivered
+"$BIN" --db "$DIR/rec.db" --port 8097 --retention-days 30 >> "$DIR/rec.log" 2>&1 &
 sleep 10
-REST=$(curl -sS --max-time 10 "$BASE/entregas" | python3 -c "
+REST=$(curl -sS --max-time 10 "$BASE/deliveries" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
-i = d if isinstance(d,list) else d.get('entregas',[])
+i = d if isinstance(d,list) else d.get('deliveries',[])
 print(' '.join(e.get('status','?') for e in i))" 2>/dev/null)
-linha "6) status de todas as entregas no fim" "$REST"
+linha "6) status de todas as deliveries no fim" "$REST"
 
 echo
 if [ "$FALHAS" = "0" ]; then echo "== E2E RECUPERACAO: PASSOU"; else echo "== E2E RECUPERACAO: $FALHAS FALHA(S)"; fi
-pkill -f 'consumidor-de-teste.py' >/dev/null 2>&1
+pkill -f 'consumidor-de-test.py' >/dev/null 2>&1
 pkill -f "webhook-bus --db $DIR/rec.db" >/dev/null 2>&1
 exit 0

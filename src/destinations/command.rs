@@ -13,74 +13,74 @@ use futures_util::StreamExt;
 use std::process::Stdio;
 use tokio::process::Command;
 
-use super::{ConfigExecutor, Contexto, Executor, Resultado};
-use crate::cache::AssinanteCache;
-use crate::modelos::Evento;
+use super::{ExecutorConfig, DeliveryContext, Executor, Outcome};
+use crate::cache::CachedSubscriber;
+use crate::models::Event;
 
-/// Tamanho maximo de stdout+stderr persistido em `tentativas.saida`.
+/// Tamanho maximo of stdout+stderr persistido in `attempts.output`.
 pub const LIMITE_SAIDA: usize = 2000;
 
-pub async fn entregar(
-    ctx: &Contexto,
-    evento: &Evento,
-    assinante: &AssinanteCache,
-    numero: i64,
-) -> Resultado {
-    let comando = assinante.comando.as_deref().unwrap_or("").trim().to_string();
-    if comando.is_empty() {
-        return falha("assinante tipo=comando sem comando definido");
+pub async fn deliver(
+    ctx: &DeliveryContext,
+    event: &Event,
+    subscriber: &CachedSubscriber,
+    attempt_number: i64,
+) -> Outcome {
+    let command = subscriber.command.as_deref().unwrap_or("").trim().to_string();
+    if command.is_empty() {
+        return failure("subscriber kind=command sem command definido");
     }
 
-    let timeout = duracao_timeout(assinante.timeout_ms, ctx.config.timeout_ms);
-    let mut env = montar_env(evento, numero);
+    let timeout = duracao_timeout(subscriber.timeout_ms, ctx.config.timeout_ms);
+    let mut env = montar_env(event, attempt_number);
     let (extras, ausentes) =
-        coletar_env_executor(&ctx.config.env, |nome| std::env::var(nome).ok());
-    for nome in ausentes {
+        coletar_env_executor(&ctx.config.env, |name| std::env::var(name).ok());
+    for name in ausentes {
         tracing::warn!(
-            "executor-env: {nome} ausente no ambiente do hub; nao repassada ao executor"
+            "executor-env: {name} ausente no environment do hub; nao repassada ao executor"
         );
     }
     env.extend(extras);
 
     match &ctx.executor {
         Executor::Docker(docker) => {
-            docker_entregar(docker, &ctx.config, &comando, &env, timeout).await
+            docker_deliver(docker, &ctx.config, &command, &env, timeout).await
         }
-        Executor::Local => local_entregar(&comando, &env, timeout).await,
-        Executor::Indisponivel(motivo) => falha(&format!("docker indisponivel: {motivo}")),
+        Executor::Local => local_deliver(&command, &env, timeout).await,
+        Executor::Unavailable(motivo) => failure(&format!("docker unavailable: {motivo}")),
     }
 }
 
-/// Rotulo que o hub poe em todo container do executor — e o que a faxina do boot filtra.
+/// Rotulo that the hub poe in every container of_the executor — and the that the faxina of_the boot filtra.
 ///
-/// Filtrar por rotulo (e nao pela imagem) importa: a imagem do executor tambem roda fora
-/// do hub, e um filtro por imagem levaria container alheio junto.
+/// Filtrar by rotulo (and not by_the image) importa: the image of_the executor tambem roda fora
+/// of_the hub, and the filtro by image levaria container alheio junto.
 pub const ROTULO_EXECUTOR: &str = "webhook-bus.executor";
 
-async fn docker_entregar(
+async fn docker_deliver(
     docker: &Docker,
-    config: &ConfigExecutor,
-    comando: &str,
+    config: &ExecutorConfig,
+    command: &str,
     env: &[(String, String)],
     timeout: Duration,
-) -> Resultado {
+) -> Outcome {
     let inicio = Instant::now();
 
     let host_config = HostConfig {
         auto_remove: Some(false),
-        network_mode: if config.rede.is_empty() {
+        network_mode: if config.network.is_empty() {
             None
         } else {
-            Some(config.rede.clone())
+            Some(config.network.clone())
         },
         ..Default::default()
     };
-    let corpo = Config {
-        image: Some(config.imagem.clone()),
-        cmd: Some(vec![comando.to_string()]),
+    let body = Config {
+        image: Some(config.image.clone()),
+        cmd: Some(vec![command.to_string()]),
         env: Some(
             env.iter()
-                .map(|(chave, valor)| format!("{chave}={valor}"))
+                .map(|(key, valor)| format!("{key}={valor}"))
                 .collect(),
         ),
         attach_stdout: Some(true),
@@ -94,11 +94,11 @@ async fn docker_entregar(
     };
 
     let id = match docker
-        .create_container(None::<CreateContainerOptions<String>>, corpo)
+        .create_container(None::<CreateContainerOptions<String>>, body)
         .await
     {
         Ok(resposta) => resposta.id,
-        Err(e) => return falha_ms(&format!("docker create: {e}"), inicio),
+        Err(e) => return failure_ms(&format!("docker create: {e}"), inicio),
     };
 
     let espera = async {
@@ -117,8 +117,8 @@ async fn docker_entregar(
         Ok(None)
     };
 
-    let (codigo, estourou, erro) = match tokio::time::timeout(timeout, espera).await {
-        Ok(Ok(Some(codigo))) => (Some(codigo), false, None),
+    let (code, estourou, erro) = match tokio::time::timeout(timeout, espera).await {
+        Ok(Ok(Some(code))) => (Some(code), false, None),
         Ok(Ok(None)) => (None, false, None),
         Ok(Err(e)) => (None, false, Some(e.to_string())),
         Err(_) => {
@@ -144,26 +144,26 @@ async fn docker_entregar(
     let ms = inicio.elapsed().as_millis() as u64;
 
     if estourou {
-        return Resultado {
+        return Outcome {
             ok: false,
-            codigo: None,
-            detalhe: format!("timeout de {}ms{}", timeout.as_millis(), sufixo(&logs)),
+            code: None,
+            detail: format!("timeout de {}ms{}", timeout.as_millis(), suffix(&logs)),
             ms,
         };
     }
     if let Some(erro) = erro {
-        return Resultado {
+        return Outcome {
             ok: false,
-            codigo: None,
-            detalhe: format!("docker: {erro}{}", sufixo(&logs)),
+            code: None,
+            detail: format!("docker: {erro}{}", suffix(&logs)),
             ms,
         };
     }
 
-    Resultado {
-        ok: codigo == Some(0),
-        codigo: codigo.map(|c| c as i32),
-        detalhe: truncar(&logs),
+    Outcome {
+        ok: code == Some(0),
+        code: code.map(|c| c as i32),
+        detail: truncate(&logs),
         ms,
     }
 }
@@ -187,12 +187,12 @@ async fn docker_logs(docker: &Docker, id: &str) -> String {
     buffer
 }
 
-async fn local_entregar(comando: &str, env: &[(String, String)], timeout: Duration) -> Resultado {
+async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duration) -> Outcome {
     let inicio = Instant::now();
 
-    let mut cmd = Command::new(comando);
-    for (chave, valor) in env {
-        cmd.env(chave, valor);
+    let mut cmd = Command::new(command);
+    for (key, valor) in env {
+        cmd.env(key, valor);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -201,14 +201,14 @@ async fn local_entregar(comando: &str, env: &[(String, String)], timeout: Durati
 
     let filho = match cmd.spawn() {
         Ok(filho) => filho,
-        Err(e) => return falha_ms(&format!("executando comando local: {e}"), inicio),
+        Err(e) => return failure_ms(&format!("executando command local: {e}"), inicio),
     };
 
     match tokio::time::timeout(timeout, filho.wait_with_output()).await {
-        Ok(Ok(saida)) => {
+        Ok(Ok(output)) => {
             let ms = inicio.elapsed().as_millis() as u64;
-            let mut texto = String::from_utf8_lossy(&saida.stdout).to_string();
-            let erro = String::from_utf8_lossy(&saida.stderr);
+            let mut texto = String::from_utf8_lossy(&output.stdout).to_string();
+            let erro = String::from_utf8_lossy(&output.stderr);
             if !erro.is_empty() {
                 if !texto.is_empty() {
                     texto.push('\n');
@@ -216,67 +216,67 @@ async fn local_entregar(comando: &str, env: &[(String, String)], timeout: Durati
                 texto.push_str(&erro);
             }
 
-            let codigo = saida.status.code();
-            let mut detalhe = truncar(&texto);
-            if codigo != Some(0) && detalhe.trim().is_empty() {
-                detalhe = match codigo {
-                    Some(codigo) => format!("exit {codigo}"),
+            let code = output.status.code();
+            let mut detail = truncate(&texto);
+            if code != Some(0) && detail.trim().is_empty() {
+                detail = match code {
+                    Some(code) => format!("exit {code}"),
                     None => "encerrado por sinal".to_string(),
                 };
             }
 
-            Resultado {
-                ok: codigo == Some(0),
-                codigo,
-                detalhe,
+            Outcome {
+                ok: code == Some(0),
+                code,
+                detail,
                 ms,
             }
         }
-        Ok(Err(e)) => falha_ms(&format!("executando comando local: {e}"), inicio),
-        Err(_) => Resultado {
+        Ok(Err(e)) => failure_ms(&format!("executando command local: {e}"), inicio),
+        Err(_) => Outcome {
             ok: false,
-            codigo: None,
-            detalhe: format!("timeout de {}ms", timeout.as_millis()),
+            code: None,
+            detail: format!("timeout de {}ms", timeout.as_millis()),
             ms: inicio.elapsed().as_millis() as u64,
         },
     }
 }
 
-fn duracao_timeout(do_assinante: Option<i64>, padrao: u64) -> Duration {
-    let ms = match do_assinante {
+fn duracao_timeout(do_subscriber: Option<i64>, padrao: u64) -> Duration {
+    let ms = match do_subscriber {
         Some(valor) if valor > 0 => valor as u64,
         _ => padrao,
     };
     Duration::from_millis(ms.max(1))
 }
 
-fn montar_env(evento: &Evento, numero: i64) -> Vec<(String, String)> {
+fn montar_env(event: &Event, attempt_number: i64) -> Vec<(String, String)> {
     vec![
-        ("WEBHOOK_BUS_EVENTO_ID".to_string(), evento.id.to_string()),
-        ("WEBHOOK_BUS_TENTATIVA".to_string(), numero.to_string()),
-        ("WEBHOOK_BUS_EVENTO".to_string(), evento.payload.clone()),
+        ("WEBHOOK_BUS_EVENTO_ID".to_string(), event.id.to_string()),
+        ("WEBHOOK_BUS_TENTATIVA".to_string(), attempt_number.to_string()),
+        ("WEBHOOK_BUS_EVENTO".to_string(), event.payload.clone()),
     ]
 }
 
-/// Repassa do ambiente do hub as variaveis pedidas em `--executor-env`
-/// (mesmo contrato de `docker run -e NOME`). Nome sem valor no hub nao entra
-/// na entrega; a ausencia e devolvida para ser registrada no log.
+/// Repassa of_the environment of_the hub the variables pedidas in `--executor-env`
+/// (mesmo contrato of `docker run -and NOME`). Name without valor in_the hub not entra
+/// in_the delivery; the ausencia and devolvida for ser registrada in_the log.
 fn coletar_env_executor(
     nomes: &[String],
     obter: impl Fn(&str) -> Option<String>,
 ) -> (Vec<(String, String)>, Vec<String>) {
     let mut presentes = Vec::new();
     let mut ausentes = Vec::new();
-    for nome in nomes {
-        match obter(nome) {
-            Some(valor) => presentes.push((nome.clone(), valor)),
-            None => ausentes.push(nome.clone()),
+    for name in nomes {
+        match obter(name) {
+            Some(valor) => presentes.push((name.clone(), valor)),
+            None => ausentes.push(name.clone()),
         }
     }
     (presentes, ausentes)
 }
 
-fn truncar(texto: &str) -> String {
+fn truncate(texto: &str) -> String {
     if texto.chars().count() <= LIMITE_SAIDA {
         return texto.to_string();
     }
@@ -284,45 +284,45 @@ fn truncar(texto: &str) -> String {
     format!("{cortado}...[truncado]")
 }
 
-fn sufixo(saida: &str) -> String {
-    if saida.trim().is_empty() {
+fn suffix(output: &str) -> String {
+    if output.trim().is_empty() {
         String::new()
     } else {
-        format!(": {}", truncar(saida))
+        format!(": {}", truncate(output))
     }
 }
 
-fn falha(motivo: &str) -> Resultado {
-    Resultado {
+fn failure(motivo: &str) -> Outcome {
+    Outcome {
         ok: false,
-        codigo: None,
-        detalhe: motivo.to_string(),
+        code: None,
+        detail: motivo.to_string(),
         ms: 0,
     }
 }
 
-fn falha_ms(motivo: &str, inicio: Instant) -> Resultado {
-    Resultado {
+fn failure_ms(motivo: &str, inicio: Instant) -> Outcome {
+    Outcome {
         ok: false,
-        codigo: None,
-        detalhe: motivo.to_string(),
+        code: None,
+        detail: motivo.to_string(),
         ms: inicio.elapsed().as_millis() as u64,
     }
 }
 
 #[cfg(test)]
-mod testes {
+mod tests {
     use super::coletar_env_executor;
 
     #[test]
     fn executor_env_repassa_presentes_e_lista_ausentes() {
         let nomes = vec!["SONARR_API_KEY".to_string(), "FALTA".to_string()];
         let (presentes, ausentes) =
-            coletar_env_executor(&nomes, |n| (n == "SONARR_API_KEY").then(|| "segredo".to_string()));
+            coletar_env_executor(&nomes, |n| (n == "SONARR_API_KEY").then(|| "secret".to_string()));
 
         assert_eq!(
             presentes,
-            vec![("SONARR_API_KEY".to_string(), "segredo".to_string())]
+            vec![("SONARR_API_KEY".to_string(), "secret".to_string())]
         );
         assert_eq!(ausentes, vec!["FALTA".to_string()]);
     }

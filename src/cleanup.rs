@@ -1,0 +1,89 @@
+//! Faxina of_the containers orphans of_the executor, in_the boot.
+//!
+//! O container of_the command and descartavel: the hub cria, roda, le the output and remove. Se the hub
+//! morre in_the meio (restart, kill, queda), the container fica pra tras — already achamos 3 orphans
+//! like_this, parados with exit 0 and without ninguem pra remove-los.
+//!
+//! Filtra by_the **rotulo** `webhook-bus.executor=1` (not by_the image: the image tambem roda
+//! fora of_the hub) and so remove the that **not is rodando**. Um container in execucao can ser
+//! of other hub subindo in paralelo; of qualquer forma it tem teto proprio (the timeout of_the
+//! command), entao in_the proximo boot it already estara parado and cai in_the faxina.
+use anyhow::Result;
+use bollard::container::{ListContainersOptions, RemoveContainerOptions};
+use bollard::Docker;
+use std::collections::HashMap;
+use tracing::{info, warn};
+
+use crate::destinations::command::ROTULO_EXECUTOR;
+
+/// Remove the containers of_the executor that ficaram pra tras. Devolve quantos removeu.
+pub async fn orphans(docker: &Docker) -> Result<u64> {
+    let mut filtros: HashMap<String, Vec<String>> = HashMap::new();
+    filtros.insert("label".to_string(), vec![format!("{ROTULO_EXECUTOR}=1")]);
+    let opcoes = ListContainersOptions {
+        all: true,
+        filters: filtros,
+        ..Default::default()
+    };
+
+    let containers = docker.list_containers(Some(opcoes)).await?;
+    let mut removidos = 0u64;
+
+    for container in containers {
+        let Some(id) = container.id.clone() else {
+            continue;
+        };
+        let name = container
+            .names
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "(sem name)".to_string());
+        let name = name.trim_start_matches('/').to_string();
+        // O summary of_the `list_containers` not traz estado confiavel nessa versao of_the bollard
+        // (the enum and privado and the `status` volta vazio): quem responde and the `inspect`, and it
+        // responde the booleano. Na duvida (erro in_the inspect) the container fica — errar pro lado
+        // of not remover and the lado certo.
+        let rodando = match docker
+            .inspect_container(&id, None::<bollard::container::InspectContainerOptions>)
+            .await
+        {
+            Ok(info) => info
+                .state
+                .and_then(|estado| estado.running)
+                .unwrap_or(false),
+            Err(e) => {
+                warn!("faxina: nao consegui inspecionar {name} ({:.12}): {e} — deixado", id);
+                continue;
+            }
+        };
+
+        if rodando {
+            warn!(
+                "faxina: executor {name} ({:.12}) ainda rodando — deixado (pode ser de outro hub; \
+                 ele tem teto proprio e cai na proxima faxina)",
+                id
+            );
+            continue;
+        }
+
+        match docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            Ok(()) => {
+                info!("faxina: executor {name} ({:.12}) removed (parado)", id);
+                removidos += 1;
+            }
+            Err(e) => warn!("faxina: failure removendo o executor {name}: {e}"),
+        }
+    }
+
+    Ok(removidos)
+}

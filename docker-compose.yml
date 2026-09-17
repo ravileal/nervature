@@ -7,22 +7,22 @@ services:
     command:
       - "--db"
       - "/dados/bus.db"
-      - "--porta"
+      - "--port"
       - "8095"
-      - "--retencao-dias"
+      - "--retention-days"
       - "30"
       - "--backup-dir"
       - "/dados/backups"
-      - "--backup-manter"
+      - "--backup-keep"
       - "7"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8095/saude"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8095/health"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
-    # Na LAN o acesso e feito por um reverse proxy (nginx) que roteia pelo Host
-    # header; por isso a porta nao e publicada por padrao. Para expor direto
-    # (apenas para testes locais), descomente:
+    # Na LAN the acesso and done by the reverse proxy (nginx) that roteia by_the Host
+    # header; by isso the port not and publicada by padrao. Para expor direto
+    # (apenas for tests locais), descomente:
     # ports:
     #   - "8095:8095"

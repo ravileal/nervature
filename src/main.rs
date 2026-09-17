@@ -9,71 +9,71 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use webhook_bus::api::{self, AppState};
-use webhook_bus::cache::CacheAssinantes;
-use webhook_bus::destinos::{ConfigExecutor, Contexto, Executor};
-use webhook_bus::rotas::ConfigRotas;
-use webhook_bus::{backup, db, dispatcher, limpeza, provisionar, retencao};
+use webhook_bus::cache::SubscriberCache;
+use webhook_bus::destinations::{ExecutorConfig, DeliveryContext, Executor};
+use webhook_bus::routes::ConfigRotas;
+use webhook_bus::{backup, db, dispatcher, cleanup, provision, retention};
 #[derive(Debug, Parser)]
-#[command(name = "webhook-bus", version, about = "Hub de eventos por webhook")]
+#[command(name = "webhook-bus", version, about = "Hub of events by webhook")]
 struct Args {
-    /// Porta HTTP
+    /// Port HTTP
     #[arg(long, default_value_t = 8095)]
-    porta: u16,
+    port: u16,
 
-    /// Caminho do banco SQLite
+    /// Path of_the banco SQLite
     #[arg(long, default_value = "./bus.db")]
     db: String,
 
-    /// Segredo global para exigir HMAC-SHA256 (X-Assinatura) no POST /eventos
+    /// Secret global for exigir HMAC-SHA256 (X-Signature) in_the POST /events
     #[arg(long)]
-    hmac_segredo: Option<String>,
+    hmac_secret: Option<String>,
 
-    /// Dias de retencao das entregas (0 = desligado)
+    /// Days of retention of_the deliveries (0 = disabled)
     #[arg(long, default_value_t = 30)]
-    retencao_dias: i64,
+    retention_days: i64,
 
-    /// Diretorio para backups periodicos do SQLite (vazio = desligado)
+    /// Diretorio for backups periodicos of_the SQLite (vazio = disabled)
     #[arg(long, default_value = "")]
     backup_dir: String,
 
-    /// Quantas copias de backup manter na rotacao
+    /// Quantas copias of backup keep in_the rotacao
     #[arg(long, default_value_t = 7)]
-    backup_manter: usize,
+    backup_keep: usize,
 
-    /// Socket do Docker para as entregas por comando
+    /// Socket of_the Docker for the deliveries by command
     #[arg(long, default_value = "/var/run/docker.sock")]
     docker_socket: String,
 
-    /// Imagem do executor usada nas entregas por comando
+    /// Imagem of_the executor usada in_the deliveries by command
     #[arg(long, default_value = "bus-executor:local")]
     executor_imagem: String,
 
-    /// Rede do container do executor (vazio = sem rede)
+    /// Rede of_the container of_the executor (vazio = without network)
     #[arg(long, default_value = "")]
     executor_rede: String,
 
-    /// Nome de variavel de ambiente do hub repassada ao container do executor
-    /// (repetivel; mesmo contrato de `docker run -e NOME`)
+    /// Name of variavel of environment of_the hub repassada to_the container of_the executor
+    /// (repetivel; mesmo contrato of `docker run -and NOME`)
     #[arg(long = "executor-env", value_name = "NOME")]
     executor_env: Vec<String>,
 
-    /// Timeout padrao das entregas por comando (ms)
+    /// Timeout padrao of_the deliveries by command (ms)
     #[arg(long, default_value_t = 60000)]
     executor_timeout_ms: u64,
 
-    /// Config do fluxo de eventos: rotas do POST /ingest + secao `topicos`, que o hub
-    /// reconcilia no boot (vazio = roteamento e provisionamento desligados)
+    /// Config of_the fluxo of events: routes of_the POST /ingest + secao `topics`, that the hub
+    /// reconcilia in_the boot (vazio = roteamento and provisioning desligados)
     #[arg(long = "config", default_value = "")]
-    rotas: String,
+    routes: String,
 
-    /// Nao escreve nada: so relata o que o reconcile da topologia faria (dry-run)
+    /// Nao escreve nada: so relata the that the reconcile of_the topologia faria (dry-run)
     #[arg(long, default_value_t = false)]
-    config_conferir: bool,
+    config_dry_run: bool,
 
-    /// Aposenta (`ativo = 0`) o assinante que nao esta no arquivo. Explicito de proposito:
-    /// nunca e automatico, e um typo no arquivo nao pode tirar entrega do ar.
+    /// Aposenta (`active = 0`) the subscriber that not is in_the file. Explicito of proposito:
+    /// never and automatico, and the typo in_the file not can tirar delivery of_the ar.
     #[arg(long, default_value_t = false)]
-    config_podar: bool,
+    config_prune: bool,
 }
 
 #[tokio::main]
@@ -86,66 +86,66 @@ async fn main() -> Result<()> {
 
     let pool = db::init(&args.db).await?;
 
-    // A tabela (com a secao `topicos`) e lida ANTES do cache: o reconcile cria os topicos
-    // e os assinantes que faltam, e o `cache.carregar` logo abaixo ja os pega.
-    let rotas = if args.rotas.trim().is_empty() {
-        info!("roteamento do /ingest desligado (sem --rotas)");
+    // A table (with the secao `topics`) and lida ANTES of_the cache: the reconcile cria the topics
+    // and the subscribers that faltam, and the `cache.load` logo abaixo already the pega.
+    let routes = if args.routes.trim().is_empty() {
+        info!("roteamento do /ingest disabled (sem --routes)");
         None
     } else {
-        let config = ConfigRotas::carregar(PathBuf::from(&args.rotas).as_path())?;
-        // Recusa subir se o arquivo citar topico que nao existe na secao `topicos`.
+        let config = ConfigRotas::load(PathBuf::from(&args.routes).as_path())?;
+        // Recusa subir if the file citar topic that not exists in_the secao `topics`.
         config.validar().map_err(anyhow::Error::msg)?;
-        if !config.topicos.is_empty() {
-            let resumo =
-                provisionar::aplicar(&pool, &config, args.config_conferir, args.config_podar)
+        if !config.topics.is_empty() {
+            let summary =
+                provision::aplicar(&pool, &config, args.config_dry_run, args.config_prune)
                     .await?;
-            let declarados: usize = config.topicos.values().map(|t| t.assinantes.len()).sum();
-            if !resumo.mudou() {
+            let declarados: usize = config.topics.values().map(|t| t.subscribers.len()).sum();
+            if !summary.mudou() {
                 info!(
-                    "topologia do arquivo confere com o banco ({} topico(s), {} assinante(s) declarados)",
-                    config.topicos.len(),
+                    "topologia do file confere com o banco ({} topic(s), {} subscriber(s) declarados)",
+                    config.topics.len(),
                     declarados
                 );
-            } else if args.config_conferir {
+            } else if args.config_dry_run {
                 warn!(
-                    "[conferir] a topologia divergiria: {} topico(s) e {} assinante(s) a criar, {} a atualizar, {} a aposentar — NADA foi escrito",
-                    resumo.topicos_criados,
-                    resumo.assinantes_criados,
-                    resumo.assinantes_atualizados,
-                    resumo.assinantes_podados
+                    "[dry_run] a topologia divergiria: {} topic(s) e {} subscriber(s) a create, {} a update, {} a aposentar — NADA foi escrito",
+                    summary.topics_criados,
+                    summary.subscribers_criados,
+                    summary.subscribers_atualizados,
+                    summary.subscribers_pruned
                 );
             } else {
                 info!(
-                    "topologia aplicada do arquivo: {} topico(s) e {} assinante(s) criado(s), {} atualizado(s), {} aposentado(s)",
-                    resumo.topicos_criados,
-                    resumo.assinantes_criados,
-                    resumo.assinantes_atualizados,
-                    resumo.assinantes_podados
+                    "topologia aplicada do file: {} topic(s) e {} subscriber(s) created(s), {} updated(s), {} aposentado(s)",
+                    summary.topics_criados,
+                    summary.subscribers_criados,
+                    summary.subscribers_atualizados,
+                    summary.subscribers_pruned
                 );
             }
         }
         info!(
-            "tabela carregada de {} ({} produtor(es), {} topico(s))",
-            args.rotas,
+            "table carregada de {} ({} produtor(es), {} topic(s))",
+            args.routes,
             config.produtores.len(),
-            config.topicos.len()
+            config.topics.len()
         );
         Some(Arc::new(config))
     };
 
-    let recuperadas = db::recuperar_em_entrega(&pool).await?;
+    let recuperadas = db::recover_delivering(&pool).await?;
     if recuperadas > 0 {
         warn!(
-            "boot: {} entregas presas em 'em_entrega' devolvidas para 'pendente'",
+            "boot: {} deliveries presas em 'delivering' devolvidas para 'pending'",
             recuperadas
         );
     } else {
-        info!("boot: nenhuma entrega presa em 'em_entrega'");
+        info!("boot: nenhuma delivery presa em 'delivering'");
     }
 
-    let cache = Arc::new(CacheAssinantes::novo());
-    let total = cache.carregar(&pool).await?;
-    tracing::info!("{} assinantes ativos carregados no cache", total);
+    let cache = Arc::new(SubscriberCache::new());
+    let total = cache.load(&pool).await?;
+    tracing::info!("{} subscribers ativos carregados no cache", total);
 
     let (recarga_tx, recarga_rx) = watch::channel(0u64);
     let (encerrar_tx, encerrar_rx) = watch::channel(false);
@@ -156,33 +156,33 @@ async fn main() -> Result<()> {
         bollard::API_DEFAULT_VERSION,
     ) {
         Ok(docker) => {
-            // Antes de qualquer entrega: faxina dos containers do executor que sobraram de um
-            // hub que morreu no meio. Roda aqui porque e onde a conexao com o Docker existe.
-            match limpeza::orfaos(&docker).await {
-                Ok(0) => info!("faxina: nenhum executor orfao"),
-                Ok(n) => info!("faxina: {n} executor(es) orfao(s) removido(s)"),
-                Err(e) => warn!("faxina dos executors orfaos falhou: {e}"),
+            // Antes of qualquer delivery: faxina of_the containers of_the executor that sobraram of the
+            // hub that morreu in_the meio. Roda here porque and onde the conexao with the Docker exists.
+            match cleanup::orphans(&docker).await {
+                Ok(0) => info!("faxina: nenhum executor orphan"),
+                Ok(n) => info!("faxina: {n} executor(es) orphan(s) removed(s)"),
+                Err(e) => warn!("faxina dos executors orphans falhou: {e}"),
             }
             Executor::Docker(docker)
         }
         Err(e) => {
             warn!(
-                "docker indisponivel em {} ({}); entregas por comando falharao",
+                "docker unavailable em {} ({}); deliveries por command falharao",
                 args.docker_socket, e
             );
-            Executor::Indisponivel(e.to_string())
+            Executor::Unavailable(e.to_string())
         }
     };
 
-    let ctx = Arc::new(Contexto {
+    let ctx = Arc::new(DeliveryContext {
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?,
         executor,
-        config: ConfigExecutor {
+        config: ExecutorConfig {
             socket: args.docker_socket.clone(),
-            imagem: args.executor_imagem.clone(),
-            rede: args.executor_rede.clone(),
+            image: args.executor_imagem.clone(),
+            network: args.executor_rede.clone(),
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
         },
@@ -194,10 +194,10 @@ async fn main() -> Result<()> {
         dispatcher::executar(pool_dispatcher, cache_dispatcher, ctx, recarga_rx, encerrar_rx).await;
     });
 
-    let pool_retencao = pool.clone();
-    let dias = args.retencao_dias;
-    let retencao_task = tokio::spawn(async move {
-        retencao::executar(pool_retencao, dias).await;
+    let pool_retention = pool.clone();
+    let days = args.retention_days;
+    let retention_task = tokio::spawn(async move {
+        retention::executar(pool_retention, days).await;
     });
 
     let backup_task = if args.backup_dir.is_empty() {
@@ -205,14 +205,14 @@ async fn main() -> Result<()> {
     } else {
         let pool_backup = pool.clone();
         let dir = PathBuf::from(&args.backup_dir);
-        let manter = args.backup_manter;
+        let keep = args.backup_keep;
         info!(
-            "backup periodico ligado: dir={} manter={}",
+            "backup periodic ligado: dir={} keep={}",
             dir.display(),
-            manter
+            keep
         );
         Some(tokio::spawn(async move {
-            backup::executar(pool_backup, dir, manter).await;
+            backup::executar(pool_backup, dir, keep).await;
         }))
     };
 
@@ -220,12 +220,12 @@ async fn main() -> Result<()> {
         pool: pool.clone(),
         cache,
         recarga: recarga_tx,
-        hmac_segredo: args.hmac_segredo.map(Arc::new),
-        rotas,
+        hmac_secret: args.hmac_secret.map(Arc::new),
+        routes,
     };
 
     let app = api::router(estado);
-    let endereco = format!("0.0.0.0:{}", args.porta);
+    let endereco = format!("0.0.0.0:{}", args.port);
     let listener = tokio::net::TcpListener::bind(&endereco).await?;
     tracing::info!("webhook-bus ouvindo em http://{}", endereco);
 
@@ -239,25 +239,25 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(shutdown)
         .await?;
 
-    info!("servidor http encerrado; aguardando entregas em voo (ate 15s)");
+    info!("servidor http encerrado; aguardando deliveries em voo (ate 15s)");
     let _ = encerrar_tx.send(true);
 
     match tokio::time::timeout(Duration::from_secs(15), &mut dispatcher_task).await {
-        Ok(_) => info!("dispatcher encerrado sem entregas em voo"),
+        Ok(_) => info!("dispatcher encerrado sem deliveries em voo"),
         Err(_) => {
-            warn!("timeout aguardando entregas em voo; abortando dispatcher");
+            warn!("timeout aguardando deliveries em voo; abortando dispatcher");
             dispatcher_task.abort();
             let _ = dispatcher_task.await;
         }
     }
 
-    retencao_task.abort();
+    retention_task.abort();
     if let Some(tarefa) = backup_task {
         tarefa.abort();
     }
 
-    let devolvidas = db::recuperar_em_entrega(&pool).await.unwrap_or(0);
-    info!("encerrando: {} entregas devolvidas para pendente", devolvidas);
+    let devolvidas = db::recover_delivering(&pool).await.unwrap_or(0);
+    info!("encerrando: {} deliveries devolvidas para pending", devolvidas);
 
     Ok(())
 }
@@ -267,7 +267,7 @@ async fn aguardar_encerramento() {
     let mut interromper = signal(SignalKind::interrupt()).expect("instalando handler de SIGINT");
 
     tokio::select! {
-        _ = terminar.recv() => info!("SIGTERM recebido, encerrando"),
-        _ = interromper.recv() => info!("SIGINT recebido, encerrando"),
+        _ = terminar.recv() => info!("SIGTERM received, encerrando"),
+        _ = interromper.recv() => info!("SIGINT received, encerrando"),
     }
 }

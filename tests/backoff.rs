@@ -30,6 +30,6 @@ fn base_zero_nao_estoura() {
 }
 
 #[test]
-fn tentativa_zero_nao_entra_em_panico() {
+fn attempt_zero_nao_entra_em_panico() {
     assert_eq!(backoff_ms(30_000, 0), 30_000);
 }

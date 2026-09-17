@@ -1,0 +1,80 @@
+pub mod command;
+pub mod webhook;
+
+use crate::cache::CachedSubscriber;
+use crate::models::Event;
+
+/// How a subscriber receives: an HTTP webhook, or a disposable container running a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationKind {
+    Webhook,
+    Command,
+}
+
+impl DestinationKind {
+    /// Reads the `kind` column: `command` means command, anything else is a webhook.
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "command" => DestinationKind::Command,
+            _ => DestinationKind::Webhook,
+        }
+    }
+
+    /// Writes back in the same shape the column uses.
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            DestinationKind::Webhook => "webhook",
+            DestinationKind::Command => "command",
+        }
+    }
+}
+
+/// Outcome of one delivery attempt.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub detail: String,
+    pub ms: u64,
+}
+
+/// Everything the command executor needs to build its disposable container.
+#[derive(Debug, Clone)]
+pub struct ExecutorConfig {
+    pub socket: String,
+    pub image: String,
+    pub network: String,
+    pub timeout_ms: u64,
+    /// Names of hub environment variables forwarded into the command container.
+    pub env: Vec<String>,
+}
+
+#[derive(Clone)]
+pub enum Executor {
+    Docker(bollard::Docker),
+    /// Runs the command straight on the host, no container. Only used by the tests;
+    /// the binary never enables this mode.
+    Local,
+    Unavailable(String),
+}
+
+/// Shared context handed to every delivery.
+pub struct DeliveryContext {
+    pub http: reqwest::Client,
+    pub executor: Executor,
+    pub config: ExecutorConfig,
+}
+
+pub async fn dispatch(
+    ctx: &DeliveryContext,
+    event: &Event,
+    subscriber: &CachedSubscriber,
+    attempt_number: i64,
+) -> Outcome {
+    match subscriber.kind {
+        DestinationKind::Webhook => {
+            webhook::deliver(&ctx.http, event, subscriber, attempt_number).await
+        }
+        DestinationKind::Command => command::deliver(ctx, event, subscriber, attempt_number).await,
+    }
+}

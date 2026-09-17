@@ -4,63 +4,63 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Tabela declarativa de rotas do `POST /ingest`, lida uma vez no boot.
+/// Table declarativa of routes of_the `POST /ingest`, lida the vez in_the boot.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ConfigRotas {
     #[serde(default)]
     pub produtores: BTreeMap<String, Produtor>,
     #[serde(default)]
-    pub topico_padrao: Option<String>,
-    /// Topicos + assinantes (secao `topicos`): o hub reconcilia isso no boot.
-    /// Vazio = modo antigo, sem provisionamento.
+    pub default_topic: Option<String>,
+    /// Topics + subscribers (secao `topics`): the hub reconcilia isso in_the boot.
+    /// Vazio = modo antigo, without provisioning.
     #[serde(default)]
-    pub topicos: BTreeMap<String, TopicoConfig>,
+    pub topics: BTreeMap<String, TopicConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Produtor {
-    /// JSON Pointer no corpo que decide a rota (ex.: `/eventType`).
+    /// JSON Pointer in_the body that decide the route (ex.: `/eventType`).
     pub seletor: String,
-    /// valor do seletor -> lista de topicos.
+    /// valor of_the seletor -> lista of topics.
     #[serde(default)]
-    pub rotas: BTreeMap<String, Vec<String>>,
-    /// nome do campo de saida -> JSON Pointer no corpo de entrada.
+    pub routes: BTreeMap<String, Vec<String>>,
+    /// name of_the campo of output -> JSON Pointer in_the body of input.
     #[serde(default)]
     pub campos: BTreeMap<String, String>,
 }
 
-/// Um topico da secao `topicos`: o que o hub cria no boot.
+/// Um topic of_the secao `topics`: the that the hub cria in_the boot.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct TopicoConfig {
+pub struct TopicConfig {
     #[serde(default)]
-    pub descricao: Option<String>,
+    pub description: Option<String>,
     #[serde(default)]
-    pub assinantes: Vec<AssinanteConfig>,
+    pub subscribers: Vec<SubscriberConfig>,
 }
 
-/// Um assinante declarado no arquivo. Os campos opcionais caem no MESMO default do
-/// `NovoAssinanteRequest` (ver `db::assinantes::criar_assinante`), senao o reconcile
-/// acusaria divergencia falsa em todo boot.
+/// Um subscriber declarado in_the file. Os campos opcionais caem in_the MESMO default of_the
+/// `NewSubscriberRequest` (ver `db::subscribers::create_subscriber`), senao the reconcile
+/// acusaria divergencia falsa in every boot.
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct AssinanteConfig {
-    pub nome: String,
-    #[serde(default = "tipo_padrao")]
-    pub tipo: String,
+pub struct SubscriberConfig {
+    pub name: String,
+    #[serde(default = "kind_padrao")]
+    pub kind: String,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
-    pub comando: Option<String>,
+    pub command: Option<String>,
     #[serde(default)]
-    pub segredo: Option<String>,
+    pub secret: Option<String>,
     #[serde(default)]
-    pub max_tentativas: Option<i64>,
+    pub max_attempts: Option<i64>,
     #[serde(default)]
     pub backoff_ms: Option<i64>,
     #[serde(default)]
     pub timeout_ms: Option<i64>,
 }
 
-fn tipo_padrao() -> String {
+fn kind_padrao() -> String {
     String::from("webhook")
 }
 
@@ -72,35 +72,35 @@ pub enum ErroRotas {
     SemTopicoPadrao,
 }
 
-/// Resultado da resolucao: os topicos, a origem e o payload ja mapeado.
+/// Outcome of_the resolucao: the topics, the origem and the payload already mapeado.
 #[derive(Debug, PartialEq)]
 pub struct Resolucao {
-    pub fonte: String,
-    pub topicos: Vec<String>,
+    pub source: String,
+    pub topics: Vec<String>,
     pub payload: Value,
 }
 
 impl ConfigRotas {
-    pub fn carregar(caminho: &Path) -> Result<Self> {
-        let bruto = std::fs::read_to_string(caminho)
-            .with_context(|| format!("lendo tabela de rotas em {}", caminho.display()))?;
-        let config: ConfigRotas = serde_json::from_str(&bruto)
-            .with_context(|| format!("interpretando tabela de rotas em {}", caminho.display()))?;
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("lendo table de routes em {}", path.display()))?;
+        let config: ConfigRotas = serde_json::from_str(&raw)
+            .with_context(|| format!("interpretando table de routes em {}", path.display()))?;
         Ok(config)
     }
 
-    pub fn resolver(&self, origem: Option<&str>, corpo: &Value) -> Result<Resolucao, ErroRotas> {
-        let (fonte, produtor) = self.escolher_produtor(origem)?;
+    pub fn resolver(&self, origem: Option<&str>, body: &Value) -> Result<Resolucao, ErroRotas> {
+        let (source, produtor) = self.escolher_produtor(origem)?;
 
-        let chave = corpo
+        let key = body
             .pointer(&produtor.seletor)
-            .and_then(chave_do_seletor);
+            .and_then(key_do_seletor);
 
-        let topicos = match chave.as_deref().and_then(|k| produtor.rotas.get(k)) {
+        let topics = match key.as_deref().and_then(|k| produtor.routes.get(k)) {
             Some(lista) if !lista.is_empty() => lista.clone(),
             _ => {
                 let padrao = self
-                    .topico_padrao
+                    .default_topic
                     .as_deref()
                     .map(str::trim)
                     .unwrap_or_default();
@@ -112,49 +112,49 @@ impl ConfigRotas {
         };
 
         let mut payload = Map::new();
-        payload.insert("fonte".to_string(), json!(fonte));
+        payload.insert("source".to_string(), json!(source));
         for (campo, ponteiro) in &produtor.campos {
-            let valor = corpo
+            let valor = body
                 .pointer(ponteiro)
                 .cloned()
                 .unwrap_or_else(|| Value::String(String::new()));
             payload.insert(campo.clone(), valor);
         }
-        payload.insert("bruto".to_string(), corpo.clone());
+        payload.insert("raw".to_string(), body.clone());
 
         Ok(Resolucao {
-            fonte,
-            topicos,
+            source,
+            topics,
             payload: Value::Object(payload),
         })
     }
 
-    /// Recusa a subida quando o arquivo cita topico que nao existe na secao `topicos`.
+    /// Recusa the subida quando the file cita topic that not exists in_the secao `topics`.
     ///
-    /// O produtor e fire-and-forget: publicar em topico inexistente devolve 404 e o evento
-    /// se perde. Melhor nao subir do que subir cego (foi assim que o evento `Rename` se
-    /// perdia antes de o topico `arquivo.renomeado` existir).
+    /// O produtor and fire-and-forget: publicar in topic not_found devolve 404 and the event
+    /// if perde. Melhor not subir of_the that subir cego (foi like_this that the event `Rename` if
+    /// perdia before of the topic `file.renamed` existir).
     pub fn validar(&self) -> Result<(), String> {
-        if self.topicos.is_empty() {
+        if self.topics.is_empty() {
             return Ok(());
         }
         let mut faltando: BTreeSet<&str> = BTreeSet::new();
         for produtor in self.produtores.values() {
-            for topicos in produtor.rotas.values() {
-                for topico in topicos {
-                    if !self.topicos.contains_key(topico) {
-                        faltando.insert(topico);
+            for topics in produtor.routes.values() {
+                for topic in topics {
+                    if !self.topics.contains_key(topic) {
+                        faltando.insert(topic);
                     }
                 }
             }
         }
         if let Some(padrao) = self
-            .topico_padrao
+            .default_topic
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !self.topicos.contains_key(padrao) {
+            if !self.topics.contains_key(padrao) {
                 faltando.insert(padrao);
             }
         }
@@ -162,7 +162,7 @@ impl ConfigRotas {
             Ok(())
         } else {
             Err(format!(
-                "topicos citados nas rotas mas ausentes da secao `topicos`: {}",
+                "topics citados nas routes mas ausentes da secao `topics`: {}",
                 faltando.into_iter().collect::<Vec<_>>().join(", ")
             ))
         }
@@ -180,16 +180,16 @@ impl ConfigRotas {
         match self.produtores.len() {
             0 => Err(ErroRotas::SemProdutores),
             1 => {
-                let (nome, produtor) = self.produtores.iter().next().expect("um produtor");
-                Ok((nome.clone(), produtor))
+                let (name, produtor) = self.produtores.iter().next().expect("um produtor");
+                Ok((name.clone(), produtor))
             }
             _ => Err(ErroRotas::ProdutorAmbiguo),
         }
     }
 }
 
-/// Converte o valor apontado pelo seletor numa chave de rota.
-fn chave_do_seletor(valor: &Value) -> Option<String> {
+/// Converte the valor apontado by_the seletor numa key of route.
+fn key_do_seletor(valor: &Value) -> Option<String> {
     match valor {
         Value::String(s) => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
@@ -200,33 +200,33 @@ fn chave_do_seletor(valor: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod testes {
+mod tests {
     use super::*;
 
     const EXEMPLO: &str = r#"{
       "produtores": {
         "sonarr": {
           "seletor": "/eventType",
-          "rotas": {
-            "Download":          ["midia.importada"],
-            "Grab":              ["episodio.prioridade"],
-            "SeriesAdd":         ["midia.adicionada"],
-            "SeriesDelete":      ["serie.removida", "limpeza"],
-            "EpisodeFileDelete": ["arquivo.removido"],
-            "Rename":            ["arquivo.renomeado"]
+          "routes": {
+            "Download":          ["media.imported"],
+            "Grab":              ["episode.priority"],
+            "SeriesAdd":         ["media.added"],
+            "SeriesDelete":      ["series.removed", "cleanup"],
+            "EpisodeFileDelete": ["file.removed"],
+            "Rename":            ["file.renamed"]
           },
           "campos": {
-            "evento":      "/eventType",
-            "titulo":      "/series/title",
+            "event":      "/eventType",
+            "title":      "/series/title",
             "series_id":   "/series/id",
-            "caminho":     "/episodeFile/path",
-            "temporada":   "/episodes/0/seasonNumber",
-            "episodios":   "/episodes/0/episodeNumber",
+            "path":     "/episodeFile/path",
+            "season":   "/episodes/0/seasonNumber",
+            "episodes":   "/episodes/0/episodeNumber",
             "download_id": "/downloadId"
           }
         }
       },
-      "topico_padrao": "nao.classificado"
+      "default_topic": "nao.classified"
     }"#;
 
     fn config() -> ConfigRotas {
@@ -236,116 +236,116 @@ mod testes {
     fn payload_download() -> Value {
         json!({
             "eventType": "Download",
-            "series": {"id": 42, "title": "Teste Hub", "tvdbId": 12345},
+            "series": {"id": 42, "title": "Test Hub", "tvdbId": 12345},
             "episodes": [{"seasonNumber": 1, "episodeNumber": 3}],
-            "episodeFile": {"path": "/animes/Teste Hub/S01E03.mkv"},
+            "episodeFile": {"path": "/animes/Test Hub/S01E03.mkv"},
             "downloadId": "ABC123"
         })
     }
 
     const EXEMPLO_TOPICOS: &str = r#"{
-      "topicos": {
-        "midia.importada": {"descricao": "Importada", "assinantes": [
-          {"nome": "ptbr-subs", "tipo": "webhook", "url": "http://ptbr-subs:8080/eventos"}]},
-        "episodio.prioridade": {"assinantes": []},
-        "midia.adicionada": {"assinantes": []},
-        "serie.removida": {"assinantes": []},
-        "arquivo.removido": {"assinantes": []},
-        "arquivo.renomeado": {"assinantes": []},
-        "nao.classificado": {"assinantes": []}
+      "topics": {
+        "media.imported": {"description": "Imported", "subscribers": [
+          {"name": "ptbr-subs", "kind": "webhook", "url": "http://ptbr-subs:8080/events"}]},
+        "episode.priority": {"subscribers": []},
+        "media.added": {"subscribers": []},
+        "series.removed": {"subscribers": []},
+        "file.removed": {"subscribers": []},
+        "file.renamed": {"subscribers": []},
+        "nao.classified": {"subscribers": []}
       },
       "produtores": {
         "sonarr": {
           "seletor": "/eventType",
-          "rotas": {
-            "Download": ["midia.importada"],
-            "Grab": ["episodio.prioridade"],
-            "SeriesAdd": ["midia.adicionada"],
-            "SeriesDelete": ["serie.removida"],
-            "EpisodeFileDelete": ["arquivo.removido"],
-            "Rename": ["arquivo.renomeado"]
+          "routes": {
+            "Download": ["media.imported"],
+            "Grab": ["episode.priority"],
+            "SeriesAdd": ["media.added"],
+            "SeriesDelete": ["series.removed"],
+            "EpisodeFileDelete": ["file.removed"],
+            "Rename": ["file.renamed"]
           },
           "campos": {}
         }
       },
-      "topico_padrao": "nao.classificado"
+      "default_topic": "nao.classified"
     }"#;
 
     #[test]
-    fn validar_aprova_quando_todo_topico_citado_existe() {
+    fn validar_aprova_quando_todo_topic_citado_exists() {
         let c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         assert!(c.validar().is_ok());
     }
 
     #[test]
-    fn validar_recusa_topico_citado_nas_rotas_e_ausente() {
+    fn validar_recusa_topic_citado_nas_routes_e_ausente() {
         let mut c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
-        c.topicos.remove("arquivo.renomeado");
+        c.topics.remove("file.renamed");
         let erro = c.validar().expect_err("deveria recusar");
-        assert!(erro.contains("arquivo.renomeado"), "mensagem: {erro}");
+        assert!(erro.contains("file.renamed"), "mensagem: {erro}");
     }
 
     #[test]
-    fn validar_recusa_topico_padrao_ausente() {
+    fn validar_recusa_default_topic_ausente() {
         let mut c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
-        c.topicos.remove("nao.classificado");
+        c.topics.remove("nao.classified");
         assert!(c.validar().is_err());
     }
 
     #[test]
-    fn validar_ignora_arquivo_sem_secao_topicos() {
+    fn validar_ignora_file_sem_secao_topics() {
         let c: ConfigRotas = serde_json::from_str(EXEMPLO).expect("config");
         assert!(c.validar().is_ok());
     }
 
     #[test]
-    fn seletor_por_json_pointer_decide_a_rota() {
+    fn seletor_por_json_pointer_decide_a_route() {
         let r = config().resolver(None, &payload_download()).expect("resolve");
-        assert_eq!(r.fonte, "sonarr");
-        assert_eq!(r.topicos, vec!["midia.importada"]);
+        assert_eq!(r.source, "sonarr");
+        assert_eq!(r.topics, vec!["media.imported"]);
     }
 
     #[test]
     fn campos_usam_json_pointer_e_ausente_vira_string_vazia() {
         let r = config().resolver(None, &payload_download()).expect("resolve");
-        assert_eq!(r.payload["evento"], json!("Download"));
-        assert_eq!(r.payload["titulo"], json!("Teste Hub"));
+        assert_eq!(r.payload["event"], json!("Download"));
+        assert_eq!(r.payload["title"], json!("Test Hub"));
         assert_eq!(r.payload["series_id"], json!(42));
-        assert_eq!(r.payload["temporada"], json!(1));
-        assert_eq!(r.payload["episodios"], json!(3));
-        assert_eq!(r.payload["caminho"], json!("/animes/Teste Hub/S01E03.mkv"));
+        assert_eq!(r.payload["season"], json!(1));
+        assert_eq!(r.payload["episodes"], json!(3));
+        assert_eq!(r.payload["path"], json!("/animes/Test Hub/S01E03.mkv"));
         assert_eq!(r.payload["download_id"], json!("ABC123"));
-        assert_eq!(r.payload["fonte"], json!("sonarr"));
-        assert_eq!(r.payload["bruto"], payload_download());
+        assert_eq!(r.payload["source"], json!("sonarr"));
+        assert_eq!(r.payload["raw"], payload_download());
 
-        // SeriesAdd nao tem episodeFile/episodes/downloadId: tudo vira "".
+        // SeriesAdd not tem episodeFile/episodes/downloadId: tudo vira "".
         let add = json!({
             "eventType": "SeriesAdd",
-            "series": {"id": 42, "title": "Teste Hub", "tvdbId": 12345}
+            "series": {"id": 42, "title": "Test Hub", "tvdbId": 12345}
         });
         let r = config().resolver(None, &add).expect("resolve");
-        assert_eq!(r.topicos, vec!["midia.adicionada"]);
-        assert_eq!(r.payload["caminho"], json!(""));
-        assert_eq!(r.payload["temporada"], json!(""));
+        assert_eq!(r.topics, vec!["media.added"]);
+        assert_eq!(r.payload["path"], json!(""));
+        assert_eq!(r.payload["season"], json!(""));
         assert_eq!(r.payload["download_id"], json!(""));
     }
 
     #[test]
-    fn uma_rota_vira_n_topicos() {
+    fn uma_route_vira_n_topics() {
         let r = config().resolver(None, &json!({"eventType": "SeriesDelete"})).expect("resolve");
-        assert_eq!(r.topicos, vec!["serie.removida", "limpeza"]);
+        assert_eq!(r.topics, vec!["series.removed", "cleanup"]);
     }
 
     #[test]
-    fn nada_casou_cai_no_topico_padrao() {
+    fn nada_casou_cai_no_default_topic() {
         let r = config().resolver(None, &json!({"eventType": "Test"})).expect("resolve");
-        assert_eq!(r.topicos, vec!["nao.classificado"]);
+        assert_eq!(r.topics, vec!["nao.classified"]);
     }
 
     #[test]
-    fn topico_padrao_vazio_e_erro() {
+    fn default_topic_vazio_e_erro() {
         let mut c = config();
-        c.topico_padrao = None;
+        c.default_topic = None;
         assert_eq!(
             c.resolver(None, &json!({"eventType": "Test"})),
             Err(ErroRotas::SemTopicoPadrao)
@@ -360,8 +360,8 @@ mod testes {
             Err(ErroRotas::ProdutorDesconhecido("nope".to_string()))
         );
         let r = c.resolver(Some("sonarr"), &json!({"eventType": "Grab"})).expect("resolve");
-        assert_eq!(r.fonte, "sonarr");
-        assert_eq!(r.topicos, vec!["episodio.prioridade"]);
+        assert_eq!(r.source, "sonarr");
+        assert_eq!(r.topics, vec!["episode.priority"]);
     }
 
     #[test]

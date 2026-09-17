@@ -1,114 +1,114 @@
-# Plano: um JSON só descrevendo o fluxo de eventos
+# Plano: the JSON só descrevendo the fluxo of events
 
-**Objetivo:** um único arquivo declarativo descreve o *fabric* de eventos — tópicos, assinantes,
-rotas de entrada, timeouts e retry — e o **hub aplica** esse arquivo no boot. O
-`bus-provisionar.py` sai do caminho: provisionar deixa de ser um passo separado.
+**Objetivo:** um único file declarativo descreve o *fabric* de events — tópicos, subscribers,
+routes de input, timeouts e retry — e o **hub aplica** esse file no boot. O
+`bus-provision.py` sai do path: provision deixa de ser um passo separado.
 
 Hoje são dois lugares:
-- `media-stack/scripts/rotas.json` (JSON) — produtores: `seletor`, `rotas`, `campos`, `topico_padrao`.
-- `media-stack/scripts/bus-provisionar.py` (Python) — tópicos + assinantes (nome, tipo, url/comando,
-  timeout, retry). A tabela mora no código, não nos dados.
+- `media-stack/scripts/routes.json` (JSON) — produtores: `seletor`, `routes`, `campos`, `default_topic`.
+- `media-stack/scripts/bus-provision.py` (Python) — tópicos + subscribers (name, kind, url/command,
+  timeout, retry). A table mora no código, não nos dados.
 
 ---
 
 ## Fase 0 — Escopo (0,5h)
 
-**Entra no arquivo:** tópicos + descrição; assinantes por tópico (nome, tipo `webhook|comando`,
-`url` ou `comando`, `timeout_ms`, `max_tentativas`, `backoff_ms`); os produtores com rotas e mapa de
-campos; `topico_padrao`.
+**Entra no file:** tópicos + descrição; subscribers por tópico (name, kind `webhook|command`,
+`url` ou `command`, `timeout_ms`, `max_attempts`, `backoff_ms`); os produtores com routes e mapa de
+campos; `default_topic`.
 
-**Não entra:** configuração interna dos serviços (perfis/formats do Sonarr, rotas do nginx, labels do
-Sablier) e **nenhum segredo** — as chaves seguem no `.env` do host, indo pro executor via
-`--executor-env`. Sem segredo, o arquivo pode viver no repo.
+**Não entra:** configuração interna dos serviços (perfis/formats do Sonarr, routes do nginx, labels do
+Sablier) e **nenhum secret** — as chaves seguem no `.env` do host, indo pro executor via
+`--executor-env`. Sem secret, o file pode viver no repo.
 
 ---
 
-## Fase 1 — Arquivo único (1–2h) — entrega o "um JSON só"
+## Fase 1 — File único (1–2h) — delivery the "the JSON só"
 
-1. A seção `topicos` entra no **próprio `scripts/rotas.json`** em vez de um `eventos.json` novo:
-   o hub ignora chaves que não conhece, então o arquivo continua servindo de `--rotas` **sem
-   nenhuma mudança no hub** — risco zero. O rename pra `eventos.json` (e a flag `--config`) fica
+1. A seção `topics` entra no **próprio `scripts/routes.json`** em vez de um `events.json` novo:
+   o hub ignora chaves que não conhece, então o file continua servindo de `--routes` **sem
+   nenhuma mudança no hub** — risco zero. O rename pra `events.json` (e a flag `--config`) fica
    pra Fase 2. Formato:
 
 ```json
 {
-  "topicos": {
-    "midia.importada": {
-      "descricao": "Midia importada no Sonarr (Download/Upgrade)",
-      "assinantes": [
-        {"nome": "ptbr-subs", "tipo": "webhook", "url": "http://ptbr-subs:8080/eventos",
-         "max_tentativas": 4, "backoff_ms": 5000},
-        {"nome": "import-progressivo", "tipo": "comando", "comando": "import-progressivo",
+  "topics": {
+    "media.imported": {
+      "description": "Media imported no Sonarr (Download/Upgrade)",
+      "subscribers": [
+        {"name": "ptbr-subs", "kind": "webhook", "url": "http://ptbr-subs:8080/events",
+         "max_attempts": 4, "backoff_ms": 5000},
+        {"name": "import-progressivo", "kind": "command", "command": "import-progressivo",
          "timeout_ms": 300000},
-        {"nome": "jellyfin-refresh", "tipo": "comando", "comando": "jellyfin-refresh",
+        {"name": "jellyfin-refresh", "kind": "command", "command": "jellyfin-refresh",
          "timeout_ms": 120000}
       ]
     }
   },
   "produtores": {
-    "sonarr": { "seletor": "/eventType", "rotas": { "...": ["..."] }, "campos": { "...": "..." } }
+    "sonarr": { "seletor": "/eventType", "routes": { "...": ["..."] }, "campos": { "...": "..." } }
   },
-  "topico_padrao": "nao.classificado"
+  "default_topic": "nao.classified"
 }
 ```
 
-2. `bus-provisionar.py` passa a **ler** o JSON (`carregar_tabela()`, com `ROTAS_JSON` pra apontar
-   outro arquivo). A tabela `TOPOLOGIA` sai do código. Continua sendo ele que aplica — inclusive
-   o idempotente "já existe, pula".
+2. `bus-provision.py` passa a **ler** o JSON (`load_table()`, com `ROTAS_JSON` pra apontar
+   outro file). A table `TOPOLOGIA` sai do código. Continua sendo ele que aplica — inclusive
+   o idempotente "já exists, pula".
 3. **Aceite conferido:** o provisioner aplicou **0 mudanças** (mesma topologia, agora vinda do
-   JSON), o hub subiu lendo o arquivo novo e o `e2e-eventos.sh` passou.
+   JSON), o hub subiu lendo o file novo e o `e2e-events.sh` passou.
 
 ---
 
-## Fase 2 — O hub aplica no boot — FEITO (o provisioner morreu)
+## Fase 2 — O hub aplica in_the boot — FEITO (the provisioner morreu)
 
-1. **Feito sem rename:** o hub continua com `--rotas` (é o mesmo arquivo, que já traz a seção
-   `topicos`) — evita mexer em compose, e2e e README por causa de um nome. A flag nova é
-   `--config-conferir` (dry-run). Sem seção `topicos` no arquivo, o comportamento é o de antes.
-2. **Feito:** `ConfigRotas::validar()` — o `topico_padrao` e **todo** tópico citado em rota precisam
-   existir na seção `topicos`, senão o hub recusa subir com mensagem clara (4 testes).
-3. **Feito:** reconcile aditivo em `src/provisionar.rs` — cria tópicos e assinantes que faltam
-   (casando por **nome dentro do tópico**) e atualiza o que divergiu (compara tipo/url/comando/
-   timeout/retry; **ignora o `segredo`**, que não vem do repo, senão todo boot reescreveria).
-   **Não remove nada**: a `--config-podar` ficou fora da v1 de propósito — é a parte perigosa, e o
-   próprio plano já dizia que nunca é automática. Ganhou `db::assinantes::atualizar_assinante`.
-4. **Feito:** `--config-conferir` (dry-run), com teste de integração provando que não escreve.
-5. **Feito:** migração no e2e — o boot logou *"topologia do arquivo confere com o banco (8 tópico(s),
-   7 assinante(s) declarados)"* e os 2 assinantes de teste que só existem no e2e foram **preservados**
+1. **Feito sem rename:** o hub continua com `--routes` (é o mesmo file, que já traz a seção
+   `topics`) — evita mexer em compose, e2e e README por causa de um name. A flag nova é
+   `--config-dry_run` (dry-run). Sem seção `topics` no file, o comportamento é o de antes.
+2. **Feito:** `ConfigRotas::validar()` — o `default_topic` e **todo** tópico citado em route precisam
+   existir na seção `topics`, senão o hub recusa subir com mensagem clara (4 tests).
+3. **Feito:** reconcile aditivo em `src/provision.rs` — cria tópicos e subscribers que faltam
+   (casando por **name dentro do tópico**) e atualiza o que divergiu (compara kind/url/command/
+   timeout/retry; **ignora o `secret`**, que não vem do repo, senão todo boot reescreveria).
+   **Não remove nada**: a `--config-prune` ficou fora da v1 de propósito — é a parte perigosa, e o
+   próprio plano já dizia que nunca é automática. Ganhou `db::subscribers::update_subscriber`.
+4. **Feito:** `--config-dry_run` (dry-run), com test de integração provando que não escreve.
+5. **Feito:** migração no e2e — o boot logou *"topologia do file confere com o banco (8 tópico(s),
+   7 subscriber(s) declarados)"* e os 2 subscribers de test que só existem no e2e foram **preservados**
    (aditivo, como prometido).
-6. **Feito:** 5 testes de integração (banco vazio cria tudo; 2ª passada não muda nada; divergência
-   atualiza; dry-run não escreve; validação recusa) + 4 unit da validação + `e2e-eventos.sh` verde.
-7. **Feito:** `bus-provisionar.py` removido do repo — provisionar deixou de ser um passo.
+6. **Feito:** 5 tests de integração (banco vazio cria tudo; 2ª passada não muda nada; divergência
+   atualiza; dry-run não escreve; validação recusa) + 4 unit da validação + `e2e-events.sh` verde.
+7. **Feito:** `bus-provision.py` removed do repo — provision deixou de ser um passo.
 
 **Riscos e mitigações (como previsto):**
-   - *Typo no JSON apagando assinante* → v1 não deleta (só a flag explícita).
-   - *Evento chegando antes do hub subir* → não muda nada: hoje já depende do provisioner ter rodado;
-     o hub passa a se provisionar sozinho, então na prática melhora.
+   - *Typo no JSON apagando subscriber* → v1 não deleta (só a flag explícita).
+   - *Event chegando antes do hub subir* → não muda nada: hoje já depende do provisioner ter rodado;
+     o hub passa a se provision sozinho, então na prática melhora.
    - *Ordem dos produtores* → irrelevante, JSON não ordena nada que importe aqui.
 
 ---
 
 ## Fase 3 — Depois (quando fizer sentido)
 
-- Listar no arquivo os produtores que publicam **direto** num tópico fixo (o `ptbr-subs` com
-  `legenda.status`) só como documentação — hoje eles não passam por rota e não precisam.
-- Gerar as rotas do nginx a partir dos tópicos (hoje é overkill: só o `/saude` e o `/metricas` são
+- List no file os produtores que publicam **direto** num tópico fixo (o `ptbr-subs` com
+  `subtitle.status`) só como documentação — hoje eles não passam por route e não precisam.
+- Gerar as routes do nginx a partir dos tópicos (hoje é overkill: só o `/health` e o `/metrics` são
   expostos na LAN).
 
 ---
 
-## Esforço
+## Esforçthe
 
 | fase | esforço | risco |
 |---|---|---|
 | 0 escopo | 0,5h | — |
-| 1 arquivo único | 1–2h | baixo (não muda o hub) |
+| 1 file único | 1–2h | baixo (não muda o hub) |
 | 2 hub reconcilia | ~1 dia | médio (mexe no boot do hub) |
 | 3 extras | conforme | baixo |
 
-## Critérios de aceite
+## Critérios of aceite
 
-- Um arquivo descreve tópicos, assinantes, rotas e timeouts; nenhum deles em código.
-- `bus-provisionar.py` não existe mais (na fase 2).
-- Hub sobe com `--config` e o `/topicos` bate com o arquivo.
-- `e2e-eventos.sh` verde e os 4 comandos + `ptbr-subs` entregando igual.
+- Um file descreve tópicos, subscribers, routes e timeouts; nenhum deles em código.
+- `bus-provision.py` não exists mais (na fase 2).
+- Hub sobe com `--config` e o `/topics` bate com o file.
+- `e2e-events.sh` verde e os 4 commands + `ptbr-subs` entregando igual.

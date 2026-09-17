@@ -2,17 +2,17 @@ use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 
-pub mod assinantes;
-pub mod entregas;
-pub mod eventos;
+pub mod subscribers;
+pub mod deliveries;
+pub mod events;
 pub mod migracao;
-pub mod topicos;
+pub mod topics;
 
-pub use assinantes::*;
-pub use entregas::*;
-pub use eventos::*;
+pub use subscribers::*;
+pub use deliveries::*;
+pub use events::*;
 pub use migracao::*;
-pub use topicos::*;
+pub use topics::*;
 
 pub fn agora() -> String {
     formatar(Utc::now())

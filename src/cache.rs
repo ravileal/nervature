@@ -3,94 +3,98 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use crate::destinos::TipoDestino;
-use crate::modelos::Assinante;
+use crate::destinations::DestinationKind;
+use crate::models::Subscriber;
 
+/// One subscriber exactly as the dispatcher needs it: already resolved with the topic name.
 #[derive(Debug, Clone)]
-pub struct AssinanteCache {
+pub struct CachedSubscriber {
     pub id: i64,
-    pub topico_id: i64,
-    pub topico_nome: String,
-    pub nome: String,
+    pub topic_id: i64,
+    pub topic_name: String,
+    pub name: String,
     pub url: Option<String>,
-    pub segredo: Option<String>,
-    pub max_tentativas: i64,
+    pub secret: Option<String>,
+    pub max_attempts: i64,
     pub backoff_ms: i64,
-    pub tipo: TipoDestino,
-    pub comando: Option<String>,
+    pub kind: DestinationKind,
+    pub command: Option<String>,
     pub timeout_ms: Option<i64>,
 }
 
-pub struct CacheAssinantes {
-    por_topico: RwLock<HashMap<String, Vec<AssinanteCache>>>,
-    por_id: RwLock<HashMap<i64, AssinanteCache>>,
+/// In-memory mirror of the `subscribers` table, indexed by topic and by id.
+///
+/// Reloaded whole on boot and whenever a subscriber changes. The lock is only held while the
+/// map is swapped, so a read never waits on the database.
+pub struct SubscriberCache {
+    by_topic: RwLock<HashMap<String, Vec<CachedSubscriber>>>,
+    by_id: RwLock<HashMap<i64, CachedSubscriber>>,
 }
 
-impl CacheAssinantes {
-    pub fn novo() -> Self {
+impl SubscriberCache {
+    pub fn new() -> Self {
         Self {
-            por_topico: RwLock::new(HashMap::new()),
-            por_id: RwLock::new(HashMap::new()),
+            by_topic: RwLock::new(HashMap::new()),
+            by_id: RwLock::new(HashMap::new()),
         }
     }
 
-    pub async fn carregar(&self, pool: &SqlitePool) -> Result<usize> {
-        let linhas = sqlx::query_as::<_, Assinante>(
-            "SELECT * FROM assinantes WHERE ativo = 1 ORDER BY id",
-        )
-        .fetch_all(pool)
-        .await?;
+    /// Reads the active subscribers plus the topic names and swaps both maps at once.
+    pub async fn load(&self, pool: &SqlitePool) -> Result<usize> {
+        let rows =
+            sqlx::query_as::<_, Subscriber>("SELECT * FROM subscribers WHERE active = 1 ORDER BY id")
+                .fetch_all(pool)
+                .await?;
 
-        let topicos = sqlx::query_as::<_, (i64, String)>("SELECT id, nome FROM topicos")
-            .fetch_all(pool)
-            .await?;
-        let nomes: HashMap<i64, String> = topicos.into_iter().collect();
+        let topic_names: HashMap<i64, String> =
+            sqlx::query_as::<_, (i64, String)>("SELECT id, name FROM topics")
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .collect();
 
-        let mut por_topico: HashMap<String, Vec<AssinanteCache>> = HashMap::new();
-        let mut por_id: HashMap<i64, AssinanteCache> = HashMap::new();
+        let mut by_topic: HashMap<String, Vec<CachedSubscriber>> = HashMap::new();
+        let mut by_id: HashMap<i64, CachedSubscriber> = HashMap::new();
 
-        for assinante in linhas {
-            let topico_nome = nomes
-                .get(&assinante.topico_id)
+        for subscriber in rows {
+            let topic_name = topic_names
+                .get(&subscriber.topic_id)
                 .cloned()
-                .unwrap_or_else(|| String::from("desconhecido"));
+                .unwrap_or_else(|| String::from("unknown"));
 
-            let item = AssinanteCache {
-                id: assinante.id,
-                topico_id: assinante.topico_id,
-                topico_nome: topico_nome.clone(),
-                nome: assinante.nome,
-                url: assinante.url,
-                segredo: assinante.segredo,
-                max_tentativas: assinante.max_tentativas,
-                backoff_ms: assinante.backoff_ms,
-                tipo: TipoDestino::da_str(&assinante.tipo),
-                comando: assinante.comando,
-                timeout_ms: assinante.timeout_ms,
+            let cached = CachedSubscriber {
+                id: subscriber.id,
+                topic_id: subscriber.topic_id,
+                topic_name: topic_name.clone(),
+                name: subscriber.name,
+                url: subscriber.url,
+                secret: subscriber.secret,
+                max_attempts: subscriber.max_attempts,
+                backoff_ms: subscriber.backoff_ms,
+                kind: DestinationKind::from_db(&subscriber.kind),
+                command: subscriber.command,
+                timeout_ms: subscriber.timeout_ms,
             };
 
-            por_topico
-                .entry(topico_nome)
-                .or_default()
-                .push(item.clone());
-            por_id.insert(item.id, item);
+            by_topic.entry(topic_name).or_default().push(cached.clone());
+            by_id.insert(cached.id, cached);
         }
 
-        let total = por_id.len();
-        *self.por_topico.write().unwrap() = por_topico;
-        *self.por_id.write().unwrap() = por_id;
+        let total = by_id.len();
+        *self.by_topic.write().unwrap() = by_topic;
+        *self.by_id.write().unwrap() = by_id;
         Ok(total)
     }
 
-    pub fn buscar_por_id(&self, id: i64) -> Option<AssinanteCache> {
-        self.por_id.read().unwrap().get(&id).cloned()
+    pub fn find_by_id(&self, id: i64) -> Option<CachedSubscriber> {
+        self.by_id.read().unwrap().get(&id).cloned()
     }
 
-    pub fn por_topico(&self, topico: &str) -> Vec<AssinanteCache> {
-        self.por_topico
+    pub fn by_topic(&self, topic: &str) -> Vec<CachedSubscriber> {
+        self.by_topic
             .read()
             .unwrap()
-            .get(topico)
+            .get(topic)
             .cloned()
             .unwrap_or_default()
     }

@@ -3,77 +3,77 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
-use crate::cache::CacheAssinantes;
+use crate::cache::SubscriberCache;
 use crate::db;
-use crate::rotas::{ConfigRotas, ErroRotas};
-use crate::servico::{self, ErroIngestao};
+use crate::routes::{ConfigRotas, ErroRotas};
+use crate::service::{self, ErroIngestao};
 
 #[derive(Debug)]
 pub enum ErroIngest {
-    /// `--rotas` nao foi passado; o endpoint nao existe de fato.
-    Desligado,
+    /// `--routes` not foi passado; the endpoint not exists of fato.
+    Disabled,
     JsonInvalido(String),
     SemProdutores,
     ProdutorDesconhecido(String),
     ProdutorAmbiguo,
     SemTopicoPadrao,
-    TopicoInexistente(String),
-    Interno(anyhow::Error),
+    TopicNotFound(String),
+    Internal(anyhow::Error),
 }
 
 #[derive(Debug, Serialize)]
 pub struct RespostaIngest {
-    pub evento_ids: Vec<i64>,
-    pub topicos: Vec<String>,
+    pub event_ids: Vec<i64>,
+    pub topics: Vec<String>,
 }
 
 impl From<ErroRotas> for ErroIngest {
     fn from(erro: ErroRotas) -> Self {
         match erro {
             ErroRotas::SemProdutores => ErroIngest::SemProdutores,
-            ErroRotas::ProdutorDesconhecido(nome) => ErroIngest::ProdutorDesconhecido(nome),
+            ErroRotas::ProdutorDesconhecido(name) => ErroIngest::ProdutorDesconhecido(name),
             ErroRotas::ProdutorAmbiguo => ErroIngest::ProdutorAmbiguo,
             ErroRotas::SemTopicoPadrao => ErroIngest::SemTopicoPadrao,
         }
     }
 }
 
-/// Recebe o payload cru do produtor, decide os topicos pela tabela de rotas e
-/// publica um evento por topico com o mesmo conteudo (campos mapeados + bruto).
+/// Recebe the payload cru of_the produtor, decide the topics by_the table of routes and
+/// publica the event by topic with the mesmo conteudo (campos mapeados + raw).
 pub async fn processar(
     pool: &SqlitePool,
-    cache: &CacheAssinantes,
-    rotas: Option<&ConfigRotas>,
+    cache: &SubscriberCache,
+    routes: Option<&ConfigRotas>,
     origem: Option<&str>,
-    corpo: &[u8],
+    body: &[u8],
 ) -> Result<RespostaIngest, ErroIngest> {
-    let rotas = rotas.ok_or(ErroIngest::Desligado)?;
+    let routes = routes.ok_or(ErroIngest::Disabled)?;
 
-    let corpo: Value = serde_json::from_slice(corpo)
+    let body: Value = serde_json::from_slice(body)
         .map_err(|e| ErroIngest::JsonInvalido(e.to_string()))?;
 
-    let resolucao = rotas.resolver(origem, &corpo)?;
+    let resolucao = routes.resolver(origem, &body)?;
 
-    // Valida todos os topicos antes de publicar para nao deixar estado parcial.
-    for topico in &resolucao.topicos {
-        let existe = db::buscar_topico_por_nome(pool, topico)
+    // Valida all the topics before of publicar for not deixar estado parcial.
+    for topic in &resolucao.topics {
+        let exists = db::find_topic_por_name(pool, topic)
             .await
-            .map_err(ErroIngest::Interno)?;
-        if existe.is_none() {
-            return Err(ErroIngest::TopicoInexistente(topico.clone()));
+            .map_err(ErroIngest::Internal)?;
+        if exists.is_none() {
+            return Err(ErroIngest::TopicNotFound(topic.clone()));
         }
     }
 
     let payload = serde_json::to_string(&resolucao.payload)
-        .map_err(|e| ErroIngest::Interno(anyhow!(e)))?;
+        .map_err(|e| ErroIngest::Internal(anyhow!(e)))?;
 
-    let mut evento_ids = Vec::with_capacity(resolucao.topicos.len());
-    for topico in &resolucao.topicos {
-        let aceito = servico::ingerir_evento(
+    let mut event_ids = Vec::with_capacity(resolucao.topics.len());
+    for topic in &resolucao.topics {
+        let accepted = service::ingest_event(
             pool,
             cache,
             None,
-            topico,
+            topic,
             payload.as_bytes(),
             None,
             None,
@@ -81,17 +81,17 @@ pub async fn processar(
         )
         .await
         .map_err(|e| match e {
-            ErroIngestao::TopicoInexistente => ErroIngest::TopicoInexistente(topico.clone()),
-            ErroIngestao::AssinaturaInvalida => {
-                ErroIngest::Interno(anyhow!("assinatura invalida inesperada no /ingest"))
+            ErroIngestao::TopicNotFound => ErroIngest::TopicNotFound(topic.clone()),
+            ErroIngestao::InvalidSignature => {
+                ErroIngest::Internal(anyhow!("signature invalida inesperada no /ingest"))
             }
-            ErroIngestao::Interno(e) => ErroIngest::Interno(e),
+            ErroIngestao::Internal(e) => ErroIngest::Internal(e),
         })?;
-        evento_ids.push(aceito.id);
+        event_ids.push(accepted.id);
     }
 
     Ok(RespostaIngest {
-        evento_ids,
-        topicos: resolucao.topicos,
+        event_ids,
+        topics: resolucao.topics,
     })
 }

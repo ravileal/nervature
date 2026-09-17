@@ -12,20 +12,20 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::error;
 
-use crate::cache::CacheAssinantes;
+use crate::cache::SubscriberCache;
 use crate::db;
 use crate::ingest::{self, ErroIngest};
-use crate::modelos::{NovoAssinanteRequest, NovoTipoRequest};
-use crate::rotas::ConfigRotas;
-use crate::servico::{self, ErroIngestao};
+use crate::models::{NewSubscriberRequest, NovoTipoRequest};
+use crate::routes::ConfigRotas;
+use crate::service::{self, ErroIngestao};
 
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
-    pub cache: Arc<CacheAssinantes>,
+    pub cache: Arc<SubscriberCache>,
     pub recarga: watch::Sender<u64>,
-    pub hmac_segredo: Option<Arc<String>>,
-    pub rotas: Option<Arc<ConfigRotas>>,
+    pub hmac_secret: Option<Arc<String>>,
+    pub routes: Option<Arc<ConfigRotas>>,
 }
 
 impl AppState {
@@ -37,18 +37,18 @@ impl AppState {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/saude", get(saude))
-        .route("/metricas", get(metricas))
-        .route("/topicos", post(criar_topico).get(listar_topicos))
-        .route("/topicos/{topico}/assinantes", post(criar_assinante))
-        .route("/eventos/{topico}", post(receber_evento))
-        .route("/ingest", post(ingerir))
-        .route("/entregas", get(listar_entregas))
-        .route("/entregas/{id}/reenviar", post(reenviar_entrega))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/topics", post(create_topic).get(list_topics))
+        .route("/topics/{topic}/subscribers", post(create_subscriber))
+        .route("/events/{topic}", post(receber_event))
+        .route("/ingest", post(ingest))
+        .route("/deliveries", get(list_deliveries))
+        .route("/deliveries/{id}/retry", post(retry_delivery))
         .with_state(state)
 }
 
-fn erro_interno(erro: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
+fn erro_internal(erro: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({ "erro": erro.to_string() })),
@@ -59,185 +59,185 @@ fn json_status<T: Serialize>(status: StatusCode, valor: &T) -> (StatusCode, Json
     match serde_json::to_value(valor) {
         Ok(valor) => (status, Json(valor)),
         Err(e) => {
-            error!("falha ao serializar resposta: {}", e);
-            erro_interno(&e)
+            error!("failure ao serializar resposta: {}", e);
+            erro_internal(&e)
         }
     }
 }
 
-async fn saude() -> impl IntoResponse {
+async fn health() -> impl IntoResponse {
     Json(json!({ "ok": true, "versao": env!("CARGO_PKG_VERSION") }))
 }
 
-async fn metricas(State(state): State<AppState>) -> impl IntoResponse {
-    match coletar_metricas(&state.pool).await {
+async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+    match coletar_metrics(&state.pool).await {
         Ok(valor) => (StatusCode::OK, Json(valor)),
         Err(e) => {
-            error!("falha ao coletar metricas: {}", e);
-            erro_interno(&e)
+            error!("failure ao coletar metrics: {}", e);
+            erro_internal(&e)
         }
     }
 }
 
-async fn coletar_metricas(pool: &SqlitePool) -> anyhow::Result<Value> {
-    let eventos_total = db::contar(pool, "SELECT COUNT(*) FROM eventos").await?;
-    let tentativas_total = db::contar(pool, "SELECT COUNT(*) FROM tentativas").await?;
-    let topicos = db::contar(pool, "SELECT COUNT(*) FROM topicos").await?;
-    let assinantes = db::contar(pool, "SELECT COUNT(*) FROM assinantes").await?;
+async fn coletar_metrics(pool: &SqlitePool) -> anyhow::Result<Value> {
+    let events_total = db::contar(pool, "SELECT COUNT(*) FROM events").await?;
+    let attempts_total = db::contar(pool, "SELECT COUNT(*) FROM attempts").await?;
+    let topics = db::contar(pool, "SELECT COUNT(*) FROM topics").await?;
+    let subscribers = db::contar(pool, "SELECT COUNT(*) FROM subscribers").await?;
 
-    let mut entregas = Map::new();
-    for (status, total) in db::entregas_por_status(pool).await? {
-        entregas.insert(status, json!(total));
+    let mut deliveries = Map::new();
+    for (status, total) in db::deliveries_por_status(pool).await? {
+        deliveries.insert(status, json!(total));
     }
 
     Ok(json!({
-        "eventos_total": eventos_total,
-        "entregas": Value::Object(entregas),
-        "tentativas_total": tentativas_total,
-        "topicos": topicos,
-        "assinantes": assinantes,
+        "events_total": events_total,
+        "deliveries": Value::Object(deliveries),
+        "attempts_total": attempts_total,
+        "topics": topics,
+        "subscribers": subscribers,
     }))
 }
 
-async fn criar_topico(
+async fn create_topic(
     State(state): State<AppState>,
     Json(req): Json<NovoTipoRequest>,
 ) -> impl IntoResponse {
-    let nome = req.nome.trim().to_string();
-    if nome.is_empty() {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": "nome obrigatorio" })),
+            Json(json!({ "erro": "name obrigatorio" })),
         );
     }
 
-    match db::criar_topico(&state.pool, &nome, req.descricao.as_deref()).await {
-        Ok(topico) => {
+    match db::create_topic(&state.pool, &name, req.description.as_deref()).await {
+        Ok(topic) => {
             state.sinalizar_recarga();
-            json_status(StatusCode::CREATED, &topico)
+            json_status(StatusCode::CREATED, &topic)
         }
-        Err(e) => erro_interno(&e),
+        Err(e) => erro_internal(&e),
     }
 }
 
-async fn listar_topicos(State(state): State<AppState>) -> impl IntoResponse {
-    match db::listar_topicos(&state.pool).await {
-        Ok(topicos) => json_status(StatusCode::OK, &topicos),
-        Err(e) => erro_interno(&e),
+async fn list_topics(State(state): State<AppState>) -> impl IntoResponse {
+    match db::list_topics(&state.pool).await {
+        Ok(topics) => json_status(StatusCode::OK, &topics),
+        Err(e) => erro_internal(&e),
     }
 }
 
-async fn criar_assinante(
+async fn create_subscriber(
     State(state): State<AppState>,
-    Path(topico): Path<String>,
-    Json(req): Json<NovoAssinanteRequest>,
+    Path(topic): Path<String>,
+    Json(req): Json<NewSubscriberRequest>,
 ) -> impl IntoResponse {
-    let topico = match db::buscar_topico_por_nome(&state.pool, &topico).await {
+    let topic = match db::find_topic_por_name(&state.pool, &topic).await {
         Ok(Some(t)) => t,
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
-                Json(json!({ "erro": "topico inexistente" })),
+                Json(json!({ "erro": "topic not_found" })),
             )
         }
-        Err(e) => return erro_interno(&e),
+        Err(e) => return erro_internal(&e),
     };
 
-    if let Err(mensagem) = validar_destino(&req) {
+    if let Err(mensagem) = validar_destination(&req) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "erro": mensagem })),
         );
     }
 
-    match db::criar_assinante(&state.pool, topico.id, &req).await {
-        Ok(assinante) => {
+    match db::create_subscriber(&state.pool, topic.id, &req).await {
+        Ok(subscriber) => {
             state.sinalizar_recarga();
             (
                 StatusCode::CREATED,
                 Json(json!({
-                    "id": assinante.id,
-                    "topico_id": assinante.topico_id,
-                    "nome": assinante.nome,
-                    "url": assinante.url,
-                    "ativo": assinante.ativo,
-                    "max_tentativas": assinante.max_tentativas,
-                    "backoff_ms": assinante.backoff_ms,
-                    "tipo": assinante.tipo,
-                    "comando": assinante.comando,
-                    "timeout_ms": assinante.timeout_ms,
+                    "id": subscriber.id,
+                    "topic_id": subscriber.topic_id,
+                    "name": subscriber.name,
+                    "url": subscriber.url,
+                    "active": subscriber.active,
+                    "max_attempts": subscriber.max_attempts,
+                    "backoff_ms": subscriber.backoff_ms,
+                    "kind": subscriber.kind,
+                    "command": subscriber.command,
+                    "timeout_ms": subscriber.timeout_ms,
                 })),
             )
         }
-        Err(e) => erro_interno(&e),
+        Err(e) => erro_internal(&e),
     }
 }
 
-fn validar_destino(req: &NovoAssinanteRequest) -> Result<(), String> {
-    match req.tipo.trim() {
+fn validar_destination(req: &NewSubscriberRequest) -> Result<(), String> {
+    match req.kind.trim() {
         "webhook" => {
             let url = req.url.as_deref().map(str::trim).unwrap_or_default();
             if url.is_empty() {
-                Err("url obrigatoria para tipo=webhook".to_string())
+                Err("url obrigatoria para kind=webhook".to_string())
             } else {
                 Ok(())
             }
         }
-        "comando" => {
-            let comando = req.comando.as_deref().map(str::trim).unwrap_or_default();
-            if comando.is_empty() {
-                Err("comando obrigatorio para tipo=comando".to_string())
+        "command" => {
+            let command = req.command.as_deref().map(str::trim).unwrap_or_default();
+            if command.is_empty() {
+                Err("command obrigatorio para kind=command".to_string())
             } else {
                 Ok(())
             }
         }
-        _ => Err("tipo invalido: use 'webhook' ou 'comando'".to_string()),
+        _ => Err("kind invalid: use 'webhook' ou 'command'".to_string()),
     }
 }
 
-async fn receber_evento(
+async fn receber_event(
     State(state): State<AppState>,
-    Path(topico): Path<String>,
+    Path(topic): Path<String>,
     headers: HeaderMap,
-    corpo: Bytes,
+    body: Bytes,
 ) -> impl IntoResponse {
-    let assinatura = headers
-        .get("X-Assinatura")
+    let signature = headers
+        .get("X-Signature")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let chave = headers
+    let key = headers
         .get("X-Idempotencia")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let cabecalhos = serializar_cabecalhos(&headers);
+    let headers = serializar_headers(&headers);
 
-    let resultado = servico::ingerir_evento(
+    let resultado = service::ingest_event(
         &state.pool,
         &state.cache,
-        state.hmac_segredo.as_deref().map(|s| s.as_str()),
-        &topico,
-        &corpo,
-        cabecalhos.as_deref(),
-        chave.as_deref(),
-        &assinatura,
+        state.hmac_secret.as_deref().map(|s| s.as_str()),
+        &topic,
+        &body,
+        headers.as_deref(),
+        key.as_deref(),
+        &signature,
     )
     .await;
 
     match resultado {
-        Ok(aceito) if aceito.duplicado => json_status(StatusCode::OK, &aceito),
-        Ok(aceito) => json_status(StatusCode::ACCEPTED, &aceito),
-        Err(ErroIngestao::AssinaturaInvalida) => (
+        Ok(accepted) if accepted.duplicado => json_status(StatusCode::OK, &accepted),
+        Ok(accepted) => json_status(StatusCode::ACCEPTED, &accepted),
+        Err(ErroIngestao::InvalidSignature) => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "erro": "assinatura invalida" })),
+            Json(json!({ "erro": "signature invalida" })),
         ),
-        Err(ErroIngestao::TopicoInexistente) => (
+        Err(ErroIngestao::TopicNotFound) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "erro": "topico inexistente" })),
+            Json(json!({ "erro": "topic not_found" })),
         ),
-        Err(ErroIngestao::Interno(e)) => {
-            error!("falha ao ingerir evento: {}", e);
-            erro_interno(&e)
+        Err(ErroIngestao::Internal(e)) => {
+            error!("failure ao ingest event: {}", e);
+            erro_internal(&e)
         }
     }
 }
@@ -247,68 +247,68 @@ struct ParamsIngest {
     origem: Option<String>,
 }
 
-async fn ingerir(
+async fn ingest(
     State(state): State<AppState>,
     Query(params): Query<ParamsIngest>,
-    corpo: Bytes,
+    body: Bytes,
 ) -> impl IntoResponse {
     match ingest::processar(
         &state.pool,
         &state.cache,
-        state.rotas.as_deref(),
+        state.routes.as_deref(),
         params.origem.as_deref(),
-        &corpo,
+        &body,
     )
     .await
     {
         Ok(resposta) => json_status(StatusCode::ACCEPTED, &resposta),
-        Err(ErroIngest::Desligado) => (
+        Err(ErroIngest::Disabled) => (
             StatusCode::NOT_FOUND,
             Json(json!({
-                "erro": "roteamento desligado: suba o hub com --config <arquivo.json>"
+                "erro": "roteamento disabled: suba o hub com --config <file.json>"
             })),
         ),
         Err(ErroIngest::JsonInvalido(e)) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": format!("corpo nao e JSON valido: {e}") })),
+            Json(json!({ "erro": format!("body nao e JSON valido: {e}") })),
         ),
         Err(ErroIngest::SemProdutores) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": "tabela de rotas sem produtores" })),
+            Json(json!({ "erro": "table de routes sem produtores" })),
         ),
-        Err(ErroIngest::ProdutorDesconhecido(nome)) => (
+        Err(ErroIngest::ProdutorDesconhecido(name)) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": format!("produtor desconhecido: {nome}") })),
+            Json(json!({ "erro": format!("produtor desconhecido: {name}") })),
         ),
         Err(ErroIngest::ProdutorAmbiguo) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
-                "erro": "tabela com varios produtores: informe ?origem=<nome>"
+                "erro": "table com varios produtores: informe ?origem=<name>"
             })),
         ),
         Err(ErroIngest::SemTopicoPadrao) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": "nada casou e topico_padrao vazio na config" })),
+            Json(json!({ "erro": "nada casou e default_topic vazio na config" })),
         ),
-        Err(ErroIngest::TopicoInexistente(topico)) => (
+        Err(ErroIngest::TopicNotFound(topic)) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "erro": format!("topico inexistente: {topico}") })),
+            Json(json!({ "erro": format!("topic not_found: {topic}") })),
         ),
-        Err(ErroIngest::Interno(e)) => {
-            error!("falha no /ingest: {}", e);
-            erro_interno(&e)
+        Err(ErroIngest::Internal(e)) => {
+            error!("failure no /ingest: {}", e);
+            erro_internal(&e)
         }
     }
 }
 
-fn serializar_cabecalhos(headers: &HeaderMap) -> Option<String> {
+fn serializar_headers(headers: &HeaderMap) -> Option<String> {
     if headers.is_empty() {
         return None;
     }
     let mut mapa = Map::new();
-    for (nome, valor) in headers.iter() {
+    for (name, valor) in headers.iter() {
         if let Ok(texto) = valor.to_str() {
-            mapa.insert(nome.as_str().to_string(), json!(texto));
+            mapa.insert(name.as_str().to_string(), json!(texto));
         }
     }
     serde_json::to_string(&mapa).ok()
@@ -317,41 +317,41 @@ fn serializar_cabecalhos(headers: &HeaderMap) -> Option<String> {
 #[derive(Debug, Deserialize)]
 struct FiltroEntregas {
     status: Option<String>,
-    topico: Option<String>,
+    topic: Option<String>,
     limite: Option<i64>,
 }
 
-async fn listar_entregas(
+async fn list_deliveries(
     State(state): State<AppState>,
     Query(filtro): Query<FiltroEntregas>,
 ) -> impl IntoResponse {
     let limite = filtro.limite.unwrap_or(50).clamp(1, 1000);
-    match db::listar_entregas(
+    match db::list_deliveries(
         &state.pool,
         filtro.status.as_deref(),
-        filtro.topico.as_deref(),
+        filtro.topic.as_deref(),
         limite,
     )
     .await
     {
-        Ok(entregas) => json_status(StatusCode::OK, &entregas),
-        Err(e) => erro_interno(&e),
+        Ok(deliveries) => json_status(StatusCode::OK, &deliveries),
+        Err(e) => erro_internal(&e),
     }
 }
 
-async fn reenviar_entrega(
+async fn retry_delivery(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> impl IntoResponse {
-    match db::reenviar_entrega(&state.pool, id).await {
+    match db::retry_delivery(&state.pool, id).await {
         Ok(true) => (
             StatusCode::ACCEPTED,
-            Json(json!({ "id": id, "status": "pendente" })),
+            Json(json!({ "id": id, "status": "pending" })),
         ),
         Ok(false) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "erro": "entrega inexistente" })),
+            Json(json!({ "erro": "delivery not_found" })),
         ),
-        Err(e) => erro_interno(&e),
+        Err(e) => erro_internal(&e),
     }
 }

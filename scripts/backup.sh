@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 #
-# Backup consistente do SQLite via VACUUM INTO (funciona com WAL ativo).
+# Backup consistente of_the SQLite via VACUUM INTO (funciona with WAL active).
 #
-# uso: scripts/backup.sh <arquivo.db> <dir-destino> [quantas-copias=7]
+# uso: scripts/backup.sh <file.db> <dir-destination> [quantas-copias=7]
 #
-# Gera <dir-destino>/bus-AAAAMMDD-HHMMSS.db, mantem as N copias mais recentes
-# e remove as antigas. Imprime o caminho e o tamanho do backup gerado.
+# Gera <dir-destination>/bus-AAAAMMDD-HHMMSS.db, mantem the N copias more recentes
+# and remove the antigas. Imprime the path and the tamanho of_the backup gerado.
 
 set -euo pipefail
 
 uso() {
-    echo "uso: $0 <arquivo.db> <dir-destino> [quantas-copias=7]" >&2
+    echo "uso: $0 <file.db> <dir-destination> [quantas-copias=7]" >&2
     exit 2
 }
 
@@ -19,8 +19,8 @@ if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
 fi
 
 origem=$1
-destino=$2
-manter=${3:-7}
+destination=$2
+keep=${3:-7}
 
 if [ ! -f "$origem" ]; then
     echo "erro: banco de origem nao encontrado: $origem" >&2
@@ -32,17 +32,17 @@ if ! command -v sqlite3 >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! [[ "$manter" =~ ^[0-9]+$ ]] || [ "$manter" -lt 1 ]; then
-    echo "erro: quantas-copias deve ser um inteiro >= 1 (recebido: '$manter')" >&2
+if ! [[ "$keep" =~ ^[0-9]+$ ]] || [ "$keep" -lt 1 ]; then
+    echo "erro: quantas-copias deve ser um inteiro >= 1 (received: '$keep')" >&2
     exit 1
 fi
 
-if ! mkdir -p "$destino"; then
-    echo "erro: nao foi possivel criar o diretorio de destino: $destino" >&2
+if ! mkdir -p "$destination"; then
+    echo "erro: nao foi possivel create o diretorio de destination: $destination" >&2
     exit 1
 fi
 
-base="$destino/bus-$(date +%Y%m%d-%H%M%S)"
+base="$destination/bus-$(date +%Y%m%d-%H%M%S)"
 alvo="$base.db"
 n=1
 while [ -e "$alvo" ]; do
@@ -51,17 +51,17 @@ while [ -e "$alvo" ]; do
 done
 
 if ! sqlite3 "$origem" "VACUUM INTO '$alvo'"; then
-    echo "erro: falha ao gerar backup com VACUUM INTO de '$origem'" >&2
+    echo "erro: failure ao gerar backup com VACUUM INTO de '$origem'" >&2
     exit 1
 fi
 
 tamanho=$(du -h "$alvo" | cut -f1)
 echo "backup: $alvo ($tamanho)"
 
-mapfile -t backups < <(ls -1t "$destino"/bus-*.db 2>/dev/null || true)
-if [ "${#backups[@]}" -gt "$manter" ]; then
-    for antigo in "${backups[@]:$manter}"; do
+mapfile -t backups < <(ls -1t "$destination"/bus-*.db 2>/dev/null || true)
+if [ "${#backups[@]}" -gt "$keep" ]; then
+    for antigo in "${backups[@]:$keep}"; do
         rm -f -- "$antigo"
-        echo "rotacao: removido $antigo"
+        echo "rotacao: removed $antigo"
     done
 fi
