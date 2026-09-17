@@ -12,14 +12,14 @@ fn progressao_exponencial() {
 }
 
 #[test]
-fn respeita_teto_de_uma_hora() {
+fn respects_cap_de_uma_hora() {
     assert_eq!(backoff_ms(30_000, 7), 1_920_000);
     assert_eq!(backoff_ms(30_000, 8), HORA);
     assert_eq!(backoff_ms(30_000, 20), HORA);
 }
 
 #[test]
-fn base_ja_no_teto() {
+fn base_ja_no_cap() {
     assert_eq!(backoff_ms(HORA, 1), HORA);
     assert_eq!(backoff_ms(HORA, 3), HORA);
 }
@@ -30,6 +30,6 @@ fn base_zero_nao_estoura() {
 }
 
 #[test]
-fn attempt_zero_nao_entra_em_panico() {
+fn attempt_zero_nao_enters_em_panico() {
     assert_eq!(backoff_ms(30_000, 0), 30_000);
 }

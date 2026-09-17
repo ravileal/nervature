@@ -31,27 +31,27 @@ pub async fn executar(
 ) {
     loop {
         if *encerrar.borrow() {
-            info!("dispatcher: encerrando, nao pega mais deliveries novas");
+            info!("dispatcher: encerrando, not fetches mais deliveries novas");
             break;
         }
 
         if recarga.has_changed().unwrap_or(false) {
             let _ = recarga.borrow_and_update();
             match cache.load(&pool).await {
-                Ok(total) => info!("cache de subscribers recarregado ({} ativos)", total),
-                Err(e) => error!("failure ao recarregar cache: {}", e),
+                Ok(total) => info!("cache of subscribers recarregado ({} ativos)", total),
+                Err(e) => error!("failure to recarregar cache: {}", e),
             }
         }
 
-        match db::pegar_lote_deliveries(&pool).await {
+        match db::fetch_lote_deliveries(&pool).await {
             Ok(lote) => {
                 for delivery in lote {
-                    if let Err(e) = processar(&ctx, &pool, &cache, delivery).await {
-                        error!("erro ao processar delivery: {}", e);
+                    if let Err(e) = process(&ctx, &pool, &cache, delivery).await {
+                        error!("error to process delivery: {}", e);
                     }
                 }
             }
-            Err(e) => error!("erro ao selecionar lote de deliveries: {}", e),
+            Err(e) => error!("error to selecionar lote of deliveries: {}", e),
         }
 
         tokio::select! {
@@ -61,7 +61,7 @@ pub async fn executar(
     }
 }
 
-async fn processar(
+async fn process(
     ctx: &DeliveryContext,
     pool: &SqlitePool,
     cache: &SubscriberCache,
@@ -69,7 +69,7 @@ async fn processar(
 ) -> Result<()> {
     let event = db::find_event(pool, delivery.event_id)
         .await?
-        .with_context(|| format!("event {} nao encontrado", delivery.event_id))?;
+        .with_context(|| format!("event {} not found", delivery.event_id))?;
 
     let subscriber = match cache.find_by_id(delivery.subscriber_id) {
         Some(a) => a,
@@ -97,7 +97,7 @@ async fn processar(
                     Some("subscriber not_found"),
                 )
                 .await?;
-                warn!("delivery {} sem subscriber valido", delivery.id);
+                warn!("delivery {} without subscriber valido", delivery.id);
                 return Ok(());
             }
         },
@@ -134,7 +134,7 @@ async fn processar(
             delivery = delivery.id,
             event = delivery.event_id,
             kind = subscriber.kind.as_db_str(),
-            "delivered ({}) em {}ms",
+            "delivered ({}) in {}ms",
             code.unwrap_or(0),
             ms
         );
@@ -165,7 +165,7 @@ async fn agendar_ou_falhar(
     status_http: Option<i64>,
     exit_code: Option<i64>,
     output: Option<&str>,
-    erro: &str,
+    error: &str,
     ms: i64,
 ) -> Result<()> {
     db::registrar_attempt(
@@ -175,7 +175,7 @@ async fn agendar_ou_falhar(
         status_http,
         exit_code,
         output,
-        Some(erro),
+        Some(error),
         ms,
     )
     .await?;
@@ -190,7 +190,7 @@ async fn agendar_ou_falhar(
             "temporary_failure",
             attempts,
             Some(&proxima),
-            Some(erro),
+            Some(error),
         )
         .await?;
         info!(
@@ -198,7 +198,7 @@ async fn agendar_ou_falhar(
             attempt = attempts,
             atraso_ms = atraso,
             "failure temporaria: {}",
-            erro
+            error
         );
     } else {
         db::marcar_failure(
@@ -207,14 +207,14 @@ async fn agendar_ou_falhar(
             "permanent_failure",
             attempts,
             None,
-            Some(erro),
+            Some(error),
         )
         .await?;
         warn!(
             delivery = delivery.id,
             attempt = attempts,
             "failure permanente: {}",
-            erro
+            error
         );
     }
 

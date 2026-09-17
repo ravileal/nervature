@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 
-use super::agora;
+use super::now;
 use crate::models::{Subscriber, NewSubscriberRequest};
 
 pub async fn create_subscriber(
@@ -23,7 +23,7 @@ pub async fn create_subscriber(
     .bind(&req.secret)
     .bind(max_attempts)
     .bind(backoff_ms)
-    .bind(agora())
+    .bind(now())
     .bind(&req.kind)
     .bind(&req.command)
     .bind(req.timeout_ms)
@@ -36,8 +36,8 @@ pub async fn create_subscriber(
 
 /// Aposenta the subscriber (`active = 0`).
 ///
-/// O cache so carrega `active = 1`, entao it for of receber — mas the historico of deliveries
-/// fica (the FK of `deliveries.subscriber_id` not deixa apagar) and desfazer and so voltar the flag.
+/// O cache so carrega `active = 1`, then it for of receber — mas the historico of deliveries
+/// fica (the FK of `deliveries.subscriber_id` not leaves apagar) and desfazer and so voltar the flag.
 pub async fn deactivate_subscriber(pool: &SqlitePool, id: i64) -> Result<u64> {
     let r = sqlx::query("UPDATE subscribers SET active = 0 WHERE id = ? AND active = 1")
         .bind(id)
@@ -49,8 +49,8 @@ pub async fn deactivate_subscriber(pool: &SqlitePool, id: i64) -> Result<u64> {
 
 /// Atualiza the campos declaraveis of_the subscriber.
 ///
-/// `secret` fica of fora of proposito: it not vem of_the repo (the file of routes not
-/// guarda key), entao not can ser apagado by the reconcile.
+/// `secret` fica of outside of proposito: it not vem of_the repo (the file of routes not
+/// guarda key), then not can ser apagado by the reconcile.
 pub async fn update_subscriber(
     pool: &SqlitePool,
     id: i64,

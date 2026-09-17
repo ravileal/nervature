@@ -12,7 +12,7 @@ pub struct ConfigRotas {
     #[serde(default)]
     pub default_topic: Option<String>,
     /// Topics + subscribers (secao `topics`): the hub reconcilia isso in_the boot.
-    /// Vazio = modo antigo, without provisioning.
+    /// Empty = modo antigo, without provisioning.
     #[serde(default)]
     pub topics: BTreeMap<String, TopicConfig>,
 }
@@ -29,7 +29,7 @@ pub struct Produtor {
     pub campos: BTreeMap<String, String>,
 }
 
-/// Um topic of_the secao `topics`: the that the hub cria in_the boot.
+/// Um topic of_the secao `topics`: the that the hub creates in_the boot.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TopicConfig {
     #[serde(default)]
@@ -65,7 +65,7 @@ fn kind_padrao() -> String {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum ErroRotas {
+pub enum ErrorRotas {
     SemProdutores,
     ProdutorDesconhecido(String),
     ProdutorAmbiguo,
@@ -83,13 +83,13 @@ pub struct Resolucao {
 impl ConfigRotas {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("lendo table de routes em {}", path.display()))?;
+            .with_context(|| format!("lendo table of routes in {}", path.display()))?;
         let config: ConfigRotas = serde_json::from_str(&raw)
-            .with_context(|| format!("interpretando table de routes em {}", path.display()))?;
+            .with_context(|| format!("interpretando table of routes in {}", path.display()))?;
         Ok(config)
     }
 
-    pub fn resolver(&self, origem: Option<&str>, body: &Value) -> Result<Resolucao, ErroRotas> {
+    pub fn resolver(&self, origem: Option<&str>, body: &Value) -> Result<Resolucao, ErrorRotas> {
         let (source, produtor) = self.escolher_produtor(origem)?;
 
         let key = body
@@ -105,7 +105,7 @@ impl ConfigRotas {
                     .map(str::trim)
                     .unwrap_or_default();
                 if padrao.is_empty() {
-                    return Err(ErroRotas::SemTopicoPadrao);
+                    return Err(ErrorRotas::SemTopicoPadrao);
                 }
                 vec![padrao.to_string()]
             }
@@ -129,9 +129,9 @@ impl ConfigRotas {
         })
     }
 
-    /// Recusa the subida quando the file cita topic that not exists in_the secao `topics`.
+    /// Recusa the subida when the file cita topic that not exists in_the secao `topics`.
     ///
-    /// O produtor and fire-and-forget: publicar in topic not_found devolve 404 and the event
+    /// O produtor and fire-and-forget: publicar in topic not_found returns 404 and the event
     /// if perde. Melhor not subir of_the that subir cego (foi like_this that the event `Rename` if
     /// perdia before of the topic `file.renamed` existir).
     pub fn validar(&self) -> Result<(), String> {
@@ -162,28 +162,28 @@ impl ConfigRotas {
             Ok(())
         } else {
             Err(format!(
-                "topics citados nas routes mas ausentes da secao `topics`: {}",
+                "topics citados in_the routes but ausentes of secao `topics`: {}",
                 faltando.into_iter().collect::<Vec<_>>().join(", ")
             ))
         }
     }
 
-    fn escolher_produtor(&self, origem: Option<&str>) -> Result<(String, &Produtor), ErroRotas> {
+    fn escolher_produtor(&self, origem: Option<&str>) -> Result<(String, &Produtor), ErrorRotas> {
         if let Some(origem) = origem.map(str::trim).filter(|s| !s.is_empty()) {
             let produtor = self
                 .produtores
                 .get(origem)
-                .ok_or_else(|| ErroRotas::ProdutorDesconhecido(origem.to_string()))?;
+                .ok_or_else(|| ErrorRotas::ProdutorDesconhecido(origem.to_string()))?;
             return Ok((origem.to_string(), produtor));
         }
 
         match self.produtores.len() {
-            0 => Err(ErroRotas::SemProdutores),
+            0 => Err(ErrorRotas::SemProdutores),
             1 => {
-                let (name, produtor) = self.produtores.iter().next().expect("um produtor");
+                let (name, produtor) = self.produtores.iter().next().expect("a produtor");
                 Ok((name.clone(), produtor))
             }
-            _ => Err(ErroRotas::ProdutorAmbiguo),
+            _ => Err(ErrorRotas::ProdutorAmbiguo),
         }
     }
 }
@@ -226,11 +226,11 @@ mod tests {
           }
         }
       },
-      "default_topic": "nao.classified"
+      "default_topic": "not.classified"
     }"#;
 
     fn config() -> ConfigRotas {
-        serde_json::from_str(EXEMPLO).expect("config de exemplo")
+        serde_json::from_str(EXEMPLO).expect("config of exemplo")
     }
 
     fn payload_download() -> Value {
@@ -238,7 +238,7 @@ mod tests {
             "eventType": "Download",
             "series": {"id": 42, "title": "Test Hub", "tvdbId": 12345},
             "episodes": [{"seasonNumber": 1, "episodeNumber": 3}],
-            "episodeFile": {"path": "/animes/Test Hub/S01E03.mkv"},
+            "episodeFile": {"path": "/animes/Test Hub/S01And03.mkv"},
             "downloadId": "ABC123"
         })
     }
@@ -252,7 +252,7 @@ mod tests {
         "series.removed": {"subscribers": []},
         "file.removed": {"subscribers": []},
         "file.renamed": {"subscribers": []},
-        "nao.classified": {"subscribers": []}
+        "not.classified": {"subscribers": []}
       },
       "produtores": {
         "sonarr": {
@@ -268,27 +268,27 @@ mod tests {
           "campos": {}
         }
       },
-      "default_topic": "nao.classified"
+      "default_topic": "not.classified"
     }"#;
 
     #[test]
-    fn validar_aprova_quando_todo_topic_citado_exists() {
+    fn validar_aprova_when_todo_topic_citado_exists() {
         let c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         assert!(c.validar().is_ok());
     }
 
     #[test]
-    fn validar_recusa_topic_citado_nas_routes_e_ausente() {
+    fn validar_recusa_topic_citado_in_the_routes_e_missing() {
         let mut c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.topics.remove("file.renamed");
-        let erro = c.validar().expect_err("deveria recusar");
-        assert!(erro.contains("file.renamed"), "mensagem: {erro}");
+        let error = c.validar().expect_err("deveria recusar");
+        assert!(error.contains("file.renamed"), "mensagem: {error}");
     }
 
     #[test]
-    fn validar_recusa_default_topic_ausente() {
+    fn validar_recusa_default_topic_missing() {
         let mut c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
-        c.topics.remove("nao.classified");
+        c.topics.remove("not.classified");
         assert!(c.validar().is_err());
     }
 
@@ -306,14 +306,14 @@ mod tests {
     }
 
     #[test]
-    fn campos_usam_json_pointer_e_ausente_vira_string_vazia() {
+    fn campos_usam_json_pointer_e_missing_vira_string_vazia() {
         let r = config().resolver(None, &payload_download()).expect("resolve");
         assert_eq!(r.payload["event"], json!("Download"));
         assert_eq!(r.payload["title"], json!("Test Hub"));
         assert_eq!(r.payload["series_id"], json!(42));
         assert_eq!(r.payload["season"], json!(1));
         assert_eq!(r.payload["episodes"], json!(3));
-        assert_eq!(r.payload["path"], json!("/animes/Test Hub/S01E03.mkv"));
+        assert_eq!(r.payload["path"], json!("/animes/Test Hub/S01And03.mkv"));
         assert_eq!(r.payload["download_id"], json!("ABC123"));
         assert_eq!(r.payload["source"], json!("sonarr"));
         assert_eq!(r.payload["raw"], payload_download());
@@ -339,16 +339,16 @@ mod tests {
     #[test]
     fn nada_casou_cai_no_default_topic() {
         let r = config().resolver(None, &json!({"eventType": "Test"})).expect("resolve");
-        assert_eq!(r.topics, vec!["nao.classified"]);
+        assert_eq!(r.topics, vec!["not.classified"]);
     }
 
     #[test]
-    fn default_topic_vazio_e_erro() {
+    fn default_topic_empty_e_error() {
         let mut c = config();
         c.default_topic = None;
         assert_eq!(
             c.resolver(None, &json!({"eventType": "Test"})),
-            Err(ErroRotas::SemTopicoPadrao)
+            Err(ErrorRotas::SemTopicoPadrao)
         );
     }
 
@@ -357,7 +357,7 @@ mod tests {
         let c = config();
         assert_eq!(
             c.resolver(Some("nope"), &json!({})),
-            Err(ErroRotas::ProdutorDesconhecido("nope".to_string()))
+            Err(ErrorRotas::ProdutorDesconhecido("nope".to_string()))
         );
         let r = c.resolver(Some("sonarr"), &json!({"eventType": "Grab"})).expect("resolve");
         assert_eq!(r.source, "sonarr");
@@ -366,13 +366,13 @@ mod tests {
 
     #[test]
     fn sem_produtores_e_ambiguo() {
-        let vazio: ConfigRotas = serde_json::from_str(r#"{"produtores":{},"topico_padrao":"x"}"#).unwrap();
-        assert_eq!(vazio.resolver(None, &json!({})), Err(ErroRotas::SemProdutores));
+        let empty: ConfigRotas = serde_json::from_str(r#"{"produtores":{},"topico_padrao":"x"}"#).unwrap();
+        assert_eq!(empty.resolver(None, &json!({})), Err(ErrorRotas::SemProdutores));
 
-        let dois: ConfigRotas = serde_json::from_str(
+        let two: ConfigRotas = serde_json::from_str(
             r#"{"produtores":{"a":{"seletor":"/e"},"b":{"seletor":"/e"}},"topico_padrao":"x"}"#,
         )
         .unwrap();
-        assert_eq!(dois.resolver(None, &json!({})), Err(ErroRotas::ProdutorAmbiguo));
+        assert_eq!(two.resolver(None, &json!({})), Err(ErrorRotas::ProdutorAmbiguo));
     }
 }

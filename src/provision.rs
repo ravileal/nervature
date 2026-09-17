@@ -1,12 +1,12 @@
 //! Reconcile of_the topologia in_the boot: aplica the secao `topics` of_the file in_the banco.
 //!
-//! **Aditivo by desenho**: cria the that falta and atualiza the that divergiu. Com `dry_run=true`
+//! **Aditivo by desenho**: creates the that falta and atualiza the that divergiu. Com `dry_run=true`
 //! nada and escrito: so relata the that faria (dry-run).
 //!
 //! Com `prune=true` (flag `--config-prune`, explicita of proposito, never automatica) the
-//! subscriber that **not is in_the file** and aposentado (`active = 0`): the cache so carrega
-//! `active = 1`, entao it for of receber, mas the historico of deliveries fica and desfazer and the
-//! UPDATE. Topic fora of_the file **not and removed** — it can ter events (FK) and the topic
+//! subscriber that **not is in_the file** and retired (`active = 0`): the cache so carrega
+//! `active = 1`, then it for of receber, mas the historico of deliveries fica and desfazer and the
+//! UPDATE. Topic outside of_the file **not and removed** — it can ter events (FK) and the topic
 //! orphan and inerte: quem decide the that and valido and the validacao of_the routes, not the poda.
 use anyhow::Result;
 use sqlx::SqlitePool;
@@ -51,8 +51,8 @@ fn para_request(cfg: &SubscriberConfig) -> NewSubscriberRequest {
 
 /// Compara the that the file pede with the that is in_the banco.
 ///
-/// `secret` fica of fora of proposito: it not vem of_the repo (the file not guarda key),
-/// entao not can ser motivo pra "update" — senao every boot reescreveria the subscriber.
+/// `secret` fica of outside of proposito: it not vem of_the repo (the file not guarda key),
+/// then not can ser motivo pra "update" — senao every boot reescreveria the subscriber.
 fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
     atual.kind != req.kind
         || atual.url != req.url
@@ -62,7 +62,7 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
 }
 
-/// Aplica the table in_the banco. Devolve the that criou/atualizou/aposentou.
+/// Aplica the table in_the banco. Returns the that criou/atualizou/aposentou.
 pub async fn aplicar(
     pool: &SqlitePool,
     config: &ConfigRotas,
@@ -98,12 +98,12 @@ pub async fn aplicar(
         let Some(topic_id) = ids.get(name).copied() else {
             continue;
         };
-        let vazio: Vec<SubscriberSummary> = Vec::new();
+        let empty: Vec<SubscriberSummary> = Vec::new();
         let atuais = com_subscribers
             .iter()
             .find(|t| &t.name == name)
             .map(|t| &t.subscribers)
-            .unwrap_or(&vazio);
+            .unwrap_or(&empty);
 
         for cfg in &topic.subscribers {
             let req = para_request(cfg);
@@ -111,14 +111,14 @@ pub async fn aplicar(
                 None => {
                     if dry_run {
                         info!(
-                            "[dry_run] criaria o subscriber {} ({}) em {name}",
+                            "[dry_run] criaria o subscriber {} ({}) in {name}",
                             cfg.name, cfg.kind
                         );
                     } else {
                         let created =
                             db::subscribers::create_subscriber(pool, topic_id, &req).await?;
                         info!(
-                            "subscriber {} ({}): created (id={}) em {name}",
+                            "subscriber {} ({}): created (id={}) in {name}",
                             cfg.name, cfg.kind, created.id
                         );
                     }
@@ -127,11 +127,11 @@ pub async fn aplicar(
                 Some(atual) => {
                     if divergiu(atual, &req) {
                         if dry_run {
-                            info!("[dry_run] atualizaria o subscriber {} em {name}", cfg.name);
+                            info!("[dry_run] atualizaria o subscriber {} in {name}", cfg.name);
                         } else {
                             db::subscribers::update_subscriber(pool, atual.id, &req).await?;
                             info!(
-                                "subscriber {} em {name}: updated (divergia do file)",
+                                "subscriber {} in {name}: updated (divergia of file)",
                                 cfg.name
                             );
                         }
@@ -147,7 +147,7 @@ pub async fn aplicar(
         for topic in &com_subscribers {
             let Some(no_file) = config.topics.get(&topic.name) else {
                 warn!(
-                    "topic {} nao esta no file — mantido (pode ter historico)",
+                    "topic {} not esta in file — mantido (pode have historico)",
                     topic.name
                 );
                 continue;
@@ -163,13 +163,13 @@ pub async fn aplicar(
                 }
                 if dry_run {
                     info!(
-                        "[dry_run] aposentaria o subscriber {} em {}",
+                        "[dry_run] aposentaria o subscriber {} in {}",
                         subscriber.name, topic.name
                     );
                 } else {
                     db::subscribers::deactivate_subscriber(pool, subscriber.id).await?;
                     warn!(
-                        "subscriber {} em {}: aposentado (nao esta no file)",
+                        "subscriber {} in {}: retired (not esta in file)",
                         subscriber.name, topic.name
                     );
                 }

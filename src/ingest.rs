@@ -5,11 +5,11 @@ use sqlx::SqlitePool;
 
 use crate::cache::SubscriberCache;
 use crate::db;
-use crate::routes::{ConfigRotas, ErroRotas};
-use crate::service::{self, ErroIngestao};
+use crate::routes::{ConfigRotas, ErrorRotas};
+use crate::service::{self, ErrorIngestao};
 
 #[derive(Debug)]
-pub enum ErroIngest {
+pub enum ErrorIngest {
     /// `--routes` not foi passado; the endpoint not exists of fato.
     Disabled,
     JsonInvalido(String),
@@ -27,30 +27,30 @@ pub struct RespostaIngest {
     pub topics: Vec<String>,
 }
 
-impl From<ErroRotas> for ErroIngest {
-    fn from(erro: ErroRotas) -> Self {
-        match erro {
-            ErroRotas::SemProdutores => ErroIngest::SemProdutores,
-            ErroRotas::ProdutorDesconhecido(name) => ErroIngest::ProdutorDesconhecido(name),
-            ErroRotas::ProdutorAmbiguo => ErroIngest::ProdutorAmbiguo,
-            ErroRotas::SemTopicoPadrao => ErroIngest::SemTopicoPadrao,
+impl From<ErrorRotas> for ErrorIngest {
+    fn from(error: ErrorRotas) -> Self {
+        match error {
+            ErrorRotas::SemProdutores => ErrorIngest::SemProdutores,
+            ErrorRotas::ProdutorDesconhecido(name) => ErrorIngest::ProdutorDesconhecido(name),
+            ErrorRotas::ProdutorAmbiguo => ErrorIngest::ProdutorAmbiguo,
+            ErrorRotas::SemTopicoPadrao => ErrorIngest::SemTopicoPadrao,
         }
     }
 }
 
-/// Recebe the payload cru of_the produtor, decide the topics by_the table of routes and
-/// publica the event by topic with the mesmo conteudo (campos mapeados + raw).
-pub async fn processar(
+/// Receives the payload cru of_the produtor, decide the topics by_the table of routes and
+/// publica the event by topic with the same conteudo (campos mapeados + raw).
+pub async fn process(
     pool: &SqlitePool,
     cache: &SubscriberCache,
     routes: Option<&ConfigRotas>,
     origem: Option<&str>,
     body: &[u8],
-) -> Result<RespostaIngest, ErroIngest> {
-    let routes = routes.ok_or(ErroIngest::Disabled)?;
+) -> Result<RespostaIngest, ErrorIngest> {
+    let routes = routes.ok_or(ErrorIngest::Disabled)?;
 
     let body: Value = serde_json::from_slice(body)
-        .map_err(|e| ErroIngest::JsonInvalido(e.to_string()))?;
+        .map_err(|e| ErrorIngest::JsonInvalido(e.to_string()))?;
 
     let resolucao = routes.resolver(origem, &body)?;
 
@@ -58,14 +58,14 @@ pub async fn processar(
     for topic in &resolucao.topics {
         let exists = db::find_topic_por_name(pool, topic)
             .await
-            .map_err(ErroIngest::Internal)?;
+            .map_err(ErrorIngest::Internal)?;
         if exists.is_none() {
-            return Err(ErroIngest::TopicNotFound(topic.clone()));
+            return Err(ErrorIngest::TopicNotFound(topic.clone()));
         }
     }
 
     let payload = serde_json::to_string(&resolucao.payload)
-        .map_err(|e| ErroIngest::Internal(anyhow!(e)))?;
+        .map_err(|e| ErrorIngest::Internal(anyhow!(e)))?;
 
     let mut event_ids = Vec::with_capacity(resolucao.topics.len());
     for topic in &resolucao.topics {
@@ -81,11 +81,11 @@ pub async fn processar(
         )
         .await
         .map_err(|e| match e {
-            ErroIngestao::TopicNotFound => ErroIngest::TopicNotFound(topic.clone()),
-            ErroIngestao::InvalidSignature => {
-                ErroIngest::Internal(anyhow!("signature invalida inesperada no /ingest"))
+            ErrorIngestao::TopicNotFound => ErrorIngest::TopicNotFound(topic.clone()),
+            ErrorIngestao::InvalidSignature => {
+                ErrorIngest::Internal(anyhow!("signature invalida inesperada in /ingest"))
             }
-            ErroIngestao::Internal(e) => ErroIngest::Internal(e),
+            ErrorIngestao::Internal(e) => ErrorIngest::Internal(e),
         })?;
         event_ids.push(accepted.id);
     }

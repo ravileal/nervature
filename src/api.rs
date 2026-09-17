@@ -14,10 +14,10 @@ use tracing::error;
 
 use crate::cache::SubscriberCache;
 use crate::db;
-use crate::ingest::{self, ErroIngest};
-use crate::models::{NewSubscriberRequest, NovoTipoRequest};
+use crate::ingest::{self, ErrorIngest};
+use crate::models::{NewSubscriberRequest, NewTipoRequest};
 use crate::routes::ConfigRotas;
-use crate::service::{self, ErroIngestao};
+use crate::service::{self, ErrorIngestao};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -48,10 +48,10 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-fn erro_internal(erro: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
+fn error_internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "erro": erro.to_string() })),
+        Json(json!({ "error": error.to_string() })),
     )
 }
 
@@ -59,8 +59,8 @@ fn json_status<T: Serialize>(status: StatusCode, valor: &T) -> (StatusCode, Json
     match serde_json::to_value(valor) {
         Ok(valor) => (status, Json(valor)),
         Err(e) => {
-            error!("failure ao serializar resposta: {}", e);
-            erro_internal(&e)
+            error!("failure to serializar resposta: {}", e);
+            error_internal(&e)
         }
     }
 }
@@ -73,8 +73,8 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     match coletar_metrics(&state.pool).await {
         Ok(valor) => (StatusCode::OK, Json(valor)),
         Err(e) => {
-            error!("failure ao coletar metrics: {}", e);
-            erro_internal(&e)
+            error!("failure to coletar metrics: {}", e);
+            error_internal(&e)
         }
     }
 }
@@ -101,13 +101,13 @@ async fn coletar_metrics(pool: &SqlitePool) -> anyhow::Result<Value> {
 
 async fn create_topic(
     State(state): State<AppState>,
-    Json(req): Json<NovoTipoRequest>,
+    Json(req): Json<NewTipoRequest>,
 ) -> impl IntoResponse {
     let name = req.name.trim().to_string();
     if name.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": "name obrigatorio" })),
+            Json(json!({ "error": "name obrigatorio" })),
         );
     }
 
@@ -116,14 +116,14 @@ async fn create_topic(
             state.sinalizar_recarga();
             json_status(StatusCode::CREATED, &topic)
         }
-        Err(e) => erro_internal(&e),
+        Err(e) => error_internal(&e),
     }
 }
 
 async fn list_topics(State(state): State<AppState>) -> impl IntoResponse {
     match db::list_topics(&state.pool).await {
         Ok(topics) => json_status(StatusCode::OK, &topics),
-        Err(e) => erro_internal(&e),
+        Err(e) => error_internal(&e),
     }
 }
 
@@ -137,16 +137,16 @@ async fn create_subscriber(
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
-                Json(json!({ "erro": "topic not_found" })),
+                Json(json!({ "error": "topic not_found" })),
             )
         }
-        Err(e) => return erro_internal(&e),
+        Err(e) => return error_internal(&e),
     };
 
     if let Err(mensagem) = validar_destination(&req) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": mensagem })),
+            Json(json!({ "error": mensagem })),
         );
     }
 
@@ -169,7 +169,7 @@ async fn create_subscriber(
                 })),
             )
         }
-        Err(e) => erro_internal(&e),
+        Err(e) => error_internal(&e),
     }
 }
 
@@ -191,7 +191,7 @@ fn validar_destination(req: &NewSubscriberRequest) -> Result<(), String> {
                 Ok(())
             }
         }
-        _ => Err("kind invalid: use 'webhook' ou 'command'".to_string()),
+        _ => Err("kind invalid: use 'webhook' or 'command'".to_string()),
     }
 }
 
@@ -227,17 +227,17 @@ async fn receber_event(
     match resultado {
         Ok(accepted) if accepted.duplicado => json_status(StatusCode::OK, &accepted),
         Ok(accepted) => json_status(StatusCode::ACCEPTED, &accepted),
-        Err(ErroIngestao::InvalidSignature) => (
+        Err(ErrorIngestao::InvalidSignature) => (
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "erro": "signature invalida" })),
+            Json(json!({ "error": "signature invalida" })),
         ),
-        Err(ErroIngestao::TopicNotFound) => (
+        Err(ErrorIngestao::TopicNotFound) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "erro": "topic not_found" })),
+            Json(json!({ "error": "topic not_found" })),
         ),
-        Err(ErroIngestao::Internal(e)) => {
-            error!("failure ao ingest event: {}", e);
-            erro_internal(&e)
+        Err(ErrorIngestao::Internal(e)) => {
+            error!("failure to ingest event: {}", e);
+            error_internal(&e)
         }
     }
 }
@@ -252,7 +252,7 @@ async fn ingest(
     Query(params): Query<ParamsIngest>,
     body: Bytes,
 ) -> impl IntoResponse {
-    match ingest::processar(
+    match ingest::process(
         &state.pool,
         &state.cache,
         state.routes.as_deref(),
@@ -262,41 +262,41 @@ async fn ingest(
     .await
     {
         Ok(resposta) => json_status(StatusCode::ACCEPTED, &resposta),
-        Err(ErroIngest::Disabled) => (
+        Err(ErrorIngest::Disabled) => (
             StatusCode::NOT_FOUND,
             Json(json!({
-                "erro": "roteamento disabled: suba o hub com --config <file.json>"
+                "error": "roteamento disabled: suba o hub with --config <file.json>"
             })),
         ),
-        Err(ErroIngest::JsonInvalido(e)) => (
+        Err(ErrorIngest::JsonInvalido(e)) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": format!("body nao e JSON valido: {e}") })),
+            Json(json!({ "error": format!("body not and JSON valido: {e}") })),
         ),
-        Err(ErroIngest::SemProdutores) => (
+        Err(ErrorIngest::SemProdutores) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": "table de routes sem produtores" })),
+            Json(json!({ "error": "table of routes without produtores" })),
         ),
-        Err(ErroIngest::ProdutorDesconhecido(name)) => (
+        Err(ErrorIngest::ProdutorDesconhecido(name)) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": format!("produtor desconhecido: {name}") })),
+            Json(json!({ "error": format!("produtor desconhecido: {name}") })),
         ),
-        Err(ErroIngest::ProdutorAmbiguo) => (
+        Err(ErrorIngest::ProdutorAmbiguo) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
-                "erro": "table com varios produtores: informe ?origem=<name>"
+                "error": "table with varios produtores: informe ?origem=<name>"
             })),
         ),
-        Err(ErroIngest::SemTopicoPadrao) => (
+        Err(ErrorIngest::SemTopicoPadrao) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "erro": "nada casou e default_topic vazio na config" })),
+            Json(json!({ "error": "nada casou and default_topic empty in config" })),
         ),
-        Err(ErroIngest::TopicNotFound(topic)) => (
+        Err(ErrorIngest::TopicNotFound(topic)) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "erro": format!("topic not_found: {topic}") })),
+            Json(json!({ "error": format!("topic not_found: {topic}") })),
         ),
-        Err(ErroIngest::Internal(e)) => {
-            error!("failure no /ingest: {}", e);
-            erro_internal(&e)
+        Err(ErrorIngest::Internal(e)) => {
+            error!("failure in /ingest: {}", e);
+            error_internal(&e)
         }
     }
 }
@@ -335,7 +335,7 @@ async fn list_deliveries(
     .await
     {
         Ok(deliveries) => json_status(StatusCode::OK, &deliveries),
-        Err(e) => erro_internal(&e),
+        Err(e) => error_internal(&e),
     }
 }
 
@@ -350,8 +350,8 @@ async fn retry_delivery(
         ),
         Ok(false) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "erro": "delivery not_found" })),
+            Json(json!({ "error": "delivery not_found" })),
         ),
-        Err(e) => erro_internal(&e),
+        Err(e) => error_internal(&e),
     }
 }

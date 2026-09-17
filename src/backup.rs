@@ -19,24 +19,24 @@ pub async fn executar(pool: SqlitePool, dir: PathBuf, keep: usize) {
                 info!(
                     "backup: {} ({})",
                     path.display(),
-                    tamanho_legivel(tamanho_em_bytes(&path))
+                    tamanho_readable(tamanho_em_bytes(&path))
                 );
                 if removidos > 0 {
                     info!("rotacao: {} backups antigos removidos", removidos);
                 }
             }
-            Err(e) => error!("failure no backup: {:#}", e),
+            Err(e) => error!("failure in backup: {:#}", e),
         }
     }
 }
 
-/// Gera the unico backup of `pool` dentro of `dir` and rotaciona mantendo the
+/// Gera the unico backup of `pool` inside of `dir` and rotaciona mantendo the
 /// `keep` copias more recentes. Retorna the path gerado and quantos files
 /// foram removidos.
 pub async fn backup_uma_vez(pool: &SqlitePool, dir: &Path, keep: usize) -> Result<(PathBuf, usize)> {
     let keep = keep.max(1);
     std::fs::create_dir_all(dir)
-        .with_context(|| format!("criando diretorio de backup {}", dir.display()))?;
+        .with_context(|| format!("criando diretorio of backup {}", dir.display()))?;
 
     let destination = proximo_path(dir);
     let destination_sql = destination.to_string_lossy().replace('\'', "''");
@@ -50,7 +50,7 @@ pub async fn backup_uma_vez(pool: &SqlitePool, dir: &Path, keep: usize) -> Resul
     }
 
     if !destination.exists() {
-        bail!("VACUUM INTO nao gerou o file {}", destination.display());
+        bail!("VACUUM INTO not gerou o file {}", destination.display());
     }
 
     let removidos = rotacionar(dir, keep)?;
@@ -67,7 +67,7 @@ fn rotacionar(dir: &Path, keep: usize) -> Result<usize> {
     for (path, _) in backups.into_iter().skip(keep) {
         match std::fs::remove_file(&path) {
             Ok(()) => removidos += 1,
-            Err(e) => warn!("rotacao: failure ao remover {}: {}", path.display(), e),
+            Err(e) => warn!("rotacao: failure to remover {}: {}", path.display(), e),
         }
     }
     Ok(removidos)
@@ -75,7 +75,7 @@ fn rotacionar(dir: &Path, keep: usize) -> Result<usize> {
 
 fn list_backups(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime)>> {
     let entradas = std::fs::read_dir(dir)
-        .with_context(|| format!("lendo diretorio de backup {}", dir.display()))?;
+        .with_context(|| format!("lendo diretorio of backup {}", dir.display()))?;
 
     let mut backups = Vec::new();
     for input in entradas {
@@ -113,7 +113,7 @@ fn tamanho_em_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-fn tamanho_legivel(bytes: u64) -> String {
+fn tamanho_readable(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     let b = bytes as f64;

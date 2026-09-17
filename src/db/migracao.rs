@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     status TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     proxima_attempt_em TEXT,
-    ultimo_erro TEXT,
+    ultimo_error TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -50,7 +50,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     status_http INTEGER,
     exit_code INTEGER,
     output TEXT,
-    erro TEXT,
+    error TEXT,
     ms INTEGER,
     created_at TEXT NOT NULL
 );
@@ -62,9 +62,9 @@ CREATE INDEX IF NOT EXISTS idx_events_key ON events(idempotency_key);
 "#;
 
 /// Recria `subscribers` with `url` opcional, preservando the dados. Necessario
-/// porque the SQLite not remove NOT NULL via ALTER TABLE.
+/// because the SQLite not remove NOT NULL via ALTER TABLE.
 const RECRIAR_ASSINANTES: &str = r#"
-CREATE TABLE subscribers_novo (
+CREATE TABLE subscribers_new (
     id INTEGER PRIMARY KEY,
     topic_id INTEGER NOT NULL REFERENCES topics(id),
     name TEXT NOT NULL,
@@ -78,12 +78,12 @@ CREATE TABLE subscribers_novo (
     command TEXT,
     timeout_ms INTEGER
 );
-INSERT INTO subscribers_novo
+INSERT INTO subscribers_new
     (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms)
     SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms
     FROM subscribers;
 DROP TABLE subscribers;
-ALTER TABLE subscribers_novo RENAME TO subscribers;
+ALTER TABLE subscribers_new RENAME TO subscribers;
 "#;
 
 pub async fn init(path: &str) -> Result<SqlitePool> {
@@ -99,7 +99,7 @@ pub async fn init(path: &str) -> Result<SqlitePool> {
         .max_connections(5)
         .connect_with(opcoes)
         .await
-        .with_context(|| format!("abrindo sqlite em {path}"))?;
+        .with_context(|| format!("abrindo sqlite in {path}"))?;
 
     sqlx::raw_sql(SCHEMA)
         .execute(&pool)
@@ -148,7 +148,7 @@ async fn coluna_exists(pool: &SqlitePool, table: &str, coluna: &str) -> Result<b
     .bind(coluna)
     .fetch_one(pool)
     .await
-    .with_context(|| format!("inspecionando colunas de {table}"))?;
+    .with_context(|| format!("inspecionando colunas of {table}"))?;
     Ok(total > 0)
 }
 

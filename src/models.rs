@@ -43,7 +43,7 @@ pub struct Delivery {
     pub status: String,
     pub attempts: i64,
     pub proxima_attempt_em: Option<String>,
-    pub ultimo_erro: Option<String>,
+    pub ultimo_error: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -56,13 +56,13 @@ pub struct Attempt {
     pub status_http: Option<i64>,
     pub exit_code: Option<i64>,
     pub output: Option<String>,
-    pub erro: Option<String>,
+    pub error: Option<String>,
     pub ms: Option<i64>,
     pub created_at: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct NovoTipoRequest {
+pub struct NewTipoRequest {
     pub name: String,
     pub description: Option<String>,
 }
@@ -112,7 +112,7 @@ pub struct DeliveryResumo {
     pub status: String,
     pub attempts: i64,
     pub proxima_attempt_em: Option<String>,
-    pub ultimo_erro: Option<String>,
+    pub ultimo_error: Option<String>,
     pub event_id: i64,
     pub topic: String,
     pub subscriber: String,

@@ -6,20 +6,20 @@ use crate::db;
 use crate::models::AcceptedEvent;
 
 #[derive(Debug)]
-pub enum ErroIngestao {
+pub enum ErrorIngestao {
     InvalidSignature,
     TopicNotFound,
     Internal(anyhow::Error),
 }
 
-impl From<anyhow::Error> for ErroIngestao {
-    fn from(erro: anyhow::Error) -> Self {
-        ErroIngestao::Internal(erro)
+impl From<anyhow::Error> for ErrorIngestao {
+    fn from(error: anyhow::Error) -> Self {
+        ErrorIngestao::Internal(error)
     }
 }
 
-/// Valida the signature (quando ha secret configurado), does dedupe by key of
-/// idempotencia, insere the event and cria the deliveries (fan-out for the subscribers ativos).
+/// Valida the signature (when ha secret configurado), does dedupe by key of
+/// idempotencia, insere the event and creates the deliveries (fan-out for the subscribers ativos).
 pub async fn ingest_event(
     pool: &SqlitePool,
     _cache: &SubscriberCache,
@@ -29,16 +29,16 @@ pub async fn ingest_event(
     headers: Option<&str>,
     idempotency_key: Option<&str>,
     signature: &str,
-) -> Result<AcceptedEvent, ErroIngestao> {
+) -> Result<AcceptedEvent, ErrorIngestao> {
     if let Some(secret) = hmac_secret {
         if !verify_signature(secret.as_bytes(), body, signature) {
-            return Err(ErroIngestao::InvalidSignature);
+            return Err(ErrorIngestao::InvalidSignature);
         }
     }
 
     let topic = db::find_topic_por_name(pool, topic).await?;
     let Some(topic) = topic else {
-        return Err(ErroIngestao::TopicNotFound);
+        return Err(ErrorIngestao::TopicNotFound);
     };
 
     if let Some(key) = idempotency_key {

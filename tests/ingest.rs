@@ -37,14 +37,14 @@ const ROTAS: &str = r#"{
       }
     }
   },
-  "default_topic": "nao.classified"
+  "default_topic": "not.classified"
 }"#;
 
 const PAYLOAD_DOWNLOAD: &str = r#"{
   "eventType": "Download",
   "series": {"id": 42, "title": "Test Hub", "tvdbId": 12345},
   "episodes": [{"seasonNumber": 1, "episodeNumber": 3}],
-  "episodeFile": {"path": "/animes/Test Hub/S01E03.mkv"},
+  "episodeFile": {"path": "/animes/Test Hub/S01And03.mkv"},
   "downloadId": "ABC123",
   "isUpgrade": false
 }"#;
@@ -99,7 +99,7 @@ async fn payloads(pool: &SqlitePool) -> Vec<Value> {
 async fn payload_do_sonarr_vira_event_com_campos_mapeados() {
     let (pool, _dir) = pool_temporario().await;
     db::create_topic(&pool, "media.imported", None).await.unwrap();
-    db::create_topic(&pool, "nao.classified", None).await.unwrap();
+    db::create_topic(&pool, "not.classified", None).await.unwrap();
 
     let app = router(estado(pool.clone(), Some(ROTAS)));
     let (status, resposta) = post_json(app, "/ingest", PAYLOAD_DOWNLOAD).await;
@@ -109,14 +109,14 @@ async fn payload_do_sonarr_vira_event_com_campos_mapeados() {
     assert_eq!(resposta["event_ids"].as_array().unwrap().len(), 1);
 
     let events = payloads(&pool).await;
-    assert_eq!(events.len(), 1, "um event por topic");
+    assert_eq!(events.len(), 1, "a event by topic");
     let event = &events[0];
     assert_eq!(event["source"], json!("sonarr"));
     assert_eq!(event["event"], json!("Download"));
     assert_eq!(event["title"], json!("Test Hub"));
     assert_eq!(event["series_id"], json!(42));
     assert_eq!(event["tvdb_id"], json!(12345));
-    assert_eq!(event["path"], json!("/animes/Test Hub/S01E03.mkv"));
+    assert_eq!(event["path"], json!("/animes/Test Hub/S01And03.mkv"));
     assert_eq!(event["season"], json!(1));
     assert_eq!(event["episodes"], json!(3));
     assert_eq!(event["download_id"], json!("ABC123"));
@@ -126,7 +126,7 @@ async fn payload_do_sonarr_vira_event_com_campos_mapeados() {
 }
 
 #[tokio::test]
-async fn uma_route_publica_um_event_por_topic_com_o_mesmo_conteudo() {
+async fn uma_route_publica_um_event_por_topic_com_o_same_conteudo() {
     let (pool, _dir) = pool_temporario().await;
     db::create_topic(&pool, "series.removed", None).await.unwrap();
     db::create_topic(&pool, "cleanup", None).await.unwrap();
@@ -145,21 +145,21 @@ async fn uma_route_publica_um_event_por_topic_com_o_mesmo_conteudo() {
 
     let events = payloads(&pool).await;
     assert_eq!(events.len(), 2, "N topics -> N events");
-    assert_eq!(events[0], events[1], "mesmo conteudo nos dois topics");
+    assert_eq!(events[0], events[1], "same conteudo nos two topics");
     assert_eq!(events[0]["event"], json!("SeriesDelete"));
-    assert_eq!(events[0]["path"], json!(""), "campo ausente vira string vazia");
+    assert_eq!(events[0]["path"], json!(""), "campo missing vira string vazia");
 }
 
 #[tokio::test]
 async fn event_desconhecido_cai_no_default_topic() {
     let (pool, _dir) = pool_temporario().await;
-    db::create_topic(&pool, "nao.classified", None).await.unwrap();
+    db::create_topic(&pool, "not.classified", None).await.unwrap();
 
     let app = router(estado(pool.clone(), Some(ROTAS)));
     let (status, resposta) = post_json(app, "/ingest", r#"{"eventType":"Test"}"#).await;
 
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(resposta["topics"], json!(["nao.classified"]));
+    assert_eq!(resposta["topics"], json!(["not.classified"]));
     assert_eq!(payloads(&pool).await.len(), 1);
 }
 
@@ -170,7 +170,7 @@ async fn sem_flag_de_routes_o_ingest_responde_404() {
     let (status, resposta) = post_json(app, "/ingest", PAYLOAD_DOWNLOAD).await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(resposta["erro"].as_str().unwrap().contains("--config"));
+    assert!(resposta["error"].as_str().unwrap().contains("--config"));
 }
 
 #[tokio::test]

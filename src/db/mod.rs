@@ -14,7 +14,7 @@ pub use events::*;
 pub use migracao::*;
 pub use topics::*;
 
-pub fn agora() -> String {
+pub fn now() -> String {
     formatar(Utc::now())
 }
 

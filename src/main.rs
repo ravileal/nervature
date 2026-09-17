@@ -32,7 +32,7 @@ struct Args {
     #[arg(long, default_value_t = 30)]
     retention_days: i64,
 
-    /// Diretorio for backups periodicos of_the SQLite (vazio = disabled)
+    /// Diretorio for backups periodicos of_the SQLite (empty = disabled)
     #[arg(long, default_value = "")]
     backup_dir: String,
 
@@ -48,12 +48,12 @@ struct Args {
     #[arg(long, default_value = "bus-executor:local")]
     executor_imagem: String,
 
-    /// Rede of_the container of_the executor (vazio = without network)
+    /// Rede of_the container of_the executor (empty = without network)
     #[arg(long, default_value = "")]
     executor_rede: String,
 
     /// Name of variavel of environment of_the hub repassada to_the container of_the executor
-    /// (repetivel; mesmo contrato of `docker run -and NOME`)
+    /// (repetivel; same contrato of `docker run -and NOME`)
     #[arg(long = "executor-env", value_name = "NOME")]
     executor_env: Vec<String>,
 
@@ -62,11 +62,11 @@ struct Args {
     executor_timeout_ms: u64,
 
     /// Config of_the fluxo of events: routes of_the POST /ingest + secao `topics`, that the hub
-    /// reconcilia in_the boot (vazio = roteamento and provisioning desligados)
+    /// reconcilia in_the boot (empty = roteamento and provisioning desligados)
     #[arg(long = "config", default_value = "")]
     routes: String,
 
-    /// Nao escreve nada: so relata the that the reconcile of_the topologia faria (dry-run)
+    /// Nao writes nada: so relata the that the reconcile of_the topologia faria (dry-run)
     #[arg(long, default_value_t = false)]
     config_dry_run: bool,
 
@@ -86,10 +86,10 @@ async fn main() -> Result<()> {
 
     let pool = db::init(&args.db).await?;
 
-    // A table (with the secao `topics`) and lida ANTES of_the cache: the reconcile cria the topics
-    // and the subscribers that faltam, and the `cache.load` logo abaixo already the pega.
+    // A table (with the secao `topics`) and lida ANTES of_the cache: the reconcile creates the topics
+    // and the subscribers that faltam, and the `cache.load` logo abaixo already the fetches.
     let routes = if args.routes.trim().is_empty() {
-        info!("roteamento do /ingest disabled (sem --routes)");
+        info!("roteamento of /ingest disabled (without --routes)");
         None
     } else {
         let config = ConfigRotas::load(PathBuf::from(&args.routes).as_path())?;
@@ -102,13 +102,13 @@ async fn main() -> Result<()> {
             let declarados: usize = config.topics.values().map(|t| t.subscribers.len()).sum();
             if !summary.mudou() {
                 info!(
-                    "topologia do file confere com o banco ({} topic(s), {} subscriber(s) declarados)",
+                    "topologia of file confere with o banco ({} topic(s), {} subscriber(s) declarados)",
                     config.topics.len(),
                     declarados
                 );
             } else if args.config_dry_run {
                 warn!(
-                    "[dry_run] a topologia divergiria: {} topic(s) e {} subscriber(s) a create, {} a update, {} a aposentar — NADA foi escrito",
+                    "[dry_run] a topologia divergiria: {} topic(s) and {} subscriber(s) a create, {} a update, {} a aposentar — NADA was escrito",
                     summary.topics_criados,
                     summary.subscribers_criados,
                     summary.subscribers_atualizados,
@@ -116,7 +116,7 @@ async fn main() -> Result<()> {
                 );
             } else {
                 info!(
-                    "topologia aplicada do file: {} topic(s) e {} subscriber(s) created(s), {} updated(s), {} aposentado(s)",
+                    "topologia aplicada of file: {} topic(s) and {} subscriber(s) created(s), {} updated(s), {} retired(s)",
                     summary.topics_criados,
                     summary.subscribers_criados,
                     summary.subscribers_atualizados,
@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
             }
         }
         info!(
-            "table carregada de {} ({} produtor(es), {} topic(s))",
+            "table carregada of {} ({} produtor(es), {} topic(s))",
             args.routes,
             config.produtores.len(),
             config.topics.len()
@@ -136,16 +136,16 @@ async fn main() -> Result<()> {
     let recuperadas = db::recover_delivering(&pool).await?;
     if recuperadas > 0 {
         warn!(
-            "boot: {} deliveries presas em 'delivering' devolvidas para 'pending'",
+            "boot: {} deliveries presas in 'delivering' devolvidas para 'pending'",
             recuperadas
         );
     } else {
-        info!("boot: nenhuma delivery presa em 'delivering'");
+        info!("boot: nenhuma delivery presa in 'delivering'");
     }
 
     let cache = Arc::new(SubscriberCache::new());
     let total = cache.load(&pool).await?;
-    tracing::info!("{} subscribers ativos carregados no cache", total);
+    tracing::info!("{} subscribers ativos carregados in cache", total);
 
     let (recarga_tx, recarga_rx) = watch::channel(0u64);
     let (encerrar_tx, encerrar_rx) = watch::channel(false);
@@ -156,18 +156,18 @@ async fn main() -> Result<()> {
         bollard::API_DEFAULT_VERSION,
     ) {
         Ok(docker) => {
-            // Antes of qualquer delivery: faxina of_the containers of_the executor that sobraram of the
-            // hub that morreu in_the meio. Roda here porque and onde the conexao with the Docker exists.
+            // Antes of any delivery: faxina of_the containers of_the executor that sobraram of the
+            // hub that morreu in_the meio. Roda here because and onde the conexao with the Docker exists.
             match cleanup::orphans(&docker).await {
                 Ok(0) => info!("faxina: nenhum executor orphan"),
                 Ok(n) => info!("faxina: {n} executor(es) orphan(s) removed(s)"),
-                Err(e) => warn!("faxina dos executors orphans falhou: {e}"),
+                Err(e) => warn!("faxina of executors orphans falhou: {e}"),
             }
             Executor::Docker(docker)
         }
         Err(e) => {
             warn!(
-                "docker unavailable em {} ({}); deliveries por command falharao",
+                "docker unavailable in {} ({}); deliveries by command falharao",
                 args.docker_socket, e
             );
             Executor::Unavailable(e.to_string())
@@ -227,7 +227,7 @@ async fn main() -> Result<()> {
     let app = api::router(estado);
     let endereco = format!("0.0.0.0:{}", args.port);
     let listener = tokio::net::TcpListener::bind(&endereco).await?;
-    tracing::info!("webhook-bus ouvindo em http://{}", endereco);
+    tracing::info!("webhook-bus ouvindo in http://{}", endereco);
 
     let encerrar_http = encerrar_tx.clone();
     let shutdown = async move {
@@ -239,13 +239,13 @@ async fn main() -> Result<()> {
         .with_graceful_shutdown(shutdown)
         .await?;
 
-    info!("servidor http encerrado; aguardando deliveries em voo (ate 15s)");
+    info!("servidor http encerrado; aguardando deliveries in voo (until 15s)");
     let _ = encerrar_tx.send(true);
 
     match tokio::time::timeout(Duration::from_secs(15), &mut dispatcher_task).await {
-        Ok(_) => info!("dispatcher encerrado sem deliveries em voo"),
+        Ok(_) => info!("dispatcher encerrado without deliveries in voo"),
         Err(_) => {
-            warn!("timeout aguardando deliveries em voo; abortando dispatcher");
+            warn!("timeout aguardando deliveries in voo; abortando dispatcher");
             dispatcher_task.abort();
             let _ = dispatcher_task.await;
         }
@@ -263,8 +263,8 @@ async fn main() -> Result<()> {
 }
 
 async fn aguardar_encerramento() {
-    let mut terminar = signal(SignalKind::terminate()).expect("instalando handler de SIGTERM");
-    let mut interromper = signal(SignalKind::interrupt()).expect("instalando handler de SIGINT");
+    let mut terminar = signal(SignalKind::terminate()).expect("instalando handler of SIGTERM");
+    let mut interromper = signal(SignalKind::interrupt()).expect("instalando handler of SIGINT");
 
     tokio::select! {
         _ = terminar.recv() => info!("SIGTERM received, encerrando"),

@@ -6,7 +6,7 @@ use bollard::container::{
     Config, CreateContainerOptions, KillContainerOptions, LogsOptions, RemoveContainerOptions,
     StartContainerOptions, WaitContainerOptions,
 };
-use bollard::errors::Error as ErroDocker;
+use bollard::errors::Error as ErrorDocker;
 use bollard::models::HostConfig;
 use bollard::Docker;
 use futures_util::StreamExt;
@@ -28,7 +28,7 @@ pub async fn deliver(
 ) -> Outcome {
     let command = subscriber.command.as_deref().unwrap_or("").trim().to_string();
     if command.is_empty() {
-        return failure("subscriber kind=command sem command definido");
+        return failure("subscriber kind=command without command definido");
     }
 
     let timeout = duracao_timeout(subscriber.timeout_ms, ctx.config.timeout_ms);
@@ -37,7 +37,7 @@ pub async fn deliver(
         coletar_env_executor(&ctx.config.env, |name| std::env::var(name).ok());
     for name in ausentes {
         tracing::warn!(
-            "executor-env: {name} ausente no environment do hub; nao repassada ao executor"
+            "executor-env: {name} missing in environment of hub; not repassada to executor"
         );
     }
     env.extend(extras);
@@ -53,7 +53,7 @@ pub async fn deliver(
 
 /// Rotulo that the hub poe in every container of_the executor — and the that the faxina of_the boot filtra.
 ///
-/// Filtrar by rotulo (and not by_the image) importa: the image of_the executor tambem roda fora
+/// Filtrar by rotulo (and not by_the image) importa: the image of_the executor also roda outside
 /// of_the hub, and the filtro by image levaria container alheio junto.
 pub const ROTULO_EXECUTOR: &str = "webhook-bus.executor";
 
@@ -110,14 +110,14 @@ async fn docker_deliver(
         while let Some(item) = stream.next().await {
             match item {
                 Ok(resposta) => return Ok::<Option<i64>, anyhow::Error>(Some(resposta.status_code)),
-                Err(ErroDocker::DockerContainerWaitError { code, .. }) => return Ok(Some(code)),
+                Err(ErrorDocker::DockerContainerWaitError { code, .. }) => return Ok(Some(code)),
                 Err(e) => return Err(e.into()),
             }
         }
         Ok(None)
     };
 
-    let (code, estourou, erro) = match tokio::time::timeout(timeout, espera).await {
+    let (code, estourou, error) = match tokio::time::timeout(timeout, espera).await {
         Ok(Ok(Some(code))) => (Some(code), false, None),
         Ok(Ok(None)) => (None, false, None),
         Ok(Err(e)) => (None, false, Some(e.to_string())),
@@ -147,15 +147,15 @@ async fn docker_deliver(
         return Outcome {
             ok: false,
             code: None,
-            detail: format!("timeout de {}ms{}", timeout.as_millis(), suffix(&logs)),
+            detail: format!("timeout of {}ms{}", timeout.as_millis(), suffix(&logs)),
             ms,
         };
     }
-    if let Some(erro) = erro {
+    if let Some(error) = error {
         return Outcome {
             ok: false,
             code: None,
-            detail: format!("docker: {erro}{}", suffix(&logs)),
+            detail: format!("docker: {error}{}", suffix(&logs)),
             ms,
         };
     }
@@ -208,12 +208,12 @@ async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duratio
         Ok(Ok(output)) => {
             let ms = inicio.elapsed().as_millis() as u64;
             let mut texto = String::from_utf8_lossy(&output.stdout).to_string();
-            let erro = String::from_utf8_lossy(&output.stderr);
-            if !erro.is_empty() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            if !error.is_empty() {
                 if !texto.is_empty() {
                     texto.push('\n');
                 }
-                texto.push_str(&erro);
+                texto.push_str(&error);
             }
 
             let code = output.status.code();
@@ -221,7 +221,7 @@ async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duratio
             if code != Some(0) && detail.trim().is_empty() {
                 detail = match code {
                     Some(code) => format!("exit {code}"),
-                    None => "encerrado por sinal".to_string(),
+                    None => "encerrado by sinal".to_string(),
                 };
             }
 
@@ -236,7 +236,7 @@ async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duratio
         Err(_) => Outcome {
             ok: false,
             code: None,
-            detail: format!("timeout de {}ms", timeout.as_millis()),
+            detail: format!("timeout of {}ms", timeout.as_millis()),
             ms: inicio.elapsed().as_millis() as u64,
         },
     }
@@ -252,14 +252,14 @@ fn duracao_timeout(do_subscriber: Option<i64>, padrao: u64) -> Duration {
 
 fn montar_env(event: &Event, attempt_number: i64) -> Vec<(String, String)> {
     vec![
-        ("WEBHOOK_BUS_EVENTO_ID".to_string(), event.id.to_string()),
+        ("WEBHOOK_BUS_AndVENTO_ID".to_string(), event.id.to_string()),
         ("WEBHOOK_BUS_TENTATIVA".to_string(), attempt_number.to_string()),
-        ("WEBHOOK_BUS_EVENTO".to_string(), event.payload.clone()),
+        ("WEBHOOK_BUS_AndVENTO".to_string(), event.payload.clone()),
     ]
 }
 
 /// Repassa of_the environment of_the hub the variables pedidas in `--executor-env`
-/// (mesmo contrato of `docker run -and NOME`). Name without valor in_the hub not entra
+/// (same contrato of `docker run -and NOME`). Name without valor in_the hub not enters
 /// in_the delivery; the ausencia and devolvida for ser registrada in_the log.
 fn coletar_env_executor(
     nomes: &[String],
@@ -328,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn executor_env_vazio_nao_repassa_nada() {
+    fn executor_env_empty_nao_repassa_nada() {
         let (presentes, ausentes) = coletar_env_executor(&[], |_| Some("x".to_string()));
         assert!(presentes.is_empty());
         assert!(ausentes.is_empty());

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 
-use super::agora;
+use super::now;
 use crate::models::{Subscriber, SubscriberSummary, Topic, TopicComAssinantes};
 
 pub async fn create_topic(pool: &SqlitePool, name: &str, description: Option<&str>) -> Result<Topic> {
@@ -10,7 +10,7 @@ pub async fn create_topic(pool: &SqlitePool, name: &str, description: Option<&st
     )
     .bind(name)
     .bind(description)
-    .bind(agora())
+    .bind(now())
     .fetch_optional(pool)
     .await
     .context("inserindo topic")?;
@@ -31,7 +31,7 @@ pub async fn find_topic_por_name(pool: &SqlitePool, name: &str) -> Result<Option
         .bind(name)
         .fetch_optional(pool)
         .await
-        .context("buscando topic por name")
+        .context("buscando topic by name")
 }
 
 pub async fn list_topics(pool: &SqlitePool) -> Result<Vec<TopicComAssinantes>> {

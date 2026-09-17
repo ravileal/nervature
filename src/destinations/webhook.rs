@@ -6,8 +6,8 @@ use crate::models::Event;
 
 use super::Outcome;
 
-/// Delivery HTTP identica the versao anterior: mesmo `reqwest` (timeout of 10s,
-/// configurado in `dispatcher`), mesmos headers `X-Webhook-Bus-*` and mesmo HMAC.
+/// Delivery HTTP identica the versao anterior: same `reqwest` (timeout of 10s,
+/// configurado in `dispatcher`), mesmos headers `X-Webhook-Bus-*` and same HMAC.
 pub async fn deliver(
     cliente: &reqwest::Client,
     event: &Event,
@@ -18,7 +18,7 @@ pub async fn deliver(
         return Outcome {
             ok: false,
             code: None,
-            detail: "subscriber kind=webhook sem url".to_string(),
+            detail: "subscriber kind=webhook without url".to_string(),
             ms: 0,
         };
     };

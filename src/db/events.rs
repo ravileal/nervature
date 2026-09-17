@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
 
-use super::agora;
+use super::now;
 use crate::models::Event;
 
 pub async fn event_por_key(pool: &SqlitePool, key: &str) -> Result<Option<Event>> {
@@ -9,7 +9,7 @@ pub async fn event_por_key(pool: &SqlitePool, key: &str) -> Result<Option<Event>
         .bind(key)
         .fetch_optional(pool)
         .await
-        .context("buscando event por key de idempotencia")
+        .context("buscando event by key of idempotencia")
 }
 
 pub async fn find_event(pool: &SqlitePool, id: i64) -> Result<Option<Event>> {
@@ -35,7 +35,7 @@ pub async fn inserir_event(
     .bind(payload)
     .bind(headers)
     .bind(idempotency_key)
-    .bind(agora())
+    .bind(now())
     .fetch_one(pool)
     .await
     .context("inserindo event")?;

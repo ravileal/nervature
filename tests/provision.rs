@@ -1,6 +1,6 @@
 //! Fase 2: the hub aplica the secao `topics` of_the file in_the boot.
 //!
-//! O reconcile and **aditivo**: cria the that falta and atualiza the that divergiu. A poda
+//! O reconcile and **aditivo**: creates the that falta and atualiza the that divergiu. A poda
 //! (`prune=true`) so aposenta subscriber that not is in_the file — never remove topic.
 use sqlx::SqlitePool;
 use webhook_bus::db;
@@ -28,7 +28,7 @@ const CONFIG: &str = r#"{
        "timeout_ms": 120000}]},
     "file.renamed": {"subscribers": []},
     "subtitle.status": {"subscribers": []},
-    "nao.classified": {"subscribers": []}
+    "not.classified": {"subscribers": []}
   },
   "produtores": {
     "sonarr": {
@@ -44,10 +44,10 @@ const CONFIG: &str = r#"{
       "campos": {"event": "/eventType"}
     }
   },
-  "default_topic": "nao.classified"
+  "default_topic": "not.classified"
 }"#;
 
-/// Banco new num file temporario (the `db::init` cria the schema).
+/// Banco new num file temporario (the `db::init` creates the schema).
 async fn pool_test(name: &str) -> SqlitePool {
     let path = std::env::temp_dir().join(format!("bus-prov-{}-{}.db", name, std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -66,8 +66,8 @@ fn sem_subscriber(cfg: &mut ConfigRotas, topic: &str, subscriber: &str) {
 }
 
 #[tokio::test]
-async fn banco_vazio_recebe_a_topologia_do_file() {
-    let pool = pool_test("vazio").await;
+async fn banco_empty_receives_a_topologia_do_file() {
+    let pool = pool_test("empty").await;
     let r = provision::aplicar(&pool, &config(), false, false)
         .await
         .expect("aplicar");
@@ -135,34 +135,34 @@ async fn divergencia_no_file_atualiza_o_subscriber() {
 }
 
 #[tokio::test]
-async fn dry_run_nao_escreve_nada() {
+async fn dry_run_nao_writes_nada() {
     let pool = pool_test("dry_run").await;
     let r = provision::aplicar(&pool, &config(), true, false)
         .await
         .expect("dry_run");
-    assert!(r.mudou(), "o dry-run deveria relatar o que faria");
+    assert!(r.mudou(), "o dry-run deveria relatar o that faria");
     let topics = db::topics::list_topics(&pool).await.expect("list");
-    assert_eq!(topics.len(), 0, "dry-run escreveu no banco");
+    assert_eq!(topics.len(), 0, "dry-run escreveu in banco");
 }
 
 #[tokio::test]
-async fn validacao_recusa_topic_ausente() {
+async fn validacao_recusa_topic_missing() {
     let mut cfg = config();
     cfg.topics.remove("file.renamed");
-    let erro = cfg.validar().expect_err("deveria recusar");
-    assert!(erro.contains("file.renamed"), "mensagem: {erro}");
+    let error = cfg.validar().expect_err("deveria recusar");
+    assert!(error.contains("file.renamed"), "mensagem: {error}");
 }
 
 #[tokio::test]
-async fn sem_prune_nada_e_aposentado() {
-    let pool = pool_test("sem-prune").await;
+async fn sem_prune_nada_e_retired() {
+    let pool = pool_test("without-prune").await;
     provision::aplicar(&pool, &config(), false, false).await.expect("1a");
 
     let mut cfg = config();
     sem_subscriber(&mut cfg, "media.imported", "jellyfin-refresh");
     let r = provision::aplicar(&pool, &cfg, false, false).await.expect("2a");
 
-    assert_eq!(r.subscribers_pruned, 0, "sem a flag nao pode aposentar");
+    assert_eq!(r.subscribers_pruned, 0, "without a flag not pode aposentar");
     let topics = db::topics::list_topics(&pool).await.expect("list");
     let subscriber = topics
         .iter()
@@ -176,7 +176,7 @@ async fn sem_prune_nada_e_aposentado() {
 }
 
 #[tokio::test]
-async fn prune_aposenta_so_o_que_saiu_do_file() {
+async fn prune_aposenta_so_o_que_left_do_file() {
     let pool = pool_test("prune").await;
     provision::aplicar(&pool, &config(), false, false).await.expect("1a");
 
@@ -193,12 +193,12 @@ async fn prune_aposenta_so_o_que_saiu_do_file() {
         .iter()
         .find(|t| t.name == "media.imported")
         .expect("media.imported");
-    let aposentado = media
+    let retired = media
         .subscribers
         .iter()
         .find(|a| a.name == "jellyfin-refresh")
         .expect("jellyfin-refresh");
-    assert_eq!(aposentado.active, 0, "deveria estar aposentado");
+    assert_eq!(retired.active, 0, "deveria be retired");
     // the vizinho that continua in_the file not foi tocado
     let intacto = media
         .subscribers
@@ -230,5 +230,5 @@ async fn prune_dry_run_nao_aposenta() {
         .iter()
         .find(|a| a.name == "jellyfin-refresh")
         .expect("jellyfin-refresh");
-    assert_eq!(subscriber.active, 1, "dry-run nao pode aposentar");
+    assert_eq!(subscriber.active, 1, "dry-run not pode aposentar");
 }

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
-use super::agora;
+use super::now;
 use crate::models::{Delivery, DeliveryResumo};
 
 pub async fn create_deliveries_para_event(
@@ -9,15 +9,15 @@ pub async fn create_deliveries_para_event(
     event_id: i64,
     topic_id: i64,
 ) -> Result<u64> {
-    let agora = agora();
+    let now = now();
     let resultado = sqlx::query(
         "INSERT INTO deliveries (event_id, subscriber_id, status, attempts, proxima_attempt_em, created_at, updated_at) \
          SELECT ?, id, 'pending', 0, ?, ?, ? FROM subscribers WHERE topic_id = ? AND active = 1",
     )
     .bind(event_id)
-    .bind(&agora)
-    .bind(&agora)
-    .bind(&agora)
+    .bind(&now)
+    .bind(&now)
+    .bind(&now)
     .bind(topic_id)
     .execute(pool)
     .await
@@ -26,8 +26,8 @@ pub async fn create_deliveries_para_event(
     Ok(resultado.rows_affected())
 }
 
-pub async fn pegar_lote_deliveries(pool: &SqlitePool) -> Result<Vec<Delivery>> {
-    let agora = agora();
+pub async fn fetch_lote_deliveries(pool: &SqlitePool) -> Result<Vec<Delivery>> {
+    let now = now();
     let mut conn = pool.acquire().await?;
 
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
@@ -44,8 +44,8 @@ pub async fn pegar_lote_deliveries(pool: &SqlitePool) -> Result<Vec<Delivery>> {
          ) \
          RETURNING *",
     )
-    .bind(&agora)
-    .bind(&agora)
+    .bind(&now)
+    .bind(&now)
     .fetch_all(&mut *conn)
     .await;
 
@@ -56,23 +56,23 @@ pub async fn pegar_lote_deliveries(pool: &SqlitePool) -> Result<Vec<Delivery>> {
         }
         Err(e) => {
             let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            Err(e).context("selecionando lote de deliveries")
+            Err(e).context("selecionando lote of deliveries")
         }
     }
 }
 
 pub async fn recover_delivering(pool: &SqlitePool) -> Result<u64> {
-    let agora = agora();
+    let now = now();
     let resultado = sqlx::query(
         "UPDATE deliveries \
          SET status = 'pending', proxima_attempt_em = ?, updated_at = ? \
          WHERE status = 'delivering'",
     )
-    .bind(&agora)
-    .bind(&agora)
+    .bind(&now)
+    .bind(&now)
     .execute(pool)
     .await
-    .context("recuperando deliveries presas em 'delivering'")?;
+    .context("recuperando deliveries presas in 'delivering'")?;
 
     Ok(resultado.rows_affected())
 }
@@ -85,12 +85,12 @@ pub async fn registrar_attempt(
     status_http: Option<i64>,
     exit_code: Option<i64>,
     output: Option<&str>,
-    erro: Option<&str>,
+    error: Option<&str>,
     ms: i64,
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO attempts \
-             (delivery_id, attempt_number, status_http, exit_code, output, erro, ms, created_at) \
+             (delivery_id, attempt_number, status_http, exit_code, output, error, ms, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(delivery_id)
@@ -98,9 +98,9 @@ pub async fn registrar_attempt(
     .bind(status_http)
     .bind(exit_code)
     .bind(output)
-    .bind(erro)
+    .bind(error)
     .bind(ms)
-    .bind(agora())
+    .bind(now())
     .execute(pool)
     .await
     .context("registrando attempt")?;
@@ -110,11 +110,11 @@ pub async fn registrar_attempt(
 pub async fn marcar_delivered(pool: &SqlitePool, delivery_id: i64, attempts: i64) -> Result<()> {
     sqlx::query(
         "UPDATE deliveries \
-         SET status = 'delivered', attempts = ?, proxima_attempt_em = NULL, ultimo_erro = NULL, updated_at = ? \
+         SET status = 'delivered', attempts = ?, proxima_attempt_em = NULL, ultimo_error = NULL, updated_at = ? \
          WHERE id = ?",
     )
     .bind(attempts)
-    .bind(agora())
+    .bind(now())
     .bind(delivery_id)
     .execute(pool)
     .await
@@ -128,22 +128,22 @@ pub async fn marcar_failure(
     status: &str,
     attempts: i64,
     proxima_attempt_em: Option<&str>,
-    ultimo_erro: Option<&str>,
+    ultimo_error: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE deliveries \
-         SET status = ?, attempts = ?, proxima_attempt_em = ?, ultimo_erro = ?, updated_at = ? \
+         SET status = ?, attempts = ?, proxima_attempt_em = ?, ultimo_error = ?, updated_at = ? \
          WHERE id = ?",
     )
     .bind(status)
     .bind(attempts)
     .bind(proxima_attempt_em)
-    .bind(ultimo_erro)
-    .bind(agora())
+    .bind(ultimo_error)
+    .bind(now())
     .bind(delivery_id)
     .execute(pool)
     .await
-    .context("marcando failure da delivery")?;
+    .context("marcando failure of delivery")?;
     Ok(())
 }
 
@@ -154,7 +154,7 @@ pub async fn list_deliveries(
     limite: i64,
 ) -> Result<Vec<DeliveryResumo>> {
     let mut qb = QueryBuilder::<Sqlite>::new(
-        "SELECT d.id, d.status, d.attempts, d.proxima_attempt_em, d.ultimo_erro, \
+        "SELECT d.id, d.status, d.attempts, d.proxima_attempt_em, d.ultimo_error, \
                 e.id AS event_id, t.name AS topic, a.name AS subscriber, a.url AS url, \
                 a.kind AS kind, ut.exit_code AS exit_code, \
                 substr(ut.output, 1, 2000) AS output \
@@ -184,14 +184,14 @@ pub async fn list_deliveries(
 }
 
 pub async fn retry_delivery(pool: &SqlitePool, id: i64) -> Result<bool> {
-    let agora = agora();
+    let now = now();
     let resultado = sqlx::query(
         "UPDATE deliveries \
-         SET status = 'pending', attempts = 0, proxima_attempt_em = ?, ultimo_erro = NULL, updated_at = ? \
+         SET status = 'pending', attempts = 0, proxima_attempt_em = ?, ultimo_error = NULL, updated_at = ? \
          WHERE id = ?",
     )
-    .bind(&agora)
-    .bind(&agora)
+    .bind(&now)
+    .bind(&now)
     .bind(id)
     .execute(pool)
     .await
@@ -209,7 +209,7 @@ pub async fn deliveries_por_status(pool: &SqlitePool) -> Result<Vec<(String, i64
 }
 
 pub async fn limpar_retention(pool: &SqlitePool, corte: &str) -> Result<(u64, u64, u64)> {
-    let mut tx = pool.begin().await.context("iniciando transacao de retention")?;
+    let mut tx = pool.begin().await.context("iniciando transacao of retention")?;
 
     let attempts = sqlx::query(
         "DELETE FROM attempts \
