@@ -60,27 +60,27 @@ Sablier) e **nenhum segredo** — as chaves seguem no `.env` do host, indo pro e
 
 ---
 
-## Fase 2 — O hub aplica no boot (~1 dia) — o provisioner morre
+## Fase 2 — O hub aplica no boot — FEITO (o provisioner morreu)
 
-1. Flag `--config <arquivo.json>` no hub (absorve o `--rotas`; se o arquivo não tiver `topicos`, o
-   comportamento é o de hoje — migração suave).
-2. **Validação na subida** (pega a classe de bug que a gente levou com o `Rename`): o `topico_padrao`
-   e **todo** tópico citado em qualquer rota precisam existir na seção `topicos` — senão o hub
-   **recusa subir** com mensagem clara. É o que impede evento indo pra tópico inexistente (404 e o
-   evento se perde).
-3. **Reconcile aditivo** no boot, logando o que fez:
-   - cria tópicos que faltam;
-   - cria assinantes que faltam (casando por **nome dentro do tópico**);
-   - divergência (timeout/url/retry diferente do arquivo) → **atualiza** — *verificar antes* se a API
-     tem update de assinante; se não tiver, é o único item novo de API a acrescentar;
-   - **não deleta nada** na v1. Remover só com uma flag explícita (`--config-podar`), e nunca no boot.
-4. `--config-conferir` (dry-run): mostra o que criaria/atualizaria sem tocar em nada.
-5. **Migração sem downtime no e2e:** subir o hub com `--config` sobre o banco que já existe (o
-   reconcile não acha nada a fazer) → conferir `/topicos` idêntico → só então remover o
-   `bus-provisionar.py` do repo e do README.
-6. **Testes:** unit do parse + integração de reconcile (banco vazio cria tudo; banco cheio não duplica;
-   arquivo com tópico inválido recusa subir) + `e2e-eventos.sh` verde.
-7. **Riscos e mitigações:**
+1. **Feito sem rename:** o hub continua com `--rotas` (é o mesmo arquivo, que já traz a seção
+   `topicos`) — evita mexer em compose, e2e e README por causa de um nome. A flag nova é
+   `--config-conferir` (dry-run). Sem seção `topicos` no arquivo, o comportamento é o de antes.
+2. **Feito:** `ConfigRotas::validar()` — o `topico_padrao` e **todo** tópico citado em rota precisam
+   existir na seção `topicos`, senão o hub recusa subir com mensagem clara (4 testes).
+3. **Feito:** reconcile aditivo em `src/provisionar.rs` — cria tópicos e assinantes que faltam
+   (casando por **nome dentro do tópico**) e atualiza o que divergiu (compara tipo/url/comando/
+   timeout/retry; **ignora o `segredo`**, que não vem do repo, senão todo boot reescreveria).
+   **Não remove nada**: a `--config-podar` ficou fora da v1 de propósito — é a parte perigosa, e o
+   próprio plano já dizia que nunca é automática. Ganhou `db::assinantes::atualizar_assinante`.
+4. **Feito:** `--config-conferir` (dry-run), com teste de integração provando que não escreve.
+5. **Feito:** migração no e2e — o boot logou *"topologia do arquivo confere com o banco (8 tópico(s),
+   7 assinante(s) declarados)"* e os 2 assinantes de teste que só existem no e2e foram **preservados**
+   (aditivo, como prometido).
+6. **Feito:** 5 testes de integração (banco vazio cria tudo; 2ª passada não muda nada; divergência
+   atualiza; dry-run não escreve; validação recusa) + 4 unit da validação + `e2e-eventos.sh` verde.
+7. **Feito:** `bus-provisionar.py` removido do repo — provisionar deixou de ser um passo.
+
+**Riscos e mitigações (como previsto):**
    - *Typo no JSON apagando assinante* → v1 não deleta (só a flag explícita).
    - *Evento chegando antes do hub subir* → não muda nada: hoje já depende do provisioner ter rodado;
      o hub passa a se provisionar sozinho, então na prática melhora.

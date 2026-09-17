@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Tabela declarativa de rotas do `POST /ingest`, lida uma vez no boot.
@@ -11,6 +11,10 @@ pub struct ConfigRotas {
     pub produtores: BTreeMap<String, Produtor>,
     #[serde(default)]
     pub topico_padrao: Option<String>,
+    /// Topicos + assinantes (secao `topicos`): o hub reconcilia isso no boot.
+    /// Vazio = modo antigo, sem provisionamento.
+    #[serde(default)]
+    pub topicos: BTreeMap<String, TopicoConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -23,6 +27,41 @@ pub struct Produtor {
     /// nome do campo de saida -> JSON Pointer no corpo de entrada.
     #[serde(default)]
     pub campos: BTreeMap<String, String>,
+}
+
+/// Um topico da secao `topicos`: o que o hub cria no boot.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TopicoConfig {
+    #[serde(default)]
+    pub descricao: Option<String>,
+    #[serde(default)]
+    pub assinantes: Vec<AssinanteConfig>,
+}
+
+/// Um assinante declarado no arquivo. Os campos opcionais caem no MESMO default do
+/// `NovoAssinanteRequest` (ver `db::assinantes::criar_assinante`), senao o reconcile
+/// acusaria divergencia falsa em todo boot.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AssinanteConfig {
+    pub nome: String,
+    #[serde(default = "tipo_padrao")]
+    pub tipo: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub comando: Option<String>,
+    #[serde(default)]
+    pub segredo: Option<String>,
+    #[serde(default)]
+    pub max_tentativas: Option<i64>,
+    #[serde(default)]
+    pub backoff_ms: Option<i64>,
+    #[serde(default)]
+    pub timeout_ms: Option<i64>,
+}
+
+fn tipo_padrao() -> String {
+    String::from("webhook")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,6 +127,45 @@ impl ConfigRotas {
             topicos,
             payload: Value::Object(payload),
         })
+    }
+
+    /// Recusa a subida quando o arquivo cita topico que nao existe na secao `topicos`.
+    ///
+    /// O produtor e fire-and-forget: publicar em topico inexistente devolve 404 e o evento
+    /// se perde. Melhor nao subir do que subir cego (foi assim que o evento `Rename` se
+    /// perdia antes de o topico `arquivo.renomeado` existir).
+    pub fn validar(&self) -> Result<(), String> {
+        if self.topicos.is_empty() {
+            return Ok(());
+        }
+        let mut faltando: BTreeSet<&str> = BTreeSet::new();
+        for produtor in self.produtores.values() {
+            for topicos in produtor.rotas.values() {
+                for topico in topicos {
+                    if !self.topicos.contains_key(topico) {
+                        faltando.insert(topico);
+                    }
+                }
+            }
+        }
+        if let Some(padrao) = self
+            .topico_padrao
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !self.topicos.contains_key(padrao) {
+                faltando.insert(padrao);
+            }
+        }
+        if faltando.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "topicos citados nas rotas mas ausentes da secao `topicos`: {}",
+                faltando.into_iter().collect::<Vec<_>>().join(", ")
+            ))
+        }
     }
 
     fn escolher_produtor(&self, origem: Option<&str>) -> Result<(String, &Produtor), ErroRotas> {
@@ -163,6 +241,61 @@ mod testes {
             "episodeFile": {"path": "/animes/Teste Hub/S01E03.mkv"},
             "downloadId": "ABC123"
         })
+    }
+
+    const EXEMPLO_TOPICOS: &str = r#"{
+      "topicos": {
+        "midia.importada": {"descricao": "Importada", "assinantes": [
+          {"nome": "ptbr-subs", "tipo": "webhook", "url": "http://ptbr-subs:8080/eventos"}]},
+        "episodio.prioridade": {"assinantes": []},
+        "midia.adicionada": {"assinantes": []},
+        "serie.removida": {"assinantes": []},
+        "arquivo.removido": {"assinantes": []},
+        "arquivo.renomeado": {"assinantes": []},
+        "nao.classificado": {"assinantes": []}
+      },
+      "produtores": {
+        "sonarr": {
+          "seletor": "/eventType",
+          "rotas": {
+            "Download": ["midia.importada"],
+            "Grab": ["episodio.prioridade"],
+            "SeriesAdd": ["midia.adicionada"],
+            "SeriesDelete": ["serie.removida"],
+            "EpisodeFileDelete": ["arquivo.removido"],
+            "Rename": ["arquivo.renomeado"]
+          },
+          "campos": {}
+        }
+      },
+      "topico_padrao": "nao.classificado"
+    }"#;
+
+    #[test]
+    fn validar_aprova_quando_todo_topico_citado_existe() {
+        let c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        assert!(c.validar().is_ok());
+    }
+
+    #[test]
+    fn validar_recusa_topico_citado_nas_rotas_e_ausente() {
+        let mut c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        c.topicos.remove("arquivo.renomeado");
+        let erro = c.validar().expect_err("deveria recusar");
+        assert!(erro.contains("arquivo.renomeado"), "mensagem: {erro}");
+    }
+
+    #[test]
+    fn validar_recusa_topico_padrao_ausente() {
+        let mut c: ConfigRotas = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        c.topicos.remove("nao.classificado");
+        assert!(c.validar().is_err());
+    }
+
+    #[test]
+    fn validar_ignora_arquivo_sem_secao_topicos() {
+        let c: ConfigRotas = serde_json::from_str(EXEMPLO).expect("config");
+        assert!(c.validar().is_ok());
     }
 
     #[test]

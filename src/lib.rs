@@ -7,6 +7,7 @@ pub mod destinos;
 pub mod dispatcher;
 pub mod ingest;
 pub mod modelos;
+pub mod provisionar;
 pub mod retencao;
 pub mod rotas;
 pub mod servico;

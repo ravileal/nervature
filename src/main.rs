@@ -12,7 +12,7 @@ use webhook_bus::api::{self, AppState};
 use webhook_bus::cache::CacheAssinantes;
 use webhook_bus::destinos::{ConfigExecutor, Contexto, Executor};
 use webhook_bus::rotas::ConfigRotas;
-use webhook_bus::{backup, db, dispatcher, retencao};
+use webhook_bus::{backup, db, dispatcher, provisionar, retencao};
 #[derive(Debug, Parser)]
 #[command(name = "webhook-bus", version, about = "Hub de eventos por webhook")]
 struct Args {
@@ -64,6 +64,10 @@ struct Args {
     /// Tabela declarativa de rotas do POST /ingest (vazio = roteamento desligado)
     #[arg(long, default_value = "")]
     rotas: String,
+
+    /// Nao escreve nada: so relata o que o reconcile da topologia faria (dry-run)
+    #[arg(long, default_value_t = false)]
+    config_conferir: bool,
 }
 
 #[tokio::main]
@@ -75,6 +79,45 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     let pool = db::init(&args.db).await?;
+
+    // A tabela (com a secao `topicos`) e lida ANTES do cache: o reconcile cria os topicos
+    // e os assinantes que faltam, e o `cache.carregar` logo abaixo ja os pega.
+    let rotas = if args.rotas.trim().is_empty() {
+        info!("roteamento do /ingest desligado (sem --rotas)");
+        None
+    } else {
+        let config = ConfigRotas::carregar(PathBuf::from(&args.rotas).as_path())?;
+        // Recusa subir se o arquivo citar topico que nao existe na secao `topicos`.
+        config.validar().map_err(anyhow::Error::msg)?;
+        if !config.topicos.is_empty() {
+            let resumo = provisionar::aplicar(&pool, &config, args.config_conferir).await?;
+            let declarados: usize = config.topicos.values().map(|t| t.assinantes.len()).sum();
+            if !resumo.mudou() {
+                info!(
+                    "topologia do arquivo confere com o banco ({} topico(s), {} assinante(s) declarados)",
+                    config.topicos.len(),
+                    declarados
+                );
+            } else if args.config_conferir {
+                warn!(
+                    "[conferir] a topologia divergiria: {} topico(s) e {} assinante(s) a criar, {} a atualizar — NADA foi escrito",
+                    resumo.topicos_criados, resumo.assinantes_criados, resumo.assinantes_atualizados
+                );
+            } else {
+                info!(
+                    "topologia aplicada do arquivo: {} topico(s) e {} assinante(s) criado(s), {} atualizado(s)",
+                    resumo.topicos_criados, resumo.assinantes_criados, resumo.assinantes_atualizados
+                );
+            }
+        }
+        info!(
+            "tabela carregada de {} ({} produtor(es), {} topico(s))",
+            args.rotas,
+            config.produtores.len(),
+            config.topicos.len()
+        );
+        Some(Arc::new(config))
+    };
 
     let recuperadas = db::recuperar_em_entrega(&pool).await?;
     if recuperadas > 0 {
@@ -148,19 +191,6 @@ async fn main() -> Result<()> {
         Some(tokio::spawn(async move {
             backup::executar(pool_backup, dir, manter).await;
         }))
-    };
-
-    let rotas = if args.rotas.trim().is_empty() {
-        info!("roteamento do /ingest desligado (sem --rotas)");
-        None
-    } else {
-        let config = ConfigRotas::carregar(PathBuf::from(&args.rotas).as_path())?;
-        info!(
-            "tabela de rotas carregada de {} ({} produtor(es))",
-            args.rotas,
-            config.produtores.len()
-        );
-        Some(Arc::new(config))
     };
 
     let estado = AppState {
