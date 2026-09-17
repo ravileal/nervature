@@ -1,12 +1,17 @@
-//! Reconcile da topologia no boot: aplica a secao `topicos` do arquivo de rotas no banco.
+//! Reconcile da topologia no boot: aplica a secao `topicos` do arquivo no banco.
 //!
-//! **Aditivo por desenho**: cria o que falta e atualiza o que divergiu; **nao remove nada**.
-//! Um typo no arquivo nao pode apagar assinante — podar fica pra uma flag explicita, nunca
-//! no boot. Com `conferir=true` nada e escrito: so relata o que faria (dry-run).
+//! **Aditivo por desenho**: cria o que falta e atualiza o que divergiu. Com `conferir=true`
+//! nada e escrito: so relata o que faria (dry-run).
+//!
+//! Com `podar=true` (flag `--config-podar`, explicita de proposito, nunca automatica) o
+//! assinante que **nao esta no arquivo** e aposentado (`ativo = 0`): o cache so carrega
+//! `ativo = 1`, entao ele para de receber, mas o historico de entregas fica e desfazer e um
+//! UPDATE. Topico fora do arquivo **nao e removido** — ele pode ter eventos (FK) e um topico
+//! orfao e inerte: quem decide o que e valido e a validacao das rotas, nao a poda.
 use anyhow::Result;
 use sqlx::SqlitePool;
-use std::collections::BTreeMap;
-use tracing::info;
+use std::collections::{BTreeMap, BTreeSet};
+use tracing::{info, warn};
 
 use crate::db;
 use crate::modelos::{AssinanteResumo, NovoAssinanteRequest};
@@ -17,11 +22,17 @@ pub struct Resumo {
     pub topicos_criados: u64,
     pub assinantes_criados: u64,
     pub assinantes_atualizados: u64,
+    /// Aposentados pela flag `--config-podar` (so o que nao esta no arquivo).
+    pub assinantes_podados: u64,
 }
 
 impl Resumo {
     pub fn mudou(&self) -> bool {
-        self.topicos_criados + self.assinantes_criados + self.assinantes_atualizados > 0
+        self.topicos_criados
+            + self.assinantes_criados
+            + self.assinantes_atualizados
+            + self.assinantes_podados
+            > 0
     }
 }
 
@@ -51,8 +62,13 @@ fn divergiu(atual: &AssinanteResumo, req: &NovoAssinanteRequest) -> bool {
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
 }
 
-/// Aplica a tabela no banco. Devolve o que criou/atualizou.
-pub async fn aplicar(pool: &SqlitePool, config: &ConfigRotas, conferir: bool) -> Result<Resumo> {
+/// Aplica a tabela no banco. Devolve o que criou/atualizou/aposentou.
+pub async fn aplicar(
+    pool: &SqlitePool,
+    config: &ConfigRotas,
+    conferir: bool,
+    podar: bool,
+) -> Result<Resumo> {
     let mut resumo = Resumo::default();
     let mut ids: BTreeMap<String, i64> = db::topicos::listar_topicos(pool)
         .await?
@@ -122,6 +138,42 @@ pub async fn aplicar(pool: &SqlitePool, config: &ConfigRotas, conferir: bool) ->
                         resumo.assinantes_atualizados += 1;
                     }
                 }
+            }
+        }
+    }
+
+    // 3) podar (so com a flag explicita): aposenta o assinante que nao esta no arquivo
+    if podar {
+        for topico in &com_assinantes {
+            let Some(no_arquivo) = config.topicos.get(&topico.nome) else {
+                warn!(
+                    "topico {} nao esta no arquivo — mantido (pode ter historico)",
+                    topico.nome
+                );
+                continue;
+            };
+            let nomes: BTreeSet<&str> = no_arquivo
+                .assinantes
+                .iter()
+                .map(|a| a.nome.as_str())
+                .collect();
+            for assinante in &topico.assinantes {
+                if nomes.contains(assinante.nome.as_str()) {
+                    continue;
+                }
+                if conferir {
+                    info!(
+                        "[conferir] aposentaria o assinante {} em {}",
+                        assinante.nome, topico.nome
+                    );
+                } else {
+                    db::assinantes::desativar_assinante(pool, assinante.id).await?;
+                    warn!(
+                        "assinante {} em {}: aposentado (nao esta no arquivo)",
+                        assinante.nome, topico.nome
+                    );
+                }
+                resumo.assinantes_podados += 1;
             }
         }
     }

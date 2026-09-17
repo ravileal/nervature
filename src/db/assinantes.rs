@@ -34,6 +34,19 @@ pub async fn criar_assinante(
     Ok(assinante)
 }
 
+/// Aposenta o assinante (`ativo = 0`).
+///
+/// O cache so carrega `ativo = 1`, entao ele para de receber — mas o historico de entregas
+/// fica (a FK de `entregas.assinante_id` nao deixa apagar) e desfazer e so voltar o flag.
+pub async fn desativar_assinante(pool: &SqlitePool, id: i64) -> Result<u64> {
+    let r = sqlx::query("UPDATE assinantes SET ativo = 0 WHERE id = ? AND ativo = 1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("aposentando assinante")?;
+    Ok(r.rows_affected())
+}
+
 /// Atualiza os campos declaraveis do assinante.
 ///
 /// `segredo` fica de fora de proposito: ele nao vem do repo (o arquivo de rotas nao

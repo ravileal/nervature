@@ -170,7 +170,7 @@ async fn sem_flag_de_rotas_o_ingest_responde_404() {
     let (status, resposta) = post_json(app, "/ingest", PAYLOAD_DOWNLOAD).await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(resposta["erro"].as_str().unwrap().contains("--rotas"));
+    assert!(resposta["erro"].as_str().unwrap().contains("--config"));
 }
 
 #[tokio::test]

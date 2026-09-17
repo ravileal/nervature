@@ -61,13 +61,19 @@ struct Args {
     #[arg(long, default_value_t = 60000)]
     executor_timeout_ms: u64,
 
-    /// Tabela declarativa de rotas do POST /ingest (vazio = roteamento desligado)
-    #[arg(long, default_value = "")]
+    /// Config do fluxo de eventos: rotas do POST /ingest + secao `topicos`, que o hub
+    /// reconcilia no boot (vazio = roteamento e provisionamento desligados)
+    #[arg(long = "config", default_value = "")]
     rotas: String,
 
     /// Nao escreve nada: so relata o que o reconcile da topologia faria (dry-run)
     #[arg(long, default_value_t = false)]
     config_conferir: bool,
+
+    /// Aposenta (`ativo = 0`) o assinante que nao esta no arquivo. Explicito de proposito:
+    /// nunca e automatico, e um typo no arquivo nao pode tirar entrega do ar.
+    #[arg(long, default_value_t = false)]
+    config_podar: bool,
 }
 
 #[tokio::main]
@@ -90,7 +96,9 @@ async fn main() -> Result<()> {
         // Recusa subir se o arquivo citar topico que nao existe na secao `topicos`.
         config.validar().map_err(anyhow::Error::msg)?;
         if !config.topicos.is_empty() {
-            let resumo = provisionar::aplicar(&pool, &config, args.config_conferir).await?;
+            let resumo =
+                provisionar::aplicar(&pool, &config, args.config_conferir, args.config_podar)
+                    .await?;
             let declarados: usize = config.topicos.values().map(|t| t.assinantes.len()).sum();
             if !resumo.mudou() {
                 info!(
@@ -100,13 +108,19 @@ async fn main() -> Result<()> {
                 );
             } else if args.config_conferir {
                 warn!(
-                    "[conferir] a topologia divergiria: {} topico(s) e {} assinante(s) a criar, {} a atualizar — NADA foi escrito",
-                    resumo.topicos_criados, resumo.assinantes_criados, resumo.assinantes_atualizados
+                    "[conferir] a topologia divergiria: {} topico(s) e {} assinante(s) a criar, {} a atualizar, {} a aposentar — NADA foi escrito",
+                    resumo.topicos_criados,
+                    resumo.assinantes_criados,
+                    resumo.assinantes_atualizados,
+                    resumo.assinantes_podados
                 );
             } else {
                 info!(
-                    "topologia aplicada do arquivo: {} topico(s) e {} assinante(s) criado(s), {} atualizado(s)",
-                    resumo.topicos_criados, resumo.assinantes_criados, resumo.assinantes_atualizados
+                    "topologia aplicada do arquivo: {} topico(s) e {} assinante(s) criado(s), {} atualizado(s), {} aposentado(s)",
+                    resumo.topicos_criados,
+                    resumo.assinantes_criados,
+                    resumo.assinantes_atualizados,
+                    resumo.assinantes_podados
                 );
             }
         }

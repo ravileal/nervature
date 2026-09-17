@@ -265,7 +265,7 @@ async fn ingerir(
         Err(ErroIngest::Desligado) => (
             StatusCode::NOT_FOUND,
             Json(json!({
-                "erro": "roteamento desligado: suba o hub com --rotas <arquivo.json>"
+                "erro": "roteamento desligado: suba o hub com --config <arquivo.json>"
             })),
         ),
         Err(ErroIngest::JsonInvalido(e)) => (
