@@ -51,6 +51,12 @@ pub async fn entregar(
     }
 }
 
+/// Rotulo que o hub poe em todo container do executor — e o que a faxina do boot filtra.
+///
+/// Filtrar por rotulo (e nao pela imagem) importa: a imagem do executor tambem roda fora
+/// do hub, e um filtro por imagem levaria container alheio junto.
+pub const ROTULO_EXECUTOR: &str = "webhook-bus.executor";
+
 async fn docker_entregar(
     docker: &Docker,
     config: &ConfigExecutor,
@@ -79,6 +85,10 @@ async fn docker_entregar(
         ),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
+        labels: Some(std::collections::HashMap::from([(
+            ROTULO_EXECUTOR.to_string(),
+            "1".to_string(),
+        )])),
         host_config: Some(host_config),
         ..Default::default()
     };

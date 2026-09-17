@@ -12,7 +12,7 @@ use webhook_bus::api::{self, AppState};
 use webhook_bus::cache::CacheAssinantes;
 use webhook_bus::destinos::{ConfigExecutor, Contexto, Executor};
 use webhook_bus::rotas::ConfigRotas;
-use webhook_bus::{backup, db, dispatcher, provisionar, retencao};
+use webhook_bus::{backup, db, dispatcher, limpeza, provisionar, retencao};
 #[derive(Debug, Parser)]
 #[command(name = "webhook-bus", version, about = "Hub de eventos por webhook")]
 struct Args {
@@ -155,7 +155,16 @@ async fn main() -> Result<()> {
         120,
         bollard::API_DEFAULT_VERSION,
     ) {
-        Ok(docker) => Executor::Docker(docker),
+        Ok(docker) => {
+            // Antes de qualquer entrega: faxina dos containers do executor que sobraram de um
+            // hub que morreu no meio. Roda aqui porque e onde a conexao com o Docker existe.
+            match limpeza::orfaos(&docker).await {
+                Ok(0) => info!("faxina: nenhum executor orfao"),
+                Ok(n) => info!("faxina: {n} executor(es) orfao(s) removido(s)"),
+                Err(e) => warn!("faxina dos executors orfaos falhou: {e}"),
+            }
+            Executor::Docker(docker)
+        }
         Err(e) => {
             warn!(
                 "docker indisponivel em {} ({}); entregas por comando falharao",

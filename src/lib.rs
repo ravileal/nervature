@@ -6,6 +6,7 @@ pub mod db;
 pub mod destinos;
 pub mod dispatcher;
 pub mod ingest;
+pub mod limpeza;
 pub mod modelos;
 pub mod provisionar;
 pub mod retencao;
