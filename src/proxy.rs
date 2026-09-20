@@ -63,6 +63,48 @@ pub struct ProxyConfig {
     /// Diferente de `bypass`: aqui a request **acontece**. So' nao vira linha no log.
     #[serde(default)]
     pub ignore_paths: Vec<RegraIgnorar>,
+
+    /// E13 etapa 2 — em quais rotas o CORPO e' guardado.
+    ///
+    /// Padrao continua sendo "so' metadados" (decisao original do usuario): a lista e' VAZIA
+    /// ate' alguem declarar rota a rota. Mesmo padrao de opt-in do LITEFIN_PLUGIN/SABLIER/BUS.
+    ///
+    /// Motivo de ser por rota, e nao um flag global: o volume e o risco variam por rota de
+    /// forma brutal. Medido em 1.000 transacoes: `/api/v3/command` tem 36 B de request e traz
+    /// `{"name":"RefreshSeries"}` (o que se quer saber); `/transmission/rpc` tem **44.420 B** e
+    /// carrega **credencial de tracker**. Um flag global obrigaria a escolher entre nao ter um
+    /// ou guardar o outro.
+    #[serde(default)]
+    pub capture_body: Vec<RegraCaptura>,
+
+    /// Teto de bytes por corpo capturado (request e response, cada um).
+    ///
+    /// 4 KB e' folgado para os corpos que interessam: o maior medido entre os uteis e' 970 B
+    /// (`/api/v3/queue`), e o `/api/v3/command` tem 36 B. O que passa disso e' justamente o
+    /// corpo que NAO se quer guardar (o magnet de 44 KB).
+    #[serde(default = "teto_padrao")]
+    pub max_body_bytes: usize,
+}
+
+fn teto_padrao() -> usize {
+    4096
+}
+
+/// E13 etapa 2 — uma rota cujo CORPO e' capturado (opt-in).
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RegraCaptura {
+    /// Nome logico do destino (chave de `destinations`). Vazio = qualquer destino.
+    #[serde(default)]
+    pub destination: String,
+    /// Prefixo do caminho (sem query). Vazio = qualquer caminho.
+    #[serde(default)]
+    pub path_prefix: String,
+    /// Guardar tambem o corpo da RESPOSTA? (o request costuma ser o que interessa)
+    #[serde(default)]
+    pub response: bool,
+    /// Por que esta' capturando.
+    #[serde(default)]
+    pub motivo: String,
 }
 
 /// Uma regra de "nao registrar": casa por destino e/ou prefixo de caminho.
@@ -218,4 +260,64 @@ impl ProxyConfig {
         }
         true
     }
+
+    /// E13 etapa 2 — esta' rota tem o CORPO capturado?
+    ///
+    /// Devolve `(capturar_request, capturar_response)`. A lista `capture_body` e' vazia por
+    /// padrao: sem declaracao explicita, nada de corpo e' guardado.
+    pub fn captura_corpo(&self, destino: &str, caminho: &str) -> (bool, bool) {
+        let alvo = destino.split(':').next().unwrap_or(destino).to_lowercase();
+        let rota = caminho.split('?').next().unwrap_or(caminho);
+
+        for regra in &self.capture_body {
+            let casa_destino = regra.destination.is_empty()
+                || regra.destination.to_lowercase() == alvo;
+            let casa_rota = regra.path_prefix.is_empty()
+                || rota.starts_with(regra.path_prefix.as_str());
+            if casa_destino && casa_rota {
+                return (true, regra.response);
+            }
+        }
+        (false, false)
+    }
+
+    /// Prepara um corpo para guardar: trunca no teto e devolve o hash do corpo **COMPLETO**.
+    ///
+    /// O par (corpo truncado + hash do inteiro) e' o ponto do desenho: guarda-se o suficiente
+    /// para ler, e o hash prova o que era — sem armazenar um magnet de 44 KB com credencial.
+    pub fn preparar_corpo(&self, corpo: &[u8]) -> (String, String, bool, String) {
+        use sha2::{Digest, Sha256};
+        let hash = hex::encode(Sha256::digest(corpo));
+        let truncado = corpo.len() > self.max_body_bytes;
+        let recorte = &corpo[..corpo.len().min(self.max_body_bytes)];
+
+        // Corpo binario nao sobrevive a TEXT no SQLite: cai para base64.
+        let (texto, encoding) = match std::str::from_utf8(recorte) {
+            Ok(s) => (s.to_string(), "utf8".to_string()),
+            Err(_) => (base64_simples(recorte), "base64".to_string()),
+        };
+        (texto, hash, truncado, encoding)
+    }
+}
+
+/// Base64 padrao, sem dependencia nova (o crate `base64` nao esta' no projeto).
+///
+/// Feito a mao de proposito: sao ~20 linhas, e adicionar um crate inteiro para codificar
+/// 4 KB de corpo binario raro nao se paga. Se um dia o base64 virar caminho quente, troca.
+fn base64_simples(dados: &[u8]) -> String {
+    const TABELA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut saida = String::with_capacity((dados.len() + 2) / 3 * 4);
+    for pedaco in dados.chunks(3) {
+        let b = [
+            *pedaco.first().unwrap_or(&0),
+            *pedaco.get(1).unwrap_or(&0),
+            *pedaco.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
+        saida.push(TABELA[(n >> 18) as usize & 63] as char);
+        saida.push(TABELA[(n >> 12) as usize & 63] as char);
+        saida.push(if pedaco.len() > 1 { TABELA[(n >> 6) as usize & 63] as char } else { '=' });
+        saida.push(if pedaco.len() > 2 { TABELA[n as usize & 63] as char } else { '=' });
+    }
+    saida
 }

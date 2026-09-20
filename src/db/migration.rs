@@ -80,6 +80,24 @@ CREATE INDEX IF NOT EXISTS idx_proxied_destination ON proxied_requests(destinati
 CREATE INDEX IF NOT EXISTS idx_proxied_source ON proxied_requests(source);
 "#;
 
+/// E13 etapa 2 — o PAYLOAD das requests.
+///
+/// Decisao do usuario: salvar o payload. O teto e' obrigatorio, e nao por preciosismo: uma
+/// unica chamada medida carregou **44.420 B** (um magnet com CREDENCIAL DE TRACKER). Guardar
+/// corpo sem limite incharia o banco e armazenaria segredo de terceiro.
+///
+/// Desenho (aplicado via `add_column`, o padrao idempotente do arquivo):
+///   - `request_body` / `response_body`: o corpo ATE' o teto (`max_body_bytes`), ou NULL se a
+///     rota nao esta' na lista de captura.
+///   - `request_body_hash` / `response_body_hash`: SHA-256 do corpo **COMPLETO**. Permite provar
+///     integridade e comparar duas transacoes sem guardar o conteudo — e e' o que permite dizer
+///     "truncado, mas sei exatamente o que era".
+///   - `request_truncated` / `response_truncated`: 1 quando o corpo passou do teto.
+///   - `body_encoding`: como o corpo foi guardado (`utf8` ou `base64`, para binario).
+///
+/// A captura e' OPT-IN POR ROTA (`capture_body` na config), no mesmo padrao de
+/// LITEFIN_PLUGIN/SABLIER/BUS: o padrao continua sendo "so' metadados".
+
 /// Recria `subscribers` with `url` opcional, preservando the dados. Necessario
 /// because the SQLite not remove NOT NULL via ALTER TABLE.
 const RECRIAR_ASSINANTES: &str = r#"
@@ -138,6 +156,14 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     add_column(pool, "subscribers", "timeout_ms", "INTEGER").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;
+    // E13 etapa 2: o payload das transacoes interceptadas.
+    add_column(pool, "proxied_requests", "request_body", "TEXT").await?;
+    add_column(pool, "proxied_requests", "response_body", "TEXT").await?;
+    add_column(pool, "proxied_requests", "request_body_hash", "TEXT").await?;
+    add_column(pool, "proxied_requests", "response_body_hash", "TEXT").await?;
+    add_column(pool, "proxied_requests", "request_truncated", "INTEGER NOT NULL DEFAULT 0").await?;
+    add_column(pool, "proxied_requests", "response_truncated", "INTEGER NOT NULL DEFAULT 0").await?;
+    add_column(pool, "proxied_requests", "body_encoding", "TEXT").await?;
     make_url_optional(pool).await?;
     rename_legacy_columns(pool).await?;
     Ok(())

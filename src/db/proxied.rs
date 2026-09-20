@@ -22,11 +22,30 @@ pub async fn registrar_proxied(
     response_bytes: i64,
     ms: Option<i64>,
     error: Option<&str>,
+    captura: &crate::proxy_server::CapturaCorpo,
 ) -> Result<()> {
+    // E13 etapa 2: o corpo ja' vem TRUNCADO e com o hash do original. A ordem dos binds segue
+    // a ordem das colunas no INSERT — e' facil errar aqui, por isso o comentario.
+    let (req_body, req_hash, req_trunc) = match &captura.request {
+        Some((t, h, tr, _)) => (Some(t.as_str()), Some(h.as_str()), *tr as i64),
+        None => (None, None, 0),
+    };
+    let (resp_body, resp_hash, resp_trunc) = match &captura.response {
+        Some((t, h, tr, _)) => (Some(t.as_str()), Some(h.as_str()), *tr as i64),
+        None => (None, None, 0),
+    };
+    let encoding = captura
+        .request
+        .as_ref()
+        .or(captura.response.as_ref())
+        .map(|(_, _, _, e)| e.as_str());
+
     sqlx::query(
         "INSERT INTO proxied_requests \
-             (source, destination, method, path, status_http, request_bytes, response_bytes, ms, error, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (source, destination, method, path, status_http, request_bytes, response_bytes, ms, error, created_at, \
+              request_body, response_body, request_body_hash, response_body_hash, \
+              request_truncated, response_truncated, body_encoding) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(source)
     .bind(destination)
@@ -38,6 +57,13 @@ pub async fn registrar_proxied(
     .bind(ms)
     .bind(error)
     .bind(now())
+    .bind(req_body)
+    .bind(resp_body)
+    .bind(req_hash)
+    .bind(resp_hash)
+    .bind(req_trunc)
+    .bind(resp_trunc)
+    .bind(encoding)
     .execute(pool)
     .await
     .context("registrando proxied_request")?;
@@ -53,7 +79,10 @@ pub async fn list_proxied(
 ) -> Result<Vec<ProxiedRequest>> {
     let mut sql = String::from(
         "SELECT id, source, destination, method, path, status_http, request_bytes, \
-                response_bytes, ms, error, created_at FROM proxied_requests WHERE 1 = 1",
+                response_bytes, ms, error, created_at, \
+                request_body, response_body, request_body_hash, response_body_hash, \
+                request_truncated, response_truncated, body_encoding \
+         FROM proxied_requests WHERE 1 = 1",
     );
     if source.is_some() {
         sql.push_str(" AND source = ?");

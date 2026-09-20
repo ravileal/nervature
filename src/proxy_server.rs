@@ -132,11 +132,18 @@ async fn encaminhar(
             registrar_log(
                 &state, &origem, &destino, metodo.as_str(), &caminho_log, None, 0, 0,
                 Some(inicio.elapsed().as_millis() as i64), Some("corpo acima do limite (413)"),
+                CapturaCorpo::default(),
             );
             return (StatusCode::PAYLOAD_TOO_LARGE, "corpo acima do limite do proxy").into_response();
         }
     };
     let request_bytes = corpo.len() as i64;
+
+    // E13 etapa 2: a captura do REQUEST precisa ser feita AQUI, antes do corpo ser movido para
+    // o `pedido.body(corpo)` (o `Bytes` nao e' `Copy`). Custa um clone do recorte de 4 KB — e so'
+    // quando a rota esta' declarada em `capture_body`.
+    let (cap_req, cap_resp) = state.config.captura_corpo(&destino, &caminho);
+    let captura_request = cap_req.then(|| state.config.preparar_corpo(&corpo));
 
     let mut pedido = state.client.request(
         reqwest::Method::from_bytes(metodo.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
@@ -165,6 +172,7 @@ async fn encaminhar(
             registrar_log(
                 &state, &origem, &destino, metodo.as_str(), &caminho_log, None,
                 request_bytes, 0, Some(ms), Some(&e.to_string()),
+                CapturaCorpo::default(),
             );
             return (StatusCode::BAD_GATEWAY, "proxy: destino inalcancavel").into_response();
         }
@@ -173,23 +181,34 @@ async fn encaminhar(
     let status = resposta.status().as_u16() as i64;
     let headers_resp = resposta.headers().clone();
 
-    // O corpo da RESPOSTA e' lido para contar bytes e repassado — mas NUNCA persistido.
+    // O corpo da RESPOSTA e' lido para contar bytes e repassado. A partir do E13 etapa 2 ele
+    // TAMBEM pode ser persistido — mas so' se a rota estiver declarada em `capture_body` (e o
+    // `response: true`), sempre com teto e sempre com o hash do corpo completo.
     let bytes_resp = match resposta.bytes().await {
         Ok(b) => b,
         Err(e) => {
             registrar_log(
                 &state, &origem, &destino, metodo.as_str(), &caminho_log, Some(status),
                 request_bytes, 0, Some(inicio.elapsed().as_millis() as i64), Some(&e.to_string()),
+                CapturaCorpo::default(),
             );
             return (StatusCode::BAD_GATEWAY, "proxy: erro lendo a resposta").into_response();
         }
     };
     let response_bytes = bytes_resp.len() as i64;
+
+    // E13 etapa 2: a captura do request ja' foi montada acima (antes do corpo ser movido).
+    let captura = CapturaCorpo {
+        request: captura_request,
+        response: cap_resp.then(|| state.config.preparar_corpo(&bytes_resp)),
+    };
+
     let ms = inicio.elapsed().as_millis() as i64;
 
     registrar_log(
         &state, &origem, &destino, metodo.as_str(), &caminho_log, Some(status),
         request_bytes, response_bytes, Some(ms), None,
+        captura,
     );
 
     let mut saida = Response::builder()
@@ -262,6 +281,16 @@ fn mascarar_sensiveis(caminho: &str) -> String {
 /// A escrita do log e' o ponto que NAO pode derrubar o encaminhamento: se o SQLite falhar,
 /// a transacao ja' aconteceu — o erro fica no log do processo, nao na resposta ao cliente.
 #[allow(clippy::too_many_arguments)]
+/// E13 etapa 2 — o corpo capturado de uma transacao (ja' truncado e com hash).
+///
+/// Cada campo e' `Option<(texto, hash_do_completo, truncado, encoding)>`:
+/// `None` = a rota nao estava declarada em `capture_body` (o padrao).
+#[derive(Debug, Clone, Default)]
+pub struct CapturaCorpo {
+    pub request: Option<(String, String, bool, String)>,
+    pub response: Option<(String, String, bool, String)>,
+}
+
 fn registrar_log(
     state: &ProxyState,
     origem: &str,
@@ -273,6 +302,7 @@ fn registrar_log(
     response_bytes: i64,
     ms: Option<i64>,
     erro: Option<&str>,
+    captura: CapturaCorpo,
 ) {
     // E13 etapa 1: a decisao de REGISTRAR e' tomada AQUI, num lugar so' — vale para as 4
     // chamadas, e a request ja' foi encaminhada antes disto (o fluxo nunca depende do log).
@@ -292,6 +322,7 @@ fn registrar_log(
     tokio::spawn(async move {
         if let Err(e) = db::registrar_proxied(
             &pool, &o, &d, &m, &c, status, request_bytes, response_bytes, ms, erro.as_deref(),
+            &captura,
         )
         .await
         {

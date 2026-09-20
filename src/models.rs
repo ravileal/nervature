@@ -76,6 +76,16 @@ pub struct ProxiedRequest {
     pub ms: Option<i64>,
     pub error: Option<String>,
     pub created_at: String,
+    // E13 etapa 2: o payload capturado (None quando a rota nao esta' em `capture_body`).
+    // Bug encontrado no E2E: as colunas foram adicionadas ao INSERT mas NAO a esta struct, e a
+    // API devolvia `null` mesmo com o corpo gravado — o dado estava la', so' nao era lido.
+    pub request_body: Option<String>,
+    pub response_body: Option<String>,
+    pub request_body_hash: Option<String>,
+    pub response_body_hash: Option<String>,
+    pub request_truncated: Option<i64>,
+    pub response_truncated: Option<i64>,
+    pub body_encoding: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
