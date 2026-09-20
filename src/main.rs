@@ -258,25 +258,47 @@ async fn main() -> Result<()> {
         let porta = cfg.listen_port;
         let servicos = cfg.destinations.len();
         let bypass = cfg.bypass.ingress.len() + cfg.bypass.egress.len() + cfg.bypass.services.len();
+        // Portas a escutar: a `listen_port` (alvo por Host) MAIS uma por destino declarado
+        // em `ports` (alvo por porta, para quando o cliente pede `proxy:9090`).
+        let portas = cfg.portas();
         let estado_proxy = proxy_server::ProxyState::novo(pool.clone(), cfg);
 
-        let endereco_proxy = format!("0.0.0.0:{porta}");
-        let listener_proxy = tokio::net::TcpListener::bind(&endereco_proxy).await?;
-        info!(porta, servicos, regras_bypass = bypass, "proxy transparente ouvindo (E4)");
+        let mut listeners = Vec::new();
+        for p in &portas {
+            let end = format!("0.0.0.0:{p}");
+            listeners.push(tokio::net::TcpListener::bind(&end).await?);
+        }
+        info!(?portas, servicos, regras_bypass = bypass, "proxy transparente ouvindo (E4)");
 
         let encerrar_proxy = encerrar_tx.clone();
+        let (parar_tx, parar_rx) = tokio::sync::watch::channel(false);
         let shutdown_proxy = async move {
             wait_shutdown().await;
+            let _ = parar_tx.send(true);
             let _ = encerrar_proxy.send(true);
         };
 
         Some(tokio::spawn(async move {
-            let app_proxy = proxy_server::router(estado_proxy).into_make_service_with_connect_info::<std::net::SocketAddr>();
-            if let Err(e) = axum::serve(listener_proxy, app_proxy)
-                .with_graceful_shutdown(shutdown_proxy)
-                .await
-            {
-                tracing::error!("proxy encerrado com erro: {e}");
+            let mut tarefas = Vec::new();
+            for listener in listeners {
+                let estado = estado_proxy.clone();
+                // `watch` em vez de clonar o future: um sinal, N listeners.
+                let mut parar = parar_rx.clone();
+                tarefas.push(tokio::spawn(async move {
+                    let app = proxy_server::router(estado)
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+                    let aguardar = async move {
+                        let _ = parar.changed().await;
+                    };
+                    if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(aguardar).await {
+                        tracing::error!("listener do proxy encerrado com erro: {e}");
+                    }
+                }));
+            }
+            // O sinal de shutdown roda em paralelo; quando ele vier, os listeners param.
+            let _ = shutdown_proxy.await;
+            for t in tarefas {
+                let _ = t.await;
             }
         }))
     };

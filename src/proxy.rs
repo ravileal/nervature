@@ -35,6 +35,17 @@ pub struct ProxyConfig {
     /// log dizer "de onde veio e para onde VAI" (destino real, nao o nome do proxy).
     #[serde(default)]
     pub destinations: BTreeMap<String, String>,
+
+    /// Portas que o proxy escuta, uma por destino: `porta -> nome do destino`.
+    /// E' o que permite o cliente pedir `proxy:9090` e o proxy saber que aquilo e' o `vpn`.
+    /// Sem isto, o `Host` que chega e' o endereco do proxy e nao ha' como saber o alvo.
+    ///
+    /// ATENCAO: a chave e' String, nao u16. JSON so' tem chave string, e o `serde_json` NAO
+    /// converte string->inteiro em chave de mapa por padrao: com `BTreeMap<u16, _>` o mapa
+    /// vinha VAZIO em silencio (bug encontrado no E2E — o proxy dizia "fora do escopo" com a
+    /// config aparentemente correta). A conversao e' feita no `destino_por_porta`.
+    #[serde(default)]
+    pub ports: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -122,5 +133,35 @@ impl ProxyConfig {
             .get(&h)
             .cloned()
             .unwrap_or_else(|| host.to_string())
+    }
+
+    /// O nome que chega e' o do PROPRIO proxy? (entao o alvo vem do mapa `ports`).
+    pub fn e_proprio(&self, host: &str) -> bool {
+        let h = host.split(':').next().unwrap_or(host).to_lowercase();
+        self.bypass
+            .self_names
+            .iter()
+            .any(|x| x.to_lowercase() == h)
+    }
+
+    /// Traduz a PORTA local em que a requisicao chegou para o destino declarado.
+    /// E' o que faz `proxy:9090` significar `vpn:9091`.
+    pub fn destino_por_porta(&self, porta: u16) -> Option<String> {
+        self.ports
+            .get(&porta.to_string())
+            .and_then(|nome| self.destinations.get(nome).cloned())
+    }
+
+    /// As portas que o proxy deve escutar: a `listen_port` mais todas as do mapa `ports`.
+    pub fn portas(&self) -> Vec<u16> {
+        let mut p: Vec<u16> = vec![self.listen_port];
+        for k in self.ports.keys() {
+            if let Ok(n) = k.parse::<u16>() {
+                if !p.contains(&n) {
+                    p.push(n);
+                }
+            }
+        }
+        p
     }
 }

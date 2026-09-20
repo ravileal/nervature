@@ -76,15 +76,40 @@ async fn encaminhar(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".into());
 
-    // O Host original e' quem diz o alvo. Sem ele nao ha' proxy possivel.
-    let host = header_host(&partes.headers).unwrap_or_default();
+    // O alvo NAO pode vir do `ConnectInfo`: ali a porta e' a do CLIENTE (efemera, tipo 57942),
+    // nao a porta do nosso socket. Descoberto instrumentando o E2E.
+    // O que temos de confiavel: o `Host` (que traz `bus:9090` ou `vpn:9091`) e o mapa da config.
+    let host_recebido = header_host(&partes.headers).unwrap_or_default();
     let origem = format!("{}", remoto.ip());
 
+    // Resolucao do alvo, em ordem:
+    //   1. a porta declarada no proprio `Host` (ex.: `bus:9090` -> a 9090 significa `vpn`)
+    //   2. o nome do `Host` (modo transparente por alias: `sonarr:8989` -> `sonarr-real:8989`)
+    let porta_no_host = host_recebido
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok());
+
+    let mut host = match porta_no_host.and_then(|p| state.config.destino_por_porta(p)) {
+        Some(alvo) => alvo,
+        None => host_recebido.clone(),
+    };
+
+    // Se o que sobrou e' o proprio proxy (e o Host nao trouxe porta util), tenta pela
+    // `listen_port` — o caso de o cliente ter usado o nome do proxy sem porta.
+    if state.config.e_proprio(&host) {
+        if let Some(alvo) = state.config.destino_por_porta(state.config.listen_port) {
+            host = alvo;
+        }
+    }
+
     // A regra do escopo, em codigo: intercepta tudo que nao sai da rede (menos o bypass).
+    // Avaliada sobre o DESTINO RESOLVIDO — nao sobre o nome que o cliente usou.
     if host.is_empty() || !state.config.deve_interceptar(&host) {
-        info!(
-            alvo = %host,
-            caminho = %caminho,
+        warn!(
+            host_recebido = %host_recebido,
+            alvo_resolvido = %host,
+            portas_conhecidas = ?state.config.ports.keys().collect::<Vec<_>>(),
             "proxy: fora do escopo (bypass) — nao interceptado"
         );
         return (StatusCode::BAD_GATEWAY, "proxy: destino fora do escopo").into_response();
@@ -168,6 +193,11 @@ async fn encaminhar(
         .status(StatusCode::from_u16(status as u16).unwrap_or(StatusCode::OK));
     for (nome, valor) in headers_resp.iter() {
         let n = nome.as_str().to_lowercase();
+        // Filtra pelo nome normalizado (case-insensitive, correto), mas REPASSA o nome
+        // ORIGINAL. Bug encontrado no E2E: eu mandava o nome em minusculas, e o handshake do
+        // Transmission no Sonarr faz match EXATO de `X-Transmission-Session-Id` — com o header
+        // em minusculas ele nao reconhecia a sessao e o download client nao conectava.
+        // HTTP/1.1 diz que o nome e' case-insensitive, mas cliente real nao perdoa.
         if matches!(n.as_str(), "connection" | "content-length" | "transfer-encoding") {
             continue;
         }
