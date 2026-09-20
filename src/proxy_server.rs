@@ -75,6 +75,9 @@ async fn encaminhar(
         .path_and_query()
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".into());
+    // O que PERSISTIMOS e' mascarado; o que ENCAMINHAMOS e' o original (o destino precisa da
+    // credencial real para autenticar). A separacao e' proposital e e' o ponto todo.
+    let caminho_log = mascarar_sensiveis(&caminho);
 
     // O alvo NAO pode vir do `ConnectInfo`: ali a porta e' a do CLIENTE (efemera, tipo 57942),
     // nao a porta do nosso socket. Descoberto instrumentando o E2E.
@@ -127,7 +130,7 @@ async fn encaminhar(
         Ok(b) => b,
         Err(_) => {
             registrar_log(
-                &state, &origem, &destino, metodo.as_str(), &caminho, None, 0, 0,
+                &state, &origem, &destino, metodo.as_str(), &caminho_log, None, 0, 0,
                 Some(inicio.elapsed().as_millis() as i64), Some("corpo acima do limite (413)"),
             );
             return (StatusCode::PAYLOAD_TOO_LARGE, "corpo acima do limite do proxy").into_response();
@@ -160,7 +163,7 @@ async fn encaminhar(
             let ms = inicio.elapsed().as_millis() as i64;
             warn!(alvo = %destino, erro = %e, "proxy: falha ao alcancar o destino");
             registrar_log(
-                &state, &origem, &destino, metodo.as_str(), &caminho, None,
+                &state, &origem, &destino, metodo.as_str(), &caminho_log, None,
                 request_bytes, 0, Some(ms), Some(&e.to_string()),
             );
             return (StatusCode::BAD_GATEWAY, "proxy: destino inalcancavel").into_response();
@@ -175,7 +178,7 @@ async fn encaminhar(
         Ok(b) => b,
         Err(e) => {
             registrar_log(
-                &state, &origem, &destino, metodo.as_str(), &caminho, Some(status),
+                &state, &origem, &destino, metodo.as_str(), &caminho_log, Some(status),
                 request_bytes, 0, Some(inicio.elapsed().as_millis() as i64), Some(&e.to_string()),
             );
             return (StatusCode::BAD_GATEWAY, "proxy: erro lendo a resposta").into_response();
@@ -185,7 +188,7 @@ async fn encaminhar(
     let ms = inicio.elapsed().as_millis() as i64;
 
     registrar_log(
-        &state, &origem, &destino, metodo.as_str(), &caminho, Some(status),
+        &state, &origem, &destino, metodo.as_str(), &caminho_log, Some(status),
         request_bytes, response_bytes, Some(ms), None,
     );
 
@@ -213,6 +216,47 @@ fn header_host(headers: &HeaderMap) -> Option<String> {
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
+}
+
+/// Mascara valores sensiveis na query string antes de gravar.
+///
+/// Motivo (achado ao ligar o fluxo real): a decisao do usuario foi "metadados, nao corpo" —
+/// mas METADADO inclui o PATH, e o Seerr chama o Sonarr com `?apikey=<chave>` na URL. Sem isto,
+/// 15 de 20 transacoes ficavam com a chave da API em texto claro no SQLite. Ou seja: a decisao
+/// "nao guardar corpo" NAO protege sozinha, porque a credencial esta' no caminho.
+///
+/// Mascara o VALOR e preserva a chave (saber que houve `apikey` e' util; saber qual e' e' risco).
+fn mascarar_sensiveis(caminho: &str) -> String {
+    const SENSIVEIS: &[&str] = &[
+        "apikey", "api_key", "token", "access_token", "password", "passwd",
+        "secret", "auth", "session", "sig", "signature",
+    ];
+
+    let (base, query) = match caminho.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (caminho, None),
+    };
+    let Some(query) = query else {
+        return caminho.to_string();
+    };
+
+    let partes: Vec<String> = query
+        .split('&')
+        .map(|par| {
+            let (chave, valor) = match par.split_once('=') {
+                Some((c, v)) => (c, Some(v)),
+                None => (par, None),
+            };
+            let chave_lower = chave.to_lowercase();
+            if valor.is_some() && SENSIVEIS.iter().any(|s| chave_lower == *s || chave_lower.contains(s)) {
+                format!("{chave}=***")
+            } else {
+                par.to_string()
+            }
+        })
+        .collect();
+
+    format!("{base}?{}", partes.join("&"))
 }
 
 /// A escrita do log e' o ponto que NAO pode derrubar o encaminhamento: se o SQLite falhar,
