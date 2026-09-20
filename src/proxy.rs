@@ -46,6 +46,37 @@ pub struct ProxyConfig {
     /// config aparentemente correta). A conversao e' feita no `destino_por_porta`.
     #[serde(default)]
     pub ports: BTreeMap<String, String>,
+
+    /// E13 etapa 1 — rotas que NAO entram no log, por (destino, caminho).
+    ///
+    /// O `bypass` acima decide por HOST/PORTA (o que nao se intercepta de jeito nenhum). Isto
+    /// aqui e' mais fino: a request **e' encaminhada normalmente** (o fluxo nao muda), mas o
+    /// **registro e' omitido** — porque e' ruido que nao agrega ao trace e so' infla o banco.
+    ///
+    /// Os dois candidatos medidos no trafego real (1.000 transacoes):
+    ///   - `/transmission/rpc`: 341 requests, 207 KB de request + 419 KB de response. E' o
+    ///     polling do RPC do torrent; a informacao util (hash) e' extraida na etapa 3, mas o
+    ///     corpo inteiro nao precisa ser logado — e uma unica chamada carrega 44 KB de magnet
+    ///     COM CREDENCIAL DE TRACKER.
+    ///   - `/api/v3/qualityProfile`: config estatica do Sonarr, nunca muda depois de criada.
+    ///
+    /// Diferente de `bypass`: aqui a request **acontece**. So' nao vira linha no log.
+    #[serde(default)]
+    pub ignore_paths: Vec<RegraIgnorar>,
+}
+
+/// Uma regra de "nao registrar": casa por destino e/ou prefixo de caminho.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct RegraIgnorar {
+    /// Nome logico do destino (chave de `destinations`). Vazio = qualquer destino.
+    #[serde(default)]
+    pub destination: String,
+    /// Prefixo do caminho (sem query). Ex.: `/transmission/rpc`. Vazio = qualquer caminho.
+    #[serde(default)]
+    pub path_prefix: String,
+    /// Por que esta' ignorando (fica na doc e no log de boot, para nao virar misterio).
+    #[serde(default)]
+    pub motivo: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -163,5 +194,28 @@ impl ProxyConfig {
             }
         }
         p
+    }
+
+    /// E13 etapa 1 — esta' requisicao deve ser REGISTRADA?
+    ///
+    /// Nao confundir com `deve_interceptar`: aqui a request **e' encaminhada de qualquer jeito**
+    /// (o fluxo entre servicos nao muda). Isto so' decide se ela vira **linha no log**.
+    ///
+    /// A comparacao usa o destino RESOLVIDO (o nome logico do alvo, ex.: `vpn`) e o caminho
+    /// **sem query** (senao `?apikey=` mudaria o match a cada request).
+    pub fn deve_registrar(&self, destino: &str, caminho: &str) -> bool {
+        let alvo = destino.split(':').next().unwrap_or(destino).to_lowercase();
+        let rota = caminho.split('?').next().unwrap_or(caminho);
+
+        for regra in &self.ignore_paths {
+            let casa_destino = regra.destination.is_empty()
+                || regra.destination.to_lowercase() == alvo;
+            let casa_rota = regra.path_prefix.is_empty()
+                || rota.starts_with(regra.path_prefix.as_str());
+            if casa_destino && casa_rota {
+                return false;
+            }
+        }
+        true
     }
 }

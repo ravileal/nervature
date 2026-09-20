@@ -274,6 +274,12 @@ fn registrar_log(
     ms: Option<i64>,
     erro: Option<&str>,
 ) {
+    // E13 etapa 1: a decisao de REGISTRAR e' tomada AQUI, num lugar so' — vale para as 4
+    // chamadas, e a request ja' foi encaminhada antes disto (o fluxo nunca depende do log).
+    if !state.config.deve_registrar(destino, caminho) {
+        return;
+    }
+
     let pool = state.pool.clone();
     let (o, d, m, c) = (
         origem.to_string(),
