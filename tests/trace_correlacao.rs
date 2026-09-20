@@ -293,3 +293,90 @@ async fn so_mexe_em_falha_permanente() {
     let mexidas = dbd::retry_falhas(&pool, None, None, 100).await.expect("retry");
     assert_eq!(mexidas, 1, "so' a que falhou");
 }
+
+/// E15 — o trace não pode confundir falha HISTÓRICA com falha ATIVA.
+///
+/// Foi o erro que cometi: vi `permanent_failure` nas linhas do trace e registrei o E14 como
+/// "três features paradas". As falhas eram de uma janela de 26 minutos de setup, já resolvidas.
+/// O trace mostrava o status da DELIVERY, que não é o estado atual dela.
+async fn semear_com_tentativas(
+    pool: &sqlx::SqlitePool,
+    status_final: &str,
+    falhas_registradas: usize,
+) {
+    sqlx::query("INSERT OR IGNORE INTO topics (id, name, description, created_at) VALUES (1, 'media.added', 'x', '2026-09-20T00:00:00Z')")
+        .execute(pool).await.expect("topico");
+    sqlx::query("INSERT OR IGNORE INTO subscribers (id, topic_id, name, url, active, max_attempts, backoff_ms, created_at, kind, command, timeout_ms) VALUES (1, 1, 'license-br', NULL, 1, 3, 1000, '2026-09-20T00:00:00Z', 'command', 'x', 1000)")
+        .execute(pool).await.expect("subscriber");
+    sqlx::query("INSERT INTO events (topic_id, payload, headers, idempotency_key, received_em) VALUES (1, '{\"tvdb_id\":371310}', NULL, 'k', '2026-09-20T00:00:00Z')")
+        .execute(pool).await.expect("evento");
+    sqlx::query("INSERT INTO deliveries (event_id, subscriber_id, status, attempts, created_at, updated_at) VALUES (1, 1, ?, 1, '2026-09-20T00:00:00Z', '2026-09-20T00:00:00Z')")
+        .bind(status_final).execute(pool).await.expect("delivery");
+    // as tentativas: cada falha fica registrada com exit_code <> 0
+    for i in 0..falhas_registradas {
+        sqlx::query("INSERT INTO attempts (delivery_id, attempt_number, exit_code, output, ms, created_at) VALUES (1, ?, 1, 'erro', 100, '2026-09-20T00:00:00Z')")
+            .bind((i + 1) as i64).execute(pool).await.expect("attempt");
+    }
+}
+
+#[tokio::test]
+async fn falha_resolvida_e_marcada_como_historico() {
+    let pool = banco().await;
+    // entregue AGORA, mas falhou 5x antes — o caso exato do e2e
+    semear_com_tentativas(&pool, "delivered", 5).await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    let linha_hub = t.linha_do_tempo.iter().find(|e| e.fonte == "hub").expect("linha");
+
+    assert!(
+        linha_hub.para.contains("ok após 5 falhas"),
+        "tem que dizer que entregou APÓS 5 falhas: {:?}",
+        linha_hub.para
+    );
+    assert!(
+        !linha_hub.para.contains("FALHA"),
+        "NÃO pode marcar como falha ativa algo já entregue: {:?}",
+        linha_hub.para
+    );
+    assert!(
+        t.avisos.iter().any(|a| a.contains("historico, nao problema")),
+        "tem que avisar que é histórico: {:?}",
+        t.avisos
+    );
+    assert!(
+        !t.avisos.iter().any(|a| a.contains("FALHA ATIVA")),
+        "NÃO pode alertar falha ativa quando não há: {:?}",
+        t.avisos
+    );
+}
+
+#[tokio::test]
+async fn falha_ativa_e_marcada_e_alertada() {
+    let pool = banco().await;
+    semear_com_tentativas(&pool, "permanent_failure", 3).await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    let linha_hub = t.linha_do_tempo.iter().find(|e| e.fonte == "hub").expect("linha");
+
+    assert!(linha_hub.para.contains("FALHA"), "marca a falha: {:?}", linha_hub.para);
+    assert!(
+        t.avisos.iter().any(|a| a.contains("FALHA ATIVA")),
+        "tem que ALERTAR falha ativa: {:?}",
+        t.avisos
+    );
+}
+
+#[tokio::test]
+async fn entrega_limpa_nao_gera_aviso_de_falha() {
+    let pool = banco().await;
+    semear_com_tentativas(&pool, "delivered", 0).await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    let linha_hub = t.linha_do_tempo.iter().find(|e| e.fonte == "hub").expect("linha");
+    assert_eq!(linha_hub.para, "media.added", "sem falha, só o tópico");
+    assert!(
+        !t.avisos.iter().any(|a| a.contains("FALHA") || a.contains("historico")),
+        "entrega limpa não gera aviso: {:?}",
+        t.avisos
+    );
+}

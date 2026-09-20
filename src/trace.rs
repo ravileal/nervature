@@ -181,6 +181,33 @@ pub async fn trace(pool: &SqlitePool, kind: &str, valor: &str) -> Result<Trace> 
         });
     }
 
+    // E15: avisa sobre FALHA ATIVA — nao sobre falha historica ja' resolvida.
+    //
+    // O que este aviso conserta: eu registrei o E14 como "tres features paradas" porque o trace
+    // mostrava permanent_failure nas linhas. Mas aquelas falhas eram de uma janela de 26 min de
+    // setup, ja' resolvidas — e o trace nao distinguia. Agora ele distingue, e so' alerta o que
+    // realmente pede acao.
+    let falhas_ativas: Vec<&EloTrace> = linha
+        .iter()
+        .filter(|e| (e.para.contains("(FALHA)")))
+        .collect();
+    if !falhas_ativas.is_empty() {
+        avisos.push(format!(
+            "{} entrega(s) com FALHA ATIVA — pede acao (as marcadas 'ok apos N falhas' foram resolvidas)",
+            falhas_ativas.len()
+        ));
+    }
+
+    let resolvidas = linha
+        .iter()
+        .filter(|e| e.para.contains("(ok apos") || e.para.contains("(ok após"))
+        .count();
+    if resolvidas > 0 && falhas_ativas.is_empty() {
+        avisos.push(format!(
+            "{resolvidas} entrega(s) falharam no passado e foram concluidas depois — historico, nao problema"
+        ));
+    }
+
     Ok(Trace {
         kind: kind.to_string(),
         valor: valor.to_string(),
@@ -254,16 +281,33 @@ fn resumo_do_payload(payload: &str) -> String {
     if partes.is_empty() { String::new() } else { format!(" — {}", partes.join(" ")) }
 }
 
-/// Os topicos para onde um evento foi entregue.
+/// Os tópicos para onde um evento foi entregue, **com o estado honesto da entrega**.
 ///
-/// A ligacao e' `deliveries -> subscribers -> topics` (descoberto medindo: `deliveries` NAO tem
-/// `topic_id` — quem tem o topico e' o SUBSCRIBER, e a delivery aponta para ele). A primeira
-/// versao da query juntava direto com `topics` e falhava com "no such column: d.topic_id".
+/// A ligação é `deliveries -> subscribers -> topics` (descoberto medindo: `deliveries` NÃO tem
+/// `topic_id` — quem tem o tópico é o SUBSCRIBER). A primeira versão da query juntava direto com
+/// `topics` e falhava com "no such column: d.topic_id".
 ///
-/// Devolve tambem o status, porque "para onde foi" sem "e chegou?" conta metade da historia.
+/// **O ponto do E15:** mostrar o status cru da delivery fazia o trace parecer quebrado. Uma falha
+/// de configuração de 26 min deixou 37 `permanent_failure` que continuaram aparecendo *depois* de
+/// resolvidos — e eu registrei "três features paradas" com base nisso. O status da DELIVERY não é
+/// o estado atual: a delivery pode ter falhado 5x ontem e sido entregue hoje.
+///
+/// Por isso o estado sai da comparação entre o que a delivery é agora e o que as TENTATIVAS
+/// dizem que ela passou:
+///   - `ok`           — entregue, sem histórico de falha
+///   - `ok (após N)`  — entregue, MAS falhou N vezes antes (a falha foi resolvida)
+///   - `FALHA`        — falhou de forma permanente AGORA (é o único caso que pede ação)
+///   - `tentando`     — em andamento
+///
+/// Sem isso, "FALHA histórica resolvida" e "FALHA ativa" ficam indistinguíveis — e o trace mente
+/// por omissão sobre qual das duas é.
 async fn topicos_do_evento(pool: &SqlitePool, event_id: i64) -> Result<Vec<String>> {
-    let linhas: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT t.name, d.status FROM deliveries d \
+    let linhas: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT t.name, d.status, \
+                (SELECT COUNT(*) FROM attempts a \
+                 WHERE a.delivery_id = d.id AND (a.exit_code IS NOT NULL AND a.exit_code <> 0 \
+                                                 OR a.status_http IS NOT NULL AND a.status_http >= 400)) \
+         FROM deliveries d \
          JOIN subscribers s ON s.id = d.subscriber_id \
          LEFT JOIN topics t ON t.id = s.topic_id \
          WHERE d.event_id = ? ORDER BY t.name",
@@ -272,15 +316,18 @@ async fn topicos_do_evento(pool: &SqlitePool, event_id: i64) -> Result<Vec<Strin
     .fetch_all(pool)
     .await
     .context("buscando topicos do evento")?;
+
     Ok(linhas
         .into_iter()
-        .map(|(n, st)| {
-            // so' marca o status quando NAO foi entregue: "ok" em toda linha vira ruido
-            if st == "delivered" {
-                n
-            } else {
-                format!("{n}({st})")
-            }
+        .map(|(nome, status, falhas)| {
+            let estado = match status.as_str() {
+                "delivered" if falhas == 0 => nome,
+                "delivered" => format!("{nome} (ok após {falhas} falha{})", if falhas == 1 { "" } else { "s" }),
+                "permanent_failure" => format!("{nome} (FALHA)"),
+                "pending" | "temporary_failure" | "delivering" => format!("{nome} (tentando)"),
+                _ => format!("{nome} ({status})"),
+            };
+            estado
         })
         .collect())
 }
