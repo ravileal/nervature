@@ -1,0 +1,222 @@
+//! E13 etapa 4 — testes da CORRELACAO.
+//!
+//! O que estes testes protegem nao e' so' "junta os dois lados": e' que o trace NAO finja
+//! ligacao quando ela nao existe. Um trace que mistura por tempo daria um resultado plausivel
+//! e falso — pior que dizer "nao correlacionado".
+use webhook_bus::db;
+use webhook_bus::trace;
+
+/// Cria um banco temporario com as tabelas reais (mesmo schema do hub).
+///
+/// O nome tem que ser unico POR TESTE, nao so' por processo: os testes rodam em threads no mesmo
+/// processo, e usar so' o `pid` fazia todos abrirem o MESMO arquivo — o primeiro que rodava
+/// deixava o banco "malformed" para os outros (visto: 7 de 7 falhando com "database disk image
+/// is malformed"). Um contador atomico resolve.
+async fn banco() -> sqlx::SqlitePool {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let caminho = format!("/tmp/trace-test-{}-{}.db", std::process::id(), n);
+    for sufixo in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{caminho}{sufixo}"));
+    }
+    db::init(&caminho).await.expect("banco de teste")
+}
+
+async fn inserir_transacao(pool: &sqlx::SqlitePool, chave: Option<&str>, kind: Option<&str>) {
+    // INSERT direto: o teste isola a CONSULTA do trace, nao o caminho do proxy (que ja' tem
+    // seus proprios testes). Aqui o que importa e' a juncao.
+    sqlx::query(
+        "INSERT INTO proxied_requests \
+         (source, destination, method, path, status_http, request_bytes, response_bytes, ms, error, created_at, \
+          request_truncated, response_truncated, correlation_key, correlation_kind) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+    )
+    .bind("172.22.0.8")
+    .bind("sonarr:8989")
+    .bind("GET")
+    .bind("/api/v3/series")
+    .bind(200_i64)
+    .bind(0_i64)
+    .bind(6367_i64)
+    .bind(12_i64)
+    .bind(Option::<String>::None)
+    .bind("2026-09-20T10:00:00Z")
+    .bind(chave)
+    .bind(kind)
+    .execute(pool)
+    .await
+    .expect("insere transacao");
+}
+
+async fn inserir_evento(pool: &sqlx::SqlitePool, payload: &str) {
+    // `events.topic_id` referencia `topics(id)` (foreign_keys(true) esta' ligado no init), entao
+    // o topico tem que existir antes. Aprendido com o erro "FOREIGN KEY constraint failed".
+    sqlx::query("INSERT OR IGNORE INTO topics (id, name, description, created_at) VALUES (1, 'media', 'eventos de midia', '2026-09-20T00:00:00Z')")
+        .execute(pool)
+        .await
+        .expect("insere topico");
+    sqlx::query(
+        "INSERT INTO events (topic_id, payload, headers, idempotency_key, received_em) \
+         VALUES (1, ?, NULL, 'k1', '2026-09-20T10:00:05Z')",
+    )
+    .bind(payload)
+    .execute(pool)
+    .await
+    .expect("insere evento");
+}
+
+#[tokio::test]
+async fn junta_proxy_e_hub_pela_chave() {
+    let pool = banco().await;
+    inserir_transacao(&pool, Some("371310"), Some("tvdb")).await;
+    inserir_evento(
+        &pool,
+        r#"{"source":"sonarr","event":"Download","tvdb_id":371310,"series_id":1,"season":3}"#,
+    )
+    .await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    assert_eq!(t.do_proxy, 1, "uma transacao do proxy");
+    assert_eq!(t.do_hub, 1, "um evento do hub");
+    assert!(t.correlacionado, "as duas fontes tem a mesma chave: tem que correlacionar");
+    assert_eq!(t.linha_do_tempo.len(), 2, "duas linhas na linha do tempo");
+    // ordenado por tempo (a transacao veio antes)
+    assert_eq!(t.linha_do_tempo[0].fonte, "proxy");
+    assert_eq!(t.linha_do_tempo[1].fonte, "hub");
+}
+
+#[tokio::test]
+async fn so_proxy_nao_finge_correlacao() {
+    let pool = banco().await;
+    inserir_transacao(&pool, Some("371310"), Some("tvdb")).await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    assert_eq!(t.do_proxy, 1);
+    assert_eq!(t.do_hub, 0);
+    assert!(!t.correlacionado, "sem evento do hub, NAO pode dizer que correlacionou");
+    assert!(
+        t.avisos.iter().any(|a| a.contains("so' o proxy")),
+        "tem que AVISAR que so' um lado respondeu: {:?}",
+        t.avisos
+    );
+}
+
+#[tokio::test]
+async fn so_hub_nao_finge_correlacao() {
+    let pool = banco().await;
+    inserir_evento(&pool, r#"{"source":"sonarr","event":"Grab","tvdb_id":371310}"#).await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    assert_eq!(t.do_proxy, 0);
+    assert_eq!(t.do_hub, 1);
+    assert!(!t.correlacionado);
+    assert!(t.avisos.iter().any(|a| a.contains("so' o hub")));
+}
+
+#[tokio::test]
+async fn chave_de_outro_tipo_nao_colide() {
+    let pool = banco().await;
+    // o MESMO valor "1" como kinds diferentes: a medicao do E12 mostrou que `id=1` do Seerr e
+    // `id=1` do Sonarr sao coisas distintas, e a consulta tem que respeitar o tipo.
+    //
+    // Correcao do teste: o evento E' achado (a busca por LIKE e' ampla de proposito, porque o
+    // hub guarda o payload cru com nomes de campo variados). O que NAO pode acontecer e' o trace
+    // tratar o `series_id=1` como se fosse `tvdb=1`. Ou seja: o teste tem que olhar o NOME do id
+    // reportado, nao a presenca do evento — a primeira versao verificava a coisa errada.
+    inserir_transacao(&pool, Some("1"), Some("tvdb")).await;
+    inserir_evento(&pool, r#"{"source":"sonarr","event":"Grab","series_id":1}"#).await;
+
+    let t = trace::trace(&pool, "tvdb", "1").await.expect("trace");
+    assert_eq!(t.do_proxy, 1, "acha a transacao ancorada em tvdb=1");
+
+    let ids: Vec<(String, String)> = t
+        .linha_do_tempo
+        .iter()
+        .flat_map(|e| e.ids.iter().cloned())
+        .collect();
+
+    // o id do evento tem que vir NOMEADO como series_id...
+    assert!(
+        ids.iter().any(|(n, v)| n == "series_id" && v == "1"),
+        "o id do evento deve aparecer com o nome real (series_id): {ids:?}"
+    );
+    // ...e NUNCA como tvdb
+    assert!(
+        !ids.iter().any(|(n, v)| n == "tvdb" && v == "1"),
+        "o series_id=1 do Sonarr NAO pode ser reportado como tvdb=1: {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn titulo_que_contem_o_numero_nao_vira_falso_positivo() {
+    let pool = banco().await;
+    // o payload cita 371310 dentro de um TITULO, nao de um campo de id
+    inserir_evento(
+        &pool,
+        r#"{"source":"sonarr","event":"Download","title":"Episodio 371310 da serie"}"#,
+    )
+    .await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    // a busca por LIKE acha (o numero esta' no payload), mas os IDS extraidos nao o listam
+    // como tvdb: o trace registra o evento, e o teste garante que o id nao aparece como tvdb
+    let ids_do_evento: Vec<String> = t
+        .linha_do_tempo
+        .iter()
+        .flat_map(|e| e.ids.iter())
+        .map(|(_, v)| v.clone())
+        .collect();
+    assert!(
+        !ids_do_evento.contains(&"371310".to_string()),
+        "o numero dentro de um TITULO nao pode ser reportado como id — ids: {ids_do_evento:?}"
+    );
+}
+
+#[tokio::test]
+async fn nada_encontrado_devolve_vazio_e_avisa() {
+    let pool = banco().await;
+    let t = trace::trace(&pool, "tvdb", "999999999").await.expect("trace");
+    assert_eq!(t.do_proxy, 0);
+    assert_eq!(t.do_hub, 0);
+    assert!(!t.correlacionado);
+    assert!(t.linha_do_tempo.is_empty());
+    assert!(!t.avisos.is_empty(), "tem que dizer que nao achou nada");
+}
+
+#[tokio::test]
+async fn chaves_relacionadas_ligam_o_hash_ao_titulo() {
+    let pool = banco().await;
+    // a transacao do titulo carrega o hash no `extracted`
+    sqlx::query(
+        "INSERT INTO proxied_requests \
+         (source, destination, method, path, status_http, request_bytes, response_bytes, ms, error, created_at, \
+          request_truncated, response_truncated, correlation_key, correlation_kind, extracted) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,0,0,?,?,?)",
+    )
+    .bind("172.22.0.3")
+    .bind("vpn:9091")
+    .bind("POST")
+    .bind("extraido:/transmission/rpc")
+    .bind(200_i64)
+    .bind(0_i64)
+    .bind(0_i64)
+    .bind(0_i64)
+    .bind(Option::<String>::None)
+    .bind("2026-09-20T10:00:00Z")
+    .bind("371310")
+    .bind("tvdb")
+    .bind(r#"{"hashString":"FA27479E6A77DB25748BF7DA62108D9506F931E5","tvdb":"371310"}"#)
+    .execute(&pool)
+    .await
+    .expect("insere");
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    assert!(
+        t.chaves_relacionadas
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case("FA27479E6A77DB25748BF7DA62108D9506F931E5")),
+        "o hash do mesmo titulo tem que aparecer como chave relacionada: {:?}",
+        t.chaves_relacionadas
+    );
+}

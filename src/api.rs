@@ -6,6 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde::Serialize;
+use crate::trace;
 use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -46,6 +47,7 @@ pub fn router(state: AppState) -> Router {
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
         .route("/proxied", get(list_proxied))
+        .route("/trace", get(get_trace))
         .with_state(state)
 }
 
@@ -372,6 +374,60 @@ async fn list_proxied(
     {
         Ok(itens) => json_status(StatusCode::OK, &itens),
         Err(e) => error_internal(&e),
+    }
+}
+
+/// E13 etapa 4 — a consulta do trace.
+///
+/// `GET /trace?tvdb=371310` ou `GET /trace?torrent=<hash>`. O parametro e' o TIPO da ancora
+/// (`tvdb`, `tmdb`, `imdb`, `torrent`, `path`), e o valor vem junto — assim nao ha' ambiguidade
+/// entre "o numero 1 como tvdbId" e "o numero 1 como id interno", que a medicao do E12 mostrou
+/// serem coisas diferentes.
+#[derive(Debug, Deserialize)]
+struct FiltroTrace {
+    tvdb: Option<String>,
+    tmdb: Option<String>,
+    imdb: Option<String>,
+    torrent: Option<String>,
+    path: Option<String>,
+}
+
+async fn get_trace(
+    State(state): State<AppState>,
+    Query(f): Query<FiltroTrace>,
+) -> impl IntoResponse {
+    // Exatamente UMA ancora por consulta: aceitar varias misturaria traces de titulos
+    // diferentes numa resposta so', e o usuario nao saberia qual linha veio de qual.
+    let escolhida = [
+        ("tvdb", f.tvdb),
+        ("tmdb", f.tmdb),
+        ("imdb", f.imdb),
+        ("torrent", f.torrent),
+        ("path", f.path),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.map(|v| (k, v)))
+    .collect::<Vec<_>>();
+
+    match escolhida.len() {
+        1 => {
+            let (kind, valor) = &escolhida[0];
+            match trace::trace(&state.pool, kind, valor).await {
+                Ok(t) => json_status(StatusCode::OK, &t),
+                Err(e) => error_internal(&e),
+            }
+        }
+        0 => json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({
+                "error": "informe uma ancora: ?tvdb=, ?tmdb=, ?imdb=, ?torrent= ou ?path=",
+                "exemplo": "/trace?tvdb=371310",
+            }),
+        ),
+        _ => json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "informe apenas UMA ancora por consulta"}),
+        ),
     }
 }
 
