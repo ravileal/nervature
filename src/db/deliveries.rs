@@ -200,6 +200,77 @@ pub async fn retry_delivery(pool: &SqlitePool, id: i64) -> Result<bool> {
     Ok(result.rows_affected() > 0)
 }
 
+/// Reprocessa em LOTE as deliveries que falharam de forma permanente.
+///
+/// Por que em lote: o retry por id existe (`retry_delivery`) e funciona, mas uma falha de
+/// configuracao — como a chave ausente que produziu 37 `permanent_failure` no e2e — torna o
+/// reprocessamento um-a-um impraticavel. Medido: os 37 casos sao 12 EVENTOS x 3 subscribers.
+///
+/// O filtro por `subscriber` e por `topic` existe porque reprocessar tudo cegamente repete
+/// erros que nao fazem mais sentido (um payload antigo, um subscriber removido). O chamador
+/// escolhe o escopo.
+///
+/// Devolve quantas foram recolocadas na fila.
+pub async fn retry_falhas(
+    pool: &SqlitePool,
+    subscriber: Option<&str>,
+    topic: Option<&str>,
+    limite: i64,
+) -> Result<i64> {
+    let now = now();
+
+    // `COALESCE` nos filtros: sem argumento, nao filtra. Construir o SQL com bind opcional e'
+    // mais seguro que concatenar string (o valor nunca vira SQL).
+    let sql = "UPDATE deliveries SET status = 'pending', attempts = 0, \
+                      next_attempt_at = ?, last_error = NULL, updated_at = ? \
+               WHERE status = 'permanent_failure' \
+                 AND (? IS NULL OR subscriber_id IN (SELECT id FROM subscribers WHERE name = ?)) \
+                 AND (? IS NULL OR EXISTS (SELECT 1 FROM deliveries d2 \
+                        JOIN subscribers s2 ON s2.id = d2.subscriber_id \
+                        JOIN topics t2 ON t2.id = s2.topic_id \
+                        WHERE d2.id = deliveries.id AND t2.name = ?)) \
+                 AND id IN (SELECT id FROM deliveries WHERE status = 'permanent_failure' \
+                            ORDER BY id ASC LIMIT ?)";
+
+    let r = sqlx::query(sql)
+        .bind(&now)
+        .bind(&now)
+        .bind(subscriber)
+        .bind(subscriber)
+        .bind(topic)
+        .bind(topic)
+        .bind(limite)
+        .execute(pool)
+        .await
+        .context("reprocessando falhas em lote")?;
+
+    Ok(r.rows_affected() as i64)
+}
+
+/// Conta as falhas permanentes, com o mesmo escopo do `retry_falhas` — para o chamador saber o
+/// tamanho do lote ANTES de disparar (e poder pedir confirmacao quando for grande).
+pub async fn contar_falhas(
+    pool: &SqlitePool,
+    subscriber: Option<&str>,
+    topic: Option<&str>,
+) -> Result<i64> {
+    let sql = "SELECT COUNT(*) FROM deliveries d \
+               JOIN subscribers s ON s.id = d.subscriber_id \
+               LEFT JOIN topics t ON t.id = s.topic_id \
+               WHERE d.status = 'permanent_failure' \
+                 AND (? IS NULL OR s.name = ?) \
+                 AND (? IS NULL OR t.name = ?)";
+    let (n,): (i64,) = sqlx::query_as(sql)
+        .bind(subscriber)
+        .bind(subscriber)
+        .bind(topic)
+        .bind(topic)
+        .fetch_one(pool)
+        .await
+        .context("contando falhas")?;
+    Ok(n)
+}
+
 pub async fn deliveries_por_status(pool: &SqlitePool) -> Result<Vec<(String, i64)>> {
     let linhas =
         sqlx::query_as::<_, (String, i64)>("SELECT status, COUNT(*) FROM deliveries GROUP BY status")

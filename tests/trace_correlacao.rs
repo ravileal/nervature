@@ -220,3 +220,76 @@ async fn chaves_relacionadas_ligam_o_hash_ao_titulo() {
         t.chaves_relacionadas
     );
 }
+
+/// E14 — o reprocessamento em lote.
+///
+/// Por que estes testes: o `permanent_failure` de configuracao (chave ausente) deixou 37
+/// registros que nao tinham caminho operacional de reprocessamento. O retry por id existe, mas
+/// e' um-a-um. Estes testes fixam o comportamento do lote — inclusive os FILTROS, que sao o que
+/// evita reprocessar erros que nao fazem mais sentido.
+use webhook_bus::db::deliveries as dbd;
+
+async fn semear_falhas(pool: &sqlx::SqlitePool, quantas: usize, subscriber: &str) {
+    sqlx::query("INSERT OR IGNORE INTO topics (id, name, description, created_at) VALUES (1, 'media.added', 'x', '2026-09-20T00:00:00Z')")
+        .execute(pool).await.expect("topico");
+    sqlx::query("INSERT OR IGNORE INTO subscribers (id, topic_id, name, url, active, max_attempts, backoff_ms, created_at, kind, command, timeout_ms) VALUES (1, 1, ?, NULL, 1, 3, 1000, '2026-09-20T00:00:00Z', 'command', 'x', 1000)")
+        .bind(subscriber).execute(pool).await.expect("subscriber");
+    sqlx::query("INSERT INTO events (topic_id, payload, headers, idempotency_key, received_em) VALUES (1, '{}', NULL, 'k', '2026-09-20T00:00:00Z')")
+        .execute(pool).await.expect("evento");
+    for _ in 0..quantas {
+        sqlx::query("INSERT INTO deliveries (event_id, subscriber_id, status, attempts, created_at, updated_at) VALUES (1, 1, 'permanent_failure', 3, '2026-09-20T00:00:00Z', '2026-09-20T00:00:00Z')")
+            .execute(pool).await.expect("delivery");
+    }
+}
+
+#[tokio::test]
+async fn conta_e_reprocessa_em_lote() {
+    let pool = banco().await;
+    semear_falhas(&pool, 5, "license-br").await;
+
+    let n = dbd::contar_falhas(&pool, None, None).await.expect("conta");
+    assert_eq!(n, 5);
+
+    let mexidas = dbd::retry_falhas(&pool, None, None, 100).await.expect("retry");
+    assert_eq!(mexidas, 5, "reprocessa as 5");
+
+    let restam = dbd::contar_falhas(&pool, None, None).await.expect("conta");
+    assert_eq!(restam, 0, "nao sobra falha permanente");
+}
+
+#[tokio::test]
+async fn o_filtro_de_subscriber_limita_o_lote() {
+    let pool = banco().await;
+    semear_falhas(&pool, 3, "license-br").await;
+
+    // filtro por um subscriber que NAO e' o das falhas: nao mexe em nada
+    let n = dbd::contar_falhas(&pool, Some("outro-sub"), None).await.expect("conta");
+    assert_eq!(n, 0, "o filtro isola por subscriber");
+
+    let mexidas = dbd::retry_falhas(&pool, Some("outro-sub"), None, 100).await.expect("retry");
+    assert_eq!(mexidas, 0, "nao pode reprocessar falha de outro subscriber");
+}
+
+#[tokio::test]
+async fn o_limite_e_respeitado() {
+    let pool = banco().await;
+    semear_falhas(&pool, 5, "license-br").await;
+
+    let mexidas = dbd::retry_falhas(&pool, None, None, 2).await.expect("retry");
+    assert_eq!(mexidas, 2, "o limite corta o lote");
+
+    let restam = dbd::contar_falhas(&pool, None, None).await.expect("conta");
+    assert_eq!(restam, 3, "as outras continuam falhas, para o proximo lote");
+}
+
+#[tokio::test]
+async fn so_mexe_em_falha_permanente() {
+    let pool = banco().await;
+    semear_falhas(&pool, 1, "license-br").await;
+    // uma delivery ja' entregue nao pode voltar para a fila
+    sqlx::query("INSERT INTO deliveries (event_id, subscriber_id, status, attempts, created_at, updated_at) VALUES (1, 1, 'delivered', 1, '2026-09-20T00:00:00Z', '2026-09-20T00:00:00Z')")
+        .execute(&pool).await.expect("delivery entregue");
+
+    let mexidas = dbd::retry_falhas(&pool, None, None, 100).await.expect("retry");
+    assert_eq!(mexidas, 1, "so' a que falhou");
+}

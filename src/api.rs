@@ -46,6 +46,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ingest", post(ingest))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
+        .route("/deliveries/retry-falhas", post(post_retry_falhas))
         .route("/proxied", get(list_proxied))
         .route("/trace", get(get_trace))
         .with_state(state)
@@ -428,6 +429,77 @@ async fn get_trace(
             StatusCode::BAD_REQUEST,
             &json!({"error": "informe apenas UMA ancora por consulta"}),
         ),
+    }
+}
+
+/// E14 — reprocessa em LOTE as deliveries com falha permanente.
+///
+/// `POST /deliveries/retry-falhas` — sem corpo, devolve QUANTAS seriam reprocessadas (nao
+/// reprocessa nada). E' o "dry-run", para o operador ver o tamanho antes de agir.
+///
+/// `POST /deliveries/retry-falhas?confirmar=1` — reprocessa de fato. Exige a confirmacao
+/// explicita porque a operacao mexe em muitas linhas de uma vez: um `curl` distraido no
+/// endpoint errado nao pode recolocar centenas de entregas falhas na fila.
+///
+/// Filtros opcionais: `?subscriber=nome` e `?topic=nome`. `?limite=N` (padrao 100, max 1000).
+///
+/// Por que existe: a falha de configuracao do e2e (chave ausente) deixou 37 `permanent_failure`
+/// que continuam listados e fazem o trace parecer quebrado. O retry por id funciona, mas 37
+/// chamadas manuais nao e' caminho operacional.
+#[derive(Debug, Deserialize)]
+struct FiltroRetryFalhas {
+    subscriber: Option<String>,
+    topic: Option<String>,
+    limite: Option<i64>,
+    confirmar: Option<String>,
+}
+
+async fn post_retry_falhas(
+    State(state): State<AppState>,
+    Query(f): Query<FiltroRetryFalhas>,
+) -> impl IntoResponse {
+    let limite = f.limite.unwrap_or(100).clamp(1, 1000);
+    let sub = f.subscriber.as_deref();
+    let top = f.topic.as_deref();
+
+    // Sempre conta primeiro: o numero e' a informacao principal da resposta, tanto no dry-run
+    // quanto na execucao (o operador precisa saber o tamanho do que mexeu).
+    let quantas = match db::contar_falhas(&state.pool, sub, top).await {
+        Ok(n) => n,
+        Err(e) => return error_internal(&e),
+    };
+
+    let confirmado = f.confirmar.as_deref() == Some("1") || f.confirmar.as_deref() == Some("true");
+    if !confirmado {
+        return json_status(
+            StatusCode::OK,
+            &json!({
+                "modo": "dry-run",
+                "falhas_no_escopo": quantas,
+                "seriam_reprocessadas": quantas.min(limite),
+                "limite": limite,
+                "filtros": { "subscriber": sub, "topic": top },
+                "para_executar": format!(
+                    "/deliveries/retry-falhas?confirmar=1&limite={limite}{}{}",
+                    sub.map(|s| format!("&subscriber={s}")).unwrap_or_default(),
+                    top.map(|t| format!("&topic={t}")).unwrap_or_default(),
+                ),
+            }),
+        );
+    }
+
+    match db::retry_falhas(&state.pool, sub, top, limite).await {
+        Ok(n) => json_status(
+            StatusCode::ACCEPTED,
+            &json!({
+                "modo": "executado",
+                "recolocadas_na_fila": n,
+                "falhas_no_escopo_antes": quantas,
+                "restantes": (quantas - n).max(0),
+                "filtros": { "subscriber": sub, "topic": top },
+            }),
+        ),
+        Err(e) => error_internal(&e),
     }
 }
 
