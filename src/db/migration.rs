@@ -58,6 +58,26 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_updated ON deliveries(updated_at);
 CREATE INDEX IF NOT EXISTS idx_deliveries_subscriber ON deliveries(subscriber_id);
 CREATE INDEX IF NOT EXISTS idx_attempts_delivery ON attempts(delivery_id);
 CREATE INDEX IF NOT EXISTS idx_events_key ON events(idempotency_key);
+
+-- E4: proxy transparente. Uma linha por transacao Leste-Oeste interceptada. METADADOS
+-- apenas (decisao do usuario): nada de corpo/payload/token aqui. A retencao acompanha a
+-- mesma do hub (`--retention-days`), entao a limpeza automatica ja' cobre esta tabela.
+CREATE TABLE IF NOT EXISTS proxied_requests (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,               -- de onde veio (nome do servico ou IP do container)
+    destination TEXT NOT NULL,          -- para onde foi (host:porta resolvido)
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status_http INTEGER,                -- status do response do destino
+    request_bytes INTEGER NOT NULL DEFAULT 0,
+    response_bytes INTEGER NOT NULL DEFAULT 0,
+    ms INTEGER,                         -- duracao da transacao
+    error TEXT,                         -- falha de conexao/encaminhamento, se houver
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proxied_created ON proxied_requests(created_at);
+CREATE INDEX IF NOT EXISTS idx_proxied_destination ON proxied_requests(destination);
+CREATE INDEX IF NOT EXISTS idx_proxied_source ON proxied_requests(source);
 "#;
 
 /// Recria `subscribers` with `url` opcional, preservando the dados. Necessario

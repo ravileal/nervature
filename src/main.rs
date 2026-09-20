@@ -12,7 +12,7 @@ use webhook_bus::api::{self, AppState};
 use webhook_bus::cache::SubscriberCache;
 use webhook_bus::destinations::{ExecutorConfig, DeliveryContext, Executor};
 use webhook_bus::routes::EventsConfig;
-use webhook_bus::{backup, db, dispatcher, cleanup, provision, retention};
+use webhook_bus::{backup, db, dispatcher, cleanup, provision, retention, proxy, proxy_server};
 #[derive(Debug, Parser)]
 #[command(name = "webhook-bus", version, about = "Hub of events by webhook")]
 struct Args {
@@ -74,6 +74,12 @@ struct Args {
     /// never and automatico, and the typo in the file not can tirar delivery of the ar.
     #[arg(long, default_value_t = false)]
     config_prune: bool,
+
+    /// Config do proxy transparente (E4): arquivo PROPRIO, separado do `--config`.
+    /// Vazio = proxy desligado. A decisao do usuario foi "sempre ligado", entao em producao
+    /// este arquivo sempre existe — a flag vazia serve para rodar o hub sem proxy (testes).
+    #[arg(long = "proxy-config", default_value = "")]
+    proxy_config: String,
 }
 
 #[tokio::main]
@@ -242,6 +248,39 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&endereco).await?;
     tracing::info!("webhook-bus ouvindo in http://{}", endereco);
 
+    // E4 — o proxy transparente sobe JUNTO (decisao do usuario: "sempre ligado"). Ele escuta
+    // numa porta propria e e' o alvo dos nomes de servico que devem ser interceptados.
+    let proxy_task = if args.proxy_config.trim().is_empty() {
+        info!("proxy transparente desligado (sem --proxy-config)");
+        None
+    } else {
+        let cfg = proxy::ProxyConfig::carregar(PathBuf::from(&args.proxy_config).as_path())?;
+        let porta = cfg.listen_port;
+        let servicos = cfg.destinations.len();
+        let bypass = cfg.bypass.ingress.len() + cfg.bypass.egress.len() + cfg.bypass.services.len();
+        let estado_proxy = proxy_server::ProxyState::novo(pool.clone(), cfg);
+
+        let endereco_proxy = format!("0.0.0.0:{porta}");
+        let listener_proxy = tokio::net::TcpListener::bind(&endereco_proxy).await?;
+        info!(porta, servicos, regras_bypass = bypass, "proxy transparente ouvindo (E4)");
+
+        let encerrar_proxy = encerrar_tx.clone();
+        let shutdown_proxy = async move {
+            wait_shutdown().await;
+            let _ = encerrar_proxy.send(true);
+        };
+
+        Some(tokio::spawn(async move {
+            let app_proxy = proxy_server::router(estado_proxy).into_make_service_with_connect_info::<std::net::SocketAddr>();
+            if let Err(e) = axum::serve(listener_proxy, app_proxy)
+                .with_graceful_shutdown(shutdown_proxy)
+                .await
+            {
+                tracing::error!("proxy encerrado com erro: {e}");
+            }
+        }))
+    };
+
     let encerrar_http = encerrar_tx.clone();
     let shutdown = async move {
         wait_shutdown().await;
@@ -267,6 +306,10 @@ async fn main() -> Result<()> {
     retention_task.abort();
     if let Some(tarefa) = backup_task {
         tarefa.abort();
+    }
+    // O proxy encerrou junto do http (mesmo `encerrar_tx`); so' aguardamos a task sair.
+    if let Some(tarefa) = proxy_task {
+        let _ = tokio::time::timeout(Duration::from_secs(5), tarefa).await;
     }
 
     let returned = db::recover_delivering(&pool).await.unwrap_or(0);

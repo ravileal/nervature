@@ -6,12 +6,14 @@ pub mod subscribers;
 pub mod deliveries;
 pub mod events;
 pub mod migration;
+pub mod proxied;
 pub mod topics;
 
 pub use subscribers::*;
 pub use deliveries::*;
 pub use events::*;
 pub use migration::*;
+pub use proxied::*;
 pub use topics::*;
 
 pub fn now() -> String {

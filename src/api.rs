@@ -45,6 +45,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ingest", post(ingest))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
+        .route("/proxied", get(list_proxied))
         .with_state(state)
 }
 
@@ -90,12 +91,20 @@ async fn coletar_metrics(pool: &SqlitePool) -> anyhow::Result<Value> {
         deliveries.insert(status, json!(total));
     }
 
+    let mut proxied = Map::new();
+    for (destino, total) in db::proxied_por_destino(pool).await? {
+        proxied.insert(destino, json!(total));
+    }
+    let proxied_total = db::count(pool, "SELECT COUNT(*) FROM proxied_requests").await?;
+
     Ok(json!({
         "events_total": events_total,
         "deliveries": Value::Object(deliveries),
         "attempts_total": attempts_total,
         "topics": topics,
         "subscribers": subscribers,
+        "proxied_total": proxied_total,
+        "proxied": Value::Object(proxied),
     }))
 }
 
@@ -335,6 +344,33 @@ async fn list_deliveries(
     .await
     {
         Ok(deliveries) => json_status(StatusCode::OK, &deliveries),
+        Err(e) => error_internal(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FiltroProxied {
+    source: Option<String>,
+    destination: Option<String>,
+    limite: Option<i64>,
+}
+
+/// E4 — a visao "de onde veio e para onde vai": as transacoes interceptadas, mais recentes
+/// primeiro, com filtro por origem e destino. So' metadados.
+async fn list_proxied(
+    State(state): State<AppState>,
+    Query(filtro): Query<FiltroProxied>,
+) -> impl IntoResponse {
+    let limite = filtro.limite.unwrap_or(100).clamp(1, 1000);
+    match db::list_proxied(
+        &state.pool,
+        filtro.source.as_deref(),
+        filtro.destination.as_deref(),
+        limite,
+    )
+    .await
+    {
+        Ok(itens) => json_status(StatusCode::OK, &itens),
         Err(e) => error_internal(&e),
     }
 }

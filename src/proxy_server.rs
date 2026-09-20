@@ -1,0 +1,221 @@
+//! E4 — proxy transparente: o servidor que intercepta e encaminha, registrando METADADOS.
+//!
+//! Escopo (decisao do usuario): **tudo que nao sai da rede**, menos o `bypass` declarado na
+//! config. Log = metadados (sem corpo). Sempre ligado. Tabela de rotas em arquivo proprio.
+//!
+//! Como a interceptacao e' transparente: o cliente continua pedindo o MESMO host de sempre
+//! (ex.: `sonarr:8989`), e o registro de rede do Docker aponta esse nome para o proxy. O
+//! proxy le o `Host` original, consulta o `destinations` da config para achar o alvo real,
+//! encaminha, e grava a transacao. **Nenhum container cliente e' editado.**
+//!
+//! O que se grava por transacao: `source` (quem pediu), `destination` (para onde FOI de
+//! verdade), metodo, caminho, status, bytes de request/response, ms e erro de conexao.
+//! Corpo NUNCA — nem de request nem de response.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use sqlx::SqlitePool;
+use std::net::SocketAddr;
+use tracing::{info, warn};
+
+use crate::db;
+use crate::proxy::ProxyConfig;
+
+/// Teto do corpo que aceitamos bufferizar. Acima disso devolvemos 413 em vez de estourar
+/// memoria: o proxy e' de **metadados** — nao e' caminho para trafego pesado (midia).
+const MAX_BODY: usize = 8 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct ProxyState {
+    pub pool: SqlitePool,
+    pub config: Arc<ProxyConfig>,
+    pub client: reqwest::Client,
+}
+
+impl ProxyState {
+    pub fn novo(pool: SqlitePool, config: ProxyConfig) -> Self {
+        // Redirect: o proxy nao segue sozinho. Se o destino responde 3xx, o cliente decide —
+        // seguir aqui trocaria o alvo do log (e o `Location` e' do cliente, nao nosso).
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("cliente HTTP do proxy");
+
+        Self {
+            pool,
+            config: Arc::new(config),
+            client,
+        }
+    }
+}
+
+pub fn router(state: ProxyState) -> Router {
+    Router::new().fallback(encaminhar).with_state(state)
+}
+
+/// Toda e qualquer request cai aqui (fallback): e' o que a torna "transparente".
+async fn encaminhar(
+    State(state): State<ProxyState>,
+    ConnectInfo(remoto): ConnectInfo<SocketAddr>,
+    req: Request<Body>,
+) -> Response {
+    let inicio = Instant::now();
+    let (partes, corpo) = req.into_parts();
+
+    let metodo = partes.method.clone();
+    let caminho = partes
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".into());
+
+    // O Host original e' quem diz o alvo. Sem ele nao ha' proxy possivel.
+    let host = header_host(&partes.headers).unwrap_or_default();
+    let origem = format!("{}", remoto.ip());
+
+    // A regra do escopo, em codigo: intercepta tudo que nao sai da rede (menos o bypass).
+    if host.is_empty() || !state.config.deve_interceptar(&host) {
+        info!(
+            alvo = %host,
+            caminho = %caminho,
+            "proxy: fora do escopo (bypass) — nao interceptado"
+        );
+        return (StatusCode::BAD_GATEWAY, "proxy: destino fora do escopo").into_response();
+    }
+
+    let destino = state.config.destino_real(&host);
+    let esquema = if partes.uri.scheme_str() == Some("https") {
+        "https"
+    } else {
+        "http"
+    };
+    let url = format!("{esquema}://{destino}{caminho}");
+
+    let corpo = match to_bytes(corpo, MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            registrar_log(
+                &state, &origem, &destino, metodo.as_str(), &caminho, None, 0, 0,
+                Some(inicio.elapsed().as_millis() as i64), Some("corpo acima do limite (413)"),
+            );
+            return (StatusCode::PAYLOAD_TOO_LARGE, "corpo acima do limite do proxy").into_response();
+        }
+    };
+    let request_bytes = corpo.len() as i64;
+
+    let mut pedido = state.client.request(
+        reqwest::Method::from_bytes(metodo.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
+        &url,
+    );
+
+    // Repassa os headers, menos os que quebram o encaminhamento (hop-by-hop) e o Host
+    // (o alvo tem o proprio). O `X-Forwarded-For` preserva a origem real para o destino.
+    for (nome, valor) in partes.headers.iter() {
+        let n = nome.as_str().to_lowercase();
+        if matches!(n.as_str(), "host" | "connection" | "content-length" | "transfer-encoding") {
+            continue;
+        }
+        if let Ok(v) = valor.to_str() {
+            pedido = pedido.header(nome.as_str(), v);
+        }
+    }
+    pedido = pedido.header("X-Forwarded-For", &origem);
+    pedido = pedido.header("X-Forwarded-Proto", esquema);
+
+    let resposta = match pedido.body(corpo).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let ms = inicio.elapsed().as_millis() as i64;
+            warn!(alvo = %destino, erro = %e, "proxy: falha ao alcancar o destino");
+            registrar_log(
+                &state, &origem, &destino, metodo.as_str(), &caminho, None,
+                request_bytes, 0, Some(ms), Some(&e.to_string()),
+            );
+            return (StatusCode::BAD_GATEWAY, "proxy: destino inalcancavel").into_response();
+        }
+    };
+
+    let status = resposta.status().as_u16() as i64;
+    let headers_resp = resposta.headers().clone();
+
+    // O corpo da RESPOSTA e' lido para contar bytes e repassado — mas NUNCA persistido.
+    let bytes_resp = match resposta.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            registrar_log(
+                &state, &origem, &destino, metodo.as_str(), &caminho, Some(status),
+                request_bytes, 0, Some(inicio.elapsed().as_millis() as i64), Some(&e.to_string()),
+            );
+            return (StatusCode::BAD_GATEWAY, "proxy: erro lendo a resposta").into_response();
+        }
+    };
+    let response_bytes = bytes_resp.len() as i64;
+    let ms = inicio.elapsed().as_millis() as i64;
+
+    registrar_log(
+        &state, &origem, &destino, metodo.as_str(), &caminho, Some(status),
+        request_bytes, response_bytes, Some(ms), None,
+    );
+
+    let mut saida = Response::builder()
+        .status(StatusCode::from_u16(status as u16).unwrap_or(StatusCode::OK));
+    for (nome, valor) in headers_resp.iter() {
+        let n = nome.as_str().to_lowercase();
+        if matches!(n.as_str(), "connection" | "content-length" | "transfer-encoding") {
+            continue;
+        }
+        saida = saida.header(nome.as_str(), valor);
+    }
+    saida.body(Body::from(bytes_resp)).unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "proxy: erro montando a resposta").into_response()
+    })
+}
+
+fn header_host(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+/// A escrita do log e' o ponto que NAO pode derrubar o encaminhamento: se o SQLite falhar,
+/// a transacao ja' aconteceu — o erro fica no log do processo, nao na resposta ao cliente.
+#[allow(clippy::too_many_arguments)]
+fn registrar_log(
+    state: &ProxyState,
+    origem: &str,
+    destino: &str,
+    metodo: &str,
+    caminho: &str,
+    status: Option<i64>,
+    request_bytes: i64,
+    response_bytes: i64,
+    ms: Option<i64>,
+    erro: Option<&str>,
+) {
+    let pool = state.pool.clone();
+    let (o, d, m, c) = (
+        origem.to_string(),
+        destino.to_string(),
+        metodo.to_string(),
+        caminho.to_string(),
+    );
+    let erro = erro.map(|s| s.to_string());
+
+    tokio::spawn(async move {
+        if let Err(e) = db::registrar_proxied(
+            &pool, &o, &d, &m, &c, status, request_bytes, response_bytes, ms, erro.as_deref(),
+        )
+        .await
+        {
+            warn!(erro = %e, "proxy: falha ao registrar a transacao (encaminhamento nao afetado)");
+        }
+    });
+}

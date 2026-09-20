@@ -61,6 +61,23 @@ pub struct Attempt {
     pub created_at: String,
 }
 
+/// E4 — uma transacao Leste-Oeste interceptada pelo proxy. So' METADADOS:
+/// de onde veio, para onde foi, o que pediu, como respondeu e quanto demorou.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ProxiedRequest {
+    pub id: i64,
+    pub source: String,
+    pub destination: String,
+    pub method: String,
+    pub path: String,
+    pub status_http: Option<i64>,
+    pub request_bytes: i64,
+    pub response_bytes: i64,
+    pub ms: Option<i64>,
+    pub error: Option<String>,
+    pub created_at: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct NewTipoRequest {
     pub name: String,
