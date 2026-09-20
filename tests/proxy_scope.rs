@@ -22,6 +22,8 @@ fn config() -> ProxyConfig {
             services: vec![],
         },
         destinations,
+        ports: BTreeMap::new(),
+        ignore_paths: vec![],
     }
 }
 
