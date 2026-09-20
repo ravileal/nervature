@@ -255,7 +255,6 @@ async fn main() -> Result<()> {
         None
     } else {
         let cfg = proxy::ProxyConfig::carregar(PathBuf::from(&args.proxy_config).as_path())?;
-        let porta = cfg.listen_port;
         let servicos = cfg.destinations.len();
         let bypass = cfg.bypass.ingress.len() + cfg.bypass.egress.len() + cfg.bypass.services.len();
         // Portas a escutar: a `listen_port` (alvo por Host) MAIS uma por destino declarado

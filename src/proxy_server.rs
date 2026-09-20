@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use sqlx::SqlitePool;
 use std::net::SocketAddr;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::db;
 use crate::proxy::ProxyConfig;

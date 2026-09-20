@@ -189,7 +189,7 @@ pub async fn trace(pool: &SqlitePool, kind: &str, valor: &str) -> Result<Trace> 
     // realmente pede acao.
     let falhas_ativas: Vec<&EloTrace> = linha
         .iter()
-        .filter(|e| (e.para.contains("(FALHA)")))
+        .filter(|e| e.para.contains("(FALHA)"))
         .collect();
     if !falhas_ativas.is_empty() {
         avisos.push(format!(

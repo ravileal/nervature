@@ -9,7 +9,13 @@
 //! of other hub subindo in paralelo; of any forma it tem cap proprio (the timeout of_the
 //! command), then in the proximo boot it already estara parado and cai in the faxina.
 use anyhow::Result;
-use bollard::container::{ListContainersOptions, RemoveContainerOptions};
+// API nova do bollard (0.19+): as options vem de `bollard::query_parameters`, geradas do
+// OpenAPI. As antigas (`bollard::container::*Options`) estao deprecated desde 0.19.0 — os
+// warnings apontavam para ca. Usar a nova evita a divida e o campo `filters` da nova pede
+// `Option<HashMap<..>>`, nao o mapa solto.
+use bollard::query_parameters::{
+    InspectContainerOptionsBuilder, ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
+};
 use bollard::Docker;
 use std::collections::HashMap;
 use tracing::{info, warn};
@@ -20,11 +26,10 @@ use crate::destinations::command::ROTULO_EXECUTOR;
 pub async fn orphans(docker: &Docker) -> Result<u64> {
     let mut filtros: HashMap<String, Vec<String>> = HashMap::new();
     filtros.insert("label".to_string(), vec![format!("{ROTULO_EXECUTOR}=1")]);
-    let opcoes = ListContainersOptions {
-        all: true,
-        filters: filtros,
-        ..Default::default()
-    };
+    let opcoes = ListContainersOptionsBuilder::new()
+        .all(true)
+        .filters(&filtros)
+        .build();
 
     let containers = docker.list_containers(Some(opcoes)).await?;
     let mut removed = 0u64;
@@ -45,7 +50,7 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
         // responde the booleano. Na duvida (error in the inspect) the container fica — errar pro lado
         // of not remover and the lado right.
         let running = match docker
-            .inspect_container(&id, None::<bollard::container::InspectContainerOptions>)
+            .inspect_container(&id, Some(InspectContainerOptionsBuilder::new().build()))
             .await
         {
             Ok(info) => info
@@ -68,13 +73,7 @@ pub async fn orphans(docker: &Docker) -> Result<u64> {
         }
 
         match docker
-            .remove_container(
-                &id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
+            .remove_container(&id, Some(RemoveContainerOptionsBuilder::new().force(true).build()))
             .await
         {
             Ok(()) => {
