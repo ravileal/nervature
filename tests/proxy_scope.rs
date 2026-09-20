@@ -22,8 +22,10 @@ fn config() -> ProxyConfig {
             services: vec![],
         },
         destinations,
-        ports: BTreeMap::new(),
-        ignore_paths: vec![],
+        // `..Default::default()` de proposito: este helper testa o ESCOPO (bypass), nao a
+        // captura nem o bypass de rota. Sem isto, cada campo novo na ProxyConfig quebra o
+        // teste por um motivo que nao tem a ver com o que ele verifica.
+        ..Default::default()
     }
 }
 
