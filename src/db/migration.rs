@@ -98,6 +98,20 @@ CREATE INDEX IF NOT EXISTS idx_proxied_source ON proxied_requests(source);
 /// A captura e' OPT-IN POR ROTA (`capture_body` na config), no mesmo padrao de
 /// LITEFIN_PLUGIN/SABLIER/BUS: o padrao continua sendo "so' metadados".
 
+/// E13 etapa 3/4 — o INDICE da correlacao.
+///
+/// `correlation_key` guarda o valor que ancora o trace (o `tvdbId`, por exemplo) e
+/// `correlation_kind` diz de que TIPO ele e' (`tvdb`, `episode`, `torrent`, `path`). Os dois
+/// juntos formam a chave composta: so' o valor nao basta, porque `1` pode ser tvdbId de uma
+/// coisa e id interno de outra.
+///
+/// O indice e' sobre o PAR (kind, key): a pergunta da correlacao e' sempre
+/// "todas as transacoes deste titulo", nao "todas com este numero solto".
+const INDICE_CORRELACAO: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_proxied_correlacao
+    ON proxied_requests(correlation_kind, correlation_key);
+"#;
+
 /// Recria `subscribers` with `url` opcional, preservando the dados. Necessario
 /// because the SQLite not remove NOT NULL via ALTER TABLE.
 const RECRIAR_ASSINANTES: &str = r#"
@@ -164,6 +178,11 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     add_column(pool, "proxied_requests", "request_truncated", "INTEGER NOT NULL DEFAULT 0").await?;
     add_column(pool, "proxied_requests", "response_truncated", "INTEGER NOT NULL DEFAULT 0").await?;
     add_column(pool, "proxied_requests", "body_encoding", "TEXT").await?;
+    // E13 etapa 3/4: os valores extraidos do corpo e a chave de correlacao que eles formam.
+    add_column(pool, "proxied_requests", "correlation_key", "TEXT").await?;
+    add_column(pool, "proxied_requests", "correlation_kind", "TEXT").await?;
+    add_column(pool, "proxied_requests", "extracted", "TEXT").await?;
+    sqlx::raw_sql(INDICE_CORRELACAO).execute(pool).await?;
     make_url_optional(pool).await?;
     rename_legacy_columns(pool).await?;
     Ok(())

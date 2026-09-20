@@ -133,6 +133,7 @@ async fn encaminhar(
                 &state, &origem, &destino, metodo.as_str(), &caminho_log, None, 0, 0,
                 Some(inicio.elapsed().as_millis() as i64), Some("corpo acima do limite (413)"),
                 CapturaCorpo::default(),
+                None,
             );
             return (StatusCode::PAYLOAD_TOO_LARGE, "corpo acima do limite do proxy").into_response();
         }
@@ -144,7 +145,6 @@ async fn encaminhar(
     // quando a rota esta' declarada em `capture_body`.
     let (cap_req, cap_resp) = state.config.captura_corpo(&destino, &caminho);
     let captura_request = cap_req.then(|| state.config.preparar_corpo(&corpo));
-
     let mut pedido = state.client.request(
         reqwest::Method::from_bytes(metodo.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
         &url,
@@ -173,6 +173,7 @@ async fn encaminhar(
                 &state, &origem, &destino, metodo.as_str(), &caminho_log, None,
                 request_bytes, 0, Some(ms), Some(&e.to_string()),
                 CapturaCorpo::default(),
+                None,
             );
             return (StatusCode::BAD_GATEWAY, "proxy: destino inalcancavel").into_response();
         }
@@ -191,11 +192,19 @@ async fn encaminhar(
                 &state, &origem, &destino, metodo.as_str(), &caminho_log, Some(status),
                 request_bytes, 0, Some(inicio.elapsed().as_millis() as i64), Some(&e.to_string()),
                 CapturaCorpo::default(),
+                None,
             );
             return (StatusCode::BAD_GATEWAY, "proxy: erro lendo a resposta").into_response();
         }
     };
     let response_bytes = bytes_resp.len() as i64;
+
+    // E13 etapa 3: EXTRAIR antes de truncar. O extrator ve' o corpo COMPLETO (onde o `tvdbId`
+    // esta' no offset 4134); o que se guarda e' o recorte. Se a extracao viesse depois do
+    // `preparar_corpo`, o campo que ancora o trace seria perdido pelo teto de 4 KB.
+    let extraido = state
+        .config
+        .extrair_corpo(&destino, &caminho, &String::from_utf8_lossy(&bytes_resp));
 
     // E13 etapa 2: a captura do request ja' foi montada acima (antes do corpo ser movido).
     let captura = CapturaCorpo {
@@ -209,6 +218,7 @@ async fn encaminhar(
         &state, &origem, &destino, metodo.as_str(), &caminho_log, Some(status),
         request_bytes, response_bytes, Some(ms), None,
         captura,
+        extraido,
     );
 
     let mut saida = Response::builder()
@@ -303,26 +313,47 @@ fn registrar_log(
     ms: Option<i64>,
     erro: Option<&str>,
     captura: CapturaCorpo,
+    extraido: Option<crate::extract::Extraido>,
 ) {
     // E13 etapa 1: a decisao de REGISTRAR e' tomada AQUI, num lugar so' — vale para as 4
     // chamadas, e a request ja' foi encaminhada antes disto (o fluxo nunca depende do log).
-    if !state.config.deve_registrar(destino, caminho) {
+    //
+    // E13 etapa 3 — CONFLITO RESOLVIDO: antes, o `ignore_paths` fazia `return` e levava a
+    // EXTRACAO junto, entao uma rota ignorada nunca extraia — mesmo com `extract_fields`
+    // declarado. Isso tornava inuteis as duas declaracoes na rota que mais precisa delas
+    // (`/transmission/rpc`: volumosa e com credencial, mas dona do `hashString`).
+    //
+    // Agora sao coisas separadas: `ignore_paths` controla o CORPO/linha; a extracao e'
+    // independente. Extrair o que INTERESSA de uma rota que nao se quer guardar e' exatamente o
+    // ponto — o valor e' pequeno (40 chars de hash), o corpo e' que e' grande.
+    //
+    // Quando a rota e' ignorada MAS tem valor extraido, a linha AINDA e' gravada — porem magra:
+    // sem corpo, sem a rota no `path` normal (marcada como `extraido:` para nao poluir a leitura
+    // de quem procura trafego). E' o preco de nao perder a correlacao.
+    let registra = state.config.deve_registrar(destino, caminho);
+    if !registra && extraido.is_none() {
         return;
     }
+    let so_extracao = !registra;
 
     let pool = state.pool.clone();
-    let (o, d, m, c) = (
+    let (o, d, m) = (
         origem.to_string(),
         destino.to_string(),
         metodo.to_string(),
-        caminho.to_string(),
     );
+    // A rota ignorada nao polui o campo `path` do log: fica marcada, com o valor extraido.
+    let c = if so_extracao {
+        format!("extraido:{caminho}")
+    } else {
+        caminho.to_string()
+    };
     let erro = erro.map(|s| s.to_string());
 
     tokio::spawn(async move {
         if let Err(e) = db::registrar_proxied(
             &pool, &o, &d, &m, &c, status, request_bytes, response_bytes, ms, erro.as_deref(),
-            &captura,
+            &captura, extraido.as_ref(),
         )
         .await
         {

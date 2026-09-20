@@ -16,6 +16,7 @@
 //! `vpn:9091`). O proxy nao adivinha IP: ele encaminha para o nome declarado no
 //! `destinations`, e o DNS interno do Docker resolve.
 
+pub use crate::extract::{CampoExtrair, RegraExtracao};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -84,6 +85,14 @@ pub struct ProxyConfig {
     /// corpo que NAO se quer guardar (o magnet de 44 KB).
     #[serde(default = "teto_padrao")]
     pub max_body_bytes: usize,
+
+    /// E13 etapa 3 — o que EXTRAIR dos corpos, por rota.
+    ///
+    /// Independente de `capture_body`: a extracao roda sobre o corpo **em memoria**, antes de
+    /// qualquer truncamento. Ou seja, da' para extrair o `tvdbId` mesmo sem guardar o corpo —
+    /// e e' isso que resolve o caso medido (o campo esta' no offset 4134, depois do teto).
+    #[serde(default)]
+    pub extract_fields: Vec<RegraExtracao>,
 }
 
 fn teto_padrao() -> usize {
@@ -279,6 +288,29 @@ impl ProxyConfig {
             }
         }
         (false, false)
+    }
+
+    /// E13 etapa 3 — extrai os valores declarados do corpo COMPLETO.
+    ///
+    /// ORDEM IMPORTA e e' o achado da etapa 3: extrair ANTES de truncar. No JSON do Sonarr o
+    /// `tvdbId` esta' no offset 4134, e o teto de 4096 corta justamente ali — truncar primeiro
+    /// perderia exatamente o campo que ancora o trace.
+    ///
+    /// Devolve `None` quando a rota nao declara extracao (o padrao).
+    pub fn extrair_corpo(&self, destino: &str, caminho: &str, corpo: &str) -> Option<crate::extract::Extraido> {
+        let alvo = destino.split(':').next().unwrap_or(destino).to_lowercase();
+        let rota = caminho.split('?').next().unwrap_or(caminho);
+
+        for regra in &self.extract_fields {
+            let casa_destino = regra.destination.is_empty()
+                || regra.destination.to_lowercase() == alvo;
+            let casa_rota = regra.path_prefix.is_empty()
+                || rota.starts_with(regra.path_prefix.as_str());
+            if casa_destino && casa_rota {
+                return Some(crate::extract::extrair(corpo, &regra.campos));
+            }
+        }
+        None
     }
 
     /// Prepara um corpo para guardar: trunca no teto e devolve o hash do corpo **COMPLETO**.

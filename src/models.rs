@@ -86,6 +86,10 @@ pub struct ProxiedRequest {
     pub request_truncated: Option<i64>,
     pub response_truncated: Option<i64>,
     pub body_encoding: Option<String>,
+    // E13 etapa 3/4: a correlacao.
+    pub correlation_key: Option<String>,
+    pub correlation_kind: Option<String>,
+    pub extracted: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
