@@ -380,3 +380,73 @@ async fn entrega_limpa_nao_gera_aviso_de_falha() {
         t.avisos
     );
 }
+
+/// E19 — o trace da TRADUCAO.
+///
+/// O evento `subtitle.status` que o translator publica tem uma forma diferente dos eventos do
+/// Sonarr: nao tem `series`, nem `episodes` — tem `file`, `status` e (a partir desta correcao)
+/// `tvdb_id`. Sem o `tvdb_id` o evento chegava ao hub e **nao ancorava em titulo nenhum**: o
+/// trace mostrava tudo do anime e nada da traducao, indistinguivel de "o translator nunca
+/// recebeu o evento".
+#[tokio::test]
+async fn evento_de_traducao_ancora_no_tvdb() {
+    let pool = banco().await;
+    inserir_evento(
+        &pool,
+        r#"{"source":"translator","event":"translation","status":"ok","file":"/animes/X/E01.mkv","tvdb_id":371310,"seconds":18.2}"#,
+    )
+    .await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.unwrap();
+    assert_eq!(t.do_hub, 1, "o evento de traducao deveria entrar no trace do titulo");
+    // o rotulo (`o_que`) traz o tipo do evento; o campo `quem` guarda a origem
+    assert!(
+        t.linha_do_tempo[0].o_que.contains("translation"),
+        "o rotulo deveria indicar traducao, veio: {}",
+        t.linha_do_tempo[0].o_que
+    );
+    assert!(
+        t.linha_do_tempo[0].quem.contains("translator"),
+        "a origem deveria ser o translator, veio: {}",
+        t.linha_do_tempo[0].quem
+    );
+}
+
+/// O PULADO tambem precisa aparecer.
+///
+/// Este e' o caso que mais importa na pratica: a maioria dos releases ja' traz faixa PT, entao
+/// quase toda entrega do translator termina em `skipped`. Antes, o caminho de PULADO fazia
+/// `continue` sem publicar nada — o trace ficava vazio justamente no caso mais comum.
+#[tokio::test]
+async fn pulado_aparece_no_trace() {
+    let pool = banco().await;
+    inserir_evento(
+        &pool,
+        r#"{"source":"translator","event":"translation","status":"skipped","reason":"ja tem PT: por","file":"/animes/X/E02.mkv","tvdb_id":74796}"#,
+    )
+    .await;
+
+    let t = trace::trace(&pool, "tvdb", "74796").await.unwrap();
+    assert_eq!(t.do_hub, 1, "o PULADO deveria virar linha no trace");
+    assert!(
+        t.linha_do_tempo[0].o_que.contains("translation"),
+        "o rotulo deveria indicar traducao, veio: {}",
+        t.linha_do_tempo[0].o_que
+    );
+}
+
+/// Evento de traducao SEM tvdb (o Sonarr indisponivel) nao pode ancorar — e o trace tem que
+/// dizer isso, nao sumir.
+#[tokio::test]
+async fn traducao_sem_tvdb_nao_ancora() {
+    let pool = banco().await;
+    inserir_evento(
+        &pool,
+        r#"{"source":"translator","event":"translation","status":"ok","file":"/animes/Y/E01.mkv","tvdb_id":null}"#,
+    )
+    .await;
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.unwrap();
+    assert_eq!(t.do_hub, 0, "sem tvdb_id nao ha como correlacionar");
+    assert!(!t.correlacionado, "o trace nao deve fingir ligacao");
+}
