@@ -10,6 +10,7 @@ pub mod cleanup;
 pub mod models;
 pub mod provision;
 pub mod extract;
+pub mod fila;
 pub mod trace;
 pub mod proxy;
 pub mod proxy_server;

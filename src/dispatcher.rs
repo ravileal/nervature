@@ -22,40 +22,128 @@ pub fn backoff_ms(base: u64, attempt: u32) -> u64 {
     base.saturating_mul(fator).min(TETO_BACKOFF_MS)
 }
 
+/// Quantos lotes o dispatcher processa EM PARALELO.
+///
+/// ## Por que paralelizar
+///
+/// O loop era `for delivery in lote { process(...).await }` — **um por vez**. O gargalo medido:
+/// um comando como `prioritize-episodes` leva **100s** (espera a fila do Sonarr popular). Com
+/// entrega sequencial, 12 episódios de um pack = 12 x 100s = **20 minutos** de fila parada,
+/// mesmo com 4 vCPU livres. O trabalho é I/O (HTTP + espera), não CPU — paralelizar rende.
+///
+/// ## Por que é SEGURO (e por que o valor é baixo)
+///
+/// O `fetch_lote_deliveries` já faz o claim atômico (`BEGIN IMMEDIATE` + `UPDATE ... RETURNING`),
+/// então dois workers NUNCA pegam a mesma entrega — isso já estava certo, era o que permitia
+/// rodar dois hubs. O paralelismo dentro de um processo usa a mesma garantia.
+///
+/// O limite é **conservador de propósito**:
+/// - o pool SQLite tem `max_connections(5)`: cada worker em vôo pode segurar uma conexão
+/// - os executores são containers: 8 paralelos = 8 containers ao mesmo tempo
+/// - comandos como `prioritize-episodes` já rodam 100s; multiplicar por 8 enche a máquina
+///
+/// Com `N=4` cobrimos o caso real (um pack de 13 episódios drena em ~4 rodadas de 100s em vez de
+/// 13) sem saturar. É configurável por `--workers` para quem tiver máquina sobrando.
+pub const WORKERS_PADRAO: usize = 4;
+
+/// Intervalo do polling de FALLBACK (o caminho normal é o aviso em memória).
+///
+/// Antes era 500ms sempre. Agora o `/ingest` avisa e o worker acorda na hora; este intervalo só
+/// existe para o caso de um aviso se perder (defensivo). 2s em vez de 500ms reduz o polling
+/// ocioso em 4x sem atrasar nada no caminho normal.
+const POLLING_FALLBACK: StdDuration = StdDuration::from_millis(2000);
+
 pub async fn run(
+    pool: SqlitePool,
+    cache: Arc<SubscriberCache>,
+    ctx: Arc<DeliveryContext>,
+    recarga: watch::Receiver<u64>,
+    encerrar: watch::Receiver<bool>,
+    fila: crate::fila::FilaAviso,
+    workers: usize,
+) {
+    let workers = workers.max(1);
+
+    // Recarrega o cache UMA vez antes de abrir as tasks: se cada worker recarregasse por conta
+    // propria, N workers disparariam N recargas concorrentes na mesma troca de configuracao.
+    if let Err(e) = cache.load(&pool).await {
+        error!("failure to carregar cache inicial: {}", e);
+    }
+
+    info!(workers, "dispatcher: {} worker(s) em paralelo, acordando por aviso em memoria", workers);
+
+    let mut tarefas = Vec::with_capacity(workers);
+    for id in 0..workers {
+        tarefas.push(tokio::spawn(worker(
+            id,
+            pool.clone(),
+            cache.clone(),
+            ctx.clone(),
+            recarga.clone(),
+            encerrar.clone(),
+            fila.clone(),
+        )));
+    }
+
+    // Aguarda todos: cada worker so' termina no encerramento (o sinal e' o watch `encerrar`).
+    for t in tarefas {
+        let _ = t.await;
+    }
+    info!("dispatcher: todos os workers encerraram");
+}
+
+/// Um worker do dispatcher.
+///
+/// O loop de cada um e' o mesmo de antes, com duas diferencas:
+/// 1. **acorda por aviso** (a fila em memoria) em vez de dormir 500ms fixos
+/// 2. **nao decide mais sozinho quando parar**: varios workers compartilham a fila, entao um
+///    lote vazio nao significa "acabou" — significa "outro pegou". Ele apenas volta a esperar.
+async fn worker(
+    id: usize,
     pool: SqlitePool,
     cache: Arc<SubscriberCache>,
     ctx: Arc<DeliveryContext>,
     mut recarga: watch::Receiver<u64>,
     mut encerrar: watch::Receiver<bool>,
+    fila: crate::fila::FilaAviso,
 ) {
     loop {
         if *encerrar.borrow() {
-            info!("dispatcher: encerrando, not fetches mais deliveries novas");
+            info!(worker = id, "worker: encerrando");
             break;
         }
 
         if recarga.has_changed().unwrap_or(false) {
             let _ = recarga.borrow_and_update();
             match cache.load(&pool).await {
-                Ok(total) => info!("cache of subscribers recarregado ({} ativos)", total),
-                Err(e) => error!("failure to recarregar cache: {}", e),
+                Ok(total) => info!(worker = id, "cache recarregado ({} ativos)", total),
+                Err(e) => error!(worker = id, "falha ao recarregar cache: {}", e),
             }
         }
 
+        // Le a geracao ANTES de buscar: se chegar trabalho enquanto processamos, a comparacao
+        // em `esperar` detecta e o worker volta a rodar sem dormir.
+        let vista = fila.geracao();
+
         match db::fetch_lote_deliveries(&pool).await {
-            Ok(lote) => {
+            Ok(lote) if !lote.is_empty() => {
+                let quantos = lote.len();
                 for delivery in lote {
                     if let Err(e) = process(&ctx, &pool, &cache, delivery).await {
-                        error!("error to process delivery: {}", e);
+                        error!(worker = id, "erro ao processar delivery: {}", e);
                     }
                 }
+                // Processou: volta DIRETO ao fetch sem dormir — pode haver mais na fila (o lote e'
+                // de 20, a fila pode ter mais).
+                info!(worker = id, quantos, "lote processado");
+                continue;
             }
-            Err(e) => error!("error to selecionar lote of deliveries: {}", e),
+            Ok(_) => {} // nada agora — cai no esperar
+            Err(e) => error!(worker = id, "erro ao selecionar lote: {}", e),
         }
 
         tokio::select! {
-            _ = tokio::time::sleep(StdDuration::from_millis(500)) => {}
+            _ = fila.esperar(vista, POLLING_FALLBACK) => {}
             _ = encerrar.changed() => {}
         }
     }

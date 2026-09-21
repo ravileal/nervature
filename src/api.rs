@@ -27,6 +27,9 @@ pub struct AppState {
     pub recarga: watch::Sender<u64>,
     pub hmac_secret: Option<Arc<String>>,
     pub routes: Option<Arc<EventsConfig>>,
+    /// Fila em memória: o `/ingest` avisa por aqui que entrou trabalho, e o dispatcher acorda na
+    /// hora em vez de esperar o próximo tick de polling. Ver `src/fila.rs` para o desenho.
+    pub fila: crate::fila::FilaAviso,
 }
 
 impl AppState {
@@ -238,7 +241,16 @@ async fn receber_event(
 
     match result {
         Ok(accepted) if accepted.duplicado => json_status(StatusCode::OK, &accepted),
-        Ok(accepted) => json_status(StatusCode::ACCEPTED, &accepted),
+        Ok(accepted) => {
+            // FILA EM MEMÓRIA: avisa o dispatcher que entrou trabalho, para ele entregar JÁ em vez
+            // de esperar o próximo tick de polling. O evento já está gravado no SQLite (durável);
+            // este aviso é só latência.
+            //
+            // O aviso vem DEPOIS do commit de propósito: avisar antes seria anunciar trabalho que
+            // ainda não existe no banco, e o worker acordaria para não achar nada.
+            state.fila.acordar();
+            json_status(StatusCode::ACCEPTED, &accepted)
+        }
         Err(ErrorIngestao::InvalidSignature) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "signature invalid" })),

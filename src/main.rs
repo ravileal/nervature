@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use webhook_bus::fila;
 use webhook_bus::api::{self, AppState};
 use webhook_bus::cache::SubscriberCache;
 use webhook_bus::destinations::{ExecutorConfig, DeliveryContext, Executor};
@@ -33,6 +34,17 @@ struct Args {
     retention_days: i64,
 
     /// Diretorio for backups periodicos of the SQLite (empty = disabled)
+    /// Quantos lotes de entrega processar EM PARALELO.
+    ///
+    /// O trabalho de entrega e' I/O (HTTP + espera de script), nao CPU: paralelizar drena a fila
+    /// sem exigir mais nucleo. O caso real medido: um season pack de 13 episodios, cada entrega
+    /// levando ~100s em `prioritize-episodes` — sequencial, 20+ minutos; com 4 workers, ~4 rodadas.
+    ///
+    /// Nao suba sem criterio: cada worker pode segurar 1 conexao do pool SQLite (max 5) e cada
+    /// comando em voo e' 1 container. `4` e' o padrao conservador.
+    #[arg(long, default_value_t = dispatcher::WORKERS_PADRAO)]
+    workers: usize,
+
     #[arg(long, default_value = "")]
     backup_dir: String,
 
@@ -207,10 +219,23 @@ async fn main() -> Result<()> {
         },
     });
 
+    let fila = fila::FilaAviso::nova();
+    let fila_dispatcher = fila.clone();
+    let workers = args.workers;
+
     let pool_dispatcher = pool.clone();
     let cache_dispatcher = cache.clone();
     let mut dispatcher_task = tokio::spawn(async move {
-        dispatcher::run(pool_dispatcher, cache_dispatcher, ctx, recarga_rx, encerrar_rx).await;
+        dispatcher::run(
+            pool_dispatcher,
+            cache_dispatcher,
+            ctx,
+            recarga_rx,
+            encerrar_rx,
+            fila_dispatcher,
+            workers,
+        )
+        .await;
     });
 
     let pool_retention = pool.clone();
@@ -241,6 +266,7 @@ async fn main() -> Result<()> {
         recarga: recarga_tx,
         hmac_secret: args.hmac_secret.map(Arc::new),
         routes,
+        fila,
     };
 
     let app = api::router(estado);
