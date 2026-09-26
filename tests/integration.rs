@@ -1,5 +1,12 @@
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
+use std::sync::Arc;
+use tower::ServiceExt;
 
+use event_hub::api::{router, AppState};
 use event_hub::cache::SubscriberCache;
 use event_hub::db;
 use event_hub::dispatcher::backoff_ms;
@@ -7,6 +14,41 @@ use event_hub::models::NewSubscriberRequest;
 use event_hub::service;
 
 const HOUR: u64 = 3_600_000;
+
+fn app_state(pool: SqlitePool) -> AppState {
+    let (recarga, _rx) = tokio::sync::watch::channel(0u64);
+    AppState {
+        pool,
+        cache: Arc::new(SubscriberCache::new()),
+        recarga,
+        hmac_secret: None,
+        routes: None,
+        fila: event_hub::fila::FilaAviso::nova(),
+    }
+}
+
+async fn post_event(
+    app: Router,
+    uri: &str,
+    header: &str,
+    value: &str,
+    body: &str,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header(header, value)
+        .body(Body::from(body.to_string()))
+        .expect("request");
+    let response = app.oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
 
 async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("criando diretorio temporario");
@@ -171,6 +213,37 @@ async fn backup_gera_file_readable_e_rotaciona() {
         3,
         "a rotacao deve keep only as N copias mais recentes"
     );
+}
+
+#[tokio::test]
+async fn x_idempotency_header_dedupes_via_english_spelling() {
+    let (pool, _dir) = pool_temporario().await;
+    db::create_topic(&pool, "orders", None)
+        .await
+        .expect("criando topic");
+    let app = router(app_state(pool));
+
+    let (s1, b1) = post_event(
+        app.clone(),
+        "/events/orders",
+        "X-Idempotency",
+        "key-1",
+        r#"{"n":1}"#,
+    )
+    .await;
+    let (s2, b2) = post_event(
+        app,
+        "/events/orders",
+        "X-Idempotency",
+        "key-1",
+        r#"{"n":1}"#,
+    )
+    .await;
+
+    assert_eq!(s1, StatusCode::ACCEPTED);
+    assert_eq!(b1["duplicado"], json!(false));
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(b2["duplicado"], json!(true));
 }
 
 #[test]

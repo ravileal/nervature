@@ -221,10 +221,7 @@ async fn receber_event(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let key = headers
-        .get("X-Idempotencia")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let key = idempotency_key(&headers);
     let headers = serializar_headers(&headers);
 
     let result = service::ingest_event(
@@ -323,6 +320,22 @@ async fn ingest(
             error_internal(&e)
         }
     }
+}
+
+/// Reads the idempotency key from the request headers, preferring the English
+/// spelling (`X-Idempotency`) and falling back to the legacy Portuguese alias
+/// (`X-Idempotencia`). Values are trimmed; empty or missing candidates yield `None`.
+fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+    ["X-Idempotency", "X-Idempotencia"]
+        .iter()
+        .find_map(|name| {
+            headers
+                .get(*name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
 }
 
 fn serializar_headers(headers: &HeaderMap) -> Option<String> {
@@ -529,5 +542,52 @@ async fn retry_delivery(
             Json(json!({ "error": "delivery not_found" })),
         ),
         Err(e) => error_internal(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::idempotency_key;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_str(value).expect("header value"));
+        }
+        map
+    }
+
+    #[test]
+    fn reads_english_header() {
+        let map = headers(&[("X-Idempotency", "abc")]);
+        assert_eq!(idempotency_key(&map), Some("abc".to_string()));
+    }
+
+    #[test]
+    fn reads_legacy_portuguese_header() {
+        let map = headers(&[("X-Idempotencia", "abc")]);
+        assert_eq!(idempotency_key(&map), Some("abc".to_string()));
+    }
+
+    #[test]
+    fn english_header_wins_over_legacy() {
+        let map = headers(&[("X-Idempotency", "english"), ("X-Idempotencia", "legacy")]);
+        assert_eq!(idempotency_key(&map), Some("english".to_string()));
+    }
+
+    #[test]
+    fn missing_or_empty_header_is_none() {
+        assert_eq!(idempotency_key(&HeaderMap::new()), None);
+        let vazio = headers(&[("X-Idempotency", "")]);
+        assert_eq!(idempotency_key(&vazio), None);
+        let espacos = headers(&[("X-Idempotency", "   ")]);
+        assert_eq!(idempotency_key(&espacos), None);
+    }
+
+    #[test]
+    fn value_is_trimmed() {
+        let map = headers(&[("X-Idempotency", "  abc  ")]);
+        assert_eq!(idempotency_key(&map), Some("abc".to_string()));
     }
 }
