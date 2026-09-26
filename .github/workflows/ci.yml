@@ -19,3 +19,42 @@ jobs:
         run: cargo build --release
       - name: Test
         run: cargo test
+
+  sdk-npm:
+    name: SDK npm build and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install dependencies
+        run: npm ci --prefix packages/npm
+      - name: Build
+        run: npm run build --prefix packages/npm
+      - name: Unit tests (offline signature vectors)
+        run: npm run test:unit --prefix packages/npm
+      - name: Pack tarball
+        working-directory: packages/npm
+        run: npm pack
+
+  sdk-python:
+    name: SDK Python build and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build backend
+        run: pip install build
+      - name: Build wheel and sdist
+        run: python -m build --outdir packages/python/dist packages/python
+      - name: Install built wheel
+        run: pip install packages/python/dist/*.whl
+      - name: Unit tests from the installed package
+        run: python -m unittest discover -s packages/python/tests -p 'test_*.py'

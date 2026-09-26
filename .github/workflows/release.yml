@@ -92,3 +92,142 @@ jobs:
           file: ./Dockerfile
           push: true
           tags: ${{ steps.tags.outputs.tags }}
+
+  sdk-e2e:
+    name: SDK end-to-end against published image
+    needs: [publish]
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Start the published hub
+        run: |
+          docker run -d --name hub --network host \
+            ghcr.io/ravileal/event-hub:${{ needs.release.outputs.version }} \
+            --port 18095 --db /tmp/hub.db
+      - name: Wait for the hub to be ready
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18095/health >/dev/null; then
+              echo "hub is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "hub did not become ready after 30 tries"
+          exit 1
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Node client build
+        run: |
+          npm ci --prefix packages/npm
+          npm run build --prefix packages/npm
+      - name: Node client E2E
+        env:
+          HUB_URL: http://127.0.0.1:18095
+        run: npm run test:e2e --prefix packages/npm
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python client
+        run: pip install ./packages/python
+      - name: Python client E2E
+        env:
+          HUB: http://127.0.0.1:18095
+        run: python packages/python/e2e.py
+      - name: Remove the hub container
+        if: always()
+        run: docker rm -f hub || true
+
+  publish-npm:
+    name: Publish npm package
+    needs: [sdk-e2e]
+    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PACKAGES == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+      - name: Install and build
+        working-directory: packages/npm
+        run: |
+          npm ci
+          npm run build
+      - name: Inject release version
+        working-directory: packages/npm
+        run: npm version "${{ needs.release.outputs.version }}" --no-git-tag-version --allow-same-version
+      # The very first publish of a brand-new package cannot use OIDC: the trusted
+      # publisher is configured on the package page, which does not exist yet. That
+      # is exactly what the NPM_TOKEN bootstrap path below is for.
+      - name: Publish to npm
+        working-directory: packages/npm
+        env:
+          # Pass the secret under a different name: exporting NODE_AUTH_TOKEN as an
+          # empty string would make npm use that empty credential and never attempt
+          # OIDC, producing a misleading "missing credential" failure.
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # The repository is PRIVATE, so npm cannot generate provenance attestations;
+          # remove this once the repository goes public.
+          NPM_CONFIG_PROVENANCE: 'false'
+        run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then export NODE_AUTH_TOKEN="$NPM_TOKEN"; fi
+          npm publish --access public
+
+  publish-pypi:
+    name: Publish PyPI package
+    needs: [sdk-e2e]
+    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PACKAGES == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build backend
+        run: pip install build
+      - name: Apply release version
+        run: |
+          n=$(grep -c '^version = ' packages/python/pyproject.toml)
+          if [ "$n" != "1" ]; then echo "expected exactly 1 '^version = ' line, found $n"; exit 1; fi
+          sed -i 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' packages/python/pyproject.toml
+          grep -m1 '^version = ' packages/python/pyproject.toml
+      - name: Build wheel and sdist
+        run: python -m build --outdir packages/python/dist packages/python
+      # Trusted publishing: no username/password and no GitHub `environment:`.
+      # The PyPI pending publisher must be registered for owner `ravileal`,
+      # repository `event-hub`, workflow file `release.yml`.
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/python/dist/
