@@ -95,7 +95,7 @@ jobs:
 
   sdk-e2e:
     name: SDK end-to-end against published image
-    needs: [publish]
+    needs: [release, publish]
     if: needs.release.outputs.published == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -156,7 +156,7 @@ jobs:
 
   publish-npm:
     name: Publish npm package
-    needs: [sdk-e2e]
+    needs: [release, sdk-e2e]
     if: needs.release.outputs.published == 'true' && vars.PUBLISH_PACKAGES == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -199,7 +199,7 @@ jobs:
 
   publish-pypi:
     name: Publish PyPI package
-    needs: [sdk-e2e]
+    needs: [release, sdk-e2e]
     if: needs.release.outputs.published == 'true' && vars.PUBLISH_PACKAGES == 'true'
     runs-on: ubuntu-latest
     permissions:
