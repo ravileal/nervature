@@ -182,19 +182,19 @@ jobs:
         run: npm version "${{ needs.release.outputs.version }}" --no-git-tag-version --allow-same-version
       # The very first publish of a brand-new package cannot use OIDC: the trusted
       # publisher is configured on the package page, which does not exist yet. That
-      # is exactly what the NPM_TOKEN bootstrap path below is for.
+      # is exactly what the NPMJS_TOKEN bootstrap path below is for.
       - name: Publish to npm
         working-directory: packages/npm
         env:
           # Pass the secret under a different name: exporting NODE_AUTH_TOKEN as an
           # empty string would make npm use that empty credential and never attempt
           # OIDC, producing a misleading "missing credential" failure.
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPMJS_TOKEN: ${{ secrets.NPMJS_TOKEN }}
           # The repository is PRIVATE, so npm cannot generate provenance attestations;
           # remove this once the repository goes public.
           NPM_CONFIG_PROVENANCE: 'false'
         run: |
-          if [ -n "${NPM_TOKEN:-}" ]; then export NODE_AUTH_TOKEN="$NPM_TOKEN"; fi
+          if [ -n "${NPMJS_TOKEN:-}" ]; then export NODE_AUTH_TOKEN="$NPMJS_TOKEN"; fi
           npm publish --access public
 
   publish-pypi:
