@@ -73,6 +73,11 @@ curl -s -X POST localhost:8095/events/pedidos \
   -d '{"pedido_id":123,"status":"created"}'
 ```
 
+O header de idempotência é `X-Idempotency`. O antigo `X-Idempotencia` (sem o
+`y`) continua aceito como alias legado: se `X-Idempotency` estiver ausente ou
+vazio, o hub usa `X-Idempotencia`. Requisições repetidas com a mesma chave
+retornam `200` com `duplicado: true`.
+
 List deliveries:
 
 ```bash
@@ -265,6 +270,16 @@ test "$ESPERADO" = "$(cat header-signature.txt)" && echo "signature ok"
 A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
 (retry, reenvio manual ou recuperação após restart). Deduplique pela key
 `X-Event-Hub-Event`, **nunca** pelo número da attempt.
+
+## Pacotes cliente
+
+Dois clientes finos para consumidores, publicados pelo pipeline de release com a
+mesma versão do hub/imagem:
+
+- `packages/npm` — `@ravileal/event-hub` (TypeScript).
+- `packages/python` — `event-hub` (Python).
+
+São clientes finos + verificadores da assinatura HMAC para consumidores.
 
 ## Tests
 

@@ -1,0 +1,64 @@
+{
+  "name": "@ravileal/event-hub",
+  "version": "0.0.0",
+  "description": "TypeScript client for the event-hub webhook fan-out hub: topics, subscribers, events, deliveries, ingest and timing-safe HMAC delivery-signature verification. Zero runtime dependencies (native fetch + node:crypto).",
+  "license": "MIT",
+  "keywords": [
+    "event-hub",
+    "webhook",
+    "fan-out",
+    "events",
+    "hmac",
+    "sdk"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      },
+      "default": "./dist/esm/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "node scripts/build.mjs",
+    "test:unit": "node --test test/signature.test.mjs",
+    "test:e2e": "node --test test/e2e.test.mjs",
+    "prepack": "npm run build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ravileal/event-hub.git",
+    "directory": "packages/npm"
+  },
+  "bugs": {
+    "url": "https://github.com/ravileal/event-hub/issues"
+  },
+  "homepage": "https://github.com/ravileal/event-hub/tree/main/packages/npm",
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}

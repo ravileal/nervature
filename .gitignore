@@ -5,3 +5,14 @@ dados/
 *.db-shm
 *.log
 tests/e2e/*.json
+
+# client packages (packages/npm, packages/python)
+node_modules/
+packages/npm/dist/
+packages/npm/*.tgz
+__pycache__/
+*.pyc
+*.egg-info/
+packages/python/dist/
+packages/python/build/
+packages/python/.pytest_cache/
