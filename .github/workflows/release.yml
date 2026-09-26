@@ -59,8 +59,10 @@ jobs:
     if: needs.release.outputs.published == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout release commit
         uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
       - name: Compute image tags
         id: tags
         run: |

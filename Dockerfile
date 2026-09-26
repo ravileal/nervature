@@ -24,6 +24,8 @@ RUN apt-get update \
 
 COPY --from=build /app/target/release/event-hub /usr/local/bin/event-hub
 
+RUN mkdir -p /data
+
 ENV RUST_LOG=info
 EXPOSE 8095
 
