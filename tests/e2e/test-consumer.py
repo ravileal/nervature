@@ -1,4 +1,4 @@
-"""Coletor do E2E do webhook-bus: registra cada POST e responde conforme o modo.
+"""Coletor do E2E do event-hub: registra cada POST e responde conforme o modo.
 
   python3 coletor.py <port> <name> [falhar_ate] [falhar_sempre]
 
@@ -30,8 +30,8 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n).decode("utf-8", "replace")
-        ev = self.headers.get("X-Webhook-Bus-Event", "?")
-        tent = self.headers.get("X-Webhook-Bus-Attempt", "?")
+        ev = self.headers.get("X-Event-Hub-Event", "?")
+        tent = self.headers.get("X-Event-Hub-Attempt", "?")
         if ATRASO:
             print(f"{datetime.now():%H:%M:%S} [{NOME}] event={ev} attempt={tent} dormindo {ATRASO}s...", flush=True)
             time.sleep(ATRASO)

@@ -8,21 +8,21 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use webhook_bus::fila;
-use webhook_bus::api::{self, AppState};
-use webhook_bus::cache::SubscriberCache;
-use webhook_bus::destinations::{ExecutorConfig, DeliveryContext, Executor};
-use webhook_bus::routes::EventsConfig;
-use webhook_bus::{backup, db, dispatcher, cleanup, provision, retention, proxy, proxy_server};
+use event_hub::fila;
+use event_hub::api::{self, AppState};
+use event_hub::cache::SubscriberCache;
+use event_hub::destinations::{ExecutorConfig, DeliveryContext, Executor};
+use event_hub::routes::EventsConfig;
+use event_hub::{backup, db, dispatcher, cleanup, provision, retention, proxy, proxy_server};
 #[derive(Debug, Parser)]
-#[command(name = "webhook-bus", version, about = "Hub of events by webhook")]
+#[command(name = "event-hub", version, about = "Hub of events by webhook")]
 struct Args {
     /// Port HTTP
     #[arg(long, default_value_t = 8095)]
     port: u16,
 
     /// Path of the banco SQLite
-    #[arg(long, default_value = "./bus.db")]
+    #[arg(long, default_value = "./event-hub.db")]
     db: String,
 
     /// Secret global for exigir HMAC-SHA256 (X-Signature) in the POST /events
@@ -57,7 +57,7 @@ struct Args {
     docker_socket: String,
 
     /// Imagem of the executor usada in the deliveries by command
-    #[arg(long, default_value = "bus-executor:local")]
+    #[arg(long, default_value = "hub-executor:local")]
     executor_image: String,
 
     /// Rede of the container of the executor (empty = without network)
@@ -272,7 +272,7 @@ async fn main() -> Result<()> {
     let app = api::router(estado);
     let endereco = format!("0.0.0.0:{}", args.port);
     let listener = tokio::net::TcpListener::bind(&endereco).await?;
-    tracing::info!("webhook-bus ouvindo in http://{}", endereco);
+    tracing::info!("event-hub ouvindo in http://{}", endereco);
 
     // E4 — o proxy transparente sobe JUNTO (decisao do usuario: "sempre ligado"). Ele escuta
     // numa porta propria e e' o alvo dos nomes de servico que devem ser interceptados.

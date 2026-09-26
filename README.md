@@ -1,4 +1,4 @@
-# webhook-bus
+# event-hub
 
 POC de um hub de events por webhook em Rust + SQLite. Receives events, faz
 fan-out para N subscribers, delivery por HTTP com retry/backoff configurável por
@@ -12,7 +12,7 @@ tracing, hmac/sha2/hex, chrono.
 ## Rodando
 
 ```bash
-cargo run --release -- --port 8095 --db ./bus.db
+cargo run --release -- --port 8095 --db ./event-hub.db
 ```
 
 Flags:
@@ -20,7 +20,7 @@ Flags:
 | Flag              | Padrão    | Descrição                                             |
 | ----------------- | --------- | ----------------------------------------------------- |
 | `--port`         | `8095`    | Port HTTP                                            |
-| `--db`            | `./bus.db`| Path do SQLite                                     |
+| `--db`            | `./event-hub.db`| Path do SQLite                                     |
 | `--hmac-secret`  | —         | Exige `X-Signature: sha256=<hex>` no `POST /events` |
 | `--retention-days` | `30`      | Days de retenção (`0` desliga)                        |
 | `--backup-dir`    | —         | Diretório dos backups do SQLite (empty desliga)       |
@@ -30,8 +30,8 @@ Flags:
 Docker:
 
 ```bash
-docker build -t webhook-bus .
-docker run --rm -p 8095:8095 -v "$PWD/data:/data" webhook-bus
+docker build -t event-hub .
+docker run --rm -p 8095:8095 -v "$PWD/data:/data" event-hub
 ```
 
 ## Endpoints
@@ -175,7 +175,7 @@ curl -s -X POST 'localhost:8095/ingest?origem=sonarr' \
   transação `BEGIN IMMEDIATE` e faz POST com timeout de 10 s.
 - Failure: incrementa attempts, agenda `backoff_ms * 2^(n-1)` com teto de 1 h
   (`temporary_failure`) até `max_attempts`; depois vira `permanent_failure`.
-- Signature de delivery: `X-Webhook-Bus-Signature: sha256=<hmac do payload>`.
+- Signature de delivery: `X-Event-Hub-Signature: sha256=<hmac do payload>`.
 - Retenção remove deliveries antigas, attempts órfãs e events sem deliveries,
   a cada 6 h e no boot, seguida de `PRAGMA wal_checkpoint(TRUNCATE)`.
 
@@ -217,8 +217,8 @@ cada 6 h, no mesmo tick da retenção. Ligue com `--backup-dir` (disabled por
 padrão) e ajuste quantas cópias keep com `--backup-keep` (padrão 7):
 
 ```bash
-cargo run --release -- --db ./bus.db --backup-dir ./backups --backup-keep 7
-# backup: ./backups/bus-20260915-101530.db (128K)
+cargo run --release -- --db ./event-hub.db --backup-dir ./backups --backup-keep 7
+# backup: ./backups/event-hub-20260915-101530.db (128K)
 ```
 
 O hub mantém as N cópias mais recentes e remove as antigas. Failure no backup
@@ -228,20 +228,20 @@ apenas loga o error, sem derrubar o serviço.
 (fora do path normal), com a mesma semântica:
 
 ```bash
-scripts/backup.sh ./bus.db ./backups 7
-# backup: ./backups/bus-20260915-101530.db (128K)
+scripts/backup.sh ./event-hub.db ./backups 7
+# backup: ./backups/event-hub-20260915-101530.db (128K)
 ```
 
 Para restaurar:
 
-1. pare o serviço (`docker compose stop webhook-bus` ou `Ctrl+C`/`SIGTERM`);
+1. pare o serviço (`docker compose stop event-hub` ou `Ctrl+C`/`SIGTERM`);
 2. substitua o file do banco pelo backup escolhido;
-3. remova os files WAL/SHM remanescentes (`rm -f bus.db-wal bus.db-shm`);
-4. suba o serviço novamente (`docker compose up -d webhook-bus`).
+3. remova os files WAL/SHM remanescentes (`rm -f event-hub.db-wal event-hub.db-shm`);
+4. suba o serviço novamente (`docker compose up -d event-hub`).
 
 ```bash
-cp ./backups/bus-20260915-101530.db ./bus.db
-rm -f ./bus.db-wal ./bus.db-shm
+cp ./backups/event-hub-20260915-101530.db ./event-hub.db
+rm -f ./event-hub.db-wal ./event-hub.db-shm
 ```
 
 ### Contrato of_the consumidor
@@ -250,9 +250,9 @@ Cada POST delivered leva estes headers:
 
 | Header                     | Descrição                                              |
 | -------------------------- | ------------------------------------------------------ |
-| `X-Webhook-Bus-Event`     | ID estável do event (`events.id`). Use para deduplicar. |
-| `X-Webhook-Bus-Attempt`  | Número da attempt atual (1, 2, 3...).                |
-| `X-Webhook-Bus-Signature` | `sha256=<hex>` do HMAC-SHA256 do body cru com o `secret` do subscriber. |
+| `X-Event-Hub-Event`     | ID estável do event (`events.id`). Use para deduplicar. |
+| `X-Event-Hub-Attempt`  | Número da attempt atual (1, 2, 3...).                |
+| `X-Event-Hub-Signature` | `sha256=<hex>` do HMAC-SHA256 do body cru com o `secret` do subscriber. |
 
 Validar a signature (comparação em tempo constante):
 
@@ -264,7 +264,7 @@ test "$ESPERADO" = "$(cat header-signature.txt)" && echo "signature ok"
 
 A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
 (retry, reenvio manual ou recuperação após restart). Deduplique pela key
-`X-Webhook-Bus-Event`, **nunca** pelo número da attempt.
+`X-Event-Hub-Event`, **nunca** pelo número da attempt.
 
 ## Tests
 

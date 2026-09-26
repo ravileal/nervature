@@ -20,7 +20,7 @@ Um endpoint de ingest **com routing** no hub — `POST /ingest` — governado po
 routes declarativa**:
 
 ```yaml
-origem: sonarr                      # vem of_the header X-Webhook-Bus-Source or of_the próprio body
+origem: sonarr                      # vem of_the header X-Event-Hub-Source or of_the próprio body
 selector: /eventType                 # JSON Pointer in_the body (the Sonarr manda "eventType")
 routes:
   Download:          [media.imported]

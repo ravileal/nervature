@@ -1,4 +1,4 @@
-use webhook_bus::dispatcher::backoff_ms;
+use event_hub::dispatcher::backoff_ms;
 
 const HOUR: u64 = 3_600_000;
 

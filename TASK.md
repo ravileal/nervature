@@ -1,4 +1,4 @@
-# TASK: webhook-bus — POC of hub of events by webhook (Rust + SQLite)
+# TASK: event-hub — POC of hub of events by webhook (Rust + SQLite)
 
 ## Objetivo
 Serviço HTTP que **receives webhooks** (events), faz **fan-out para N subscribers** e
@@ -44,7 +44,7 @@ attempts(id INTEGER PRIMARY KEY, delivery_id INTEGER NOT NULL REFERENCES deliver
 --          deliveries(subscriber_id), attempts(delivery_id), events(idempotency_key)
 ```
 
-## HTTP (port padrãthe 8095, flag --port; db padrãthe ./bus.db, flag --db)
+## HTTP (port padrãthe 8095, flag --port; db padrãthe ./event-hub.db, flag --db)
 - `POST /events/{topic}` — body = JSON livre. Headers opcionais: `X-Idempotency`
   (se repetido, responde 200 com `duplicado: true` e não creates delivery new).
   Se `--hmac-secret` estiver setado, exigir `X-Signature: sha256=<hex>` (HMAC-SHA256 do body
@@ -64,8 +64,8 @@ attempts(id INTEGER PRIMARY KEY, delivery_id INTEGER NOT NULL REFERENCES deliver
    numa transação `BEGIN IMMEDIATE` com `UPDATE ... SET status='delivering' ... RETURNING *`
    (SQLite não tem SKIP LOCKED: serializar o pickup é suficiente aqui).
 2. Para cada delivery: POST na URL do subscriber, body = payload do event, headers
-   `X-Webhook-Bus-Event: <event_id>`, `X-Webhook-Bus-Attempt: <n>`,
-   `X-Webhook-Bus-Signature: sha256=<hmac do body com o secret do subscriber, se houver>`,
+   `X-Event-Hub-Event: <event_id>`, `X-Event-Hub-Attempt: <n>`,
+   `X-Event-Hub-Signature: sha256=<hmac do body com o secret do subscriber, se houver>`,
    timeout de 10s. Mede a latência em ms.
 3. Grava em `attempts` (numero, status_http, error, ms) e updates a delivery:
    - 2xx → `delivered`

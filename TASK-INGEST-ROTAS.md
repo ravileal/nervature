@@ -4,7 +4,7 @@ Base: `ESTUDO-ROTEADOR.md` neste mesmo repo. Objetivo: o hub receives o payload 
 (ex.: o webhook nativo do Sonarr) num endpoint único, decide os tópicos pela **table de routes** e
 publica o event com os fields no **mesmo formato de hoje** — os consumidores não devem notar nada.
 
-## A) Hub — `/home/ravi/projects/webhook-bus`
+## A) Hub — `/home/ravi/projects/event-hub`
 
 ### A1. Table of routes (file declarativo)
 
@@ -88,4 +88,4 @@ publica o event com os fields no **mesmo formato de hoje** — os consumidores n
 ## Verificaçãthe
 
 - `bash -n`, `python3 -m py_compile`, `cargo test`, `cargo build --release`.
-- NÃO mexer fora de `/home/ravi/projects/webhook-bus` e `/home/ravi/projects/media-stack`.
+- NÃO mexer fora de `/home/ravi/projects/event-hub` e `/home/ravi/projects/media-stack`.

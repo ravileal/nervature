@@ -6,7 +6,9 @@ use std::time::Duration as StdDuration;
 use tracing::{error, info, warn};
 
 const INTERVALO: StdDuration = StdDuration::from_secs(6 * 60 * 60);
-const PREFIXO: &str = "bus-";
+/// Prefixo dos arquivos de backup. Publico de proposito: quem conta/valida backup
+/// (testes) usa a MESMA fonte, em vez de repetir o literal e quebrar num rename.
+pub const PREFIXO: &str = "event-hub-";
 
 /// Loop periodic: gera the backup consistente via `VACUUM INTO` and rotaciona the
 /// copias antigas. Failures sao logadas and not derrubam the service.
@@ -57,7 +59,7 @@ pub async fn backup_uma_vez(pool: &SqlitePool, dir: &Path, keep: usize) -> Resul
     Ok((destination, removed))
 }
 
-/// Mantem the `keep` copias `bus-*.db` more recentes (by mtime) and remove the
+/// Mantem the `keep` copias `event-hub-*.db` more recentes (by mtime) and remove the
 /// demais. Retorna quantos files foram apagados.
 fn rotacionar(dir: &Path, keep: usize) -> Result<usize> {
     let mut backups = list_backups(dir)?;

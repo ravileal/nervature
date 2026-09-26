@@ -3,9 +3,9 @@
 //! O reconcile and **aditivo**: creates the that falta and atualiza the that divergiu. A poda
 //! (`prune=true`) so aposenta subscriber that not is in the file — never remove topic.
 use sqlx::SqlitePool;
-use webhook_bus::db;
-use webhook_bus::provision;
-use webhook_bus::routes::EventsConfig;
+use event_hub::db;
+use event_hub::provision;
+use event_hub::routes::EventsConfig;
 
 const CONFIG: &str = r#"{
   "topics": {
@@ -49,7 +49,7 @@ const CONFIG: &str = r#"{
 
 /// Banco new num file temporario (the `db::init` creates the schema).
 async fn pool_test(name: &str) -> SqlitePool {
-    let path = std::env::temp_dir().join(format!("bus-prov-{}-{}.db", name, std::process::id()));
+    let path = std::env::temp_dir().join(format!("hub-prov-{}-{}.db", name, std::process::id()));
     let _ = std::fs::remove_file(&path);
     db::init(path.to_str().expect("path")).await.expect("db")
 }

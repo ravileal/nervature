@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# E2E of the POC webhook-bus (Rust + SQLite + cache in memoria).
+# E2E of the POC event-hub (Rust + SQLite + cache in memoria).
 # Cobre the 6 requisitos: ingest by webhook, fan-out 1->N, retry configuravel POR
 # ASSINANTE, log of the attempts, retention with cleanup automatica and reenvio manual.
 set -uo pipefail
 
 BASE="http://127.0.0.1:8095"
-BIN="$(cd "$(dirname "$0")/../.." && pwd)/target/release/webhook-bus"
+BIN="$(cd "$(dirname "$0")/../.." && pwd)/target/release/event-hub"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 FALHAS=0
 linha(){ printf '  %-46s %s\n' "$1" "$2"; }
@@ -13,20 +13,20 @@ failure(){ echo "  !! FALHOU: $1"; FALHAS=$((FALHAS+1)); }
 api(){ curl -sS --max-time 15 "$@"; }
 
 pkill -f 'consumidor-de-test.py' >/dev/null 2>&1
-pkill -f 'target/release/webhook-bus' >/dev/null 2>&1
+pkill -f 'target/release/event-hub' >/dev/null 2>&1
 sleep 1
-rm -f "$DIR/bus.db" "$DIR/bus.db-wal" "$DIR/bus.db-shm"
-: > "$DIR/bus.log"
+rm -f "$DIR/event-hub.db" "$DIR/event-hub.db-wal" "$DIR/event-hub.db-shm"
+: > "$DIR/event-hub.log"
 
 # 3 consumidores: ok (200) | instavel (500 in the 2 primeiras, after 200) | quebrado (500 always)
 python3 "$DIR/consumidor-de-test.py" 9100 consumidor-ok        > "$DIR/consumidor-ok.log" 2>&1 &
 python3 "$DIR/consumidor-de-test.py" 9101 consumidor-instavel 2 > "$DIR/consumidor-instavel.log" 2>&1 &
 python3 "$DIR/consumidor-de-test.py" 9102 consumidor-quebrado 0 falhar_sempre > "$DIR/consumidor-quebrado.log" 2>&1 &
 sleep 2
-"$BIN" --db "$DIR/bus.db" --port 8095 --retention-days 30 >> "$DIR/bus.log" 2>&1 &
+"$BIN" --db "$DIR/event-hub.db" --port 8095 --retention-days 30 >> "$DIR/event-hub.log" 2>&1 &
 sleep 3
 
-echo "== E2E webhook-bus (POC Rust, so SQLite + cache em memoria)"
+echo "== E2E event-hub (POC Rust, so SQLite + cache em memoria)"
 echo
 
 # ---------- 1. health ----------
@@ -80,7 +80,7 @@ linha "5) consumidor-quebrado -> failure permanente" "$QTD attempts, status=perm
 api "$BASE/deliveries" > "$DIR/deliveries.json"
 echo "     payload do /deliveries: $(head -c 150 "$DIR/deliveries.json")"
 echo "     deliveries (lidas direto do SQLite):"
-python3 "$DIR/deliveries_table.py" "$DIR/bus.db" | sed 's/^/     /'
+python3 "$DIR/deliveries_table.py" "$DIR/event-hub.db" | sed 's/^/     /'
 api "$BASE/metrics" | head -c 300; echo
 
 # ---------- 7. reenvio manual ----------
@@ -101,19 +101,19 @@ else
 fi
 
 # ---------- 8. retention: envelhece and reinicia ----------
-PIDS=$(pgrep -f 'target/release/webhook-bus' | tr '\n' ' ')
+PIDS=$(pgrep -f 'target/release/event-hub' | tr '\n' ' ')
 [ -n "$PIDS" ] && kill $PIDS 2>/dev/null; sleep 2
-python3 "$DIR/envelhecer.py" "$DIR/bus.db" 40 > "$DIR/envelhecer.log" 2>&1
-"$BIN" --db "$DIR/bus.db" --port 8095 --retention-days 30 >> "$DIR/bus.log" 2>&1 &
+python3 "$DIR/envelhecer.py" "$DIR/event-hub.db" 40 > "$DIR/envelhecer.log" 2>&1
+"$BIN" --db "$DIR/event-hub.db" --port 8095 --retention-days 30 >> "$DIR/event-hub.log" 2>&1 &
 sleep 4
 REST=$(api "$BASE/deliveries" | python3 -c "import json,sys;d=json.load(sys.stdin);print(len(d if isinstance(d,list) else d.get('deliveries',[])))" 2>/dev/null || echo '?')
 linha "8) retention 30d (deliveries envelhecidas 40d)" "restaram $REST deliveries [expected 0]"
 [ "$REST" = "0" ] || failure "a retention nao removeu as deliveries antigas (restaram $REST)"
-grep -iE "retention" "$DIR/bus.log" | tail -3 | sed 's/^/     /'
-grep -qiE "ERROR.*retention|retention.*ERRO" "$DIR/bus.log" && failure "a retention logou ERROR"
+grep -iE "retention" "$DIR/event-hub.log" | tail -3 | sed 's/^/     /'
+grep -qiE "ERROR.*retention|retention.*ERRO" "$DIR/event-hub.log" && failure "a retention logou ERROR"
 
 echo
-if [ "$FALHAS" = "0" ]; then echo "== E2E WEBHOOK-BUS: PASSOU"; else echo "== E2E WEBHOOK-BUS: $FALHAS FALHA(S)"; fi
+if [ "$FALHAS" = "0" ]; then echo "== E2E EVENT-HUB: PASSOU"; else echo "== E2E EVENT-HUB: $FALHAS FALHA(S)"; fi
 pkill -f 'consumidor-de-test.py' >/dev/null 2>&1
-pkill -f 'target/release/webhook-bus' >/dev/null 2>&1
+pkill -f 'target/release/event-hub' >/dev/null 2>&1
 exit 0

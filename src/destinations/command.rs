@@ -55,7 +55,7 @@ pub async fn deliver(
 ///
 /// Filtrar by rotulo (and not by the image) importa: the image of the executor also roda outside
 /// of the hub, and the filtro by image levaria container alheio junto.
-pub const ROTULO_EXECUTOR: &str = "webhook-bus.executor";
+pub const ROTULO_EXECUTOR: &str = "event-hub.executor";
 
 async fn docker_deliver(
     docker: &Docker,
@@ -252,9 +252,9 @@ fn duracao_timeout(do_subscriber: Option<i64>, default: u64) -> Duration {
 
 fn montar_env(event: &Event, attempt_number: i64) -> Vec<(String, String)> {
     vec![
-        ("WEBHOOK_BUS_EVENT_ID".to_string(), event.id.to_string()),
-        ("WEBHOOK_BUS_ATTEMPT".to_string(), attempt_number.to_string()),
-        ("WEBHOOK_BUS_EVENT".to_string(), event.payload.clone()),
+        ("EVENT_HUB_EVENT_ID".to_string(), event.id.to_string()),
+        ("EVENT_HUB_ATTEMPT".to_string(), attempt_number.to_string()),
+        ("EVENT_HUB_EVENT".to_string(), event.payload.clone()),
     ]
 }
 

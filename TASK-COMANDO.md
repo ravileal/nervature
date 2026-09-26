@@ -11,7 +11,7 @@ diretório de scripts da image do executor).
 ## 1. Refactor: `destinations/`
 
 - Mover a delivery HTTP de `src/dispatcher.rs` para `src/destinations/webhook.rs` — comportamento
-  **idêntico**: mesmo `reqwest`, timeout de 10s, mesmos headers `X-Webhook-Bus-*`, mesmo HMAC.
+  **idêntico**: mesmo `reqwest`, timeout de 10s, mesmos headers `X-Event-Hub-*`, mesmo HMAC.
 - `src/destinations/mod.rs` com:
   ```rust
   pub enum KindDestino { Webhook, Command }
@@ -38,12 +38,12 @@ ALTER TABLE attempts ADD COLUMN output TEXT;
 - Cliente Docker em Rust: crate **`bollard`** (o `tokio` já está no projeto). **Não** usar o CLI docker.
 - Flags novas:
   - `--docker-socket` (default `/var/run/docker.sock`)
-  - `--executor-image` (default `bus-executor:local`)
+  - `--executor-image` (default `hub-executor:local`)
   - `--executor-network` (default empty = sem network)
   - `--executor-timeout-ms` (default 60000)
 - Cada delivery:
   1. creates o container (image do `--executor-image`; cmd = o `command` do subscriber; env
-     `WEBHOOK_BUS_EVENTO_ID`, `WEBHOOK_BUS_TENTATIVA`, `WEBHOOK_BUS_EVENTO` = payload JSON)
+     `EVENT_HUB_EVENTO_ID`, `EVENT_HUB_TENTATIVA`, `EVENT_HUB_EVENTO` = payload JSON)
   2. `start` — **sem AutoRemove**: os logs precisam ser lidos antes de remover
   3. espera terminar, com o timeout (estourou → mata o container e failure a attempt)
   4. lê stdout+stderr (truncate em ~2000 chars) → `attempts.output`; exit code → `exit_code`

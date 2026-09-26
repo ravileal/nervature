@@ -1,10 +1,10 @@
 use sqlx::SqlitePool;
 
-use webhook_bus::cache::SubscriberCache;
-use webhook_bus::db;
-use webhook_bus::dispatcher::backoff_ms;
-use webhook_bus::models::NewSubscriberRequest;
-use webhook_bus::service;
+use event_hub::cache::SubscriberCache;
+use event_hub::db;
+use event_hub::dispatcher::backoff_ms;
+use event_hub::models::NewSubscriberRequest;
+use event_hub::service;
 
 const HOUR: u64 = 3_600_000;
 
@@ -133,7 +133,7 @@ fn contar_backups(dir: &std::path::Path) -> usize {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("bus-") && name.ends_with(".db")
+            name.starts_with(event_hub::backup::PREFIXO) && name.ends_with(".db")
         })
         .count()
 }
@@ -144,7 +144,7 @@ async fn backup_gera_file_readable_e_rotaciona() {
     semear_topic_com_event(&pool, "t").await;
 
     let destination = tempfile::tempdir().expect("criando dir of backup");
-    let (path, removed) = webhook_bus::backup::backup_uma_vez(&pool, destination.path(), 3)
+    let (path, removed) = event_hub::backup::backup_uma_vez(&pool, destination.path(), 3)
         .await
         .expect("gerando backup");
     assert!(path.exists(), "backup deve existir in {}", path.display());
@@ -161,7 +161,7 @@ async fn backup_gera_file_readable_e_rotaciona() {
 
     for _ in 0..4 {
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        webhook_bus::backup::backup_uma_vez(&pool, destination.path(), 3)
+        event_hub::backup::backup_uma_vez(&pool, destination.path(), 3)
             .await
             .expect("gerando backup");
     }

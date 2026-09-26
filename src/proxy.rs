@@ -150,7 +150,7 @@ fn porta_padrao() -> u16 {
     8096
 }
 fn self_padrao() -> Vec<String> {
-    vec!["bus".into(), "localhost".into(), "127.0.0.1".into()]
+    vec!["hub".into(), "localhost".into(), "127.0.0.1".into()]
 }
 fn ingress_padrao() -> Vec<String> {
     vec!["nginx".into()]

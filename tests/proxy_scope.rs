@@ -6,7 +6,7 @@
 //! ou passa a ser saida de rede. Os tres estao na lista de riscos do estudo.
 
 use std::collections::BTreeMap;
-use webhook_bus::proxy::{Bypass, ProxyConfig};
+use event_hub::proxy::{Bypass, ProxyConfig};
 
 fn config() -> ProxyConfig {
     let mut destinations = BTreeMap::new();
@@ -16,7 +16,7 @@ fn config() -> ProxyConfig {
     ProxyConfig {
         listen_port: 8096,
         bypass: Bypass {
-            self_names: vec!["bus".into(), "localhost".into(), "127.0.0.1".into()],
+            self_names: vec!["hub".into(), "localhost".into(), "127.0.0.1".into()],
             ingress: vec!["nginx".into()],
             egress: vec!["1.1.1.1".into()],
             services: vec![],
@@ -42,8 +42,8 @@ fn intercepta_trafego_entre_servicos() {
 fn nao_intercepta_a_si_mesmo() {
     // Risco "loop de proxy": se o hub interceptasse o proprio nome, ele proxia a si mesmo.
     let c = config();
-    assert!(!c.deve_interceptar("bus:8095"));
-    assert!(!c.deve_interceptar("bus"));
+    assert!(!c.deve_interceptar("hub:8095"));
+    assert!(!c.deve_interceptar("hub"));
     assert!(!c.deve_interceptar("127.0.0.1:8095"));
 }
 
@@ -67,7 +67,7 @@ fn nao_intercepta_egress() {
 fn case_insensitive_e_com_e_sem_porta() {
     let c = config();
     assert!(!c.deve_interceptar("NGINX:80"));
-    assert!(!c.deve_interceptar("Bus:8095"));
+    assert!(!c.deve_interceptar("Hub:8095"));
     assert!(c.deve_interceptar("SONARR:8989"));
 }
 

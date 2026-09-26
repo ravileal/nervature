@@ -1,14 +1,14 @@
 [package]
-name = "webhook-bus"
+name = "event-hub"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "webhook_bus"
+name = "event_hub"
 path = "src/lib.rs"
 
 [[bin]]
-name = "webhook-bus"
+name = "event-hub"
 path = "src/main.rs"
 
 [dependencies]

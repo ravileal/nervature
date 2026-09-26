@@ -4,15 +4,15 @@
 # exit_code + output in the /deliveries.
 set -uo pipefail
 
-BIN="$(cd "$(dirname "$0")/../.." && pwd)/target/release/webhook-bus"
+BIN="$(cd "$(dirname "$0")/../.." && pwd)/target/release/event-hub"
 DIR="$(cd "$(dirname "$0")" && pwd)"
-IMAGEM=bus-executor:local
+IMAGEM=hub-executor:local
 BASE=http://127.0.0.1:8098
 FALHAS=0
 linha(){ printf '  %-46s %s\n' "$1" "$2"; }
 failure(){ echo "  !! FALHOU: $1"; FALHAS=$((FALHAS+1)); }
 
-pkill -f "webhook-bus --db $DIR/cmd.db" >/dev/null 2>&1
+pkill -f "event-hub --db $DIR/cmd.db" >/dev/null 2>&1
 sleep 1
 rm -f "$DIR/cmd.db" "$DIR/cmd.db-wal" "$DIR/cmd.db-shm"
 : > "$DIR/cmd.log"
@@ -74,5 +74,5 @@ linha "containers do executor sobrando" "$SOBROU [expected 0]"
 
 echo
 if [ "$FALHAS" = "0" ]; then echo "== E2E COMANDO: PASSOU"; else echo "== E2E COMANDO: $FALHAS FALHA(S)"; fi
-pkill -f "webhook-bus --db $DIR/cmd.db" >/dev/null 2>&1
+pkill -f "event-hub --db $DIR/cmd.db" >/dev/null 2>&1
 exit 0

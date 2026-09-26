@@ -1,6 +1,6 @@
-# TASK: webhook-bus MVP — confiabilidade + empacotamento
+# TASK: event-hub MVP — confiabilidade + empacotamento
 
-Contexto: a POC em `/home/ravi/projects/webhook-bus` funciona (o E2E passou: fan-out, retry por
+Contexto: a POC em `/home/ravi/projects/event-hub` funciona (o E2E passou: fan-out, retry por
 subscriber, failure permanente, reenvio e retenção de 30 days), mas tem **um furo de confiabilidade**
 e **não tem deploy**. Implemente os itens abaixo **sem mudar o contrato dos endpoints** e sem
 quebrar o schema existente.
@@ -22,11 +22,11 @@ recuperação**: se o processo morrer no meio de uma delivery, aquela line fica 
 
 ## 2. Empacotamento
 
-- `docker-compose.yml` no projeto com o serviço `webhook-bus`:
+- `docker-compose.yml` no projeto com o serviço `event-hub`:
   - `build: .` (o Dockerfile que já exists)
   - `restart: unless-stopped`
   - `volumes: ["./data:/data"]`
-  - `command: ["--db","/data/bus.db","--port","8095","--retention-days","30"]`
+  - `command: ["--db","/data/event-hub.db","--port","8095","--retention-days","30"]`
   - `healthcheck` batendo em `/health` a cada 30s (se a image não tiver curl/wget, instale
     `ca-certificates` + `curl` no estágio final do Dockerfile)
   - `ports` de example comentados, explicando que na LAN o acesso é por nginx com Host header
@@ -48,9 +48,9 @@ Adicionar, com exemplos curl:
 - como list as deliveries que falharam (`/deliveries?status=permanent_failure`)
 - como retry uma delivery (`POST /deliveries/{id}/retry`)
 - como fazer e restaurar backup
-- **contrato do consumidor**: os headers `X-Webhook-Bus-Event`, `X-Webhook-Bus-Attempt`,
-  `X-Webhook-Bus-Signature`; como validar a signature HMAC-SHA256; e que a delivery é
-  **at-least-once** (deduplique por `X-Webhook-Bus-Event`, não por attempt).
+- **contrato do consumidor**: os headers `X-Event-Hub-Event`, `X-Event-Hub-Attempt`,
+  `X-Event-Hub-Signature`; como validar a signature HMAC-SHA256; e que a delivery é
+  **at-least-once** (deduplique por `X-Event-Hub-Event`, não por attempt).
 
 ## Critérios of aceite
 

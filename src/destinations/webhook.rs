@@ -7,7 +7,7 @@ use crate::models::Event;
 use super::Outcome;
 
 /// Delivery HTTP identica the version anterior: same `reqwest` (timeout of 10s,
-/// configurado in `dispatcher`), mesmos headers `X-Webhook-Bus-*` and same HMAC.
+/// configurado in `dispatcher`), mesmos headers `X-Event-Hub-*` and same HMAC.
 pub async fn deliver(
     cliente: &reqwest::Client,
     event: &Event,
@@ -26,14 +26,14 @@ pub async fn deliver(
     let mut request = cliente
         .post(url)
         .header("Content-Type", "application/json")
-        .header("X-Webhook-Bus-Event", event.id.to_string())
-        .header("X-Webhook-Bus-Attempt", attempt_number.to_string())
+        .header("X-Event-Hub-Event", event.id.to_string())
+        .header("X-Event-Hub-Attempt", attempt_number.to_string())
         .body(event.payload.clone());
 
     if let Some(secret) = subscriber.secret.as_deref() {
         if !secret.is_empty() {
             request = request.header(
-                "X-Webhook-Bus-Signature",
+                "X-Event-Hub-Signature",
                 sign(secret.as_bytes(), event.payload.as_bytes()),
             );
         }

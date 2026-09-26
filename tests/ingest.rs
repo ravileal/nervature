@@ -6,10 +6,10 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-use webhook_bus::api::{router, AppState};
-use webhook_bus::cache::SubscriberCache;
-use webhook_bus::db;
-use webhook_bus::routes::EventsConfig;
+use event_hub::api::{router, AppState};
+use event_hub::cache::SubscriberCache;
+use event_hub::db;
+use event_hub::routes::EventsConfig;
 
 /// Table of routes of the tests: paths conferidos contra the webhook real of the Sonarr
 /// v4 (`episodeFile` not tem `seasonNumber`; season/episode vem of `episodes`).
@@ -65,6 +65,7 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         recarga,
         hmac_secret: None,
         routes: routes.map(|text| Arc::new(serde_json::from_str::<EventsConfig>(text).expect("routes"))),
+        fila: event_hub::fila::FilaAviso::nova(),
     }
 }
 

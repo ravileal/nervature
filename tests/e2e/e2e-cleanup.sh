@@ -8,8 +8,8 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-BIN="$(cd "$DIR/../.." && pwd)/target/release/webhook-bus"
-IMG="${EXECUTOR_IMAGEM:-bus-executor:local}"
+BIN="$(cd "$DIR/../.." && pwd)/target/release/event-hub"
+IMG="${EXECUTOR_IMAGEM:-hub-executor:local}"
 PORTA="${PORTA:-18099}"
 DB="$DIR/cleanup-test.db"
 LOG="$DIR/cleanup-test.log"
@@ -33,8 +33,8 @@ limpar
 echo "  montando o cenario (imagem $IMG):"
 # `--entrypoint` porque the imagem of the executor tem ENTRYPOINT proprio (python3 /runner.py):
 # without the override the command nem roda (the runner not conhece "sleep") and the container already nasce parado.
-docker run -d --name e2e-orphan-parado  --label webhook-bus.executor=1 --entrypoint /bin/true "$IMG" >/dev/null
-docker run -d --name e2e-orphan-rodando --label webhook-bus.executor=1 --entrypoint sleep "$IMG" 120 >/dev/null
+docker run -d --name e2e-orphan-parado  --label event-hub.executor=1 --entrypoint /bin/true "$IMG" >/dev/null
+docker run -d --name e2e-orphan-rodando --label event-hub.executor=1 --entrypoint sleep "$IMG" 120 >/dev/null
 docker run -d --name e2e-vizinho --entrypoint sleep "$IMG" 120 >/dev/null
 sleep 2
 

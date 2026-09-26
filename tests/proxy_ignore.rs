@@ -3,7 +3,7 @@
 //! A confusao que estes testes previnem: `deve_interceptar` decide se a request PASSA pelo
 //! proxy; `deve_registrar` decide se ela vira LINHA no log. Sao coisas diferentes, e misturar
 //! as duas quebraria o fluxo (uma request ignorada no log AINDA tem que ser encaminhada).
-use webhook_bus::proxy::{ProxyConfig, RegraIgnorar};
+use event_hub::proxy::{ProxyConfig, RegraIgnorar};
 
 fn cfg() -> ProxyConfig {
     ProxyConfig {

@@ -22,10 +22,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=build /app/target/release/webhook-bus /usr/local/bin/webhook-bus
+COPY --from=build /app/target/release/event-hub /usr/local/bin/event-hub
 
 ENV RUST_LOG=info
 EXPOSE 8095
 
-ENTRYPOINT ["webhook-bus"]
-CMD ["--porta", "8095", "--db", "/data/bus.db"]
+ENTRYPOINT ["event-hub"]
+CMD ["--port", "8095", "--db", "/data/event-hub.db"]

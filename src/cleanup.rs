@@ -4,7 +4,7 @@
 //! morre in the meio (restart, kill, queda), the container fica pra tras — already achamos 3 orphans
 //! like this, parados with exit 0 and without ninguem pra remove-los.
 //!
-//! Filtra by the **rotulo** `webhook-bus.executor=1` (not by the image: the image also roda
+//! Filtra by the **rotulo** `event-hub.executor=1` (not by the image: the image also roda
 //! outside of the hub) and so remove the that **not is running**. Um container in execucao can ser
 //! of other hub subindo in paralelo; of any forma it tem cap proprio (the timeout of_the
 //! command), then in the proximo boot it already estara parado and cai in the faxina.

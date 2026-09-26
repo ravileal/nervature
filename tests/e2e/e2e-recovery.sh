@@ -4,7 +4,7 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-BIN="$(cd "$DIR/../.." && pwd)/target/release/webhook-bus"
+BIN="$(cd "$DIR/../.." && pwd)/target/release/event-hub"
 BASE=http://127.0.0.1:8097
 FALHAS=0
 linha(){ printf '  %-46s %s\n' "$1" "$2"; }
@@ -21,7 +21,7 @@ i = d if isinstance(d,list) else d.get('deliveries',[])
 print(i[0].get('status') if i else '?')" 2>/dev/null; }
 
 pkill -f 'consumidor-de-test.py' >/dev/null 2>&1
-pkill -f "webhook-bus --db $DIR/rec.db" >/dev/null 2>&1
+pkill -f "event-hub --db $DIR/rec.db" >/dev/null 2>&1
 sleep 1
 rm -f "$DIR/rec.db" "$DIR/rec.db-wal" "$DIR/rec.db-shm"
 : > "$DIR/rec.log"
@@ -47,7 +47,7 @@ linha "1) delivery em voo (coletor dormindo 12s)" "$S1 [expected delivering/0]"
 case "$S1" in delivering*) ;; *) failure "a delivery nao ficou delivering (veio $S1)";; esac
 
 # ---------- morte suja in the meio of the delivery ----------
-PID=$(pgrep -f "webhook-bus --db $DIR/rec.db" | head -1)
+PID=$(pgrep -f "event-hub --db $DIR/rec.db" | head -1)
 kill -9 "$PID" 2>/dev/null
 sleep 1
 linha "2) kill -9 no meio da delivery" "pid $PID morto"
@@ -72,7 +72,7 @@ linha "   POSTs recebidos pelo coletor" "$POSTS (at-least-once: 2 e normal)"
 curl -sS -o /dev/null -X POST "$BASE/events/onAddMedia" -H 'Content-Type: application/json' \
   -d '{"title":"test de SIGTERM","source":"e2e"}'
 sleep 4
-PID=$(pgrep -f "webhook-bus --db $DIR/rec.db" | head -1)
+PID=$(pgrep -f "event-hub --db $DIR/rec.db" | head -1)
 kill -TERM "$PID" 2>/dev/null
 sleep 8
 if grep -q "encerrando:" "$DIR/rec.log"; then
@@ -81,7 +81,7 @@ else
   linha "5) SIGTERM: log de encerramento" "NAO apareceu"
   failure "sem log 'encerrando:' no SIGTERM"
 fi
-pgrep -f "webhook-bus --db $DIR/rec.db" >/dev/null \
+pgrep -f "event-hub --db $DIR/rec.db" >/dev/null \
   && failure "o processo nao encerrou com SIGTERM" \
   || linha "   processo encerrou" "OK"
 
@@ -98,5 +98,5 @@ linha "6) status de todas as deliveries no fim" "$REST"
 echo
 if [ "$FALHAS" = "0" ]; then echo "== E2E RECUPERACAO: PASSOU"; else echo "== E2E RECUPERACAO: $FALHAS FALHA(S)"; fi
 pkill -f 'consumidor-de-test.py' >/dev/null 2>&1
-pkill -f "webhook-bus --db $DIR/rec.db" >/dev/null 2>&1
+pkill -f "event-hub --db $DIR/rec.db" >/dev/null 2>&1
 exit 0

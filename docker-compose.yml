@@ -1,18 +1,18 @@
 services:
-  webhook-bus:
+  event-hub:
     build: .
     restart: unless-stopped
     volumes:
-      - ./dados:/dados
+      - ./data:/data
     command:
       - "--db"
-      - "/dados/bus.db"
+      - "/data/event-hub.db"
       - "--port"
       - "8095"
       - "--retention-days"
       - "30"
       - "--backup-dir"
-      - "/dados/backups"
+      - "/data/backups"
       - "--backup-keep"
       - "7"
     healthcheck:
