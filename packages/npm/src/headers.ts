@@ -1,16 +1,19 @@
 /**
  * Canonical HTTP header names used by event-hub.
  *
- * IMPORTANT GOTCHA (confirmed against src/api.rs): the inbound idempotency
- * header is `X-Idempotencia` — WITHOUT the trailing "y". The README documents
- * `X-Idempotency`, which the hub never reads; requests carrying it are accepted
- * as if no idempotency key had been sent (duplicado is always false).
+ * Since hub 1.1.0 (src/api.rs) the inbound idempotency header is the English
+ * `X-Idempotency`. The hub still falls back to the legacy Portuguese
+ * `X-Idempotencia` for old producers, but new code should always send the
+ * English name.
  */
 export const HEADERS = {
-  /** Inbound: idempotency key actually read by the hub. */
-  idempotency: 'X-Idempotencia',
-  /** Inbound: the name the README documents by mistake — silently ignored. */
-  idempotencyReadmeGotcha: 'X-Idempotency',
+  /** Inbound: idempotency key read by the hub (English, since hub 1.1.0). */
+  idempotency: 'X-Idempotency',
+  /**
+   * Inbound: legacy Portuguese alias, still accepted by the hub for old
+   * producers; do not send it from new code.
+   */
+  legacyIdempotency: 'X-Idempotencia',
   /** Inbound: `sha256=<hex>`, only checked when the hub has --hmac-secret. */
   signature: 'X-Signature',
   /** Delivery (hub -> consumer): event id. */

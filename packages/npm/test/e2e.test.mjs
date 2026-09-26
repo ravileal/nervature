@@ -9,8 +9,9 @@
 //   1. health/metrics/topic/subscriber creation over HTTP;
 //   2. fan-out delivery received by a real webhook receiver;
 //   3. the HMAC delivery signature verified with verifyDeliverySignature;
-//   4. idempotency via the CORRECT header `X-Idempotencia` -> duplicado=true;
-//   5. the README's `X-Idempotency` header is ignored -> duplicado=false twice.
+//   4. idempotency via the client's `X-Idempotency` header -> same id + duplicado=true;
+//   5. the legacy `X-Idempotencia` alias still de-dupes raw requests (back-compat);
+//   6. two different keys stay distinct events (nothing collapses).
 //
 // The receiver always runs on the host: it binds port 0, the OS assigns a free
 // port (read back from the server), and the hub delivers to
@@ -109,9 +110,11 @@ test('E2E against live event-hub', async (t) => {
   const payload = { order_id: 4242, run: RUN_ID, amount: 19.99 };
   const rawPayload = JSON.stringify(payload);
   const idemKey = `idem-${RUN_ID}-A`;
+  let firstId;
 
   await t.test('publish event is delivered and signature verifies', async () => {
     const first = await hub.publishEvent(topic, payload, { idempotencyKey: idemKey });
+    firstId = first.data.id;
     console.log(`  publish #1: status=${first.status} id=${first.data.id} deliveries_created=${first.data.deliveries_created} duplicado=${first.data.duplicado}`);
     assert.equal(first.status, 202);
     assert.equal(first.data.duplicado, false);
@@ -142,22 +145,40 @@ test('E2E against live event-hub', async (t) => {
     assert.ok(deliveries.length >= 1);
   });
 
-  await t.test('idempotency: repeated X-Idempotencia -> duplicado=true', async () => {
+  await t.test('idempotency: repeated X-Idempotency key -> same id and duplicado=true', async () => {
     const again = await hub.publishEvent(topic, payload, { idempotencyKey: idemKey });
-    console.log(`  publish #2 (same X-Idempotencia): status=${again.status} id=${again.data.id} duplicado=${again.data.duplicado}   <-- IDEMPOTENT REPLAY`);
-    assert.equal(again.data.duplicado, true);
+    console.log(`  publish #2 (same X-Idempotency): status=${again.status} id=${again.data.id} duplicado=${again.data.duplicado}   <-- IDEMPOTENT REPLAY`);
     assert.equal(again.status, 200);
+    assert.equal(again.data.duplicado, true);
+    assert.equal(again.data.id, firstId, 'a replay must return the original event id');
   });
 
-  await t.test('gotcha: X-Idempotency (README name) is ignored -> duplicado=false twice', async () => {
-    const legacyKey = `idem-${RUN_ID}-B`;
-    const a = await hub.publishEvent(topic, payload, { headers: { [HEADERS.idempotencyReadmeGotcha]: legacyKey } });
-    const b = await hub.publishEvent(topic, payload, { headers: { [HEADERS.idempotencyReadmeGotcha]: legacyKey } });
-    console.log(`  publish with X-Idempotency #1: status=${a.status} id=${a.data.id} duplicado=${a.data.duplicado}`);
-    console.log(`  publish with X-Idempotency #2: status=${b.status} id=${b.data.id} duplicado=${b.data.duplicado}   <-- NOT DE-DUPLICATED`);
+  await t.test('legacy alias: raw X-Idempotencia requests still de-dupe', async () => {
+    const legacyKey = `idem-${RUN_ID}-legacy`;
+    const url = `${HUB_URL}/events/${encodeURIComponent(topic)}`;
+    const headers = { 'Content-Type': 'application/json', [HEADERS.legacyIdempotency]: legacyKey };
+
+    const raw1 = await fetch(url, { method: 'POST', headers, body: rawPayload });
+    const data1 = await raw1.json();
+    const raw2 = await fetch(url, { method: 'POST', headers, body: rawPayload });
+    const data2 = await raw2.json();
+
+    console.log(`  raw X-Idempotencia #1: status=${raw1.status} id=${data1.id} duplicado=${data1.duplicado}`);
+    console.log(`  raw X-Idempotencia #2: status=${raw2.status} id=${data2.id} duplicado=${data2.duplicado}   <-- LEGACY ALIAS DE-DUPED`);
+    assert.equal(raw1.status, 202);
+    assert.equal(data1.duplicado, false);
+    assert.equal(raw2.status, 200);
+    assert.equal(data2.duplicado, true);
+    assert.equal(data2.id, data1.id, 'legacy alias replay must return the original event id');
+  });
+
+  await t.test('different idempotency keys -> two distinct events', async () => {
+    const a = await hub.publishEvent(topic, payload, { idempotencyKey: `idem-${RUN_ID}-X` });
+    const b = await hub.publishEvent(topic, payload, { idempotencyKey: `idem-${RUN_ID}-Y` });
+    console.log(`  distinct keys: a id=${a.data.id} duplicado=${a.data.duplicado} b id=${b.data.id} duplicado=${b.data.duplicado}`);
     assert.equal(a.data.duplicado, false);
     assert.equal(b.data.duplicado, false);
-    assert.notEqual(a.data.id, b.data.id, 'ignored header must produce two distinct events');
+    assert.notEqual(a.data.id, b.data.id, 'different keys must not collapse into one event');
   });
 
   await t.test('retryDelivery reschedules a delivery', async () => {

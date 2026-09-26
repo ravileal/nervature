@@ -6,9 +6,10 @@ Proves, with real HTTP and no mocks:
   2. create_subscriber (webhook) pointing at a receiver
   3. publish_event -> the hub actually delivers to the receiver
   4. the delivery signature validates via verify_delivery_signature
-  5. idempotency: `X-Idempotencia` dedupes (2nd POST -> duplicado=true);
-     `X-Idempotency` is silently ignored (both POSTs -> duplicado=false)
-  6. health / metrics / list_deliveries / 404 on unknown topic
+  5. idempotency: `X-Idempotency` (client) dedupes (2nd POST -> duplicado=true, same id)
+  6. the legacy `X-Idempotencia` alias still dedupes raw requests (back-compat)
+  7. two different keys stay distinct events
+  8. health / metrics / list_deliveries / 404 on unknown topic
 
 Receiver placement
 ------------------
@@ -27,14 +28,24 @@ import os
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 
 try:
-    from event_hub import EventHubClient, verify_delivery_signature
+    from event_hub import (
+        LEGACY_IDEMPOTENCY_HEADER,
+        EventHubClient,
+        verify_delivery_signature,
+    )
 except ModuleNotFoundError:  # runnable straight from a checkout: python packages/python/e2e.py
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-    from event_hub import EventHubClient, verify_delivery_signature
+    from event_hub import (
+        LEGACY_IDEMPOTENCY_HEADER,
+        EventHubClient,
+        verify_delivery_signature,
+    )
 
 HUB = os.environ.get("HUB", "http://127.0.0.1:18295")
 RECEIVER_HOST = os.environ.get("RECEIVER_HOST", "127.0.0.1")
@@ -140,26 +151,53 @@ def main() -> int:
                               verify_delivery_signature("wrong-secret", raw_body, sig_header) is False)
         failures += not check("delivered body matches published payload", json.loads(raw_body) == payload)
 
-    # ---- idempotency: correct header ----
+    # ---- idempotency: the client sends the English X-Idempotency header ----
     key = "idem-correct-%d" % int(time.time())
     r1 = hub.publish_event(topic, {"n": 1}, idempotency_key=key)
     r2 = hub.publish_event(topic, {"n": 1}, idempotency_key=key)
-    print("X-Idempotencia 1st:", r1.status, r1.body)
-    print("X-Idempotencia 2nd:", r2.status, r2.body)
-    failures += not check("X-Idempotencia dedupes (2nd -> duplicado=true)",
+    print("X-Idempotency 1st:", r1.status, r1.body)
+    print("X-Idempotency 2nd:", r2.status, r2.body)
+    failures += not check("X-Idempotency dedupes (2nd -> 200 duplicado=true, same id)",
                           r1.status == 202 and r1.body["duplicado"] is False
-                          and r2.status == 200 and r2.body["duplicado"] is True, "r2=%s" % r2.body)
+                          and r2.status == 200 and r2.body["duplicado"] is True
+                          and r2.body["id"] == r1.body["id"], "r2=%s" % r2.body)
 
-    # ---- idempotency: wrong header (silently ignored) ----
-    wrong_key = "idem-wrong-%d" % int(time.time())
-    hdrs = {"Content-Type": "application/json", "X-Idempotency": wrong_key}
-    body = json.dumps({"n": 2}).encode()
-    w1 = hub.request("POST", "/events/%s" % topic, body=body, headers=hdrs)
-    w2 = hub.request("POST", "/events/%s" % topic, body=body, headers=hdrs)
-    print("X-Idempotency 1st:", w1.status, w1.body)
-    print("X-Idempotency 2nd:", w2.status, w2.body)
-    failures += not check("X-Idempotency is IGNORED (both -> duplicado=false)",
-                          w1.body["duplicado"] is False and w2.body["duplicado"] is False, "w2=%s" % w2.body)
+    # ---- idempotency: legacy Portuguese alias still de-dupes raw producers ----
+    legacy_key = "idem-legacy-%d" % int(time.time())
+    legacy_body = json.dumps({"n": 2}).encode()
+    legacy_headers = {"Content-Type": "application/json", LEGACY_IDEMPOTENCY_HEADER: legacy_key}
+    legacy_url = "%s/events/%s" % (HUB.rstrip("/"), topic)
+
+    def raw_post(url: str, data: bytes, headers: Dict[str, str]) -> Any:
+        req = urllib.request.Request(url, data=data, method="POST")
+        for name, value in headers.items():
+            req.add_header(name, value)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    l1_status, l1_body = raw_post(legacy_url, legacy_body, legacy_headers)
+    l2_status, l2_body = raw_post(legacy_url, legacy_body, legacy_headers)
+    print("X-Idempotencia 1st:", l1_status, l1_body)
+    print("X-Idempotencia 2nd:", l2_status, l2_body)
+    failures += not check("X-Idempotencia legacy alias dedupes (2nd -> duplicado=true)",
+                          l1_status == 202 and l1_body["duplicado"] is False
+                          and l2_status == 200 and l2_body["duplicado"] is True
+                          and l2_body["id"] == l1_body["id"], "l2=%s" % l2_body)
+
+    # ---- idempotency: different keys stay distinct ----
+    distinct_a = "idem-distinct-a-%d" % int(time.time())
+    distinct_b = "idem-distinct-b-%d" % int(time.time())
+    d1 = hub.publish_event(topic, {"n": 3}, idempotency_key=distinct_a)
+    d2 = hub.publish_event(topic, {"n": 3}, idempotency_key=distinct_b)
+    print("distinct keys:", d1.body, d2.body)
+    failures += not check("different keys -> both duplicado=false, different ids",
+                          d1.status == 202 and d1.body["duplicado"] is False
+                          and d2.status == 202 and d2.body["duplicado"] is False
+                          and d1.body["id"] != d2.body["id"],
+                          "d1=%s d2=%s" % (d1.body, d2.body))
 
     # ---- error path + observability ----
     missing = hub.publish_event("does-not-exist-%d" % int(time.time()), {"x": 1})

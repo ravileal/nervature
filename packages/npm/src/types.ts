@@ -123,9 +123,9 @@ export interface Metrics {
 /** Options for `publishEvent`. */
 export interface PublishOptions {
   /**
-   * Sets `X-Idempotencia` (note: NO trailing "y"). This is the header the hub
-   * actually reads; `X-Idempotency` is silently ignored (the README documents
-   * the wrong name).
+   * Sets `X-Idempotency` (the header the hub reads since 1.1.0). The legacy
+   * `X-Idempotencia` spelling is still accepted by the hub for old producers,
+   * but do not send it from new code.
    */
   idempotencyKey?: string;
   /**
@@ -133,7 +133,7 @@ export interface PublishOptions {
    * started with an `--hmac-secret`; harmless otherwise.
    */
   signature?: string;
-  /** Extra raw headers, merged last (useful to reproduce the ignored-header gotcha). */
+  /** Extra raw headers, merged last. */
   headers?: Record<string, string>;
 }
 

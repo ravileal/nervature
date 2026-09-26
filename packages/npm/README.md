@@ -8,6 +8,8 @@ fan-out hub (topics → subscribers → events → retries/deliveries).
 - **Timing-safe HMAC delivery-signature verification**.
 
 The package version matches the hub/image version (`ghcr.io/ravileal/event-hub`).
+Because versions move together, the client sends the English `X-Idempotency`
+header that hubs since 1.1.0 read; a hub older than 1.1.0 ignores it.
 
 ## Install
 
@@ -64,8 +66,10 @@ constant time.
 
 ## Notes
 
-- The hub reads the idempotency header **`X-Idempotencia`** (no trailing "y").
-  `HEADERS.idempotency` and `{ idempotencyKey }` send the correct name.
+- The hub reads the idempotency header **`X-Idempotency`** (English) since 1.1.0 and
+  falls back to the legacy **`X-Idempotencia`**. `HEADERS.idempotency` and
+  `{ idempotencyKey }` send the English name; `HEADERS.legacyIdempotency` exposes the
+  alias the hub still accepts for old producers.
 - Deliveries carry `X-Event-Hub-Event`, `X-Event-Hub-Attempt` and
   `X-Event-Hub-Signature` (`sha256=<hex>` = HMAC-SHA256(raw body, subscriber secret)).
 

@@ -4,10 +4,11 @@ Uses only the stdlib (``urllib.request`` + ``json``). Every method returns a
 :class:`Response` (``status``, ``headers``, ``body``, ``raw``) so callers can assert on
 exact status codes — the hub uses 201/202/200/404/401 meaningfully.
 
-The critical wire gotchas baked into this client:
+The critical wire details baked into this client:
 
-* the idempotency header is **``X-Idempotencia``** (Portuguese, no ``y``). Sending
-  ``X-Idempotency`` is silently ignored by the hub — no dedupe happens.
+* the idempotency header is **``X-Idempotency``** (English) since hub 1.1.0. The hub
+  still falls back to the legacy Portuguese ``X-Idempotencia`` for old producers, but
+  new code should always send the English name.
 * the ingest signature header is ``X-Signature`` and is only required when the hub runs
   with ``--hmac-secret``.
 """
@@ -26,9 +27,15 @@ __all__ = [
     "Response",
     "EventHubClient",
     "IDEMPOTENCY_HEADER",
+    "LEGACY_IDEMPOTENCY_HEADER",
 ]
 
-IDEMPOTENCY_HEADER = "X-Idempotencia"
+#: Inbound idempotency header the hub reads (English, since hub 1.1.0).
+IDEMPOTENCY_HEADER = "X-Idempotency"
+
+#: Legacy Portuguese alias, still accepted by the hub for old producers.
+#: Do not send it from new code.
+LEGACY_IDEMPOTENCY_HEADER = "X-Idempotencia"
 
 
 class EventHubError(Exception):
@@ -191,10 +198,11 @@ class EventHubClient:
     ) -> Response:
         """``POST /events/{topic}`` -> 202 (new) or 200 with ``duplicado=true``.
 
-        ``idempotency_key`` is sent as ``X-Idempotencia`` (the header the hub actually
-        reads). ``signature`` (``sha256=<hex>``) is sent as ``X-Signature`` and is only
-        enforced by hubs started with ``--hmac-secret``. Pass ``raw`` to send exact bytes
-        (e.g. to match a pre-computed signature) instead of a JSON re-serialisation.
+        ``idempotency_key`` is sent as ``X-Idempotency`` (the header the hub reads
+        since 1.1.0; it falls back to the legacy ``X-Idempotencia``). ``signature``
+        (``sha256=<hex>``) is sent as ``X-Signature`` and is only enforced by hubs
+        started with ``--hmac-secret``. Pass ``raw`` to send exact bytes (e.g. to match
+        a pre-computed signature) instead of a JSON re-serialisation.
         """
         headers: Dict[str, str] = {}
         if idempotency_key is not None:

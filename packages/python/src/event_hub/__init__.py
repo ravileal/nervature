@@ -11,7 +11,14 @@
     ok = verify_delivery_signature(secret, raw_body, request.headers["X-Event-Hub-Signature"])
 """
 
-from .client import EventHubClient, EventHubError, HTTPError, Response
+from .client import (
+    IDEMPOTENCY_HEADER,
+    LEGACY_IDEMPOTENCY_HEADER,
+    EventHubClient,
+    EventHubError,
+    HTTPError,
+    Response,
+)
 from .signature import SIGNATURE_PREFIX, sign, verify_delivery_signature
 
 __version__ = "0.0.0"
@@ -21,6 +28,8 @@ __all__ = [
     "EventHubError",
     "HTTPError",
     "Response",
+    "IDEMPOTENCY_HEADER",
+    "LEGACY_IDEMPOTENCY_HEADER",
     "SIGNATURE_PREFIX",
     "sign",
     "verify_delivery_signature",

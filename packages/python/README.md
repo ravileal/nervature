@@ -5,7 +5,9 @@ webhook fan-out service (ingest, fan-out to N subscribers, HMAC signing, retry/b
 attempts, retention).
 
 Only the standard library is used (`urllib.request`, `json`, `hmac`, `hashlib`). The
-package version matches the hub/image version (`ghcr.io/ravileal/event-hub`).
+package version matches the hub/image version (`ghcr.io/ravileal/event-hub`); because
+they move together, the client sends the English `X-Idempotency` header that hubs
+since 1.1.0 read, while a hub older than 1.1.0 ignores it.
 
 ## Install
 
@@ -29,8 +31,9 @@ resp = hub.publish_event("orders", {"order_id": 1}, idempotency_key="order-1")
 print(resp.status, resp.body)  # 202 {'id': 1, 'deliveries_created': 1, 'duplicado': False}
 ```
 
-`publish_event` sends the idempotency key as `X-Idempotencia` (the header the hub
-actually reads). Use `sign(secret, raw_body)` to sign the exact bytes you send.
+`publish_event` sends the idempotency key as `X-Idempotency` (the header the hub
+reads since 1.1.0; it falls back to the legacy `X-Idempotencia`). Use
+`sign(secret, raw_body)` to sign the exact bytes you send.
 
 ## Verify an incoming delivery
 
@@ -52,8 +55,9 @@ prefix, or a non-matching digest, and compares in constant time
 
 ## Notes
 
-- Idempotency header is **`X-Idempotencia`** (Portuguese, no `y`); `X-Idempotency` is
-  silently ignored.
+- Idempotency header is **`X-Idempotency`** (English) since 1.1.0; the legacy
+  **`X-Idempotencia`** is still accepted for old producers but new code should not
+  send it.
 - Deliveries carry `X-Event-Hub-Event`, `X-Event-Hub-Attempt` and
   `X-Event-Hub-Signature` (`sha256=<hex>`).
 
