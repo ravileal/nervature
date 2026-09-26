@@ -39,14 +39,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 20
       - name: Install semantic-release and plugins
-        run: npm install --no-save semantic-release @semantic-release/commit-analyzer @semantic-release/release-notes-generator @semantic-release/changelog @semantic-release/exec @semantic-release/git @semantic-release/github
+        run: npm install --no-save semantic-release @semantic-release/commit-analyzer @semantic-release/release-notes-generator @semantic-release/exec @semantic-release/github
       - name: Run semantic-release
         id: semantic
         env:
@@ -63,6 +61,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: v${{ needs.release.outputs.version }}
+      - name: Apply release version
+        run: |
+          n=$(grep -c '^version = ' Cargo.toml)
+          if [ "$n" != "1" ]; then echo "esperado exatamente 1 linha '^version = ', achei $n"; exit 1; fi
+          sed -i 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' Cargo.toml
+          grep -m1 '^version = ' Cargo.toml
       - name: Compute image tags
         id: tags
         run: |
