@@ -273,13 +273,22 @@ A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
 
 ## Pacotes cliente
 
-Dois clientes finos para consumidores, publicados pelo pipeline de release com a
-mesma versão do hub/imagem:
+Dois clientes finos para a API do hub (publicar um event, chamadas de admin) e
+para verificar a assinatura de delivery que os consumidores recebem
+(`X-Event-Hub-Signature` = HMAC-SHA256 do body cru, comparação em tempo
+constante). Ambos são publicados nos registries públicos pelo pipeline de
+release:
 
-- `packages/npm` — `@ravileal/event-hub` (TypeScript).
-- `packages/python` — `event-hub` (Python).
+```bash
+npm install @ravileal/event-hub   # TypeScript, packages/npm
+pip install event-hub             # Python, packages/python
+```
 
-São clientes finos + verificadores da assinatura HMAC para consumidores.
+A idempotência é enviada no header `X-Idempotency` (o hub ainda aceita a grafia
+legada `X-Idempotencia` para produtores antigos).
+
+Os pacotes são releaseados com a **mesma versão** do hub/imagem: `event-hub==X.Y.Z`
+e `@ravileal/event-hub@X.Y.Z` significam o hub `X.Y.Z`.
 
 ## Tests
 
