@@ -157,7 +157,8 @@ jobs:
   publish-npm:
     name: Publish npm package
     needs: [release, sdk-e2e]
-    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PACKAGES == 'true'
+    # PUBLISH_NPM is the opt-in switch for npm; leave it unset until the npm trusted publisher is registered.
+    if: needs.release.outputs.published == 'true' && vars.PUBLISH_NPM == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -200,7 +201,8 @@ jobs:
   publish-pypi:
     name: Publish PyPI package
     needs: [release, sdk-e2e]
-    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PACKAGES == 'true'
+    # PUBLISH_PYPI is the opt-in switch for PyPI; leave it unset until the PyPI pending publisher is created.
+    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PYPI == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
