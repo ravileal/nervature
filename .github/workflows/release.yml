@@ -281,9 +281,9 @@ jobs:
           done
           echo "PyPI: version $V never became available (last HTTP $status)"
           exit 1
-      - name: Upload Python artifacts to release
+      - name: Upload Python wheel to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           V='${{ needs.release.outputs.version }}'
-          gh release upload "v$V" packages/python/dist/*.whl packages/python/dist/*.tar.gz --clobber
+          gh release upload "v$V" packages/python/dist/*.whl --clobber
