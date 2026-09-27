@@ -281,7 +281,7 @@ release:
 
 ```bash
 npm install @ravileal/event-hub   # TypeScript, packages/npm
-pip install event-hub             # Python, packages/python
+pip install full-event-hub        # Python, packages/python
 ```
 
 A idempotência é enviada no header `X-Idempotency` (o hub ainda aceita a grafia

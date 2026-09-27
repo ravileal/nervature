@@ -1,4 +1,4 @@
-# event-hub (Python client)
+# full-event-hub (Python client)
 
 Zero-dependency Python client for [event-hub](https://github.com/ravileal/event-hub) — a
 webhook fan-out service (ingest, fan-out to N subscribers, HMAC signing, retry/backoff,
@@ -12,7 +12,7 @@ since 1.1.0 read, while a hub older than 1.1.0 ignores it.
 ## Install
 
 ```bash
-pip install event-hub
+pip install full-event-hub
 ```
 
 ## Publish an event

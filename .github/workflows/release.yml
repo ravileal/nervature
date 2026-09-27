@@ -254,7 +254,7 @@ jobs:
       - name: Verify PyPI version is consumable
         run: |
           V='${{ needs.release.outputs.version }}'
-          url="https://pypi.org/pypi/event-hub/$V/json"
+          url="https://pypi.org/pypi/full-event-hub/$V/json"
           for i in $(seq 1 10); do
             body=$(curl -s -w '\n%{http_code}' -H 'Cache-Control: no-cache' "$url?cb=$(date +%s)$RANDOM")
             status=$(printf '%s' "$body" | tail -n1)
