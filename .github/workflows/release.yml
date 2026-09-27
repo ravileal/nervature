@@ -197,6 +197,24 @@ jobs:
         run: |
           if [ -n "${NPMJS_TOKEN:-}" ]; then export NODE_AUTH_TOKEN="$NPMJS_TOKEN"; fi
           npm publish --access public
+      - name: Verify npm version is consumable
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          url="https://registry.npmjs.org/@ravileal%2fevent-hub/$V"
+          for i in $(seq 1 10); do
+            body=$(curl -s -w '\n%{http_code}' -H 'Cache-Control: no-cache' "$url?cb=$(date +%s)$RANDOM")
+            status=$(printf '%s' "$body" | tail -n1)
+            payload=$(printf '%s' "$body" | sed '$d')
+            if [ "$status" -ge 200 ] 2>/dev/null && [ "$status" -lt 300 ] && \
+               printf '%s' "$payload" | V="$V" python3 -c 'import json, os, sys; d = json.load(sys.stdin); sys.exit(0 if d.get("version") == os.environ["V"] else 1)'; then
+              echo "npm: version $V is available on the registry"
+              exit 0
+            fi
+            echo "npm: attempt $i/10, version $V not available yet (HTTP $status)"
+            sleep 10
+          done
+          echo "npm: version $V never became available (last HTTP $status)"
+          exit 1
 
   publish-pypi:
     name: Publish PyPI package
@@ -233,3 +251,21 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: packages/python/dist/
+      - name: Verify PyPI version is consumable
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          url="https://pypi.org/pypi/event-hub/$V/json"
+          for i in $(seq 1 10); do
+            body=$(curl -s -w '\n%{http_code}' -H 'Cache-Control: no-cache' "$url?cb=$(date +%s)$RANDOM")
+            status=$(printf '%s' "$body" | tail -n1)
+            payload=$(printf '%s' "$body" | sed '$d')
+            if [ "$status" -ge 200 ] 2>/dev/null && [ "$status" -lt 300 ] && \
+               printf '%s' "$payload" | V="$V" python3 -c 'import json, os, sys; d = json.load(sys.stdin); sys.exit(0 if d.get("info", {}).get("version") == os.environ["V"] else 1)'; then
+              echo "PyPI: version $V is available on the registry"
+              exit 0
+            fi
+            echo "PyPI: attempt $i/10, version $V not available yet (HTTP $status)"
+            sleep 10
+          done
+          echo "PyPI: version $V never became available (last HTTP $status)"
+          exit 1
