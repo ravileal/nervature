@@ -161,7 +161,7 @@ jobs:
     if: needs.release.outputs.published == 'true' && vars.PUBLISH_NPM == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - name: Checkout release commit
@@ -215,6 +215,15 @@ jobs:
           done
           echo "npm: version $V never became available (last HTTP $status)"
           exit 1
+      - name: Pack npm tarball
+        working-directory: packages/npm
+        run: npm pack --pack-destination "$RUNNER_TEMP"
+      - name: Upload npm tarball to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          gh release upload "v$V" "$RUNNER_TEMP"/*.tgz --clobber
 
   publish-pypi:
     name: Publish PyPI package
@@ -223,7 +232,7 @@ jobs:
     if: needs.release.outputs.published == 'true' && vars.PUBLISH_PYPI == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       id-token: write
     steps:
       - name: Checkout release commit
@@ -269,3 +278,9 @@ jobs:
           done
           echo "PyPI: version $V never became available (last HTTP $status)"
           exit 1
+      - name: Upload Python artifacts to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          gh release upload "v$V" packages/python/dist/* --clobber

@@ -1,5 +1,12 @@
 # event-hub
 
+[![npm version](https://img.shields.io/npm/v/@ravileal/event-hub)](https://www.npmjs.com/package/@ravileal/event-hub)
+[![PyPI version](https://img.shields.io/pypi/v/full-event-hub)](https://pypi.org/project/full-event-hub/)
+[![Python versions](https://img.shields.io/pypi/pyversions/full-event-hub)](https://pypi.org/project/full-event-hub/)
+[![CI](https://github.com/ravileal/event-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/ravileal/event-hub/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/ravileal/event-hub)
+![ghcr.io/event-hub](https://img.shields.io/badge/ghcr.io-event--hub-blue?logo=docker)
+
 POC de um hub de events por webhook em Rust + SQLite. Receives events, faz
 fan-out para N subscribers, delivery por HTTP com retry/backoff configurável por
 subscriber, registra attempts, e applies retenção com cleanup periódica.
