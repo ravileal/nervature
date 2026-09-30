@@ -13,6 +13,13 @@ use crate::models::Delivery;
 
 const TETO_BACKOFF_MS: u64 = 3_600_000;
 
+/// Recuo do retry em `SQLITE_BUSY` (50ms, 200ms, 800ms): ate' 3 retries alem da tentativa inicial.
+///
+/// O `busy_timeout` de 5s ja' faz o SQLite esperar pelo lock; quando ainda assim vem code 5, a
+/// disputa passou desse teto (retention/migracao escrevendo no boot). Insistir com recuo evita
+/// transformar um lock momentaneo em ERROR.
+const RETRY_BUSY_MS: [u64; 3] = [50, 200, 800];
+
 pub fn backoff_ms(base: u64, attempt: u32) -> u64 {
     if attempt == 0 {
         return base.min(TETO_BACKOFF_MS);
@@ -125,7 +132,7 @@ async fn worker(
         // em `esperar` detecta e o worker volta a rodar sem dormir.
         let vista = fila.geracao();
 
-        match db::fetch_lote_deliveries(&pool).await {
+        match fetch_lote_com_retry(&pool).await {
             Ok(lote) if !lote.is_empty() => {
                 let quantos = lote.len();
                 for delivery in lote {
@@ -146,6 +153,53 @@ async fn worker(
             _ = fila.esperar(vista, POLLING_FALLBACK) => {}
             _ = encerrar.changed() => {}
         }
+    }
+}
+
+/// `SQLITE_BUSY` (code 5) e' transitorio: outro writer segurou o lock alem do `busy_timeout`.
+/// Nao e' falha do lote — so' precisa de outra tentativa. O `anyhow::Error` do `fetch` pode vir
+/// embrulhado com contexto, entao olhamos a cadeia de causas; a mensagem cobre o caso do SQLite
+/// sem code traduzido.
+fn e_sqlite_busy(e: &anyhow::Error) -> bool {
+    if e.to_string().contains("database is locked") {
+        return true;
+    }
+    e.chain().any(|causa| {
+        matches!(
+            causa.downcast_ref::<sqlx::Error>(),
+            Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("5")
+        )
+    })
+}
+
+/// `fetch_lote_deliveries` com retry APENAS em `SQLITE_BUSY`.
+///
+/// Qualquer outro erro sobe na hora (o worker mantem o log em ERROR). Se o lock persistir depois
+/// dos retries, devolve lote vazio e loga em WARN: a proxima rodada (aviso ou fallback) tenta de
+/// novo — nao ha' motivo para ERROR num lock momentaneo que se resolve sozinho.
+async fn fetch_lote_com_retry(pool: &SqlitePool) -> Result<Vec<Delivery>> {
+    for (tentativa, espera) in RETRY_BUSY_MS.iter().enumerate() {
+        match db::fetch_lote_deliveries(pool).await {
+            Ok(lote) => return Ok(lote),
+            Err(e) if e_sqlite_busy(&e) => {
+                warn!(
+                    tentativa = tentativa + 1,
+                    espera_ms = espera,
+                    "banco ocupado ao selecionar lote; retry"
+                );
+                tokio::time::sleep(StdDuration::from_millis(*espera)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    match db::fetch_lote_deliveries(pool).await {
+        Ok(lote) => Ok(lote),
+        Err(e) if e_sqlite_busy(&e) => {
+            warn!("banco ocupado ao selecionar lote; desistindo desta rodada");
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -307,4 +361,115 @@ async fn agendar_ou_falhar(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+    /// Pool SEM espera pelo lock: em vez de aguardar os 5s do `busy_timeout` real, devolve
+    /// `SQLITE_BUSY` na hora — e' o que deixa o teste exercitar o retry sem esperar o teto.
+    async fn pool_sem_espera(path: &str) -> SqlitePool {
+        let opcoes = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .busy_timeout(StdDuration::ZERO);
+        SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(opcoes)
+            .await
+            .expect("pool sem espera")
+    }
+
+    /// Uma entrega pendente pronta para o proximo `fetch`.
+    async fn semear_pendente(pool: &SqlitePool) {
+        let agora = crate::db::now();
+        sqlx::query(
+            "INSERT INTO topics (id, name, description, created_at) VALUES (1, 't', NULL, ?)",
+        )
+        .bind(&agora)
+        .execute(pool)
+        .await
+        .expect("topic");
+        sqlx::query(
+            "INSERT INTO subscribers \
+                 (id, topic_id, name, url, kind, max_attempts, backoff_ms, active, created_at) \
+             VALUES (1, 1, 's', 'http://x', 'webhook', 3, 30000, 1, ?)",
+        )
+        .bind(&agora)
+        .execute(pool)
+        .await
+        .expect("subscriber");
+        sqlx::query(
+            "INSERT INTO events (id, topic_id, payload, received_em) VALUES (1, 1, '{}', ?)",
+        )
+        .bind(&agora)
+        .execute(pool)
+        .await
+        .expect("event");
+        sqlx::query(
+            "INSERT INTO deliveries \
+                 (event_id, subscriber_id, status, attempts, created_at, updated_at) \
+             VALUES (1, 1, 'pending', 0, ?, ?)",
+        )
+        .bind(&agora)
+        .bind(&agora)
+        .execute(pool)
+        .await
+        .expect("delivery");
+    }
+
+    #[tokio::test]
+    async fn busy_retry_espera_o_lock_e_devolve_o_lote() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("busy.db");
+        let path = path.to_str().unwrap().to_string();
+
+        let pool = crate::db::init(&path).await.expect("banco");
+        semear_pendente(&pool).await;
+
+        // Segura o lock de escrita (BEGIN IMMEDIATE) alem do primeiro backoff e solta no meio
+        // do retry: assim a primeira tentativa bate em BUSY e uma das seguintes vence.
+        let mut bloqueador = pool.acquire().await.expect("conexao");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *bloqueador)
+            .await
+            .expect("lock");
+        let liberar = tokio::spawn(async move {
+            tokio::time::sleep(StdDuration::from_millis(120)).await;
+            sqlx::query("COMMIT")
+                .execute(&mut *bloqueador)
+                .await
+                .expect("commit");
+        });
+
+        let pool_retry = pool_sem_espera(&path).await;
+        let lote = fetch_lote_com_retry(&pool_retry)
+            .await
+            .expect("retry deveria vencer o BUSY");
+        liberar.await.expect("liberar");
+
+        assert_eq!(lote.len(), 1, "o lote devia trazer a delivery pendente");
+        assert_eq!(lote[0].status, "delivering");
+    }
+
+    #[tokio::test]
+    async fn erro_nao_busy_nao_e_engolido() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("vazio.db");
+
+        // Banco SEM schema: o `BEGIN IMMEDIATE` passa, mas o `UPDATE deliveries` falha. Nao e'
+        // BUSY, entao o erro TEM que subir — nao pode virar lote vazio.
+        let pool = pool_sem_espera(path.to_str().unwrap()).await;
+        let erro = fetch_lote_com_retry(&pool)
+            .await
+            .expect_err("erro nao-BUSY deveria subir");
+        assert!(
+            erro.to_string().contains("deliveries"),
+            "erro inesperado: {erro}"
+        );
+    }
 }
