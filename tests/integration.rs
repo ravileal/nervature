@@ -1,6 +1,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
+use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -212,6 +213,77 @@ async fn backup_gera_file_readable_e_rotaciona() {
         contar_backups(destination.path()),
         3,
         "a rotacao deve keep only as N copias mais recentes"
+    );
+}
+
+#[test]
+fn backup_e_retention_nao_disparam_no_mesmo_instante() {
+    let backup = event_hub::backup::ATRASO_INICIAL;
+    let retention = event_hub::retention::ATRASO_INICIAL;
+
+    assert!(
+        backup > std::time::Duration::ZERO,
+        "o backup precisa defasar o primeiro tick para nao cair no boot"
+    );
+    assert!(
+        retention > std::time::Duration::ZERO,
+        "a retention precisa defasar o primeiro tick para nao cair no boot"
+    );
+    assert_ne!(
+        backup, retention,
+        "backup e retention nao podem coincidir nem no boot nem a cada 6 h"
+    );
+    let defasagem = backup.abs_diff(retention);
+    assert!(
+        defasagem >= std::time::Duration::from_secs(60),
+        "a defasagem entre os loops precisa ser >= 60 s, veio {defasagem:?}"
+    );
+}
+
+/// Tamanho do arquivo `-wal`; ausente conta como 0 (WAL truncado/removido).
+fn tamanho_wal(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+#[tokio::test]
+async fn limpar_retention_so_faz_checkpoint_quando_remove() {
+    let (pool, dir) = pool_temporario().await;
+    let db_path = dir.path().join("test.db");
+    let wal = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+
+    // (a) INSERTs reais deixam frames no WAL. O pool fica ABERTO o teste inteiro: fechar o
+    // ultimo pool faz o SQLite checkpointar sozinho no shutdown e falsearia a medicao.
+    semear_topic_com_event(&pool, "t").await;
+    let inicial = tamanho_wal(&wal);
+    assert!(inicial > 0, "os INSERTs deveriam gerar conteudo no WAL");
+
+    // (b) corte no passado distante: ha' deliveries novas, entao nada e' removido e o
+    // checkpoint NAO pode rodar — o WAL tem' de continuar com o mesmo tamanho.
+    let passado = db::formatar(Utc::now() - Duration::days(3650));
+    let removidos = db::limpar_retention(&pool, &passado)
+        .await
+        .expect("retention no passado");
+    assert_eq!(removidos, (0, 0, 0), "corte no passado nao remove nada");
+    assert_eq!(
+        tamanho_wal(&wal),
+        inicial,
+        "sem remocao o checkpoint nao pode truncar o WAL"
+    );
+
+    // (c) corte no futuro: remove deliveries, attempts e events orfaos. Como removeu, o
+    // checkpoint roda e o TRUNCATE zera o arquivo `-wal`.
+    let futuro = db::formatar(Utc::now() + Duration::days(3650));
+    let (deliveries, attempts, events) = db::limpar_retention(&pool, &futuro)
+        .await
+        .expect("retention no futuro");
+    assert!(
+        deliveries + attempts + events > 0,
+        "corte no futuro remove tudo"
+    );
+    assert_eq!(
+        tamanho_wal(&wal),
+        0,
+        "com remocao o checkpoint TRUNCATE zera o WAL"
     );
 }
 

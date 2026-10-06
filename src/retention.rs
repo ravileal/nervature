@@ -5,7 +5,10 @@ use tracing::{error, info};
 
 use crate::db;
 
-const INTERVALO: StdDuration = StdDuration::from_secs(6 * 60 * 60);
+/// Periodo do loop de retention.
+pub const INTERVALO: StdDuration = StdDuration::from_secs(6 * 60 * 60);
+/// Atraso do PRIMEIRO tick: evita coincidir com o boot do dispatcher e do backup.
+pub const ATRASO_INICIAL: StdDuration = StdDuration::from_secs(5 * 60);
 
 pub async fn run(pool: SqlitePool, retention_days: i64) {
     if retention_days <= 0 {
@@ -13,7 +16,8 @@ pub async fn run(pool: SqlitePool, retention_days: i64) {
         return;
     }
 
-    let mut intervalo = tokio::time::interval(INTERVALO);
+    let mut intervalo =
+        tokio::time::interval_at(tokio::time::Instant::now() + ATRASO_INICIAL, INTERVALO);
     loop {
         intervalo.tick().await;
 

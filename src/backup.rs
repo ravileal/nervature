@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 use tracing::{error, info, warn};
 
-const INTERVALO: StdDuration = StdDuration::from_secs(6 * 60 * 60);
+/// Periodo do loop de backup.
+pub const INTERVALO: StdDuration = StdDuration::from_secs(6 * 60 * 60);
+/// Atraso do PRIMEIRO tick: evita coincidir com o boot do dispatcher e da retention.
+pub const ATRASO_INICIAL: StdDuration = StdDuration::from_secs(30);
 /// Prefixo dos arquivos de backup. Publico de proposito: quem conta/valida backup
 /// (testes) usa a MESMA fonte, em vez de repetir o literal e quebrar num rename.
 pub const PREFIXO: &str = "event-hub-";
@@ -13,7 +16,8 @@ pub const PREFIXO: &str = "event-hub-";
 /// Loop periodic: gera the backup consistente via `VACUUM INTO` and rotaciona the
 /// copias antigas. Failures sao logadas and not derrubam the service.
 pub async fn run(pool: SqlitePool, dir: PathBuf, keep: usize) {
-    let mut intervalo = tokio::time::interval(INTERVALO);
+    let mut intervalo =
+        tokio::time::interval_at(tokio::time::Instant::now() + ATRASO_INICIAL, INTERVALO);
     loop {
         intervalo.tick().await;
         match backup_uma_vez(&pool, &dir, keep).await {

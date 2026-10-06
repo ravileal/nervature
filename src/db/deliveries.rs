@@ -309,9 +309,13 @@ pub async fn limpar_retention(pool: &SqlitePool, corte: &str) -> Result<(u64, u6
 
     tx.commit().await.context("confirmando retention")?;
 
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(pool)
-        .await?;
+    // O checkpoint TRUNCATE segura o lock de escrita; se a transacao nao removeu nada (caso
+    // comum), ele so' criaria colisao com o dispatcher sem liberar WAL algum.
+    if deliveries + attempts + events > 0 {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(pool)
+            .await?;
+    }
 
     Ok((deliveries, attempts, events))
 }
