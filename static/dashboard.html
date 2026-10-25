@@ -266,7 +266,13 @@ function buildModel(d){
   const hub = {key:"hub", type:"hub", label:"hub", r:26, x:0, y:0, ax:0, ay:0, heat:0};
   nodes.push(hub); byKey.set("hub", hub);
 
-  const R1 = 136, R2 = 244;
+  // Anel eliptico: em tela retrato (celular) o grafo tem MUITO mais altura que largura, entao
+  // apertar o eixo X (e soltar o Y) deixa o mesmo grafo numa escala maior — e' o que torna o
+  // rotulo legivel sem zoom.
+  const portrait = aspect() < 0.9;
+  M.portrait = portrait;
+  const R1x = portrait ? 108 : 136, R1y = portrait ? 156 : 136;
+  const R2x = portrait ? 190 : 244, R2y = portrait ? 262 : 244;
   const n = Math.max(topics.length, 1);
   const tNode = new Map();
 
@@ -274,7 +280,8 @@ function buildModel(d){
     const ang = -Math.PI/2 + i * (2*Math.PI/n);
     const node = {
       key:"t:" + t.id, type:"topic", label:t.name, topic:t, r:17, ang,
-      x:Math.cos(ang)*R1, y:Math.sin(ang)*R1, ax:Math.cos(ang)*R1, ay:Math.sin(ang)*R1, heat:0,
+      x:Math.cos(ang)*R1x, y:Math.sin(ang)*R1y, ax:Math.cos(ang)*R1x, ay:Math.sin(ang)*R1y,
+      heat:0, stagger:i,
     };
     nodes.push(node); byKey.set(node.key, node); tNode.set(t.id, node);
     const edge = {from:hub, to:node, kind:"entry", topic:node};
@@ -294,8 +301,8 @@ function buildModel(d){
         const ang = tn.ang + (k - (list.length - 1)/2) * 0.30;
         sn = {
           key:"s:" + s.id, type:"sub", label:s.name, sub:s, r:14, ang,
-          x:Math.cos(ang)*R2, y:Math.sin(ang)*R2, ax:Math.cos(ang)*R2, ay:Math.sin(ang)*R2,
-          heat:0, primary:null, topics:[],
+          x:Math.cos(ang)*R2x, y:Math.sin(ang)*R2y, ax:Math.cos(ang)*R2x, ay:Math.sin(ang)*R2y,
+          heat:0, stagger:k + (list.length > 1 ? 1 : 0), primary:null, topics:[],
         };
         subNode.set(s.id, sn); nodes.push(sn); byKey.set(sn.key, sn);
       }
@@ -339,6 +346,12 @@ function relax(nodes){
 
 function labelSpot(node){
   const c = Math.cos(node.ang || 0), s = Math.sin(node.ang || 0);
+  // Retrato: rotulo em cima/embaixo, alternado, NUNCA para fora. A largura e' o limite da tela,
+  // e empurrar o texto para os lados era o que forcava a reduzir a escala do grafo inteiro.
+  if(M.portrait){
+    const below = ((node.stagger || 0) % 2) === 0;
+    return {x:0, y: below ? node.r + 15 : -(node.r + 10), anchor:"middle"};
+  }
   if(c > 0.35) return {x:node.r + 8, y:4, anchor:"start"};
   if(c < -0.35) return {x:-(node.r + 8), y:4, anchor:"end"};
   if(s > 0) return {x:0, y:node.r + 15, anchor:"middle"};
@@ -401,7 +414,7 @@ function spawn(edge, delay, color, flashNode){
   if(!edge || !edge.el) return;
   if(REDUCE) return;
   if(M.particles.length > 90) return;
-  const c = svgEl("circle", {class:"particle", r:"2.6", fill:color, opacity:"0"}, $("particles"));
+  const c = svgEl("circle", {class:"particle", r:"3.3", fill:color, opacity:"0"}, $("particles"));
   M.particles.push({e:edge, t:-(delay || 0), speed:0.55 + Math.random()*0.25, el:c, flash:flashNode});
 }
 
@@ -820,7 +833,11 @@ $("fit").addEventListener("click", () => {
   fit();
 });
 
-window.addEventListener("resize", () => fit());
+// Girar o celular troca retrato/paisagem: o anel muda de forma, entao remonta o layout.
+window.addEventListener("resize", () => {
+  if(M.data && (aspect() < 0.9) !== M.portrait){ buildModel(M.data); buildSvg(); }
+  fit();
+});
 
 // ---------------------------------------------------------------- views
 
