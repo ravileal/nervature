@@ -10,6 +10,8 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
 COPY tests ./tests
+# a pagina do dashboard entra por include_str! (src/dashboard.rs) — precisa estar no contexto
+COPY static ./static
 
 RUN cargo build --release
 

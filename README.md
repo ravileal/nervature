@@ -52,6 +52,24 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" event-hub
 - `POST /deliveries/{id}/retry` — reagenda uma delivery
 - `GET  /health` — health check
 - `GET  /metrics` — contadores
+- `GET  /` — dashboard (página única; mede na hora se cada destino está de pé)
+- `GET  /status` — JSON que alimenta o dashboard
+
+### Dashboard
+
+`GET /` serve uma página única (sem build de front) com cada topic e cada
+subscriber — os pontos de conexão do hub. O estado de cada destino é **medido
+no request**, não inferido do histórico:
+
+- `webhook`: GET na raiz do `url` com timeout de 3s, em paralelo. Qualquer
+  resposta HTTP conta como online (404/405 também provam que tem alguém
+  escutando); erro de conexão/timeout = offline, com o motivo na linha.
+- `command`: não há destino de rede; mostra a última delivery e não sonda o
+  executor.
+- subscriber aposentado (`active = 0`) não é sondado.
+
+O probe roda de dentro da rede do Docker (os names `translator`, `sonarr` só
+resolvem ali), e a página busca `/status` com `cache: no-store`.
 
 ## Exemplos with curl
 

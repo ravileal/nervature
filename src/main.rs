@@ -267,6 +267,8 @@ async fn main() -> Result<()> {
         hmac_secret: args.hmac_secret.map(Arc::new),
         routes,
         fila,
+        http: event_hub::dashboard::probe_client()?,
+        started: chrono::Utc::now(),
     };
 
     let app = api::router(estado);

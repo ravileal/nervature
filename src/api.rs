@@ -1,9 +1,10 @@
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use crate::trace;
@@ -30,6 +31,11 @@ pub struct AppState {
     /// Fila em memória: o `/ingest` avisa por aqui que entrou trabalho, e o dispatcher acorda na
     /// hora em vez de esperar o próximo tick de polling. Ver `src/fila.rs` para o desenho.
     pub fila: crate::fila::FilaAviso,
+    /// Cliente dos probes do dashboard (`GET /status`). Timeout curto, sem redirect: ver
+    /// `src/dashboard.rs`.
+    pub http: reqwest::Client,
+    /// Quando este processo subiu — o dashboard mostra o uptime.
+    pub started: DateTime<Utc>,
 }
 
 impl AppState {
@@ -41,6 +47,8 @@ impl AppState {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(dashboard))
+        .route("/status", get(status))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/topics", post(create_topic).get(list_topics))
@@ -74,6 +82,32 @@ fn json_status<T: Serialize>(status: StatusCode, value: &T) -> (StatusCode, Json
 
 async fn health() -> impl IntoResponse {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+/// A pagina do dashboard (HTML unico, sem build de front). O JS dela chama `/status`.
+async fn dashboard() -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Html(crate::dashboard::HTML),
+    )
+}
+
+/// Estado dos pontos de conexao do hub: topics/subscribers + probe de cada destino AGORA.
+async fn status(State(state): State<AppState>) -> impl IntoResponse {
+    match crate::dashboard::status(
+        &state.pool,
+        &state.http,
+        state.started,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+    {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(e) => {
+            error!("falha ao montar /status: {e}");
+            error_internal(&e)
+        }
+    }
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {

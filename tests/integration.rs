@@ -25,6 +25,8 @@ fn app_state(pool: SqlitePool) -> AppState {
         hmac_secret: None,
         routes: None,
         fila: event_hub::fila::FilaAviso::nova(),
+        http: event_hub::dashboard::probe_client().expect("cliente de probe"),
+        started: chrono::Utc::now(),
     }
 }
 

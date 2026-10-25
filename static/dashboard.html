@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<title>Event Hub — connection points</title>
+<style>
+  :root{
+    --bg:#0b0f14; --card:#141b23; --card2:#101720; --line:#223040;
+    --txt:#e8eef6; --mut:#8fa3b8;
+    --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --off:#64748b;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    background:var(--bg); color:var(--txt);
+    font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+    padding:14px 14px 48px; -webkit-text-size-adjust:100%;
+  }
+  header{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:12px}
+  .brand{font-size:17px;font-weight:650;letter-spacing:.2px;display:flex;align-items:center;gap:8px}
+  .ver{font-size:11px;color:var(--mut);font-weight:500}
+  .stamp{font-size:12px;color:var(--mut);text-align:right}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--off);flex:0 0 auto;display:inline-block}
+  .dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(52,211,153,.14)}
+  .dot.bad{background:var(--bad);box-shadow:0 0 0 3px rgba(248,113,113,.14)}
+  .dot.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(251,191,36,.14)}
+  .dot.off,.dot.unk{background:var(--off)}
+  .tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:14px}
+  @media(min-width:620px){.tiles{grid-template-columns:repeat(4,1fr)}}
+  .tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+  .tile .k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.6px}
+  .tile .v{font-size:20px;font-weight:650;margin-top:2px;font-variant-numeric:tabular-nums}
+  .tile .v small{font-size:12px;color:var(--mut);font-weight:500}
+  h2{font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--mut);margin:18px 2px 8px;font-weight:600}
+  .topic{background:var(--card);border:1px solid var(--line);border-radius:14px;margin-bottom:10px;overflow:hidden}
+  .topic > .head{padding:11px 12px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+  .topic .name{font-weight:640;font-size:15px}
+  .topic .desc{font-size:12px;color:var(--mut);margin-top:2px}
+  .topic .count{font-size:11px;color:var(--mut);white-space:nowrap}
+  .row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-top:1px solid rgba(34,48,64,.6)}
+  .row:first-child{border-top:0}
+  .row .dot{margin-top:6px}
+  .who{min-width:0;flex:1}
+  .who .name{font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .badge{font-size:10px;color:var(--mut);border:1px solid var(--line);border-radius:999px;padding:0 6px;line-height:16px;text-transform:uppercase;letter-spacing:.5px}
+  .target{font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--mut);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .right{text-align:right;flex:0 0 auto;max-width:42%}
+  .state{font-size:12.5px;font-weight:600}
+  .state.ok{color:var(--ok)} .state.bad{color:var(--bad)} .state.warn{color:var(--warn)} .state.off,.state.unk{color:var(--mut)}
+  .right .sub{font-size:11px;color:var(--mut);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .empty{padding:11px 12px;color:var(--mut);font-size:13px}
+  #banner{display:none;background:#3a1418;border:1px solid #7f2d33;color:#ffd9dc;border-radius:10px;padding:9px 11px;font-size:13px;margin-bottom:12px}
+  footer{margin-top:16px;font-size:11px;color:var(--off);text-align:center}
+  .retired{opacity:.55}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="dot" id="hub-dot"></span>Event Hub <span class="ver" id="ver"></span></div>
+  <div class="stamp" id="stamp">loading…</div>
+</header>
+
+<div id="banner"></div>
+<section class="tiles" id="tiles"></section>
+<main id="topics"></main>
+<footer>probes run from inside the docker network · auto-refresh 10s</footer>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+function esc(s){
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
+    {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]
+  ));
+}
+
+function rel(iso){
+  if(!iso) return "never";
+  const t = Date.parse(iso);
+  if(Number.isNaN(t)) return esc(iso);
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if(s < 60) return s + "s ago";
+  const m = Math.round(s/60);
+  if(m < 60) return m + "m ago";
+  const h = Math.round(m/60);
+  if(h < 24) return h + "h ago";
+  return Math.round(h/24) + "d ago";
+}
+
+function ago(iso){ return rel(iso); }
+
+// Estado de UM ponto de conexao. Para webhook vale o probe de AGORA; para command, a ultima
+// execucao (nao ha' destino de rede para sondar).
+function stateOf(s){
+  if(s.active === false) return {k:"off", label:"retired"};
+  if(s.kind === "webhook"){
+    if(!s.probe) return {k:"unk", label:"not probed"};
+    return s.probe.online ? {k:"ok", label:"online"} : {k:"bad", label:"offline"};
+  }
+  const st = s.last && s.last.status;
+  if(!st) return {k:"unk", label:"never ran"};
+  if(st === "delivered") return {k:"ok", label:"last run ok"};
+  if(st === "pending" || st === "delivering") return {k:"warn", label:"queued"};
+  return {k:"bad", label:"last run " + st};
+}
+
+function subRow(s){
+  const st = stateOf(s);
+  const target = s.target || "";
+  let sub = "";
+  if(s.kind === "webhook"){
+    const bits = [];
+    if(s.probe && s.probe.ms != null) bits.push(s.probe.ms + " ms");
+    if(s.probe && s.probe.detail) bits.push(s.probe.detail);
+    if(s.last) bits.push("last " + s.last.status + " " + rel(s.last.updated_at));
+    sub = bits.join(" · ");
+  }else{
+    sub = s.last ? (rel(s.last.updated_at) + (s.last.error ? " · " + s.last.error : "")) : "no runs yet";
+  }
+  return `<div class="row${s.active === false ? " retired" : ""}">
+    <span class="dot ${st.k}" title="${esc(st.label)}"></span>
+    <div class="who">
+      <div class="name">${esc(s.name)} <span class="badge">${esc(s.kind)}</span></div>
+      <div class="target" title="${esc(target)}">${esc(target)}</div>
+    </div>
+    <div class="right">
+      <div class="state ${st.k}">${esc(st.label)}</div>
+      <div class="sub" title="${esc(sub)}">${esc(sub)}</div>
+    </div>
+  </div>`;
+}
+
+function render(d){
+  const hub = d.hub || {};
+  const stats = d.stats || {};
+  const del = stats.deliveries || {};
+  const queued = (del.pending || 0) + (del.delivering || 0);
+  const failed = (del.permanent_failure || 0) + (del.failed || 0);
+
+  $("ver").textContent = hub.version ? "v" + hub.version : "";
+  $("hub-dot").className = "dot " + (hub.ok ? "ok" : "bad");
+  $("stamp").innerHTML = "updated " + rel(hub.checked_at) + "<br>up " + uptime(hub.uptime_s);
+
+  $("tiles").innerHTML = [
+    tile("Events", stats.events_total, ""),
+    tile("Last event", stats.last_event_at ? ago(stats.last_event_at) : "none", ""),
+    tile("Queued", queued, queued ? "waiting" : ""),
+    tile("Failed", failed, failed ? "needs retry" : ""),
+  ].join("");
+
+  const topics = d.topics || [];
+  const html = topics.length ? topics.map((t) => {
+    const subs = t.subscribers || [];
+    const online = subs.filter((s) => stateOf(s).k === "ok").length;
+    const lastEv = t.last_event_at ? "last event " + rel(t.last_event_at) : "no events yet";
+    const body = subs.length
+      ? subs.map(subRow).join("")
+      : `<div class="empty">no subscribers</div>`;
+    return `<div class="topic">
+      <div class="head">
+        <div>
+          <div class="name">${esc(t.name)}</div>
+          ${t.description ? `<div class="desc">${esc(t.description)}</div>` : ""}
+        </div>
+        <div class="count">${subs.length ? online + "/" + subs.length + " ok" : "—"}<br>${esc(lastEv)}</div>
+      </div>
+      ${body}
+    </div>`;
+  }).join("") : `<div class="empty">no topics declared</div>`;
+
+  $("topics").innerHTML = `<h2>Connection points</h2>` + html;
+}
+
+function tile(k, v, hint){
+  return `<div class="tile"><div class="k">${esc(k)}</div>
+    <div class="v">${esc(v)}${hint ? ` <small>${esc(hint)}</small>` : ""}</div></div>`;
+}
+
+function uptime(sec){
+  if(sec == null) return "";
+  sec = Math.max(0, Number(sec));
+  if(sec < 60) return sec + "s";
+  const m = Math.floor(sec/60);
+  if(m < 60) return m + "m";
+  const h = Math.floor(m/60);
+  if(h < 24) return h + "h " + (m%60) + "m";
+  return Math.floor(h/24) + "d " + (h%24) + "h";
+}
+
+async function load(){
+  try{
+    const r = await fetch("status", {cache:"no-store"});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+    $("banner").style.display = "none";
+  }catch(e){
+    $("banner").style.display = "block";
+    $("banner").textContent = "hub unreachable: " + e.message;
+    $("hub-dot").className = "dot bad";
+  }
+}
+
+load();
+setInterval(() => { if(!document.hidden) load(); }, 10000);
+document.addEventListener("visibilitychange", () => { if(!document.hidden) load(); });
+</script>
+</body>
+</html>

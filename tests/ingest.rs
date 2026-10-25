@@ -66,6 +66,8 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         hmac_secret: None,
         routes: routes.map(|text| Arc::new(serde_json::from_str::<EventsConfig>(text).expect("routes"))),
         fila: event_hub::fila::FilaAviso::nova(),
+        http: event_hub::dashboard::probe_client().expect("cliente de probe"),
+        started: chrono::Utc::now(),
     }
 }
 
