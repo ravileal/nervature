@@ -1,7 +1,9 @@
 //! Dashboard de conexoes do hub: uma pagina unica (`GET /`) alimentada por `GET /status`.
 //!
-//! O que a pagina mostra: cada topic e cada subscriber (o ponto de conexao de saida), com o
-//! estado do destino **medido** na hora do pedido, nao inferido do historico. O probe e' feito
+//! O que a pagina mostra: um grafo com o hub no centro, um no' por topic e um no' por subscriber
+//! (o ponto de conexao de saida), com o estado do destino **medido** na hora do pedido, nao
+//! inferido do historico. Cada pulso animado vale por um event REAL recebido: o `/status` publica
+//! o total de events por topic e a pagina anima a diferenca entre dois refreshes. O probe e' feito
 //! daqui de dentro da rede do Docker — os names (`translator`, `sonarr`, ...) so' resolvem ali,
 //! entao o navegador/celular nao consegue sonda-los sozinho.
 //!
@@ -122,8 +124,10 @@ async fn contadores(pool: &SqlitePool) -> Result<Value> {
         por_status.insert(status, json!(total));
     }
 
+    // MAX(received_em), nao o ultimo id: o topic publica o mesmo numero (MAX por topic) e as
+    // duas pontas tem que concordar mesmo quando um event entra fora de ordem.
     let ultimo_evento: Option<String> =
-        sqlx::query_scalar("SELECT received_em FROM events ORDER BY id DESC LIMIT 1")
+        sqlx::query_scalar("SELECT MAX(received_em) FROM events")
             .fetch_optional(pool)
             .await
             .context("lendo o ultimo event")?;
@@ -137,14 +141,18 @@ async fn contadores(pool: &SqlitePool) -> Result<Value> {
     }))
 }
 
-/// Ultimo event recebido por topic (a prova de que a ponta de ENTRADA esta' viva).
-async fn ultimo_event_por_topic(pool: &SqlitePool) -> Result<Vec<(i64, String)>> {
-    let linhas = sqlx::query_as::<_, (i64, String)>(
-        "SELECT topic_id, MAX(received_em) FROM events GROUP BY topic_id",
+/// `events` total e ultimo event recebido por topic.
+///
+/// O total importa para a pagina: comparando dois `/status` seguidos ela sabe quantos events
+/// entraram desde o ultimo refresh, e cada pulso animado passa a valer por um event REAL
+/// recebido (sem numero inventado).
+async fn eventos_por_topic(pool: &SqlitePool) -> Result<Vec<(i64, i64, Option<String>)>> {
+    let linhas = sqlx::query_as::<_, (i64, i64, Option<String>)>(
+        "SELECT topic_id, COUNT(*), MAX(received_em) FROM events GROUP BY topic_id",
     )
     .fetch_all(pool)
     .await
-    .context("lendo o ultimo event por topic")?;
+    .context("lendo os events por topic")?;
     Ok(linhas)
 }
 
@@ -159,7 +167,7 @@ pub async fn status(
 ) -> Result<Value> {
     let topics = db::list_topics(pool).await.context("listando topics")?;
     let ultimas = ultimas_deliveries(pool).await?;
-    let ultimo_event = ultimo_event_por_topic(pool).await?;
+    let por_topic = eventos_por_topic(pool).await?;
     let stats = contadores(pool).await?;
 
     let subs: Vec<&SubscriberSummary> = topics.iter().flat_map(|t| t.subscribers.iter()).collect();
@@ -209,14 +217,14 @@ pub async fn status(
             }));
         }
 
+        let entrada = por_topic.iter().find(|(id, ..)| *id == topic.id);
+
         topics_json.push(json!({
             "id": topic.id,
             "name": topic.name,
             "description": topic.description,
-            "last_event_at": ultimo_event
-                .iter()
-                .find(|(id, _)| *id == topic.id)
-                .map(|(_, quando)| quando.clone()),
+            "events": entrada.map(|(_, total, _)| *total).unwrap_or(0),
+            "last_event_at": entrada.and_then(|(_, _, quando)| quando.clone()),
             "subscribers": subs_json,
         }));
     }

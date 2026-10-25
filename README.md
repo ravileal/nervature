@@ -71,6 +71,22 @@ no request**, não inferido do histórico:
 O probe roda de dentro da rede do Docker (os names `translator`, `sonarr` só
 resolvem ali), e a página busca `/status` com `cache: no-store`.
 
+A página tem duas visões, no mesmo HTML (sem build de front, sem CDN):
+
+- **Graph** (padrão): `hub` no centro, um nó por topic e um nó por subscriber
+  (o mesmo subscriber aparece uma vez só, ligado a todos os topics que o
+  listam). Cor do nó e da aresta = estado medido; aresta tracejada = entrada
+  viva nos últimos 5 min. Cada pulso que anda na aresta é **um event real**
+  recebido: a página compara o campo `events` de cada topic entre dois
+  `/status` e emite uma partícula por event novo. Dá para arrastar os nós, dar
+  pinch/scroll para o zoom e tocar num nó para ver a ficha (destino, probe em
+  ms, última delivery, contagem de events).
+- **List**: a mesma informação em cartões, para leitura rápida no celular.
+
+`/status` publica, por topic, `events` (total recebido) e `last_event_at`; o
+total é o que permite a contagem por diferença — sem ele a animação teria que
+inventar taxa.
+
 ## Exemplos with curl
 
 Create tópico:

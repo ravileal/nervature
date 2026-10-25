@@ -199,6 +199,10 @@ async fn status_sonda_os_destinos_agora_e_nao_pelo_historico() {
         topic_no_status["last_event_at"].is_string(),
         "o topic mostra quando entrou o ultimo event"
     );
+    assert_eq!(
+        topic_no_status["events"], json!(1),
+        "o topic publica o total de events: a pagina conta os novos entre dois /status"
+    );
 }
 
 #[tokio::test]

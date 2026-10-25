@@ -4,21 +4,22 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b0f14">
-<title>Event Hub — connection points</title>
+<title>Event Hub — live graph</title>
 <style>
   :root{
     --bg:#0b0f14; --card:#141b23; --card2:#101720; --line:#223040;
     --txt:#e8eef6; --mut:#8fa3b8;
-    --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --off:#64748b;
+    --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --off:#64748b; --hub:#60a5fa;
   }
   *{box-sizing:border-box}
   html,body{margin:0}
   body{
     background:var(--bg); color:var(--txt);
     font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
-    padding:14px 14px 48px; -webkit-text-size-adjust:100%;
+    padding:12px 12px 40px; -webkit-text-size-adjust:100%;
+    overscroll-behavior-y:contain;
   }
-  header{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:12px}
+  header{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:10px}
   .brand{font-size:17px;font-weight:650;letter-spacing:.2px;display:flex;align-items:center;gap:8px}
   .ver{font-size:11px;color:var(--mut);font-weight:500}
   .stamp{font-size:12px;color:var(--mut);text-align:right}
@@ -27,18 +28,81 @@
   .dot.bad{background:var(--bad);box-shadow:0 0 0 3px rgba(248,113,113,.14)}
   .dot.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(251,191,36,.14)}
   .dot.off,.dot.unk{background:var(--off)}
-  .tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:14px}
+  .tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:10px}
   @media(min-width:620px){.tiles{grid-template-columns:repeat(4,1fr)}}
-  .tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+  .tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:9px 11px}
   .tile .k{font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.6px}
-  .tile .v{font-size:20px;font-weight:650;margin-top:2px;font-variant-numeric:tabular-nums}
+  .tile .v{font-size:19px;font-weight:650;margin-top:2px;font-variant-numeric:tabular-nums}
   .tile .v small{font-size:12px;color:var(--mut);font-weight:500}
-  h2{font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--mut);margin:18px 2px 8px;font-weight:600}
+
+  .bar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 8px}
+  .seg{display:flex;background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:2px}
+  .seg button{
+    font:inherit;font-size:13px;font-weight:600;color:var(--mut);background:none;border:0;
+    padding:6px 14px;border-radius:8px;cursor:pointer;
+  }
+  .seg button.on{background:var(--card);color:var(--txt);box-shadow:0 1px 0 rgba(255,255,255,.04) inset}
+  .icon-btn{
+    font:inherit;font-size:13px;color:var(--mut);background:var(--card2);border:1px solid var(--line);
+    border-radius:10px;padding:7px 12px;cursor:pointer;
+  }
+  .icon-btn:active{color:var(--txt)}
+
+  /* ---- graph ---- */
+  #view-graph{position:relative}
+  #graph{
+    width:100%;height:min(64vh,560px);min-height:330px;display:block;
+    background:radial-gradient(circle at 50% 45%, #121a23 0%, #0b0f14 70%);
+    border:1px solid var(--line);border-radius:16px;touch-action:none;
+    -webkit-tap-highlight-color:transparent;
+  }
+  .edge{stroke:#64748b;stroke-width:1.2;stroke-opacity:.55}
+  .edge.entry{stroke-width:1.4}
+  .edge.ok{stroke:var(--ok);stroke-opacity:.75}
+  .edge.bad{stroke:var(--bad);stroke-opacity:.8}
+  .edge.warn{stroke:var(--warn);stroke-opacity:.75}
+  .edge.idle{stroke:#4b5f75;stroke-opacity:.45}
+  .edge.flow{stroke-dasharray:5 9;animation:dash 1.1s linear infinite}
+  @keyframes dash{to{stroke-dashoffset:-14}}
+  .node{cursor:pointer}
+  .node .body{stroke-width:1.5}
+  .node .halo{fill:currentColor;stroke:none}
+  .node .lbl{
+    fill:var(--txt);font-size:12px;font-weight:600;letter-spacing:.1px;
+    paint-order:stroke;stroke:#0b0f14;stroke-width:3px;stroke-linejoin:round;
+  }
+  .node.topic .lbl{font-size:13px;font-weight:640}
+  .node.sub .lbl{font-size:12px;font-weight:520;fill:#d6e2ee}
+  .node.hub .lbl{fill:#bfdbfe;font-size:14px;font-weight:700}
+  .node.hub .body{fill:#12283f;stroke:var(--hub)}
+  .node.topic.st-ok{color:var(--ok)}
+  .node.topic.st-ok .body{fill:#0f2a22;stroke:var(--ok)}
+  .node.topic.st-idle{color:#3f5570}
+  .node.topic.st-idle .body{fill:#101720;stroke:#3f5570}
+  .node.sub.st-ok{color:var(--ok)} .node.sub.st-ok .body{fill:#0f2a22;stroke:var(--ok)}
+  .node.sub.st-bad{color:var(--bad)} .node.sub.st-bad .body{fill:#2a1214;stroke:var(--bad)}
+  .node.sub.st-warn{color:var(--warn)} .node.sub.st-warn .body{fill:#2a2210;stroke:var(--warn)}
+  .node.sub.st-off,.node.sub.st-unk{color:#4b5f75}
+  .node.sub.st-off .body,.node.sub.st-unk .body{fill:#0f161e;stroke:#4b5f75}
+  .node.sub.retired{opacity:.5}
+  .particle{mix-blend-mode:screen}
+  .hint{position:absolute;left:10px;bottom:8px;font-size:10.5px;color:#5b7288;pointer-events:none}
+  .empty-graph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--mut);font-size:13px;pointer-events:none}
+  .empty-graph[hidden]{display:none}
+  .legend{display:flex;flex-wrap:wrap;gap:4px 14px;margin:8px 2px 0;font-size:11px;color:var(--mut)}
+  .legend span{display:inline-flex;align-items:center;gap:5px}
+  .legend i{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .legend i.ok{background:var(--ok)} .legend i.bad{background:var(--bad)} .legend i.idle{background:#4b5f75}
+  .node.sel .body{stroke-width:3}
+  .node.sel .halo{opacity:.4}
+
+  /* ---- list ---- */
+  h2{font-size:12px;text-transform:uppercase;letter-spacing:.7px;color:var(--mut);margin:16px 2px 8px;font-weight:600}
   .topic{background:var(--card);border:1px solid var(--line);border-radius:14px;margin-bottom:10px;overflow:hidden}
   .topic > .head{padding:11px 12px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;justify-content:space-between;gap:8px}
   .topic .name{font-weight:640;font-size:15px}
   .topic .desc{font-size:12px;color:var(--mut);margin-top:2px}
-  .topic .count{font-size:11px;color:var(--mut);white-space:nowrap}
+  .topic .count{font-size:11px;color:var(--mut);white-space:nowrap;text-align:right}
   .row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-top:1px solid rgba(34,48,64,.6)}
   .row:first-child{border-top:0}
   .row .dot{margin-top:6px}
@@ -51,9 +115,30 @@
   .state.ok{color:var(--ok)} .state.bad{color:var(--bad)} .state.warn{color:var(--warn)} .state.off,.state.unk{color:var(--mut)}
   .right .sub{font-size:11px;color:var(--mut);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .empty{padding:11px 12px;color:var(--mut);font-size:13px}
-  #banner{display:none;background:#3a1418;border:1px solid #7f2d33;color:#ffd9dc;border-radius:10px;padding:9px 11px;font-size:13px;margin-bottom:12px}
-  footer{margin-top:16px;font-size:11px;color:var(--off);text-align:center}
   .retired{opacity:.55}
+
+  #banner{display:none;background:#3a1418;border:1px solid #7f2d33;color:#ffd9dc;border-radius:10px;padding:9px 11px;font-size:13px;margin-bottom:12px}
+  footer{margin-top:14px;font-size:11px;color:var(--off);text-align:center}
+
+  /* ---- sheet ---- */
+  #sheet{
+    position:fixed;left:0;right:0;bottom:0;z-index:20;
+    background:var(--card);border-top:1px solid var(--line);
+    border-radius:16px 16px 0 0;padding:14px 16px calc(18px + env(safe-area-inset-bottom));
+    box-shadow:0 -12px 40px rgba(0,0,0,.55);max-height:62vh;overflow:auto;
+    transform:translateY(102%);transition:transform .18s ease-out;
+  }
+  #sheet.open{transform:translateY(0)}
+  @media(min-width:700px){#sheet{left:auto;right:16px;bottom:16px;width:380px;border-radius:16px;border:1px solid var(--line)}}
+  .sh-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+  .sh-name{font-size:16px;font-weight:680;display:flex;align-items:center;gap:8px;min-width:0}
+  .sh-name span.t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sh-close{background:none;border:0;color:var(--mut);font-size:22px;line-height:1;cursor:pointer;padding:4px 6px}
+  .sh-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:12px}
+  .sh-grid .k{font-size:10.5px;color:var(--mut);text-transform:uppercase;letter-spacing:.6px}
+  .sh-grid .v{font-size:14px;font-weight:600;margin-top:1px;word-break:break-word}
+  .sh-mono{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--mut);word-break:break-all}
+  .sh-note{margin-top:10px;font-size:12px;color:var(--mut)}
 </style>
 </head>
 <body>
@@ -64,23 +149,66 @@
 
 <div id="banner"></div>
 <section class="tiles" id="tiles"></section>
-<main id="topics"></main>
-<footer>probes run from inside the docker network · auto-refresh 10s</footer>
+
+<div class="bar">
+  <div class="seg" role="tablist">
+    <button id="tab-graph" class="on" role="tab" aria-selected="true">Graph</button>
+    <button id="tab-list" role="tab" aria-selected="false">List</button>
+  </div>
+  <button id="fit" class="icon-btn" title="fit the whole graph">fit</button>
+</div>
+
+<main>
+  <div id="view-graph" class="view">
+    <svg id="graph" role="img" aria-label="event hub connection graph">
+      <g id="viewport">
+        <g id="edges"></g>
+        <g id="particles"></g>
+        <g id="nodes"></g>
+      </g>
+    </svg>
+    <div class="hint" id="hint">tap a node for details · drag to move · pinch or scroll to zoom</div>
+    <div class="legend">
+      <span><i class="ok"></i>online / delivered</span>
+      <span><i class="bad"></i>offline / failed</span>
+      <span><i class="idle"></i>idle / never ran</span>
+      <span>· dashed = activity now · particle = 1 event</span>
+    </div>
+    <div class="empty-graph" id="empty-graph" hidden>no topics declared</div>
+  </div>
+  <div id="view-list" class="view" hidden></div>
+</main>
+
+<footer>each particle is one event received · probes run from inside the docker network · auto-refresh 10s</footer>
+
+<div id="sheet" hidden aria-live="polite">
+  <div class="sh-head">
+    <div class="sh-name"><span class="t" id="sh-title"></span><span class="badge" id="sh-badge"></span></div>
+    <button class="sh-close" id="sh-close" aria-label="close">×</button>
+  </div>
+  <div id="sh-body"></div>
+</div>
 
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+const REDUCE = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const COLORS = {ok:"#34d399", warn:"#fbbf24", bad:"#f87171", off:"#64748b", unk:"#64748b", idle:"#4b5f75", hub:"#60a5fa"};
 
 function esc(s){
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
     {"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]
   ));
 }
-
+function short(s, n){
+  s = String(s == null ? "" : s);
+  return s.length > n ? s.slice(0, n - 1) + "…" : s;
+}
 function rel(iso){
   if(!iso) return "never";
   const t = Date.parse(iso);
-  if(Number.isNaN(t)) return esc(iso);
+  if(Number.isNaN(t)) return iso;
   const s = Math.max(0, Math.round((Date.now() - t) / 1000));
   if(s < 60) return s + "s ago";
   const m = Math.round(s/60);
@@ -89,8 +217,16 @@ function rel(iso){
   if(h < 24) return h + "h ago";
   return Math.round(h/24) + "d ago";
 }
-
-function ago(iso){ return rel(iso); }
+function uptime(sec){
+  if(sec == null) return "";
+  sec = Math.max(0, Number(sec));
+  if(sec < 60) return sec + "s";
+  const m = Math.floor(sec/60);
+  if(m < 60) return m + "m";
+  const h = Math.floor(m/60);
+  if(h < 24) return h + "h " + (m%60) + "m";
+  return Math.floor(h/24) + "d " + (h%24) + "h";
+}
 
 // Estado de UM ponto de conexao. Para webhook vale o probe de AGORA; para command, a ultima
 // execucao (nao ha' destino de rede para sondar).
@@ -107,6 +243,285 @@ function stateOf(s){
   return {k:"bad", label:"last run " + st};
 }
 
+function svgEl(name, attrs, parent){
+  const e = document.createElementNS(NS, name);
+  for(const k in attrs) e.setAttribute(k, attrs[k]);
+  if(parent) parent.appendChild(e);
+  return e;
+}
+
+// ---------------------------------------------------------------- graph model
+
+const M = {
+  nodes: [], edges: [], byKey: new Map(), particles: [],
+  sig: "", data: null, selected: null,
+};
+let prev = null;   // snapshot of the previous poll, to turn diffs into particles
+
+function buildModel(d){
+  const topics = d.topics || [];
+  const nodes = [], edges = [], byKey = new Map();
+  M.particles = [];
+
+  const hub = {key:"hub", type:"hub", label:"hub", r:26, x:0, y:0, ax:0, ay:0, heat:0};
+  nodes.push(hub); byKey.set("hub", hub);
+
+  const R1 = 136, R2 = 244;
+  const n = Math.max(topics.length, 1);
+  const tNode = new Map();
+
+  topics.forEach((t, i) => {
+    const ang = -Math.PI/2 + i * (2*Math.PI/n);
+    const node = {
+      key:"t:" + t.id, type:"topic", label:t.name, topic:t, r:17, ang,
+      x:Math.cos(ang)*R1, y:Math.sin(ang)*R1, ax:Math.cos(ang)*R1, ay:Math.sin(ang)*R1, heat:0,
+    };
+    nodes.push(node); byKey.set(node.key, node); tNode.set(t.id, node);
+    const edge = {from:hub, to:node, kind:"entry", topic:node};
+    node.entryEdge = edge;
+    edges.push(edge);
+  });
+
+  // Subscribers are shared across topics (same id), so the node is created once and the
+  // delivery edges come from every topic that lists it.
+  const subNode = new Map();
+  topics.forEach((t) => {
+    const tn = tNode.get(t.id);
+    const list = t.subscribers || [];
+    list.forEach((s, k) => {
+      let sn = subNode.get(s.id);
+      if(!sn){
+        const ang = tn.ang + (k - (list.length - 1)/2) * 0.30;
+        sn = {
+          key:"s:" + s.id, type:"sub", label:s.name, sub:s, r:14, ang,
+          x:Math.cos(ang)*R2, y:Math.sin(ang)*R2, ax:Math.cos(ang)*R2, ay:Math.sin(ang)*R2,
+          heat:0, primary:null, topics:[],
+        };
+        subNode.set(s.id, sn); nodes.push(sn); byKey.set(sn.key, sn);
+      }
+      sn.topics.push(tn);
+      const edge = {from:tn, to:sn, kind:"delivery", sub:sn};
+      if(!sn.primary) sn.primary = edge;
+      edges.push(edge);
+    });
+  });
+
+  relax(nodes);
+
+  M.nodes = nodes; M.edges = edges; M.byKey = byKey;
+}
+
+// Poucas iteracoes: separa o que nasceu sobreposto e assenta cada no' perto do seu ponto de
+// ancora (o anel por camada), sem simulacao rodando para sempre — o layout fica estavel
+// entre refreshes.
+function relax(nodes){
+  for(let it = 0; it < 220; it++){
+    for(let i = 0; i < nodes.length; i++){
+      for(let j = i + 1; j < nodes.length; j++){
+        const a = nodes[i], b = nodes[j];
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const d = Math.hypot(dx, dy) || 0.01;
+        const min = a.r + b.r + (a.type === "hub" || b.type === "hub" ? 26 : 34);
+        if(d < min){
+          const push = (min - d) / 2, ux = dx/d, uy = dy/d;
+          if(a.type !== "hub"){ a.x -= ux*push; a.y -= uy*push; }
+          if(b.type !== "hub"){ b.x += ux*push; b.y += uy*push; }
+        }
+      }
+    }
+    for(const nd of nodes){
+      if(nd.type === "hub") continue;
+      nd.x += (nd.ax - nd.x) * 0.03;
+      nd.y += (nd.ay - nd.y) * 0.03;
+    }
+  }
+}
+
+function labelSpot(node){
+  const c = Math.cos(node.ang || 0), s = Math.sin(node.ang || 0);
+  if(c > 0.35) return {x:node.r + 8, y:4, anchor:"start"};
+  if(c < -0.35) return {x:-(node.r + 8), y:4, anchor:"end"};
+  if(s > 0) return {x:0, y:node.r + 15, anchor:"middle"};
+  return {x:0, y:-(node.r + 9), anchor:"middle"};
+}
+
+function buildSvg(){
+  const edgesLayer = $("edges"), nodesLayer = $("nodes"), partLayer = $("particles");
+  for(const layer of [edgesLayer, nodesLayer, partLayer]){
+    while(layer.firstChild) layer.removeChild(layer.firstChild);
+  }
+
+  for(const e of M.edges){
+    e.el = svgEl("line", {class:"edge " + (e.kind === "entry" ? "entry idle" : "delivery idle"),
+                          "vector-effect":"non-scaling-stroke"}, edgesLayer);
+  }
+
+  for(const node of M.nodes){
+    const g = svgEl("g", {class:"node " + node.type, tabindex:"0", role:"button"}, nodesLayer);
+    node.halo = svgEl("circle", {class:"halo", r:node.r + 9, opacity:"0.10"}, g);
+    node.body = svgEl("circle", {class:"body", r:node.r}, g);
+    const spot = node.type === "hub" ? {x:0, y:node.r + 16, anchor:"middle"} : labelSpot(node);
+    node.labelEl = svgEl("text", {class:"lbl", x:spot.x, y:spot.y, "text-anchor":spot.anchor}, g);
+    node.labelEl.textContent = short(node.label, 22);
+    if(M.selected && M.selected.key === node.key) g.classList.add("sel");
+    g.addEventListener("pointerdown", (ev) => startDrag(ev, node));
+    g.addEventListener("keydown", (ev) => {
+      if(ev.key === "Enter" || ev.key === " "){ ev.preventDefault(); openSheet(node); }
+    });
+    node.el = g;
+  }
+  paint();
+}
+
+function paint(){
+  for(const node of M.nodes){
+    if(!node.el) continue;
+    node.el.setAttribute("transform", "translate(" + node.x.toFixed(1) + "," + node.y.toFixed(1) + ")");
+  }
+  for(const e of M.edges){
+    if(!e.el) continue;
+    const a = e.from, b = e.to;
+    const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+    const ux = dx/d, uy = dy/d;
+    e.x1 = a.x + ux*(a.r + 4); e.y1 = a.y + uy*(a.r + 4);
+    e.x2 = b.x - ux*(b.r + 5); e.y2 = b.y - uy*(b.r + 5);
+    e.el.setAttribute("x1", e.x1.toFixed(1)); e.el.setAttribute("y1", e.y1.toFixed(1));
+    e.el.setAttribute("x2", e.x2.toFixed(1)); e.el.setAttribute("y2", e.y2.toFixed(1));
+  }
+}
+
+function setEdgeState(edge, st, flow){
+  if(!edge.el) return;
+  edge.el.setAttribute("class", "edge " + (edge.kind === "entry" ? "entry " : "delivery ") + st + (flow ? " flow" : ""));
+}
+
+// ---------------------------------------------------------------- particles
+
+function spawn(edge, delay, color, flashNode){
+  if(!edge || !edge.el) return;
+  if(REDUCE) return;
+  if(M.particles.length > 90) return;
+  const c = svgEl("circle", {class:"particle", r:"2.6", fill:color, opacity:"0"}, $("particles"));
+  M.particles.push({e:edge, t:-(delay || 0), speed:0.55 + Math.random()*0.25, el:c, flash:flashNode});
+}
+
+let lastFrame = performance.now();
+function frame(now){
+  const dt = Math.min(0.06, (now - lastFrame)/1000);
+  lastFrame = now;
+
+  for(let i = M.particles.length - 1; i >= 0; i--){
+    const p = M.particles[i];
+    p.t += p.speed*dt;
+    if(p.t >= 1){
+      if(p.flash) p.flash.heat = 1;
+      p.el.remove();
+      M.particles.splice(i, 1);
+      continue;
+    }
+    if(p.t < 0){ p.el.setAttribute("opacity", "0"); continue; }
+    const x = p.e.x1 + (p.e.x2 - p.e.x1)*p.t;
+    const y = p.e.y1 + (p.e.y2 - p.e.y1)*p.t;
+    p.el.setAttribute("cx", x.toFixed(1));
+    p.el.setAttribute("cy", y.toFixed(1));
+    p.el.setAttribute("opacity", (Math.sin(Math.PI*p.t)*0.95).toFixed(2));
+  }
+
+  for(const node of M.nodes){
+    if(node.heat > 0){
+      node.heat = Math.max(0, node.heat - dt*1.1);
+      if(node.halo) node.halo.setAttribute("opacity", (0.10 + 0.45*node.heat).toFixed(2));
+    }
+  }
+  requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------- data -> view
+
+function render(d){
+  M.data = d;
+  const hub = d.hub || {};
+  const stats = d.stats || {};
+  const del = stats.deliveries || {};
+  const queued = (del.pending || 0) + (del.delivering || 0);
+  const failed = (del.permanent_failure || 0) + (del.failed || 0);
+  const topics = d.topics || [];
+
+  $("ver").textContent = hub.version ? "v" + hub.version : "";
+  $("hub-dot").className = "dot " + (hub.ok ? "ok" : "bad");
+  $("stamp").innerHTML = "updated " + rel(hub.checked_at) + "<br>up " + uptime(hub.uptime_s);
+
+  $("tiles").innerHTML = [
+    tile("Events", stats.events_total, ""),
+    tile("Last event", stats.last_event_at ? rel(stats.last_event_at) : "none", ""),
+    tile("Queued", queued, queued ? "waiting" : ""),
+    tile("Failed", failed, failed ? "needs retry" : ""),
+  ].join("");
+
+  $("empty-graph").hidden = topics.length > 0;
+
+  const sig = topics.map((t) => t.id + ":" + (t.subscribers || []).map((s) => s.id).join(",")).join("|");
+  if(sig !== M.sig){
+    M.sig = sig;
+    buildModel(d);
+    buildSvg();
+    fit(true);
+  }
+
+  syncNodes(d);
+  renderList(d);
+  paintSheetIfOpen();
+}
+
+function syncNodes(d){
+  const tmap = new Map((d.topics || []).map((t) => [t.id, t]));
+  const smap = new Map();
+  for(const t of (d.topics || [])) for(const s of (t.subscribers || [])) smap.set(s.id, s);
+
+  for(const node of M.nodes){
+    if(node.type === "topic"){
+      const t = tmap.get(node.topic.id);
+      if(!t) continue;
+      node.topic = t;
+      const fresh = t.last_event_at ? (Date.now() - Date.parse(t.last_event_at)) < 300000 : false;
+      node.labelEl.textContent = short(t.name, 22);
+      node.el.setAttribute("class", "node topic st-" + (fresh ? "ok" : "idle"));
+      setEdgeState(node.entryEdge, fresh ? "ok" : "idle", fresh);
+
+      const total = Number(t.events || 0);
+      const before = prev ? prev.events.get(t.id) : undefined;
+      if(before != null && total > before){
+        const n = Math.min(total - before, 10);
+        for(let i = 0; i < n; i++) spawn(node.entryEdge, i*0.06, COLORS.ok, node);
+        node.heat = 1;
+      }
+    }else if(node.type === "sub"){
+      const s = smap.get(node.sub.id);
+      if(!s) continue;
+      node.sub = s;
+      const st = stateOf(s);
+      node.labelEl.textContent = short(s.name, 22);
+      node.el.setAttribute("class", "node sub st-" + st.k + (s.active === false ? " retired" : ""));
+      for(const e of M.edges) if(e.sub === node) setEdgeState(e, st.k, st.k === "ok");
+
+      const nowUpd = s.last && s.last.updated_at;
+      const beforeUpd = prev ? prev.subs.get(s.id) : undefined;
+      if(beforeUpd != null && nowUpd && nowUpd !== beforeUpd){
+        const color = st.k === "ok" ? COLORS.ok : st.k === "bad" ? COLORS.bad : COLORS.warn;
+        spawn(node.primary, 0, color, node);
+        node.heat = 1;
+      }
+    }
+  }
+
+  prev = {
+    events: new Map((d.topics || []).map((t) => [t.id, Number(t.events || 0)])),
+    subs: new Map([...smap].map(([id, s]) => [id, s.last && s.last.updated_at])),
+  };
+}
+
+// ---------------------------------------------------------------- list view
+
 function subRow(s){
   const st = stateOf(s);
   const target = s.target || "";
@@ -120,75 +535,315 @@ function subRow(s){
   }else{
     sub = s.last ? (rel(s.last.updated_at) + (s.last.error ? " · " + s.last.error : "")) : "no runs yet";
   }
-  return `<div class="row${s.active === false ? " retired" : ""}">
-    <span class="dot ${st.k}" title="${esc(st.label)}"></span>
-    <div class="who">
-      <div class="name">${esc(s.name)} <span class="badge">${esc(s.kind)}</span></div>
-      <div class="target" title="${esc(target)}">${esc(target)}</div>
-    </div>
-    <div class="right">
-      <div class="state ${st.k}">${esc(st.label)}</div>
-      <div class="sub" title="${esc(sub)}">${esc(sub)}</div>
-    </div>
-  </div>`;
+  return '<div class="row' + (s.active === false ? " retired" : "") + '">' +
+    '<span class="dot ' + st.k + '" title="' + esc(st.label) + '"></span>' +
+    '<div class="who">' +
+      '<div class="name">' + esc(s.name) + ' <span class="badge">' + esc(s.kind) + '</span></div>' +
+      '<div class="target" title="' + esc(target) + '">' + esc(target) + '</div>' +
+    '</div>' +
+    '<div class="right">' +
+      '<div class="state ' + st.k + '">' + esc(st.label) + '</div>' +
+      '<div class="sub" title="' + esc(sub) + '">' + esc(sub) + '</div>' +
+    '</div>' +
+  '</div>';
 }
 
-function render(d){
-  const hub = d.hub || {};
-  const stats = d.stats || {};
-  const del = stats.deliveries || {};
-  const queued = (del.pending || 0) + (del.delivering || 0);
-  const failed = (del.permanent_failure || 0) + (del.failed || 0);
-
-  $("ver").textContent = hub.version ? "v" + hub.version : "";
-  $("hub-dot").className = "dot " + (hub.ok ? "ok" : "bad");
-  $("stamp").innerHTML = "updated " + rel(hub.checked_at) + "<br>up " + uptime(hub.uptime_s);
-
-  $("tiles").innerHTML = [
-    tile("Events", stats.events_total, ""),
-    tile("Last event", stats.last_event_at ? ago(stats.last_event_at) : "none", ""),
-    tile("Queued", queued, queued ? "waiting" : ""),
-    tile("Failed", failed, failed ? "needs retry" : ""),
-  ].join("");
-
+function renderList(d){
   const topics = d.topics || [];
   const html = topics.length ? topics.map((t) => {
     const subs = t.subscribers || [];
     const online = subs.filter((s) => stateOf(s).k === "ok").length;
     const lastEv = t.last_event_at ? "last event " + rel(t.last_event_at) : "no events yet";
-    const body = subs.length
-      ? subs.map(subRow).join("")
-      : `<div class="empty">no subscribers</div>`;
-    return `<div class="topic">
-      <div class="head">
-        <div>
-          <div class="name">${esc(t.name)}</div>
-          ${t.description ? `<div class="desc">${esc(t.description)}</div>` : ""}
-        </div>
-        <div class="count">${subs.length ? online + "/" + subs.length + " ok" : "—"}<br>${esc(lastEv)}</div>
-      </div>
-      ${body}
-    </div>`;
-  }).join("") : `<div class="empty">no topics declared</div>`;
-
-  $("topics").innerHTML = `<h2>Connection points</h2>` + html;
+    const body = subs.length ? subs.map(subRow).join("") : '<div class="empty">no subscribers</div>';
+    return '<div class="topic">' +
+      '<div class="head">' +
+        '<div>' +
+          '<div class="name">' + esc(t.name) + '</div>' +
+          (t.description ? '<div class="desc">' + esc(t.description) + '</div>' : "") +
+        '</div>' +
+        '<div class="count">' + (subs.length ? online + "/" + subs.length + " ok" : "—") +
+          '<br>' + esc(lastEv) + '<br>' + esc(String(t.events || 0)) + " events</div>" +
+      '</div>' + body +
+    '</div>';
+  }).join("") : '<div class="empty">no topics declared</div>';
+  $("view-list").innerHTML = '<h2>Connection points</h2>' + html;
 }
 
 function tile(k, v, hint){
-  return `<div class="tile"><div class="k">${esc(k)}</div>
-    <div class="v">${esc(v)}${hint ? ` <small>${esc(hint)}</small>` : ""}</div></div>`;
+  return '<div class="tile"><div class="k">' + esc(k) + '</div>' +
+    '<div class="v">' + esc(v) + (hint ? ' <small>' + esc(hint) + '</small>' : "") + '</div></div>';
 }
 
-function uptime(sec){
-  if(sec == null) return "";
-  sec = Math.max(0, Number(sec));
-  if(sec < 60) return sec + "s";
-  const m = Math.floor(sec/60);
-  if(m < 60) return m + "m";
-  const h = Math.floor(m/60);
-  if(h < 24) return h + "h " + (m%60) + "m";
-  return Math.floor(h/24) + "d " + (h%24) + "h";
+// ---------------------------------------------------------------- detail sheet
+
+function sheetHtml(node){
+  if(node.type === "hub"){
+    const hub = M.data.hub || {}, stats = M.data.stats || {};
+    return grid([
+      ["version", hub.version || "—"],
+      ["uptime", uptime(hub.uptime_s) || "—"],
+      ["events in", String(stats.events_total || 0)],
+      ["topics", String(M.nodes.filter((n) => n.type === "topic").length)],
+    ]);
+  }
+  if(node.type === "topic"){
+    const t = node.topic;
+    const subs = (t.subscribers || []);
+    return grid([
+      ["events", String(t.events || 0)],
+      ["last event", rel(t.last_event_at)],
+      ["subscribers", String(subs.length)],
+      ["delivered", String(subs.filter((s) => stateOf(s).k === "ok").length) + " ok"],
+    ]) + (t.description ? '<div class="sh-note">' + esc(t.description) + '</div>' : "");
+  }
+  const s = node.sub, st = stateOf(s);
+  const rows = [
+    ["kind", s.kind],
+    ["state", st.label],
+    ["last delivery", s.last ? s.last.status + " · " + rel(s.last.updated_at) : "never ran"],
+    ["probe", s.probe ? (s.probe.online ? "online" : "offline") + (s.probe.ms != null ? " · " + s.probe.ms + " ms" : "") : "not probed"],
+  ];
+  // quem entrega para este destino
+  const from = (s ? node.topics.map((t) => t.topic.name) : []);
+  return grid(rows) +
+    '<div class="sh-note">' + (s.target ? '<div class="sh-mono">' + esc(s.target) + '</div>' : "") +
+    (s.probe && s.probe.detail ? '<div class="sh-mono">' + esc(s.probe.detail) + '</div>' : "") +
+    (s.last && s.last.error ? '<div class="sh-mono">' + esc(s.last.error) + '</div>' : "") +
+    (from.length ? '<div style="margin-top:8px">topics: ' + esc(from.join(", ")) + '</div>' : "") +
+    '</div>';
 }
+
+function grid(rows){
+  return '<div class="sh-grid">' + rows.map(([k, v]) =>
+    '<div><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>').join("") + '</div>';
+}
+
+function labelOf(node){
+  if(node.type === "hub") return "Event Hub";
+  if(node.type === "topic") return node.topic.name;
+  return node.sub.name;
+}
+
+function markSelected(node){
+  for(const n of M.nodes) if(n.el) n.el.classList.toggle("sel", n === node);
+}
+
+function openSheet(node){
+  M.selected = node;
+  markSelected(node);
+  $("sh-title").textContent = labelOf(node);
+  $("sh-badge").textContent = node.type === "sub" ? (node.sub.kind || "sub") : node.type;
+  $("sh-body").innerHTML = sheetHtml(node);
+  $("sheet").hidden = false;
+  requestAnimationFrame(() => $("sheet").classList.add("open"));
+}
+
+function closeSheet(){
+  M.selected = null;
+  markSelected(null);
+  $("sheet").classList.remove("open");
+  setTimeout(() => { if(!M.selected) $("sheet").hidden = true; }, 200);
+}
+
+function paintSheetIfOpen(){
+  if(!M.selected) return;
+  // o no' pode ter sido reconstruido: reencontra pela chave
+  const node = M.byKey.get(M.selected.key);
+  if(!node){ closeSheet(); return; }
+  const same = node === M.selected;
+  M.selected = node;
+  if(same || node.type === "hub" || node.topic || node.sub){
+    $("sh-title").textContent = labelOf(node);
+    $("sh-body").innerHTML = sheetHtml(node);
+  }
+}
+
+$("sh-close").addEventListener("click", closeSheet);
+
+// ---------------------------------------------------------------- pan / zoom / drag
+
+const svg = $("graph");
+let view = {x:-340, y:-340, w:680, h:680};
+
+function applyView(){
+  svg.setAttribute("viewBox", view.x.toFixed(2) + " " + view.y.toFixed(2) + " " + view.w.toFixed(2) + " " + view.h.toFixed(2));
+}
+function aspect(){
+  const r = svg.getBoundingClientRect();
+  return (r.width || 1) / (r.height || 1);
+}
+// Caixa de tudo o que a pagina DESENHA (no' + rotulo). Rotulo entra na conta: encaixar so' os
+// circulos cortava o texto das pontas (nomes longos como "subtitle.status").
+function fit(keepRatio){
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for(const n of M.nodes){
+    const fs = n.type === "hub" ? 14 : n.type === "topic" ? 13 : 12;
+    const txt = n.labelEl ? n.labelEl.textContent : short(n.label || "", 20);
+    const tw = txt.length * fs * 0.56;
+    const spot = n.type === "hub" ? {x:0, y:n.r + 16, anchor:"middle"} : labelSpot(n);
+    const lx = n.x + spot.x, ly = n.y + spot.y;
+    const l0 = spot.anchor === "start" ? lx : spot.anchor === "end" ? lx - tw : lx - tw/2;
+    minX = Math.min(minX, n.x - n.r - 8, l0);
+    maxX = Math.max(maxX, n.x + n.r + 8, l0 + tw);
+    minY = Math.min(minY, n.y - n.r - 10, ly - fs);
+    maxY = Math.max(maxY, n.y + n.r + 10, ly + fs);
+  }
+  if(!isFinite(minX)){ minX = -160; maxX = 160; minY = -160; maxY = 160; }
+  minX -= 8; maxX += 8; minY -= 6; maxY += 6;
+  const cx = (minX + maxX)/2, cy = (minY + maxY)/2;
+  let w = Math.max(160, maxX - minX), h = Math.max(160, maxY - minY);
+  const a = aspect();
+  if(w/h > a) h = w/a; else w = h*a;
+  view = {x:cx - w/2, y:cy - h/2, w, h};
+  if(keepRatio !== false) applyView();
+}
+
+function toWorld(clientX, clientY){
+  const pt = svg.createSVGPoint();
+  pt.x = clientX; pt.y = clientY;
+  return pt.matrixTransform(svg.getScreenCTM().inverse());
+}
+
+let drag = null;
+function startDrag(ev, node){
+  if(ev.button != null && ev.button > 0) return;
+  ev.stopPropagation();
+  const start = toWorld(ev.clientX, ev.clientY);
+  drag = {
+    node, start, moved:0,
+    nx:node.x, ny:node.y,
+    pid:ev.pointerId,
+  };
+  if(svg.setPointerCapture) svg.setPointerCapture(ev.pointerId);
+  svg.style.cursor = "grabbing";
+}
+
+let pan = null;
+let pinch = null;
+const pointerIds = new Map();
+
+svg.addEventListener("pointerdown", (ev) => {
+  if(drag) return;
+  if(ev.pointerType === "mouse" && ev.button > 0) return;
+  if(svg.setPointerCapture) svg.setPointerCapture(ev.pointerId);
+  pointerIds.set(ev.pointerId, {x:ev.clientX, y:ev.clientY});
+
+  if(pointerIds.size === 2){
+    const [a, b] = [...pointerIds.values()];
+    pinch = {
+      d: Math.hypot(a.x - b.x, a.y - b.y),
+      cx: (a.x + b.x)/2, cy: (a.y + b.y)/2,
+      view: {...view},
+    };
+    pan = null;
+    return;
+  }
+  pan = {x:ev.clientX, y:ev.clientY, view:{...view}};
+});
+
+svg.addEventListener("pointermove", (ev) => {
+  if(drag){
+    const w = toWorld(ev.clientX, ev.clientY);
+    const dx = w.x - drag.start.x, dy = w.y - drag.start.y;
+    drag.moved = Math.max(drag.moved, Math.hypot(dx, dy));
+    drag.node.x = drag.nx + dx;
+    drag.node.y = drag.ny + dy;
+    paint();
+    return;
+  }
+  if(pointerIds.has(ev.pointerId)) pointerIds.set(ev.pointerId, {x:ev.clientX, y:ev.clientY});
+
+  if(pinch && pointerIds.size === 2){
+    const [a, b] = [...pointerIds.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+    const rect = svg.getBoundingClientRect();
+    const factor = Math.min(6, Math.max(0.2, pinch.d / d));
+    const cx = (a.x + b.x)/2, cy = (a.y + b.y)/2;
+    // mantem o ponto sob os dedos e respeita o limite de zoom
+    const maxW = 2400, minW = 140;
+    let nw = Math.min(maxW, Math.max(minW, pinch.view.w * factor));
+    const nh = nw * (rect.height/ (rect.width||1));
+    const px = (cx - rect.left) / (rect.width||1), py = (cy - rect.top) / (rect.height||1);
+    const wx = pinch.view.x + px * pinch.view.w;
+    const wy = pinch.view.y + py * pinch.view.h;
+    // pan do meio entre os dedos
+    const mx = (cx - (pinch.cx)) * (nw / (rect.width||1)) * -1;
+    const my = (cy - (pinch.cy)) * (nh / (rect.height||1)) * -1;
+    view = {x: wx - px*nw + mx, y: wy - py*nh + my, w:nw, h:nh};
+    applyView();
+    return;
+  }
+
+  if(pan && !pinch){
+    const rect = svg.getBoundingClientRect();
+    const kx = view.w / (rect.width || 1), ky = view.h / (rect.height || 1);
+    view.x = pan.view.x - (ev.clientX - pan.x) * kx;
+    view.y = pan.view.y - (ev.clientY - pan.y) * ky;
+    applyView();
+  }
+});
+
+function endPointer(ev){
+  if(pointerIds.has(ev.pointerId)) pointerIds.delete(ev.pointerId);
+  if(drag && drag.pid === ev.pointerId){
+    const node = drag.node, moved = drag.moved;
+    drag = null;
+    svg.style.cursor = "";
+    if(moved < 6) openSheet(node);
+    return;
+  }
+  if(pointerIds.size < 2) pinch = null;
+  if(pointerIds.size === 0) pan = null;
+}
+svg.addEventListener("pointerup", endPointer);
+svg.addEventListener("pointercancel", endPointer);
+
+svg.addEventListener("wheel", (ev) => {
+  ev.preventDefault();
+  const rect = svg.getBoundingClientRect();
+  const factor = Math.exp(ev.deltaY * 0.0016);
+  const nw = Math.min(2400, Math.max(140, view.w * factor));
+  const nh = nw * (rect.height / (rect.width || 1));
+  const px = (ev.clientX - rect.left) / (rect.width || 1);
+  const py = (ev.clientY - rect.top) / (rect.height || 1);
+  const wx = view.x + px * view.w, wy = view.y + py * view.h;
+  view = {x: wx - px*nw, y: wy - py*nh, w:nw, h:nh};
+  applyView();
+}, {passive:false});
+
+svg.addEventListener("dblclick", () => fit());
+
+$("fit").addEventListener("click", () => {
+  for(const n of M.nodes){ if(n.type !== "hub"){ n.x = n.ax; n.y = n.ay; } }
+  relax(M.nodes);
+  paint();
+  fit();
+});
+
+window.addEventListener("resize", () => fit());
+
+// ---------------------------------------------------------------- views
+
+function showView(name){
+  const graph = name !== "list";
+  $("view-graph").hidden = !graph;
+  $("view-list").hidden = graph;
+  $("tab-graph").classList.toggle("on", graph);
+  $("tab-list").classList.toggle("on", !graph);
+  $("tab-graph").setAttribute("aria-selected", String(graph));
+  $("tab-list").setAttribute("aria-selected", String(!graph));
+  $("fit").style.visibility = graph ? "visible" : "hidden";
+  try{ localStorage.setItem("hub.view", name); }catch(_){}
+  if(graph) fit();
+}
+$("tab-graph").addEventListener("click", () => showView("graph"));
+$("tab-list").addEventListener("click", () => showView("list"));
+
+let startView = "graph";
+try{ startView = localStorage.getItem("hub.view") || "graph"; }catch(_){}
+showView(startView === "list" ? "list" : "graph");
+
+// ---------------------------------------------------------------- poll
 
 async function load(){
   try{
@@ -203,7 +858,10 @@ async function load(){
   }
 }
 
+applyView();
+fit();
 load();
+requestAnimationFrame(frame);
 setInterval(() => { if(!document.hidden) load(); }, 10000);
 document.addEventListener("visibilitychange", () => { if(!document.hidden) load(); });
 </script>
