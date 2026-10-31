@@ -107,7 +107,7 @@ async fn docker_deliver(
             .await?;
 
         let mut stream = docker.wait_container(&id, None::<WaitContainerOptions<String>>);
-        while let Some(item) = stream.next().await {
+        if let Some(item) = stream.next().await {
             match item {
                 Ok(response) => return Ok::<Option<i64>, anyhow::Error>(Some(response.status_code)),
                 Err(ErrorDocker::DockerContainerWaitError { code, .. }) => return Ok(Some(code)),

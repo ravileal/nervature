@@ -20,6 +20,8 @@ impl From<anyhow::Error> for ErrorIngestao {
 
 /// Valida the signature (when ha secret configurado), does dedupe by key of
 /// idempotencia, insere the event and creates the deliveries (fan-out for the subscribers ativos).
+// One parameter per column/field mirrored from the DB row; a struct here would only add noise.
+#[allow(clippy::too_many_arguments)]
 pub async fn ingest_event(
     pool: &SqlitePool,
     _cache: &SubscriberCache,

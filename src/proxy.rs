@@ -338,7 +338,7 @@ impl ProxyConfig {
 /// 4 KB de corpo binario raro nao se paga. Se um dia o base64 virar caminho quente, troca.
 fn base64_simples(dados: &[u8]) -> String {
     const TABELA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut saida = String::with_capacity((dados.len() + 2) / 3 * 4);
+    let mut saida = String::with_capacity(dados.len().div_ceil(3) * 4);
     for pedaco in dados.chunks(3) {
         let b = [
             *pedaco.first().unwrap_or(&0),

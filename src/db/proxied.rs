@@ -11,6 +11,8 @@ use crate::models::ProxiedRequest;
 use super::now;
 
 /// Registra uma transacao interceptada. So' metadados.
+// One parameter per column/field mirrored from the DB row; a struct here would only add noise.
+#[allow(clippy::too_many_arguments)]
 pub async fn registrar_proxied(
     pool: &SqlitePool,
     source: &str,

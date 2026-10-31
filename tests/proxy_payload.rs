@@ -83,7 +83,7 @@ fn corpo_grande_e_truncado_mas_o_hash_e_do_completo() {
 
     // O ponto central: o hash continua sendo do corpo INTEIRO (200 bytes), nao do recorte.
     // Sem isso, o hash nao serviria para provar o que a transacao realmente carregou.
-    let (_, hash_pequeno, _, _) = c.preparar_corpo(&vec![b'a'; 64]);
+    let (_, hash_pequeno, _, _) = c.preparar_corpo(&[b'a'; 64]);
     assert_ne!(
         hash, hash_pequeno,
         "se o hash do corpo truncado fosse igual ao do recorte, nao provaria nada"

@@ -99,3 +99,9 @@ impl SubscriberCache {
             .unwrap_or_default()
     }
 }
+
+impl Default for SubscriberCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}

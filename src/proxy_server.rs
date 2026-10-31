@@ -290,7 +290,6 @@ fn mascarar_sensiveis(caminho: &str) -> String {
 
 /// A escrita do log e' o ponto que NAO pode derrubar o encaminhamento: se o SQLite falhar,
 /// a transacao ja' aconteceu — o erro fica no log do processo, nao na resposta ao cliente.
-#[allow(clippy::too_many_arguments)]
 /// E13 etapa 2 — o corpo capturado de uma transacao (ja' truncado e com hash).
 ///
 /// Cada campo e' `Option<(texto, hash_do_completo, truncado, encoding)>`:
@@ -301,6 +300,8 @@ pub struct CapturaCorpo {
     pub response: Option<(String, String, bool, String)>,
 }
 
+// One parameter per column/field mirrored from the DB row; a struct here would only add noise.
+#[allow(clippy::too_many_arguments)]
 fn registrar_log(
     state: &ProxyState,
     origem: &str,

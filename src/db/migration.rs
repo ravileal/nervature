@@ -164,7 +164,6 @@ CREATE INDEX IF NOT EXISTS idx_activity_runs_activity ON activity_runs(activity_
 ///
 /// A captura e' OPT-IN POR ROTA (`capture_body` na config), no mesmo padrao de
 /// LITEFIN_PLUGIN/SABLIER/BUS: o padrao continua sendo "so' metadados".
-
 /// E13 etapa 3/4 — o INDICE da correlacao.
 ///
 /// `correlation_key` guarda o valor que ancora o trace (o `tvdbId`, por exemplo) e

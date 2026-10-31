@@ -279,6 +279,8 @@ async fn reschedule(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<String>
 }
 
 /// Loads an activity or answers `404 activity_not_found`.
+// axum's Response is 128 bytes; boxing it would churn every call site.
+#[allow(clippy::result_large_err)]
 async fn load_or_404(state: &AppState, id_or_slug: &str) -> Result<Activity, ApiResponse> {
     match db::get_activity(&state.pool, id_or_slug).await {
         Ok(Some(activity)) => Ok(activity),
@@ -292,6 +294,8 @@ async fn load_or_404(state: &AppState, id_or_slug: &str) -> Result<Activity, Api
 
 /// Reloads by id, so the response always reflects what the database holds now (including the
 /// `next_run_at` written a moment ago).
+// axum's Response is 128 bytes; boxing it would churn every call site.
+#[allow(clippy::result_large_err)]
 async fn reload(state: &AppState, id: i64) -> Result<Activity, ApiResponse> {
     load_or_404(state, &id.to_string()).await
 }
