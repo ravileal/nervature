@@ -117,6 +117,19 @@
   .empty{padding:11px 12px;color:var(--mut);font-size:13px}
   .retired{opacity:.55}
 
+  /* ---- schedules ---- */
+  .sched{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  .sched .row{gap:9px;align-items:baseline}
+  .sched .name{font-weight:640;font-size:14.5px}
+  .sched .last{font-size:11.5px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .sched .last.ok{color:var(--ok)} .sched .last.bad{color:var(--bad)}
+  .sched .last.warn{color:var(--warn)} .sched .last.off,.sched .last.unk{color:var(--mut)}
+  .sched .when{font-size:12.5px;font-weight:650;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .sched .when.near{color:var(--txt)} .sched .when.soon{color:var(--warn)}
+  .sched .when.late{color:var(--bad)} .sched .when.off{color:var(--mut)}
+  .sched .runs{font-size:11px;color:var(--mut);margin-top:2px;font-variant-numeric:tabular-nums}
+  .sched .right{max-width:46%}
+
   #banner{display:none;background:#3a1418;border:1px solid #7f2d33;color:#ffd9dc;border-radius:10px;padding:9px 11px;font-size:13px;margin-bottom:12px}
   footer{margin-top:14px;font-size:11px;color:var(--off);text-align:center}
 
@@ -178,6 +191,11 @@
   </div>
   <div id="view-list" class="view" hidden></div>
 </main>
+
+<section id="schedules-section">
+  <h2>Agendamentos</h2>
+  <div class="sched" id="schedules-list"></div>
+</section>
 
 <footer>each particle is one event received · probes run from inside the docker network · auto-refresh 10s</footer>
 
@@ -483,6 +501,7 @@ function render(d){
 
   syncNodes(d);
   renderList(d);
+  renderSchedules(d);
   paintSheetIfOpen();
 }
 
@@ -580,6 +599,63 @@ function renderList(d){
     '</div>';
   }).join("") : '<div class="empty">no topics declared</div>';
   $("view-list").innerHTML = '<h2>Connection points</h2>' + html;
+}
+
+// ---------------------------------------------------------------- schedules
+
+// WHEN it fires next, in relative time. A slot already in the past is not hidden: it means the
+// scheduler has not woken up yet, which is exactly what the operator needs to see.
+function whenNext(iso){
+  if(!iso) return {k:"off", label:"sem próximo"};
+  const t = Date.parse(iso);
+  if(Number.isNaN(t)) return {k:"off", label:iso};
+  const s = Math.round((t - Date.now()) / 1000);
+  if(s < 0) return {k:"late", label:"atrasado"};
+  if(s < 60) return {k:"soon", label:"em instantes"};
+  const m = Math.round(s/60);
+  if(m < 60) return {k:"near", label:"em " + m + " min"};
+  const h = Math.round(m/60);
+  if(h < 24) return {k:"near", label:"em " + h + " h"};
+  return {k:"near", label:"em " + Math.round(h/24) + " d"};
+}
+
+// Result of the last slot, coloured: published = ok, error = bad, paused/finished = grey.
+function lastResult(a){
+  const r = a.last_run;
+  const when = r ? " · " + rel(r.started_at) : "";
+  const tip = r && r.detail ? r.detail : "";
+  if(a.status === "paused") return {k:"off", label:"pausado" + when, tip};
+  if(a.status === "finished") return {k:"off", label:"encerrado" + when, tip};
+  if(!r) return {k:"unk", label:"nunca rodou", tip:""};
+  if(r.status === "published") return {k:"ok", label:"publicado" + when, tip};
+  if(r.status === "error") return {k:"bad", label:"erro" + when, tip};
+  if(r.status === "running") return {k:"warn", label:"executando" + when, tip};
+  return {k:"off", label:r.status + when, tip};
+}
+
+function schedRow(a){
+  const st = lastResult(a), when = whenNext(a.next_run_at);
+  const runs = Number(a.runs_count || 0) + "/" + (a.max_runs == null ? "∞" : a.max_runs);
+  return '<div class="row">' +
+    '<span class="dot ' + st.k + '" title="' + esc(st.label) + '"></span>' +
+    '<div class="who">' +
+      '<div class="name">' + esc(a.name) +
+        (a.status === "active" ? "" : ' <span class="badge">' + esc(a.status) + '</span>') +
+      '</div>' +
+      '<div class="last ' + st.k + '" title="' + esc(st.tip) + '">' + esc(st.label) + '</div>' +
+    '</div>' +
+    '<div class="right">' +
+      '<div class="when ' + when.k + '">' + esc(when.label) + '</div>' +
+      '<div class="runs">' + esc(runs) + ' runs</div>' +
+    '</div>' +
+  '</div>';
+}
+
+function renderSchedules(d){
+  const list = d.activities || [];
+  const el = $("schedules-list");
+  if(!list.length){ el.innerHTML = '<div class="empty">nenhum agendamento</div>'; return; }
+  el.innerHTML = list.map(schedRow).join("");
 }
 
 function tile(k, v, hint){
