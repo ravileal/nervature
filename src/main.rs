@@ -243,7 +243,7 @@ async fn main() -> Result<()> {
 
     // Agendador das atividades: tick de 5 s, no ar enquanto o processo viver.
     let pool_scheduler = pool.clone();
-    let scheduler_task = tokio::spawn(async move {
+    let mut scheduler_task = tokio::spawn(async move {
         scheduler::run(pool_scheduler, encerrar_rx_scheduler).await;
     });
     info!("scheduler: enabled, tick 5s");
@@ -366,11 +366,15 @@ async fn main() -> Result<()> {
     if let Some(tarefa) = backup_task {
         tarefa.abort();
     }
-    // O scheduler desliga pelo mesmo `encerrar_tx.send(true)` (o laço ve o `true` e sai); aqui só
-    // aguardamos a task terminar.
-    match tokio::time::timeout(Duration::from_secs(5), scheduler_task).await {
+    // O scheduler desliga pelo mesmo `encerrar_tx.send(true)` que o dispatcher: o laço ve o `true`
+    // e sai. Aqui só aguardamos a task terminar — e, se não sair, abortamos, como no dispatcher.
+    match tokio::time::timeout(Duration::from_secs(5), &mut scheduler_task).await {
         Ok(_) => info!("scheduler encerrado"),
-        Err(_) => warn!("timeout aguardando scheduler"),
+        Err(_) => {
+            warn!("timeout aguardando scheduler; abortando");
+            scheduler_task.abort();
+            let _ = scheduler_task.await;
+        }
     }
 
     // O proxy encerrou junto do http (mesmo `encerrar_tx`); so' aguardamos a task sair.
