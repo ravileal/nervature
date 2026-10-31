@@ -18,4 +18,5 @@ pub mod proxy_server;
 pub mod retention;
 pub mod routes;
 pub mod schedule;
+pub mod scheduler;
 pub mod service;
