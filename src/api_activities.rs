@@ -28,7 +28,7 @@ use tracing::{error, warn};
 use crate::api::AppState;
 use crate::cache::SubscriberCache;
 use crate::db;
-use crate::models::{Activity, ActivityFilter, ActivityRun, NewActivityRequest};
+use crate::models::{merge_clearable, Activity, ActivityFilter, ActivityRun, NewActivityRequest};
 use crate::schedule;
 use crate::service::{self, ErrorIngestao};
 
@@ -158,46 +158,53 @@ fn scratch_activity(req: &NewActivityRequest, current: Option<&Activity>) -> Act
     match current {
         Some(current) => Activity {
             name: req.name.clone().unwrap_or_else(|| current.name.clone()),
-            description: req
-                .description
-                .clone()
-                .or_else(|| current.description.clone()),
+            description: merge_clearable(&req.description, current.description.clone()),
             action: req.action.clone().unwrap_or_else(|| current.action.clone()),
             topic: req.topic.clone().unwrap_or_else(|| current.topic.clone()),
-            payload: req
-                .payload
-                .clone()
-                .unwrap_or_else(|| current.payload.clone()),
-            headers: req.headers.clone().or_else(|| current.headers.clone()),
+            payload: match req.payload.as_ref() {
+                None => current.payload.clone(),
+                // A cleared payload is the empty object (`payload` is `NOT NULL DEFAULT '{}'`).
+                Some(None) => json!({}),
+                Some(Some(value)) => value.clone(),
+            },
+            headers: match req.headers.as_ref() {
+                None => current.headers.clone(),
+                Some(None) => None,
+                Some(Some(value)) => Some(value.clone()),
+            },
             schedule: req
                 .schedule
                 .clone()
                 .unwrap_or_else(|| current.schedule.clone()),
             tags: req.tags.clone().unwrap_or_else(|| current.tags.clone()),
             pauses: req.pauses.clone().unwrap_or_else(|| current.pauses.clone()),
-            starts_at: req.starts_at.clone().or_else(|| current.starts_at.clone()),
-            ends_at: req.ends_at.clone().or_else(|| current.ends_at.clone()),
-            max_runs: req.max_runs.or(current.max_runs),
+            starts_at: merge_clearable(&req.starts_at, current.starts_at.clone()),
+            ends_at: merge_clearable(&req.ends_at, current.ends_at.clone()),
+            max_runs: merge_clearable(&req.max_runs, current.max_runs),
             ..current.clone()
         },
         None => Activity {
             id: 0,
             slug: req.slug.clone().unwrap_or_default(),
             name: req.name.clone().unwrap_or_default(),
-            description: req.description.clone(),
+            description: req.description.clone().flatten(),
             action: req
                 .action
                 .clone()
                 .unwrap_or_else(|| ACTION_PUBLISH_EVENT.to_string()),
             topic: req.topic.clone().unwrap_or_default(),
-            payload: req.payload.clone().unwrap_or_else(|| json!({})),
-            headers: req.headers.clone(),
+            payload: req
+                .payload
+                .clone()
+                .flatten()
+                .unwrap_or_else(|| json!({})),
+            headers: req.headers.clone().flatten(),
             schedule: req.schedule.clone().unwrap_or_default(),
             tags: req.tags.clone().unwrap_or_default(),
             pauses: req.pauses.clone().unwrap_or_default(),
-            starts_at: req.starts_at.clone(),
-            ends_at: req.ends_at.clone(),
-            max_runs: req.max_runs,
+            starts_at: req.starts_at.clone().flatten(),
+            ends_at: req.ends_at.clone().flatten(),
+            max_runs: req.max_runs.flatten(),
             runs_count: 0,
             status: "active".to_string(),
             next_run_at: None,
@@ -227,7 +234,7 @@ async fn validate_write(
         }
     }
 
-    if let Some(headers) = req.headers.as_ref() {
+    if let Some(Some(headers)) = req.headers.as_ref() {
         if !valid_headers(headers) {
             return Err(Failure::Code(StatusCode::BAD_REQUEST, "invalid_headers"));
         }

@@ -1,5 +1,28 @@
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
+
+/// Deserializer of a clearable field: absent key → `None`, JSON `null` → `Some(None)`,
+/// any value → `Some(Some(value))`. Combined with `#[serde(default)]`, this is what lets PATCH
+/// tell "no opinion" from "clear the column".
+fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(de).map(Some)
+}
+
+/// Merge rule of a clearable column, shared by persistence (`db::update_activity`) and validation
+/// (`api_activities::scratch_activity`) so the two can never disagree:
+/// absent → keep the stored value, `null` → clear, value → replace.
+pub fn merge_clearable<T: Clone>(incoming: &Option<Option<T>>, stored: Option<T>) -> Option<T> {
+    match incoming {
+        None => stored,
+        Some(None) => None,
+        Some(Some(value)) => Some(value.clone()),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Topic {
@@ -248,7 +271,12 @@ pub struct ActivityRun {
 ///
 /// Every field is optional and `#[serde(default)]`, which is what makes PATCH partial: an absent
 /// field is `None` and the database leaves the column alone. `tags`/`pauses` present replace the
-/// whole set. Derived fields (`id`, `runs_count`, `next_run_at`, `last_run_at`, `created_at`,
+/// whole set.
+///
+/// The clearable nullable columns (`description`, `payload`, `headers`, `starts_at`, `ends_at`,
+/// `max_runs`) are `Option<Option<T>>`: absent = no opinion, `null` = clear the column, value =
+/// replace. `slug`, `name`, `action`, `topic` and `schedule` are `Option<T>` and cannot be
+/// cleared. Derived fields (`id`, `runs_count`, `next_run_at`, `last_run_at`, `created_at`,
 /// `updated_at`) are not accepted here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NewActivityRequest {
@@ -257,28 +285,28 @@ pub struct NewActivityRequest {
     pub slug: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub description: Option<Option<String>>,
     #[serde(default)]
     pub action: Option<String>,
     #[serde(default)]
     pub topic: Option<String>,
-    #[serde(default)]
-    pub payload: Option<serde_json::Value>,
-    #[serde(default)]
-    pub headers: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub payload: Option<Option<serde_json::Value>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub headers: Option<Option<serde_json::Value>>,
     #[serde(default)]
     pub schedule: Option<ActivitySchedule>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub pauses: Option<Vec<ActivityPause>>,
-    #[serde(default)]
-    pub starts_at: Option<String>,
-    #[serde(default)]
-    pub ends_at: Option<String>,
-    #[serde(default)]
-    pub max_runs: Option<i64>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub starts_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub ends_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub max_runs: Option<Option<i64>>,
 }
 
 /// Filters of `GET /activities`. `tags` are combined with AND (every tag must be present), `q`
