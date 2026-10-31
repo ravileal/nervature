@@ -214,6 +214,30 @@ curl -s -X POST 'localhost:8095/ingest?origem=sonarr' \
   -d '{"eventType":"Download","series":{"id":42,"title":"Test"},"episodes":[{"seasonNumber":1,"episodeNumber":3}],"episodeFile":{"path":"/tv/Test/S01E03.mkv"},"downloadId":"ABC123"}'
 ```
 
+## Scheduled activities
+
+O hub agenda sozinho a publicação de um evento: uma **atividade** diz *quando* disparar e
+*para qual tópico*, e o caminho de entrega é o de sempre — o evento gerado entra na mesma
+função do `POST /events/{topic}`, com idempotência por slot, e vira delivery para os
+subscribers do tópico. O agendador roda a cada 5 s e grava cada execução em
+`activity_runs`.
+
+```bash
+curl -s -X POST localhost:8095/activities \
+  -H 'content-type: application/json' \
+  -d '{"name":"Anime episode scan","topic":"anime.scan","schedule":{"kind":"interval","interval_minutes":30},"payload":{"scope":"all"}}'
+
+curl -s localhost:8095/activities/anime-episode-scan/runs
+```
+
+Cinco tipos de horário (`interval`, `once`, `daily`, `weekly`, `monthly`), janela
+`starts_at`/`ends_at`, teto `max_runs`, pausas programadas e tags para filtro. Tudo pode
+ser declarado na chave `activities` do `--config`, ao lado dos tópicos e subscribers.
+
+JSON completo, tabela de rotas, semântica de cada tipo de horário e o caso de uso ponta a
+ponta (scan → evento → webhook) em [`docs/ACTIVITIES.md`](docs/ACTIVITIES.md); exemplo
+pronto para colar em [`examples/activities.json`](examples/activities.json).
+
 ## Comportamento
 
 - Cada event creates uma delivery `pending` por subscriber active.
