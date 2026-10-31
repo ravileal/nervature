@@ -156,6 +156,112 @@ async fn eventos_por_topic(pool: &SqlitePool) -> Result<Vec<(i64, i64, Option<St
     Ok(linhas)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Scheduled activities.
+//
+// A pure database read: an activity has no network destination of its own (it publishes to a
+// topic, and the topic's subscribers are probed in their own section), so this section never
+// adds latency to `/status`. `COUNT(*)` of the whole catalogue stays out of the page as well —
+// it lists what is about to fire, not everything that exists (`GET /activities` paginates that).
+// ---------------------------------------------------------------------------------------------
+
+/// Hard cap of the section: newest slots first, everything beyond that is only in the API.
+const ACTIVITIES_LIMIT: i64 = 50;
+
+/// One row of the "Agendamentos" section: when it fires next and how the last slot went.
+#[derive(Debug, Serialize)]
+pub struct ActivityLine {
+    pub slug: String,
+    pub name: String,
+    pub status: String,
+    pub next_run_at: Option<String>,
+    pub last_run_at: Option<String>,
+    pub runs_count: i64,
+    pub max_runs: Option<i64>,
+    pub last_run: Option<ActivityLastRun>,
+}
+
+/// Outcome of the latest occurrence, already narrowed to what the page prints.
+#[derive(Debug, Serialize)]
+pub struct ActivityLastRun {
+    pub status: String,
+    pub started_at: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ActivitySlot {
+    id: i64,
+    slug: String,
+    name: String,
+    status: String,
+    next_run_at: Option<String>,
+    last_run_at: Option<String>,
+    runs_count: i64,
+    max_runs: Option<i64>,
+}
+
+/// Upcoming slots, soonest first.
+///
+/// SQLite sorts `NULL` first, so the ordering column is written explicitly as
+/// `next_run_at IS NULL` (0 for a real slot, 1 for a paused/finished one) to push the activities
+/// that will never fire again to the bottom instead of the top.
+async fn upcoming_slots(pool: &SqlitePool) -> Result<Vec<ActivitySlot>> {
+    let linhas = sqlx::query_as::<_, ActivitySlot>(
+        "SELECT id, slug, name, status, next_run_at, last_run_at, runs_count, max_runs \
+           FROM activities \
+          ORDER BY (next_run_at IS NULL), next_run_at ASC, id ASC \
+          LIMIT ?",
+    )
+    .bind(ACTIVITIES_LIMIT)
+    .fetch_all(pool)
+    .await
+    .context("lendo os proximos agendamentos")?;
+    Ok(linhas)
+}
+
+/// Latest run of every activity, keyed by `activity_id`.
+///
+/// One query for the whole page (same shape as `ultimas_deliveries`): the newest `id` per
+/// activity is the run the page shows.
+async fn last_runs(pool: &SqlitePool) -> Result<HashMap<i64, ActivityLastRun>> {
+    let linhas = sqlx::query_as::<_, (i64, String, String, Option<String>)>(
+        "SELECT r.activity_id, r.status, r.started_at, r.detail \
+           FROM activity_runs r \
+          WHERE r.id IN (SELECT MAX(id) FROM activity_runs GROUP BY activity_id)",
+    )
+    .fetch_all(pool)
+    .await
+    .context("lendo a ultima run por activity")?;
+
+    Ok(linhas
+        .into_iter()
+        .map(|(id, status, started_at, detail)| {
+            (id, ActivityLastRun { status, started_at, detail })
+        })
+        .collect())
+}
+
+/// The `activities` key of `/status`.
+pub async fn activities(pool: &SqlitePool) -> Result<Vec<ActivityLine>> {
+    let slots = upcoming_slots(pool).await?;
+    let mut runs = last_runs(pool).await?;
+
+    Ok(slots
+        .into_iter()
+        .map(|slot| ActivityLine {
+            last_run: runs.remove(&slot.id),
+            slug: slot.slug,
+            name: slot.name,
+            status: slot.status,
+            next_run_at: slot.next_run_at,
+            last_run_at: slot.last_run_at,
+            runs_count: slot.runs_count,
+            max_runs: slot.max_runs,
+        })
+        .collect())
+}
+
 /// Corpo do `GET /status`.
 ///
 /// Os probes rodam em paralelo (`join_all`): com N subscribers o pior caso e' 3s, nao N x 3s.
@@ -169,6 +275,7 @@ pub async fn status(
     let ultimas = ultimas_deliveries(pool).await?;
     let por_topic = eventos_por_topic(pool).await?;
     let stats = contadores(pool).await?;
+    let agendamentos = activities(pool).await?;
 
     let subs: Vec<&SubscriberSummary> = topics.iter().flat_map(|t| t.subscribers.iter()).collect();
 
@@ -240,6 +347,7 @@ pub async fn status(
         },
         "stats": stats,
         "topics": topics_json,
+        "activities": agendamentos,
     }))
 }
 
@@ -251,4 +359,122 @@ pub fn probe_client() -> Result<reqwest::Client> {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("construindo o cliente de probe")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::SqlitePool;
+
+    async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("diretorio temporario");
+        let pool = db::init(dir.path().join("dashboard-unit.db").to_str().unwrap())
+            .await
+            .expect("abrindo sqlite temporario");
+        (pool, dir)
+    }
+
+    /// Inserts an activity straight into the table: the tests own the derived columns
+    /// (`next_run_at`, `runs_count`), which the scheduler would compute in production.
+    async fn semear(
+        pool: &SqlitePool,
+        slug: &str,
+        name: &str,
+        status: &str,
+        next_run_at: Option<&str>,
+        runs_count: i64,
+        max_runs: Option<i64>,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO activities \
+                 (slug, name, topic, schedule_kind, status, next_run_at, runs_count, max_runs, \
+                  created_at, updated_at) \
+             VALUES (?, ?, 'hub.test', 'interval', ?, ?, ?, ?, \
+                     '2026-10-26T12:00:00Z', '2026-10-26T12:00:00Z') \
+             RETURNING id",
+        )
+        .bind(slug)
+        .bind(name)
+        .bind(status)
+        .bind(next_run_at)
+        .bind(runs_count)
+        .bind(max_runs)
+        .fetch_one(pool)
+        .await
+        .expect("inserindo activity")
+    }
+
+    async fn semear_run(pool: &SqlitePool, activity_id: i64, scheduled_for: &str, status: &str, detail: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO activity_runs (activity_id, scheduled_for, started_at, status, detail) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(activity_id)
+        .bind(scheduled_for)
+        .bind(scheduled_for)
+        .bind(status)
+        .bind(detail)
+        .execute(pool)
+        .await
+        .expect("inserindo run");
+    }
+
+    #[tokio::test]
+    async fn activities_ordena_pelo_proximo_disparo_e_traz_a_ultima_run() {
+        let (pool, _dir) = pool_temporario().await;
+        let cedo = semear(&pool, "cedo", "Early", "active", Some("2026-10-26T12:30:00Z"), 2, Some(5)).await;
+        let tarde = semear(&pool, "tarde", "Late", "active", Some("2026-10-27T09:00:00Z"), 0, None).await;
+        let dormindo = semear(&pool, "dormindo", "Sleeping", "paused", None, 1, None).await;
+
+        semear_run(&pool, cedo, "2026-10-26T11:30:00Z", "published", None).await;
+        semear_run(&pool, cedo, "2026-10-26T12:00:00Z", "error", Some("HTTP 500")).await;
+        semear_run(&pool, dormindo, "2026-10-25T08:00:00Z", "published", None).await;
+        let _ = tarde;
+
+        let linhas = activities(&pool).await.expect("activities");
+        let slugs: Vec<&str> = linhas.iter().map(|linha| linha.slug.as_str()).collect();
+        assert_eq!(
+            slugs,
+            vec!["cedo", "tarde", "dormindo"],
+            "soonest first, a null next_run_at (paused) last"
+        );
+
+        assert_eq!(linhas[0].runs_count, 2);
+        assert_eq!(linhas[0].max_runs, Some(5));
+        assert_eq!(linhas[0].last_run_at, None);
+        let ultima = linhas[0].last_run.as_ref().expect("ultima run da activity cedo");
+        assert_eq!(ultima.status, "error");
+        assert_eq!(ultima.started_at, "2026-10-26T12:00:00Z");
+        assert_eq!(ultima.detail.as_deref(), Some("HTTP 500"));
+
+        assert!(linhas[1].last_run.is_none(), "activity sem run nao inventa resultado");
+        assert_eq!(linhas[2].status, "paused");
+        assert_eq!(
+            linhas[2].last_run.as_ref().map(|run| run.status.as_str()),
+            Some("published")
+        );
+    }
+
+    #[tokio::test]
+    async fn sem_activity_a_lista_e_vazia() {
+        let (pool, _dir) = pool_temporario().await;
+        assert!(activities(&pool).await.expect("activities").is_empty());
+    }
+
+    #[tokio::test]
+    async fn status_publica_a_chave_activities_sem_probe() {
+        let (pool, _dir) = pool_temporario().await;
+        semear(&pool, "cedo", "Early", "active", Some("2026-10-26T12:30:00Z"), 0, Some(10)).await;
+
+        let cliente = probe_client().expect("cliente de probe");
+        let corpo = status(&pool, &cliente, Utc::now(), "test")
+            .await
+            .expect("corpo do /status");
+        let lista = corpo["activities"].as_array().expect("chave activities");
+        assert_eq!(lista.len(), 1);
+        assert_eq!(lista[0]["slug"], json!("cedo"));
+        assert_eq!(lista[0]["next_run_at"], json!("2026-10-26T12:30:00Z"));
+        assert_eq!(lista[0]["last_run"], Value::Null);
+        assert_eq!(lista[0]["runs_count"], json!(0));
+    }
 }
