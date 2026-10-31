@@ -202,13 +202,15 @@ fn divergiu_atividade(atual: &Activity, cfg: &ActivityConfig) -> bool {
 /// `create_activity` leaves `next_run_at` NULL on purpose (the API handler of §2.5 computes it
 /// right after the insert); without the slot the scheduler would never see the row, so the file
 /// would declare an activity that never fires.
-async fn agendar_primeiro(pool: &SqlitePool, activity: &Activity) -> Result<()> {
+async fn agendar_primeiro(pool: &SqlitePool, activity: &Activity) -> Result<Option<String>> {
     let Some(first) = schedule::first_run(activity, Utc::now()) else {
-        return Ok(());
+        return Ok(None);
     };
-    db::set_next_run(pool, activity.id, Some(&db::formatar(first)), &activity.status)
+    let slot = db::formatar(first);
+    db::set_next_run(pool, activity.id, Some(&slot), &activity.status)
         .await
-        .with_context(|| format!("agendando a primeira execucao of {}", activity.slug))
+        .with_context(|| format!("agendando a primeira execucao of {}", activity.slug))?;
+    Ok(Some(slot))
 }
 
 /// Aplica the table in the banco. Returns the that criou/atualizou/aposentou.
@@ -364,10 +366,12 @@ pub async fn aplicar(
                 let created = db::create_activity(pool, &req)
                     .await
                     .with_context(|| format!("criando a activity {}", cfg.slug))?;
-                agendar_primeiro(pool, &created).await?;
+                let slot = agendar_primeiro(pool, &created).await?;
                 info!(
-                    "activity {}: created (id={}, next_run_at={:?})",
-                    cfg.slug, created.id, created.next_run_at
+                    "activity {}: created (id={}, next_run_at={})",
+                    cfg.slug,
+                    created.id,
+                    slot.as_deref().unwrap_or("-")
                 );
                 summary.activities_created += 1;
             }
