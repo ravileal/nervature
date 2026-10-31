@@ -4,6 +4,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use crate::models::{ActivityPause, ActivitySchedule};
+
 /// Table declarativa of routes of the `POST /ingest`, lida the vez in the boot.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EventsConfig {
@@ -15,6 +17,12 @@ pub struct EventsConfig {
     /// Empty = modo antigo, without provisioning.
     #[serde(default)]
     pub topics: BTreeMap<String, TopicConfig>,
+    /// Scheduled activities (secção `activities`): reconciled in the boot like the topics.
+    ///
+    /// `#[serde(default)]` keeps every file written before this section existed valid — absent
+    /// means "no scheduling declared", which is exactly today's behaviour.
+    #[serde(default)]
+    pub activities: Vec<ActivityConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -62,6 +70,43 @@ pub struct SubscriberConfig {
 
 fn default_kind() -> String {
     String::from("webhook")
+}
+
+/// Uma activity declarada na secção `activities` do arquivo de topologia (§2.7).
+///
+/// It mirrors the create format (`NewActivityRequest`, §2.3) with one difference: `slug` is
+/// **required**. The file names the activity it manages — deriving it from `name` on every boot
+/// would collide with the row created by the previous boot and produce `name-2`, `name-3`, …
+///
+/// The optional fields behave like `PATCH`: absent means "do not touch what the bank has", which
+/// is what keeps a second boot from rewriting every activity. `payload`, `headers`, `tags` and
+/// `pauses` only count as a divergence when the file actually declares them.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ActivityConfig {
+    /// `^[a-z0-9][a-z0-9-]{0,63}$`. Identidade estável: the reconcile casa por aqui.
+    pub slug: String,
+    pub name: String,
+    pub topic: String,
+    pub schedule: ActivitySchedule,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// `publish_event` when absent (the only action the scheduler implements today).
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    pub headers: Option<Value>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub pauses: Option<Vec<ActivityPause>>,
+    #[serde(default)]
+    pub starts_at: Option<String>,
+    #[serde(default)]
+    pub ends_at: Option<String>,
+    #[serde(default)]
+    pub max_runs: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -8,14 +8,24 @@
 //! `active = 1`, then it for of receber, mas the historico of deliveries fica and desfazer and the
 //! UPDATE. Topic outside of the file **not and removed** — it can ter events (FK) and the topic
 //! orphan and inerte: quem decide the that and valido and the validacao of the routes, not the poda.
-use anyhow::Result;
+//!
+//! The `activities` section (§2.7) is reconciled the same way, keyed by `slug`: missing = created,
+//! divergent = updated, absent from the file + `prune` = paused (never deleted, so the run history
+//! survives). History and the manual pause are the database's business and are never rewritten.
+use anyhow::{Context, Result};
+use chrono::Utc;
+use serde_json::Value;
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{info, warn};
 
 use crate::db;
-use crate::models::{SubscriberSummary, NewSubscriberRequest};
-use crate::routes::{SubscriberConfig, EventsConfig};
+use crate::models::{
+    Activity, ActivityFilter, ActivityPause, NewActivityRequest, NewSubscriberRequest,
+    SubscriberSummary,
+};
+use crate::routes::{ActivityConfig, EventsConfig, SubscriberConfig};
+use crate::schedule;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -24,6 +34,12 @@ pub struct Summary {
     pub subscribers_atualizados: u64,
     /// Aposentados by the flag `--config-prune` (so the that not is in the file).
     pub subscribers_pruned: u64,
+    /// Activities created from the `activities` section.
+    pub activities_created: u64,
+    /// Activities whose stored row diverged from the file and were rewritten.
+    pub activities_updated: u64,
+    /// Activities paused because `prune` and the file no longer declares them.
+    pub activities_pruned: u64,
 }
 
 impl Summary {
@@ -32,6 +48,9 @@ impl Summary {
             + self.subscribers_criados
             + self.subscribers_atualizados
             + self.subscribers_pruned
+            + self.activities_created
+            + self.activities_updated
+            + self.activities_pruned
             > 0
     }
 }
@@ -60,6 +79,136 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || atual.timeout_ms != req.timeout_ms
         || atual.max_attempts != req.max_attempts.unwrap_or(5)
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
+}
+
+/// Builds the create/PATCH-shaped request of one activity of the file.
+///
+/// Absent optional fields stay `None`, which is exactly "do not touch" for `update_activity` and
+/// "take the default" for `create_activity`.
+fn para_request_atividade(cfg: &ActivityConfig) -> NewActivityRequest {
+    NewActivityRequest {
+        slug: Some(cfg.slug.clone()),
+        name: Some(cfg.name.clone()),
+        description: cfg.description.clone(),
+        action: Some(
+            cfg.action
+                .clone()
+                .unwrap_or_else(|| String::from("publish_event")),
+        ),
+        topic: Some(cfg.topic.clone()),
+        payload: cfg.payload.clone(),
+        headers: cfg.headers.clone(),
+        schedule: Some(cfg.schedule.clone()),
+        tags: cfg.tags.clone(),
+        pauses: cfg.pauses.clone(),
+        starts_at: cfg.starts_at.clone(),
+        ends_at: cfg.ends_at.clone(),
+        max_runs: cfg.max_runs,
+    }
+}
+
+/// Tags and pauses are sets in the file but rows in the database, and the load order is the
+/// database's (tag name, pause start). Compare both sides sorted so ordering never looks like a
+/// divergence and every boot does not rewrite the activity.
+fn tags_key<I, S>(tags: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut tags = db::normalize_tags(tags);
+    tags.sort();
+    tags
+}
+
+fn pauses_key(pauses: &[ActivityPause]) -> Vec<(String, String, Option<String>)> {
+    let mut pauses: Vec<(String, String, Option<String>)> = pauses
+        .iter()
+        .map(|pause| {
+            (
+                pause.starts_at.clone(),
+                pause.ends_at.clone(),
+                pause.reason.clone(),
+            )
+        })
+        .collect();
+    pauses.sort();
+    pauses
+}
+
+/// Does the stored activity differ from what the file declares?
+///
+/// Every field the file omits counts as "no opinion": it cannot express a divergence, so a
+/// second boot rewrites nothing. Fields the file does declare are compared with the same
+/// normalization the database applies on write (defaults, tags, pauses).
+fn divergiu_atividade(atual: &Activity, cfg: &ActivityConfig) -> bool {
+    if atual.name != cfg.name || atual.topic != cfg.topic || atual.schedule != cfg.schedule {
+        return true;
+    }
+    let action = cfg.action.as_deref().unwrap_or("publish_event");
+    if atual.action != action {
+        return true;
+    }
+    if let Some(description) = cfg.description.as_deref() {
+        if atual.description.as_deref() != Some(description) {
+            return true;
+        }
+    }
+    if let Some(payload) = cfg.payload.as_ref() {
+        if &atual.payload != payload {
+            return true;
+        }
+    }
+    if let Some(headers) = cfg.headers.as_ref() {
+        // `null` in the file means "no headers", which is stored as a NULL column.
+        let expected: Option<Value> = if headers.is_null() {
+            None
+        } else {
+            Some(headers.clone())
+        };
+        if atual.headers != expected {
+            return true;
+        }
+    }
+    if let Some(tags) = cfg.tags.as_ref() {
+        if tags_key(&atual.tags) != tags_key(tags) {
+            return true;
+        }
+    }
+    if let Some(pauses) = cfg.pauses.as_ref() {
+        if pauses_key(&atual.pauses) != pauses_key(pauses) {
+            return true;
+        }
+    }
+    if let Some(starts_at) = cfg.starts_at.as_deref() {
+        if atual.starts_at.as_deref() != Some(starts_at) {
+            return true;
+        }
+    }
+    if let Some(ends_at) = cfg.ends_at.as_deref() {
+        if atual.ends_at.as_deref() != Some(ends_at) {
+            return true;
+        }
+    }
+    if let Some(max_runs) = cfg.max_runs {
+        if atual.max_runs != Some(max_runs) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Gives a freshly created activity its first slot.
+///
+/// `create_activity` leaves `next_run_at` NULL on purpose (the API handler of §2.5 computes it
+/// right after the insert); without the slot the scheduler would never see the row, so the file
+/// would declare an activity that never fires.
+async fn agendar_primeiro(pool: &SqlitePool, activity: &Activity) -> Result<()> {
+    let Some(first) = schedule::first_run(activity, Utc::now()) else {
+        return Ok(());
+    };
+    db::set_next_run(pool, activity.id, Some(&db::formatar(first)), &activity.status)
+        .await
+        .with_context(|| format!("agendando a primeira execucao of {}", activity.slug))
 }
 
 /// Aplica the table in the banco. Returns the that criou/atualizou/aposentou.
@@ -175,6 +324,97 @@ pub async fn aplicar(
                 }
                 summary.subscribers_pruned += 1;
             }
+        }
+    }
+
+    // 4) activities (§2.7): the slug is the identity, so matching never depends on the name.
+    // `limit = -1` is SQLite's "no limit": the prune must see every stored activity, whatever
+    // its status, or a paused row would be re-created and die on the unique slug.
+    let filter = ActivityFilter {
+        limit: -1,
+        ..ActivityFilter::default()
+    };
+    let (existentes, _) = db::list_activities(pool, &filter).await?;
+    let mut vistos: BTreeSet<&str> = BTreeSet::new();
+
+    for cfg in &config.activities {
+        // A schedule the engine cannot honour would be born broken; refuse it with the slug.
+        schedule::validate(&cfg.schedule)
+            .map_err(|err| anyhow::anyhow!("activity {}: {}", cfg.slug, err.code()))?;
+        // The slug is the identity of the row; two entries with the same one would make the
+        // second boot fight the first (and the create would die on the UNIQUE index).
+        if !vistos.insert(cfg.slug.as_str()) {
+            anyhow::bail!(
+                "activity {}: declared twice in the section `activities`",
+                cfg.slug
+            );
+        }
+
+        match existentes.iter().find(|atual| atual.slug == cfg.slug) {
+            None => {
+                if dry_run {
+                    info!(
+                        "[dry_run] criaria a activity {} ({} {})",
+                        cfg.slug, cfg.schedule.kind, cfg.topic
+                    );
+                    summary.activities_created += 1;
+                    continue;
+                }
+                let req = para_request_atividade(cfg);
+                let created = db::create_activity(pool, &req)
+                    .await
+                    .with_context(|| format!("criando a activity {}", cfg.slug))?;
+                agendar_primeiro(pool, &created).await?;
+                info!(
+                    "activity {}: created (id={}, next_run_at={:?})",
+                    cfg.slug, created.id, created.next_run_at
+                );
+                summary.activities_created += 1;
+            }
+            Some(atual) => {
+                if !divergiu_atividade(atual, cfg) {
+                    continue;
+                }
+                if dry_run {
+                    info!("[dry_run] atualizaria a activity {}", cfg.slug);
+                    summary.activities_updated += 1;
+                    continue;
+                }
+                let req = para_request_atividade(cfg);
+                db::update_activity(pool, atual.id, &req)
+                    .await
+                    .with_context(|| format!("atualizando a activity {}", cfg.slug))?;
+                // `next_run_at`, `last_run_at`, `runs_count` and `status` are NOT here on
+                // purpose: the slot belongs to the scheduler and the rest is history (§2.7).
+                info!("activity {}: updated (divergia of file)", cfg.slug);
+                summary.activities_updated += 1;
+            }
+        }
+    }
+
+    // 5) activities out of the file are paused, not deleted: the run history stays readable and
+    // re-adding the slug brings the same row back. Already paused/finished rows are left alone,
+    // so a repeated boot with `--config-prune` counts nothing.
+    if prune {
+        let declaradas: BTreeSet<&str> = config
+            .activities
+            .iter()
+            .map(|cfg| cfg.slug.as_str())
+            .collect();
+        for atual in &existentes {
+            if declaradas.contains(atual.slug.as_str()) || atual.status != "active" {
+                continue;
+            }
+            if dry_run {
+                info!("[dry_run] aposentaria a activity {}", atual.slug);
+            } else {
+                db::set_status(pool, atual.id, "paused", None).await?;
+                warn!(
+                    "activity {}: paused (not esta in file)",
+                    atual.slug
+                );
+            }
+            summary.activities_pruned += 1;
         }
     }
 
