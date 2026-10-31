@@ -1,0 +1,46 @@
+[
+  {
+    "slug": "anime-episode-scan",
+    "name": "Anime episode scan",
+    "description": "publica a busca de episódios novos a cada 30 min",
+    "action": "publish_event",
+    "topic": "anime.scan",
+    "payload": {
+      "scope": "all",
+      "source": "scheduler"
+    },
+    "headers": {
+      "x-source": "scheduler"
+    },
+    "schedule": {
+      "kind": "interval",
+      "interval_minutes": 30
+    },
+    "tags": ["anime", "scan"],
+    "starts_at": "2026-11-01T00:00:00Z",
+    "pauses": [
+      {
+        "starts_at": "2026-11-02T02:00:00Z",
+        "ends_at": "2026-11-02T06:00:00Z",
+        "reason": "manutenção do indexador"
+      }
+    ]
+  },
+  {
+    "slug": "episode-report-weekly",
+    "name": "Relatório semanal de episódios",
+    "description": "fecha a semana de lançamentos toda segunda às 09:00 UTC",
+    "action": "publish_event",
+    "topic": "anime.report",
+    "payload": {
+      "window": "7d"
+    },
+    "schedule": {
+      "kind": "weekly",
+      "weekday": 0,
+      "at_time": "09:00"
+    },
+    "tags": ["anime", "report"],
+    "max_runs": 52
+  }
+]
