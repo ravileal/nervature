@@ -124,9 +124,9 @@ async fn get_by_slug_and_by_id_returns_children() {
         .expect("criando topic");
 
     let mut request = base_request("Anime episode scan", interval(30));
-    request.description = Some("publica a busca de episodios novos".to_string());
-    request.payload = Some(json!({"scope": "all"}));
-    request.headers = Some(json!({"x-source": "scheduler"}));
+    request.description = Some(Some("publica a busca de episodios novos".to_string()));
+    request.payload = Some(Some(json!({"scope": "all"})));
+    request.headers = Some(Some(json!({"x-source": "scheduler"})));
     request.tags = Some(vec![
         " Anime ".to_string(),
         "scan".to_string(),
@@ -137,7 +137,7 @@ async fn get_by_slug_and_by_id_returns_children() {
         ends_at: "2026-10-26T06:00:00.000000Z".to_string(),
         reason: Some("maintenance".to_string()),
     }]);
-    request.max_runs = Some(100);
+    request.max_runs = Some(Some(100));
 
     let criada = db::create_activity(&pool, &request).await.expect("create");
     assert_eq!(criada.tags, vec!["anime".to_string(), "scan".to_string()]);
@@ -188,7 +188,7 @@ async fn update_is_partial_and_replaces_tags_and_pauses() {
     let (pool, _dir) = pool_temporario().await;
 
     let mut request = base_request("Anime episode scan", interval(30));
-    request.description = Some("antes".to_string());
+    request.description = Some(Some("antes".to_string()));
     request.tags = Some(vec!["anime".to_string(), "scan".to_string()]);
     request.pauses = Some(vec![ActivityPause {
         starts_at: "2026-10-26T02:00:00.000000Z".to_string(),
@@ -199,7 +199,7 @@ async fn update_is_partial_and_replaces_tags_and_pauses() {
 
     // so' a descricao e a agenda mudam; tags/pausas/name ficam
     let patch = NewActivityRequest {
-        description: Some("depois".to_string()),
+        description: Some(Some("depois".to_string())),
         schedule: Some(ActivitySchedule {
             kind: "daily".to_string(),
             at_time: Some("03:00".to_string()),
@@ -230,7 +230,7 @@ async fn update_is_partial_and_replaces_tags_and_pauses() {
     let patch = NewActivityRequest {
         tags: Some(vec!["Novo".to_string(), "novo".to_string()]),
         pauses: Some(vec![]),
-        payload: Some(json!({"scope": "recent"})),
+        payload: Some(Some(json!({"scope": "recent"}))),
         ..Default::default()
     };
     let substituida = db::update_activity(&pool, criada.id, &patch)
@@ -333,7 +333,7 @@ async fn list_filters_by_all_tags_and_by_q() {
     let (pool, _dir) = pool_temporario().await;
 
     let mut anime_scan = base_request("Anime episode scan", interval(30));
-    anime_scan.description = Some("busca episodios novos".to_string());
+    anime_scan.description = Some(Some("busca episodios novos".to_string()));
     anime_scan.tags = Some(vec!["anime".to_string(), "scan".to_string()]);
     let anime_scan = db::create_activity(&pool, &anime_scan).await.expect("a");
 
@@ -342,7 +342,7 @@ async fn list_filters_by_all_tags_and_by_q() {
     db::create_activity(&pool, &anime_only).await.expect("b");
 
     let mut movies = base_request("Movie scan", interval(120));
-    movies.description = Some("catalogo de filmes".to_string());
+    movies.description = Some(Some("catalogo de filmes".to_string()));
     movies.tags = Some(vec!["scan".to_string()]);
     db::create_activity(&pool, &movies).await.expect("c");
 

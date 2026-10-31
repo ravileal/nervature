@@ -84,26 +84,28 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
 /// Builds the create/PATCH-shaped request of one activity of the file.
 ///
 /// Absent optional fields stay `None`, which is exactly "do not touch" for `update_activity` and
-/// "take the default" for `create_activity`.
+/// "take the default" for `create_activity`. The clearable fields are `Option<Option<T>>`: a value
+/// declared in the file becomes `Some(Some(value))`; the file has no way to express `null`, so it
+/// can never clear a column.
 fn para_request_atividade(cfg: &ActivityConfig) -> NewActivityRequest {
     NewActivityRequest {
         slug: Some(cfg.slug.clone()),
         name: Some(cfg.name.clone()),
-        description: cfg.description.clone(),
+        description: cfg.description.clone().map(Some),
         action: Some(
             cfg.action
                 .clone()
                 .unwrap_or_else(|| String::from("publish_event")),
         ),
         topic: Some(cfg.topic.clone()),
-        payload: cfg.payload.clone(),
-        headers: cfg.headers.clone(),
+        payload: cfg.payload.clone().map(Some),
+        headers: cfg.headers.clone().map(Some),
         schedule: Some(cfg.schedule.clone()),
         tags: cfg.tags.clone(),
         pauses: cfg.pauses.clone(),
-        starts_at: cfg.starts_at.clone(),
-        ends_at: cfg.ends_at.clone(),
-        max_runs: cfg.max_runs,
+        starts_at: cfg.starts_at.clone().map(Some),
+        ends_at: cfg.ends_at.clone().map(Some),
+        max_runs: cfg.max_runs.map(Some),
     }
 }
 

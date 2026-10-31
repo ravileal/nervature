@@ -567,13 +567,11 @@ async fn patch_is_partial_swaps_the_schedule_and_replaces_sets() {
     assert_eq!(body["error"], json!("activity_not_found"));
 }
 
-/// Contract §2.3 says "`null` in a nullable field clears it". `NewActivityRequest` models those
-/// fields as `Option<T>`, so JSON `null` and an absent key both arrive as `None` and the update
-/// keeps the stored value. This test pins today's behaviour so the gap is explicit: it must be
-/// inverted (to `assert_eq!(body["description"], Value::Null)`) once the request type carries an
-/// `Option<Option<T>>` and the database layer clears the column.
+/// Contract §2.3 says "`null` in a nullable field clears it", while an absent key means "no
+/// opinion". The six clearable fields are `Option<Option<T>>` exactly for this: `null` arrives as
+/// `Some(None)` and must not be confused with an absent key (`None`).
 #[tokio::test]
-async fn patch_with_null_on_a_scalar_field_currently_keeps_the_value() {
+async fn patch_with_null_clears_nullable_fields_and_absent_keeps_them() {
     let (pool, _dir) = pool_temporario().await;
     topic(&pool, "anime.scan").await;
     let app = app(pool.clone());
@@ -581,24 +579,51 @@ async fn patch_with_null_on_a_scalar_field_currently_keeps_the_value() {
     let (_, created) = post(
         &app,
         "/activities",
-        json!({"name": "Anime episode scan", "description": "keep me",
-               "topic": "anime.scan", "schedule": {"kind": "interval", "interval_minutes": 30}}),
+        json!({"name": "Anime episode scan", "description": "limpar depois",
+               "topic": "anime.scan", "payload": {"scope": "all"},
+               "headers": {"x-source": "test"}, "max_runs": 10,
+               "schedule": {"kind": "interval", "interval_minutes": 30}}),
     )
     .await;
     let id = created["id"].as_i64().expect("id");
+    let uri = format!("/activities/{id}");
 
+    // Every clearable column named as `null` is cleared; the absent payload is untouched.
     let (status, body) = patch(
         &app,
-        &format!("/activities/{id}"),
-        json!({"description": null}),
+        &uri,
+        json!({"description": null, "headers": null, "max_runs": null}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["description"], Value::Null, "null clears description");
+    assert_eq!(body["headers"], Value::Null, "null clears headers");
+    assert_eq!(body["max_runs"], Value::Null, "null clears the run cap");
+    assert_eq!(
+        body["payload"],
+        json!({"scope": "all"}),
+        "absent payload keeps the stored value"
+    );
+
+    // A present value replaces.
+    let (status, body) = patch(&app, &uri, json!({"description": "novo"})).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["description"], json!("novo"));
+
+    // An omitted key keeps the stored value.
+    let (status, body) = patch(&app, &uri, json!({"name": "Anime episode scan"})).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(
         body["description"],
-        json!("keep me"),
-        "known gap: null and absent are indistinguishable in the request model"
+        json!("novo"),
+        "absent description is no opinion"
     );
+
+    // A cleared payload is the empty object: `payload` is `NOT NULL DEFAULT '{}'`.
+    let (status, body) = patch(&app, &uri, json!({"payload": null})).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["payload"], json!({}), "null clears payload to {{}}");
+    assert_eq!(body["description"], json!("novo"), "other fields untouched");
 }
 
 // ---------------------------------------------------------------------------------------------

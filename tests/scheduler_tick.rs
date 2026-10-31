@@ -60,8 +60,8 @@ fn new_activity(name: &str, topic: &str, schedule: ActivitySchedule) -> NewActiv
         description: None,
         action: None,
         topic: Some(topic.to_string()),
-        payload: Some(json!({"scope": "all"})),
-        headers: Some(json!({"x-source": "scheduler"})),
+        payload: Some(Some(json!({"scope": "all"}))),
+        headers: Some(Some(json!({"x-source": "scheduler"}))),
         schedule: Some(schedule),
         tags: Some(vec!["anime".to_string()]),
         pauses: None,
@@ -438,7 +438,7 @@ async fn max_runs_reached_finishes_the_activity() {
         .expect("creating topic");
 
     let mut req = new_activity("Bounded scan", "anime.scan", interval_schedule(1));
-    req.max_runs = Some(1);
+    req.max_runs = Some(Some(1));
     let activity_id = seed_due_activity(&pool, &req, Utc::now() - Duration::seconds(1)).await;
 
     let fired = scheduler::tick_once(&pool).await.expect("first tick");

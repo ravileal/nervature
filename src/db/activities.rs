@@ -14,7 +14,8 @@ use std::collections::HashMap;
 
 use super::now;
 use crate::models::{
-    Activity, ActivityFilter, ActivityPause, ActivityRun, ActivitySchedule, NewActivityRequest,
+    merge_clearable, Activity, ActivityFilter, ActivityPause, ActivityRun, ActivitySchedule,
+    NewActivityRequest,
 };
 
 /// Longest slug the contract allows (`^[a-z0-9][a-z0-9-]{0,63}$`).
@@ -562,9 +563,11 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
     };
 
     let action = req.action.as_deref().unwrap_or("publish_event");
+    // On create, `null` (clear) and an absent key both mean "take the default".
     let payload = req
         .payload
         .as_ref()
+        .and_then(|value| value.as_ref())
         .map(json_text)
         .unwrap_or_else(|| "{}".to_string());
     let tags = normalize_tags(req.tags.iter().flatten());
@@ -583,20 +586,20 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
     )
     .bind(&slug)
     .bind(name)
-    .bind(&req.description)
+    .bind(req.description.clone().flatten())
     .bind(action)
     .bind(topic)
     .bind(&payload)
-    .bind(headers_text(req.headers.as_ref()))
+    .bind(headers_text(req.headers.as_ref().and_then(|value| value.as_ref())))
     .bind(&schedule.kind)
     .bind(schedule.interval_minutes)
     .bind(&schedule.at_time)
     .bind(schedule.weekday)
     .bind(schedule.day_of_month)
     .bind(&schedule.once_at)
-    .bind(&req.starts_at)
-    .bind(&req.ends_at)
-    .bind(req.max_runs)
+    .bind(req.starts_at.clone().flatten())
+    .bind(req.ends_at.clone().flatten())
+    .bind(req.max_runs.flatten())
     .bind(&timestamp)
     .bind(&timestamp)
     .fetch_one(&mut *tx)
@@ -613,9 +616,9 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
         .ok_or_else(|| anyhow!("activity_not_found after create"))
 }
 
-/// Applies a partial update: every `None` field keeps the stored value, `tags`/`pauses` present
-/// replace the whole set. Status, counters and next fire time are the scheduler's business and
-/// are never touched here.
+/// Applies a partial update: an absent field keeps the stored value, `null` in a clearable field
+/// clears the column, and `tags`/`pauses` present replace the whole set. Status, counters and next
+/// fire time are the scheduler's business and are never touched here.
 pub async fn update_activity(
     pool: &SqlitePool,
     id: i64,
@@ -636,27 +639,28 @@ pub async fn update_activity(
     };
 
     let name = req.name.clone().unwrap_or_else(|| current.name.clone());
-    let description = req
-        .description
-        .clone()
-        .or_else(|| current.description.clone());
+    let description = merge_clearable(&req.description, current.description.clone());
     let action = req.action.clone().unwrap_or_else(|| current.action.clone());
     let topic = req.topic.clone().unwrap_or_else(|| current.topic.clone());
+    // `payload` is `NOT NULL DEFAULT '{}'`: a cleared payload is the empty object, not NULL.
     let payload = match req.payload.as_ref() {
-        Some(value) => json_text(value),
         None => json_text(&current.payload),
+        Some(None) => "{}".to_string(),
+        Some(Some(value)) => json_text(value),
     };
     let headers = match req.headers.as_ref() {
-        Some(value) => headers_text(Some(value)),
         None => headers_text(current.headers.as_ref()),
+        Some(None) => None,
+        Some(Some(value)) => headers_text(Some(value)),
     };
     let schedule = req
         .schedule
         .clone()
         .unwrap_or_else(|| current.schedule.clone());
-    let starts_at = req.starts_at.clone().or_else(|| current.starts_at.clone());
-    let ends_at = req.ends_at.clone().or_else(|| current.ends_at.clone());
-    let max_runs = req.max_runs.or(current.max_runs);
+    let starts_at = merge_clearable(&req.starts_at, current.starts_at.clone());
+    let ends_at = merge_clearable(&req.ends_at, current.ends_at.clone());
+    // `max_runs = NULL` is unlimited, which is exactly what clearing the cap means.
+    let max_runs = merge_clearable(&req.max_runs, current.max_runs);
 
     let mut tx = pool.begin().await.context("abrindo transacao of update")?;
 
