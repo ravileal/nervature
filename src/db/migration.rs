@@ -78,6 +78,73 @@ CREATE TABLE IF NOT EXISTS proxied_requests (
 CREATE INDEX IF NOT EXISTS idx_proxied_created ON proxied_requests(created_at);
 CREATE INDEX IF NOT EXISTS idx_proxied_destination ON proxied_requests(destination);
 CREATE INDEX IF NOT EXISTS idx_proxied_source ON proxied_requests(source);
+
+-- Scheduled activities: a row describes WHEN to publish and WHERE, never HOW. Delivery
+-- (dispatcher, webhook, command, proxy, retry) is untouched: an activity only inserts the
+-- event that today arrives through `POST /events/{topic}`.
+--   schedule_kind: interval | once | daily | weekly | monthly
+--   at_time:       'HH:MM' UTC (daily|weekly|monthly)
+--   weekday:       0=Monday .. 6=Sunday (weekly)
+--   day_of_month:  1..31, clamped to the last day of short months (monthly)
+--   status:        active | paused | finished   (finished is terminal)
+CREATE TABLE IF NOT EXISTS activities (
+    id INTEGER PRIMARY KEY,
+    slug TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    action TEXT NOT NULL DEFAULT 'publish_event',
+    topic TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    headers TEXT,
+    schedule_kind TEXT NOT NULL,
+    interval_minutes INTEGER,
+    at_time TEXT,
+    weekday INTEGER,
+    day_of_month INTEGER,
+    once_at TEXT,
+    starts_at TEXT,
+    ends_at TEXT,
+    max_runs INTEGER,
+    runs_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    next_run_at TEXT,
+    last_run_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activities_due ON activities(status, next_run_at);
+
+CREATE TABLE IF NOT EXISTS activity_tags (
+    activity_id INTEGER NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (activity_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_activity_tags_tag ON activity_tags(tag);
+
+CREATE TABLE IF NOT EXISTS activity_pauses (
+    id INTEGER PRIMARY KEY,
+    activity_id INTEGER NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+    starts_at TEXT NOT NULL,
+    ends_at TEXT NOT NULL,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_activity_pauses_activity ON activity_pauses(activity_id, starts_at);
+
+-- One row per delivery attempt of a scheduled slot. `UNIQUE (activity_id, scheduled_for)` is
+-- what makes a slot idempotent: losing the claim race cannot record the slot twice.
+CREATE TABLE IF NOT EXISTS activity_runs (
+    id INTEGER PRIMARY KEY,
+    activity_id INTEGER NOT NULL REFERENCES activities(id) ON DELETE CASCADE,
+    scheduled_for TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    event_id INTEGER,
+    status TEXT NOT NULL,
+    detail TEXT,
+    UNIQUE (activity_id, scheduled_for)
+);
+CREATE INDEX IF NOT EXISTS idx_activity_runs_activity ON activity_runs(activity_id, started_at);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.
@@ -182,6 +249,41 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     add_column(pool, "proxied_requests", "correlation_key", "TEXT").await?;
     add_column(pool, "proxied_requests", "correlation_kind", "TEXT").await?;
     add_column(pool, "proxied_requests", "extracted", "TEXT").await?;
+    // Scheduled activities: the four tables are new, so a fresh database is born complete from
+    // SCHEMA above. The columns below are re-asserted here anyway, following the idempotent
+    // pattern of this file, so a database that already carries a partial `activities` table
+    // converges instead of failing at query time.
+    //
+    // Only columns that ALTER TABLE can actually add are listed: SQLite refuses a UNIQUE or
+    // PRIMARY KEY column and a NOT NULL column without a default. `id`, `slug`, `name`, `topic`,
+    // `schedule_kind`, `created_at` and `updated_at` therefore stay schema-only — repairing those
+    // would mean rebuilding the table, and no released version created `activities` without them.
+    if table_exists(pool, "activities").await? {
+        for (column, definicao) in [
+            ("description", "TEXT"),
+            ("action", "TEXT NOT NULL DEFAULT 'publish_event'"),
+            ("payload", "TEXT NOT NULL DEFAULT '{}'"),
+            ("headers", "TEXT"),
+            ("interval_minutes", "INTEGER"),
+            ("at_time", "TEXT"),
+            ("weekday", "INTEGER"),
+            ("day_of_month", "INTEGER"),
+            ("once_at", "TEXT"),
+            ("starts_at", "TEXT"),
+            ("ends_at", "TEXT"),
+            ("max_runs", "INTEGER"),
+            ("runs_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("status", "TEXT NOT NULL DEFAULT 'active'"),
+            ("next_run_at", "TEXT"),
+            ("last_run_at", "TEXT"),
+        ] {
+            add_column(pool, "activities", column, definicao).await?;
+        }
+    }
+    // `reason` is the only nullable column that could ever be missing from `activity_pauses`.
+    if table_exists(pool, "activity_pauses").await? {
+        add_column(pool, "activity_pauses", "reason", "TEXT").await?;
+    }
     sqlx::raw_sql(INDICE_CORRELACAO).execute(pool).await?;
     make_url_optional(pool).await?;
     rename_legacy_columns(pool).await?;
@@ -236,6 +338,17 @@ async fn add_column(
         .await
         .with_context(|| format!("adicionando column {table}.{column}"))?;
     Ok(())
+}
+
+async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .with_context(|| format!("inspecionando tabela {table}"))?;
+    Ok(total > 0)
 }
 
 async fn column_exists(pool: &SqlitePool, table: &str, column: &str) -> Result<bool> {
