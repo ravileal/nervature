@@ -159,3 +159,149 @@ pub struct AcceptedEvent {
     pub deliveries_created: u64,
     pub duplicado: bool,
 }
+
+// ---------------------------------------------------------------------------------------------
+// Scheduled activities.
+//
+// An activity answers two questions only: WHEN to fire and WHERE to publish. It never describes
+// HOW the event is delivered — that path (dispatcher/webhook/command/proxy/retry) is untouched.
+// The nested `schedule` object is what the public JSON exposes; in the database the same data is
+// flattened into `schedule_kind` + one column per kind.
+// ---------------------------------------------------------------------------------------------
+
+/// The `schedule` object of the public JSON (§2.3): `kind` plus the fields of that kind.
+///
+/// Irrelevant fields per kind are rejected by `schedule::validate` (T2), not silently dropped
+/// here — deserialization stays permissive so the validator owns the error codes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivitySchedule {
+    pub kind: String,
+    #[serde(default)]
+    pub interval_minutes: Option<i64>,
+    /// `HH:MM` in UTC for `daily`/`weekly`/`monthly`.
+    #[serde(default)]
+    pub at_time: Option<String>,
+    /// `weekly`: 0 = Monday … 6 = Sunday.
+    #[serde(default)]
+    pub weekday: Option<i64>,
+    /// `monthly`: 1..31, clamped to the last day of short months.
+    #[serde(default)]
+    pub day_of_month: Option<i64>,
+    /// `once`: RFC3339 in UTC.
+    #[serde(default)]
+    pub once_at: Option<String>,
+}
+
+/// A period during which the activity must not fire: `[starts_at, ends_at)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityPause {
+    pub starts_at: String,
+    pub ends_at: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// A scheduled activity as returned by the API.
+///
+/// Deliberately **not** `FromRow`: `tags` and `pauses` live in their own tables, so the row is
+/// mapped by hand inside `db::activities` and the children are loaded separately.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Activity {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub action: String,
+    pub topic: String,
+    /// JSON value; stored as text in the `payload` column.
+    pub payload: serde_json::Value,
+    /// JSON object of string headers, or `null`.
+    pub headers: Option<serde_json::Value>,
+    pub schedule: ActivitySchedule,
+    pub tags: Vec<String>,
+    pub pauses: Vec<ActivityPause>,
+    pub starts_at: Option<String>,
+    pub ends_at: Option<String>,
+    pub max_runs: Option<i64>,
+    pub runs_count: i64,
+    pub status: String,
+    pub next_run_at: Option<String>,
+    pub last_run_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One execution of a slot: `running` while publishing, then `published` or `error`.
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ActivityRun {
+    pub id: i64,
+    pub activity_id: i64,
+    pub scheduled_for: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub event_id: Option<i64>,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+/// Body of `POST /activities` and `PATCH /activities/{id_or_slug}`.
+///
+/// Every field is optional and `#[serde(default)]`, which is what makes PATCH partial: an absent
+/// field is `None` and the database leaves the column alone. `tags`/`pauses` present replace the
+/// whole set. Derived fields (`id`, `runs_count`, `next_run_at`, `last_run_at`, `created_at`,
+/// `updated_at`) are not accepted here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewActivityRequest {
+    /// Explicit slug; derived from `name` when absent (and de-duplicated with `-2`, `-3`, …).
+    #[serde(default)]
+    pub slug: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub payload: Option<serde_json::Value>,
+    #[serde(default)]
+    pub headers: Option<serde_json::Value>,
+    #[serde(default)]
+    pub schedule: Option<ActivitySchedule>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub pauses: Option<Vec<ActivityPause>>,
+    #[serde(default)]
+    pub starts_at: Option<String>,
+    #[serde(default)]
+    pub ends_at: Option<String>,
+    #[serde(default)]
+    pub max_runs: Option<i64>,
+}
+
+/// Filters of `GET /activities`. `tags` are combined with AND (every tag must be present), `q`
+/// is a LIKE over name + description, `limit`/`offset` paginate; `total` is the count under the
+/// same filters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivityFilter {
+    pub tags: Vec<String>,
+    pub q: Option<String>,
+    pub status: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+impl Default for ActivityFilter {
+    fn default() -> Self {
+        Self {
+            tags: Vec::new(),
+            q: None,
+            status: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}

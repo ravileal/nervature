@@ -8,6 +8,7 @@ pub mod events;
 pub mod migration;
 pub mod proxied;
 pub mod topics;
+pub mod activities;
 
 pub use subscribers::*;
 pub use deliveries::*;
@@ -15,6 +16,7 @@ pub use events::*;
 pub use migration::*;
 pub use proxied::*;
 pub use topics::*;
+pub use activities::*;
 
 pub fn now() -> String {
     formatar(Utc::now())
