@@ -1,4 +1,5 @@
 pub mod api;
+pub mod api_activities;
 pub mod dashboard;
 pub mod signature;
 pub mod backup;
