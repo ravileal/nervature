@@ -395,7 +395,11 @@ pub async fn aplicar(
     // 5) activities out of the file are paused, not deleted: the run history stays readable and
     // re-adding the slug brings the same row back. Already paused/finished rows are left alone,
     // so a repeated boot with `--config-prune` counts nothing.
-    if prune {
+    //
+    // Only when the file declares something: an absent/empty section means "this file does not
+    // manage schedules", and pausing every activity in the bank (including the ones created
+    // through the API) would be destruction dressed as reconciliation.
+    if prune && !config.activities.is_empty() {
         let declaradas: BTreeSet<&str> = config
             .activities
             .iter()

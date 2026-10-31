@@ -154,6 +154,10 @@ async fn atividade_alterada_no_file_vira_um_update() {
         .expect("2a");
     assert_eq!(r.activities_updated, 1, "should update exactly one: {r:?}");
     assert_eq!(r.activities_created, 0);
+    assert!(
+        r.mudou(),
+        "activities_updated must count in mudou(): {r:?}"
+    );
 
     let depois = atividade(&pool, "anime-episode-scan").await;
     assert_eq!(depois.schedule.interval_minutes, Some(15));
@@ -265,5 +269,55 @@ async fn sem_prune_nada_e_pausado() {
     assert_eq!(
         atividade(&pool, "episode-report-weekly").await.status,
         "active"
+    );
+}
+
+/// Configs written before §2.7 have no `activities` key at all: `#[serde(default)]` on the vector
+/// must keep them loading, and the reconcile must behave exactly like it did before.
+#[tokio::test]
+async fn file_without_the_activities_section_still_loads() {
+    let raw = r#"{
+      "topics": {"not.classified": {"subscribers": []}},
+      "default_topic": "not.classified"
+    }"#;
+    let cfg: EventsConfig = serde_json::from_str(raw).expect("old config must load");
+    assert!(cfg.activities.is_empty(), "absent section = no activities");
+    cfg.validate().expect("old config is valid");
+
+    let pool = pool_test("no-section").await;
+    let r = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("aplicar");
+    assert_eq!(r.topics_criados, 1);
+    assert_eq!(r.activities_created, 0);
+    assert!(atividades(&pool).await.is_empty());
+}
+
+/// A schedule the engine cannot honour is refused at boot instead of installing a dead activity.
+#[tokio::test]
+async fn invalid_schedule_fails_before_writing() {
+    let raw = r#"{
+      "topics": {"anime.scan": {"subscribers": []}},
+      "activities": [{
+        "slug": "broken",
+        "name": "Broken",
+        "topic": "anime.scan",
+        "schedule": {"kind": "interval", "interval_minutes": 5, "at_time": "03:00"}
+      }]
+    }"#;
+    let cfg: EventsConfig = serde_json::from_str(raw).expect("config");
+    let pool = pool_test("invalid-schedule").await;
+
+    let error = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect_err("should refuse the invalid schedule");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("unsupported_schedule_field") && text.contains("broken"),
+        "message should name the activity and the code: {text}"
+    );
+    assert!(
+        atividades(&pool).await.is_empty(),
+        "wrote the activity before validating the schedule"
     );
 }
