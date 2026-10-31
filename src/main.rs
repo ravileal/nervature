@@ -13,7 +13,7 @@ use event_hub::api::{self, AppState};
 use event_hub::cache::SubscriberCache;
 use event_hub::destinations::{ExecutorConfig, DeliveryContext, Executor};
 use event_hub::routes::EventsConfig;
-use event_hub::{backup, db, dispatcher, cleanup, provision, retention, proxy, proxy_server};
+use event_hub::{backup, db, dispatcher, cleanup, provision, retention, proxy, proxy_server, scheduler};
 #[derive(Debug, Parser)]
 #[command(name = "event-hub", version, about = "Hub of events by webhook")]
 struct Args {
@@ -225,6 +225,9 @@ async fn main() -> Result<()> {
 
     let pool_dispatcher = pool.clone();
     let cache_dispatcher = cache.clone();
+    // O scheduler desliga pelo MESMO canal do dispatcher. O clone tem que sair daqui, antes de o
+    // `encerrar_rx` ser movido para a task do dispatcher.
+    let encerrar_rx_scheduler = encerrar_rx.clone();
     let mut dispatcher_task = tokio::spawn(async move {
         dispatcher::run(
             pool_dispatcher,
@@ -237,6 +240,13 @@ async fn main() -> Result<()> {
         )
         .await;
     });
+
+    // Agendador das atividades: tick de 5 s, no ar enquanto o processo viver.
+    let pool_scheduler = pool.clone();
+    let mut scheduler_task = tokio::spawn(async move {
+        scheduler::run(pool_scheduler, encerrar_rx_scheduler).await;
+    });
+    info!("scheduler: enabled, tick 5s");
 
     let pool_retention = pool.clone();
     let days = args.retention_days;
@@ -356,6 +366,17 @@ async fn main() -> Result<()> {
     if let Some(tarefa) = backup_task {
         tarefa.abort();
     }
+    // O scheduler desliga pelo mesmo `encerrar_tx.send(true)` que o dispatcher: o laço ve o `true`
+    // e sai. Aqui só aguardamos a task terminar — e, se não sair, abortamos, como no dispatcher.
+    match tokio::time::timeout(Duration::from_secs(5), &mut scheduler_task).await {
+        Ok(_) => info!("scheduler encerrado"),
+        Err(_) => {
+            warn!("timeout aguardando scheduler; abortando");
+            scheduler_task.abort();
+            let _ = scheduler_task.await;
+        }
+    }
+
     // O proxy encerrou junto do http (mesmo `encerrar_tx`); so' aguardamos a task sair.
     if let Some(tarefa) = proxy_task {
         let _ = tokio::time::timeout(Duration::from_secs(5), tarefa).await;
