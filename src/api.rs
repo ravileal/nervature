@@ -60,6 +60,9 @@ pub fn router(state: AppState) -> Router {
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
         .route("/proxied", get(list_proxied))
         .route("/trace", get(get_trace))
+        // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
+        // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
+        .merge(crate::api_activities::router())
         .with_state(state)
 }
 
