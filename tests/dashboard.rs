@@ -233,4 +233,56 @@ async fn raiz_serve_a_pagina_do_dashboard() {
     assert!(corpo.contains("Event Hub"), "titulo da pagina");
     assert!(corpo.contains("Connection points"), "secao dos pontos de conexao");
     assert!(corpo.contains("fetch(\"status\""), "a pagina se alimenta do /status");
+    assert!(corpo.contains("fetch(\"trace?"), "a pagina busca o rastro por ancora");
+}
+
+/// Uma transacao do proxy com a chave que o extrator achou — e' o que o seletor de ancora mostra.
+async fn semear_transacao_ancorada(pool: &SqlitePool, kind: &str, valor: &str, quando: &str) {
+    sqlx::query(
+        "INSERT INTO proxied_requests \
+             (source, destination, method, path, status_http, request_bytes, response_bytes, created_at, \
+              request_truncated, response_truncated, correlation_key, correlation_kind) \
+         VALUES ('sonarr', 'seerr:5055', 'GET', '/api/v1/tv/1', 200, 0, 64, ?, 0, 0, ?, ?)",
+    )
+    .bind(quando)
+    .bind(valor)
+    .bind(kind)
+    .execute(pool)
+    .await
+    .expect("transacao ancorada");
+}
+
+/// O `/status` tem que publicar as ancoras que o proxy REALMENTE extraiu: e' o unico jeito de a
+/// pagina saber sobre o que montar o rastro, sem pedir para o operador digitar um hash no celular.
+#[tokio::test]
+async fn status_publica_as_ancoras_extraidas_pelo_proxy() {
+    let (pool, _dir) = pool_temporario().await;
+    let agora = db::now();
+    semear_transacao_ancorada(&pool, "tvdb", "371310", &agora).await;
+    semear_transacao_ancorada(&pool, "tvdb", "371310", &agora).await;
+    semear_transacao_ancorada(&pool, "torrent", "FA27479E6A77DB25748BF7DA62108D9506F931E5", &agora).await;
+    // Fora da janela de dois dias: nao pode aparecer no seletor.
+    semear_transacao_ancorada(&pool, "tvdb", "999", "2020-01-01T00:00:00.000000Z").await;
+
+    let (status_code, corpo) = obter(router(estado(pool)), "/status").await;
+    assert_eq!(status_code, StatusCode::OK);
+    let corpo: Value = serde_json::from_str(&corpo).expect("json do /status");
+    let ancoras = corpo["anchors"].as_array().expect("chave anchors");
+
+    let tvdb = ancoras
+        .iter()
+        .find(|a| a["kind"] == "tvdb")
+        .expect("ancora tvdb no /status");
+    assert_eq!(tvdb["value"], json!("371310"));
+    assert_eq!(tvdb["requests"], json!(2), "conta as transacoes da mesma chave");
+    assert!(tvdb["last_seen"].is_string(), "diz quando a ancora foi vista");
+
+    assert!(
+        ancoras.iter().any(|a| a["kind"] == "torrent"),
+        "o hash do torrent tambem e' ancora: {ancoras:?}"
+    );
+    assert!(
+        !ancoras.iter().any(|a| a["value"] == json!("999")),
+        "ancora fora da janela nao entra: {ancoras:?}"
+    );
 }

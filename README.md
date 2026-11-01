@@ -54,6 +54,7 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" event-hub
 - `GET  /metrics` — contadores
 - `GET  /` — dashboard (página única; mede na hora se cada destino está de pé)
 - `GET  /status` — JSON que alimenta o dashboard
+- `GET  /trace?tvdb=|torrent=|tmdb=|imdb=|path=` — linha do tempo de um título (proxy + hub + entregas)
 
 ### Dashboard
 
@@ -86,6 +87,22 @@ A página tem duas visões, no mesmo HTML (sem build de front, sem CDN):
 `/status` publica, por topic, `events` (total recebido) e `last_event_at`; o
 total é o que permite a contagem por diferença — sem ele a animação teria que
 inventar taxa.
+
+### Rastro (waterfall)
+
+`GET /trace?tvdb=371310` (ou `?torrent=`, `?tmdb=`, `?imdb=`, `?path=`) junta numa linha do tempo
+o tráfego do proxy, os eventos do hub e as tentativas de entrega de um mesmo título. A seção
+**Rastro** da página desenha essa linha como waterfall.
+
+- A âncora é sempre **tipada**: a página nunca adivinha se `371310` é tvdb ou id interno. O
+  seletor lista as âncoras que o proxy realmente extraiu nos últimos dois dias
+  (`/status.anchors`), e as chaves do mesmo título aparecem como chips (hash do torrent ↔ tvdb).
+- **Barra só onde alguém mediu duração**: transação do proxy (`proxied_requests.ms`) e tentativa
+  de entrega (`attempts.ms`). Evento do hub tem carimbo de tempo, não duração — vira marcador.
+- A busca alcança a transação que apenas *cita* a chave em `extracted` (o hash do torrent costuma
+  ser id extra, não âncora): é o que faz o rastro atravessar download → comando → import.
+- Falha antiga não vira alarme: entrega concluída depois de falhar aparece como `ok após N
+  falhas`; só `FALHA` ativa pede ação.
 
 ## Exemplos with curl
 
