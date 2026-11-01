@@ -262,6 +262,61 @@ pub async fn activities(pool: &SqlitePool) -> Result<Vec<ActivityLine>> {
         .collect())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Recent anchors (the entry point of the trace waterfall).
+// ---------------------------------------------------------------------------------------------
+
+/// How many distinct anchors the picker offers — enough to find the episode you just watched,
+/// few enough to stay readable on a phone.
+const ANCHORS_LIMIT: i64 = 20;
+
+/// How far back the picker looks. The whole table would be scanned on every `/status`; two days
+/// covers "something I just watched" without the cost.
+const ANCHORS_DAYS: i64 = 2;
+
+/// One anchor the proxy actually extracted (`correlation_kind` + `correlation_key`).
+///
+/// Why it lives here: `/status` talks about topics and subscribers, not about titles — the page
+/// has no way to know what to anchor a trace on. Rather than asking the operator to type a
+/// 40-char torrent hash on a phone, the hub publishes what the extractor REALLY saw.
+#[derive(Debug, Serialize)]
+pub struct Anchor {
+    pub kind: String,
+    pub value: String,
+    pub requests: i64,
+    pub last_seen: String,
+}
+
+/// Distinct anchors, most recent first.
+async fn anchors(pool: &SqlitePool) -> Result<Vec<Anchor>> {
+    let desde = db::formatar(Utc::now() - chrono::Duration::days(ANCHORS_DAYS));
+    let linhas = sqlx::query_as::<_, (String, String, i64, String)>(
+        "SELECT correlation_kind, correlation_key, COUNT(*), MAX(created_at) \
+           FROM (SELECT correlation_kind, correlation_key, created_at \
+                   FROM proxied_requests \
+                  WHERE created_at >= ? AND correlation_key IS NOT NULL AND correlation_key <> '' \
+                  ORDER BY created_at DESC LIMIT 2000) \
+          GROUP BY correlation_kind, correlation_key \
+          ORDER BY MAX(created_at) DESC \
+          LIMIT ?",
+    )
+    .bind(desde)
+    .bind(ANCHORS_LIMIT)
+    .fetch_all(pool)
+    .await
+    .context("lendo as ancoras recentes do proxy")?;
+
+    Ok(linhas
+        .into_iter()
+        .map(|(kind, value, requests, last_seen)| Anchor {
+            kind,
+            value,
+            requests,
+            last_seen,
+        })
+        .collect())
+}
+
 /// Corpo do `GET /status`.
 ///
 /// Os probes rodam em paralelo (`join_all`): com N subscribers o pior caso e' 3s, nao N x 3s.
@@ -276,6 +331,7 @@ pub async fn status(
     let por_topic = eventos_por_topic(pool).await?;
     let stats = contadores(pool).await?;
     let agendamentos = activities(pool).await?;
+    let ancoras = anchors(pool).await?;
 
     let subs: Vec<&SubscriberSummary> = topics.iter().flat_map(|t| t.subscribers.iter()).collect();
 
@@ -348,6 +404,7 @@ pub async fn status(
         "stats": stats,
         "topics": topics_json,
         "activities": agendamentos,
+        "anchors": ancoras,
     }))
 }
 

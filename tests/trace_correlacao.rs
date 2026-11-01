@@ -219,6 +219,143 @@ async fn chaves_relacionadas_ligam_o_hash_ao_titulo() {
         "o hash do mesmo titulo tem que aparecer como chave relacionada: {:?}",
         t.chaves_relacionadas
     );
+    assert!(
+        t.relacionadas
+            .iter()
+            .any(|c| c.kind == "torrent" && c.valor.eq_ignore_ascii_case("FA27479E6A77DB25748BF7DA62108D9506F931E5")),
+        "a chave relacionada vem com o TIPO junto (hashString -> torrent): {:?}",
+        t.relacionadas
+    );
+    assert!(
+        t.relacionadas.iter().all(|c| c.kind != "tvdb"),
+        "a propria ancora nao entra na lista de relacionadas: {:?}",
+        t.relacionadas
+    );
+}
+
+/// Waterfall — o que este teste protege: a barra so' existe onde alguem MEDIU duracao.
+///
+/// A transacao do proxy grava `ms`; o evento do hub tem carimbo de tempo, nao duracao; a tentativa
+/// de entrega grava `ms`. Se o trace inventasse duracao para o evento, o desenho ficaria bonito e
+/// falso — e o waterfall passaria a mentir sobre onde o tempo foi gasto.
+#[tokio::test]
+async fn waterfall_mede_o_que_tem_duracao_e_marca_o_que_nao_tem() {
+    let pool = banco().await;
+    inserir_transacao(&pool, Some("371310"), Some("tvdb")).await; // o helper grava ms = 12
+    inserir_evento(&pool, r#"{"source":"sonarr","event":"Download","tvdb_id":371310}"#).await;
+
+    sqlx::query(
+        "INSERT INTO subscribers \
+             (id, topic_id, name, url, active, max_attempts, backoff_ms, created_at, kind, command, timeout_ms) \
+         VALUES (1, 1, 'plex-refresh', NULL, 1, 3, 1000, '2026-09-20T00:00:00Z', 'command', 'plex-refresh.sh', 30000)",
+    )
+    .execute(&pool)
+    .await
+    .expect("subscriber");
+
+    let delivery: i64 = sqlx::query_scalar(
+        "INSERT INTO deliveries (event_id, subscriber_id, status, attempts, created_at, updated_at) \
+         VALUES (1, 1, 'delivered', 1, '2026-09-20T10:00:06Z', '2026-09-20T10:00:09Z') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("delivery");
+
+    sqlx::query(
+        "INSERT INTO attempts (delivery_id, attempt_number, exit_code, ms, created_at) \
+         VALUES (?, 1, 0, 340, '2026-09-20T10:00:09Z')",
+    )
+    .bind(delivery)
+    .execute(&pool)
+    .await
+    .expect("attempt");
+
+    let t = trace::trace(&pool, "tvdb", "371310").await.expect("trace");
+    assert_eq!(t.do_proxy, 1);
+    assert_eq!(t.do_hub, 1);
+    assert_eq!(t.do_entregas, 1, "a entrega entra como linha propria");
+
+    let proxy = t
+        .linha_do_tempo
+        .iter()
+        .find(|e| e.fonte == "proxy")
+        .expect("linha do proxy");
+    assert_eq!(proxy.ms, Some(12), "a transacao medida carrega a duracao");
+
+    let evento = t
+        .linha_do_tempo
+        .iter()
+        .find(|e| e.fonte == "hub")
+        .expect("linha do evento");
+    assert_eq!(evento.ms, None, "evento tem carimbo, nao duracao: vira marcador");
+    assert_eq!(evento.para, "media", "o topico entregue continua no evento");
+
+    let entrega = t
+        .linha_do_tempo
+        .iter()
+        .find(|e| e.fonte == "entrega")
+        .expect("linha da entrega");
+    assert_eq!(entrega.ms, Some(340), "a tentativa carrega a duracao medida");
+    assert_eq!(
+        entrega.quando, "2026-09-20T10:00:09Z",
+        "a linha usa quando a entrega ROLOU, nao o updated_at da delivery"
+    );
+    assert_eq!(entrega.para, "media");
+    assert!(
+        entrega.detalhe.contains("340 ms") && entrega.detalhe.contains("delivered"),
+        "detalhe honesto da entrega: {}",
+        entrega.detalhe
+    );
+
+    let fontes: Vec<&str> = t.linha_do_tempo.iter().map(|e| e.fonte.as_str()).collect();
+    assert_eq!(fontes, vec!["proxy", "hub", "entrega"], "ordenado por carimbo de tempo");
+}
+
+/// O trace tem que ATRAVESSAR a chave extra: o hash do torrent quase nunca e' a ancora da
+/// transacao, e' um id reconhecido nela. Sem isto, buscar pelo hash devolvia vazio mesmo com a
+/// transacao gravada — e o rastro nao cobria download -> comando -> import.
+#[tokio::test]
+async fn ancorar_pelo_hash_alcanca_a_transacao_ancorada_no_tvdb() {
+    let pool = banco().await;
+    let hash = "FA27479E6A77DB25748BF7DA62108D9506F931E5";
+    sqlx::query(
+        "INSERT INTO proxied_requests \
+         (source, destination, method, path, status_http, request_bytes, response_bytes, ms, error, created_at, \
+          request_truncated, response_truncated, correlation_key, correlation_kind, extracted) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,0,0,?,?,?)",
+    )
+    .bind("172.22.0.3")
+    .bind("transmission:9091")
+    .bind("POST")
+    .bind("/transmission/rpc")
+    .bind(200_i64)
+    .bind(120_i64)
+    .bind(0_i64)
+    .bind(2_310_i64)
+    .bind(Option::<String>::None)
+    .bind("2026-09-20T10:00:00Z")
+    .bind("371310")
+    .bind("tvdb")
+    .bind(format!(r#"{{"tvdb":"371310","hashString":"{hash}"}}"#))
+    .execute(&pool)
+    .await
+    .expect("insere transacao");
+
+    let t = trace::trace(&pool, "torrent", hash).await.expect("trace");
+    assert_eq!(
+        t.do_proxy, 1,
+        "a transacao cita o hash em `extracted`: tem que entrar no rastro do hash"
+    );
+    assert_eq!(t.linha_do_tempo[0].ms, Some(2_310), "e mantem a duracao medida");
+    assert!(
+        t.relacionadas.iter().any(|c| c.kind == "tvdb" && c.valor == "371310"),
+        "do hash da' para pular para o tvdb do mesmo titulo: {:?}",
+        t.relacionadas
+    );
+
+    // Um valor que apenas COMECA igual nao pode casar: `3713` nao e' `371310`.
+    let parcial = trace::trace(&pool, "tvdb", "3713").await.expect("trace");
+    assert_eq!(parcial.do_proxy, 0, "casamento por id e' exato, nao prefixo");
 }
 
 /// E14 — o reprocessamento em lote.

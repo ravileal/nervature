@@ -130,6 +130,53 @@
   .sched .runs{font-size:11px;color:var(--mut);margin-top:2px;font-variant-numeric:tabular-nums}
   .sched .right{max-width:46%}
 
+  /* ---- trace waterfall ---- */
+  .trace{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  .trace .head{padding:9px 12px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+  .trace select{
+    font:inherit;font-size:12.5px;color:var(--txt);background:var(--card2);border:1px solid var(--line);
+    border-radius:9px;padding:6px 8px;max-width:100%;min-width:0;flex:1 1 190px;
+  }
+  .trace .stamp{font-size:11px;color:var(--mut);white-space:nowrap}
+  .trace .meta{display:flex;gap:10px;flex-wrap:wrap;padding:8px 12px 0;font-size:11.5px;color:var(--mut)}
+  .trace .meta b{color:var(--txt);font-weight:650;font-variant-numeric:tabular-nums}
+  .wf{padding:4px 12px 10px}
+  .wf-row{padding:6px 0;border-top:1px solid rgba(34,48,64,.55)}
+  .wf-row:first-child{border-top:0}
+  .wf-l{display:flex;align-items:baseline;gap:6px;min-width:0;font-size:12.5px}
+  .wf-l .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .wf-l .off{color:var(--mut);font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .wf-src{
+    flex:0 0 auto;font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;
+    border-radius:5px;padding:1px 5px;background:var(--card2);color:var(--mut);
+  }
+  .wf-src.proxy{background:#12283f;color:#93c5fd}
+  .wf-src.hub{background:#0f2a22;color:#6ee7b7}
+  .wf-src.entrega{background:#2a2210;color:#fcd34d}
+  .wf-src.bad{background:#2a1214;color:#fca5a5}
+  .wf-track{position:relative;height:8px;background:var(--card2);border-radius:4px;margin-top:4px}
+  .wf-bar{position:absolute;top:0;height:8px;min-width:3px;border-radius:4px;background:var(--hub)}
+  .wf-bar.entrega{background:var(--warn)}
+  .wf-bar.hub{background:var(--ok)}
+  .wf-bar.bad{background:var(--bad)}
+  .wf-mark{
+    position:absolute;top:-2px;width:12px;height:12px;border-radius:50%;
+    background:var(--ok);transform:translateX(-6px);box-shadow:0 0 0 2px var(--card);
+  }
+  .wf-mark.proxy{background:var(--hub)} .wf-mark.entrega{background:var(--warn)}
+  .wf-mark.bad{background:var(--bad)}
+  .wf-sub{font-size:11px;color:var(--mut);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .wf-sub.bad{color:var(--bad)}
+  .wf-chips{display:flex;gap:6px;flex-wrap:wrap;padding:0 12px 10px}
+  .chip{
+    font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--mut);
+    background:var(--card2);border:1px solid var(--line);border-radius:999px;padding:2px 8px;
+    cursor:pointer;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .chip:active{color:var(--txt);border-color:var(--hub)}
+  .wf-note{font-size:11.5px;color:var(--mut);padding:0 12px 10px;line-height:1.5}
+  .wf-note.bad{color:var(--bad)}
+
   #banner{display:none;background:#3a1418;border:1px solid #7f2d33;color:#ffd9dc;border-radius:10px;padding:9px 11px;font-size:13px;margin-bottom:12px}
   footer{margin-top:14px;font-size:11px;color:var(--off);text-align:center}
 
@@ -195,6 +242,20 @@
 <section id="schedules-section">
   <h2>Agendamentos</h2>
   <div class="sched" id="schedules-list"></div>
+</section>
+
+<section id="trace-section">
+  <h2>Rastro</h2>
+  <div class="trace">
+    <div class="head">
+      <select id="trace-anchor" aria-label="anchor of the trace"></select>
+      <span class="stamp" id="trace-stamp"></span>
+    </div>
+    <div class="meta" id="trace-meta"></div>
+    <div class="wf" id="trace-body"></div>
+    <div class="wf-chips" id="trace-chips"></div>
+    <div class="wf-note" id="trace-notes"></div>
+  </div>
 </section>
 
 <footer>each particle is one event received · probes run from inside the docker network · auto-refresh 10s</footer>
@@ -502,6 +563,8 @@ function render(d){
   syncNodes(d);
   renderList(d);
   renderSchedules(d);
+  renderAnchors(d.anchors);
+  if(TRACE.key) loadTrace();
   paintSheetIfOpen();
 }
 
@@ -661,6 +724,154 @@ function renderSchedules(d){
 function tile(k, v, hint){
   return '<div class="tile"><div class="k">' + esc(k) + '</div>' +
     '<div class="v">' + esc(v) + (hint ? ' <small>' + esc(hint) + '</small>' : "") + '</div></div>';
+}
+
+// ---------------------------------------------------------------- trace waterfall
+
+// The anchor is `kind=value` — exactly what `/trace` takes. The kind is never guessed from the
+// value: the proxy recorded it when it extracted the id, and "1" as tvdb is not "1" as torrent.
+let TRACE = {key: "", data: null, inflight: false, lastLoad: 0};
+
+function anchorLabel(a){ return a.kind + "=" + a.value; }
+
+// Durations come from measurements (`proxied_requests.ms`, `attempts.ms`), never from a
+// difference of timestamps: an event has a stamp, not a duration.
+function fmtDur(ms){
+  if(ms == null) return "";
+  if(ms < 1000) return Math.round(ms) + " ms";
+  const s = ms / 1000;
+  // 2,31 s e nao 2.3100000001: casa decimal so' onde ela informa.
+  const texto = s < 10 ? s.toFixed(2).replace(/\.?0+$/, "") : s.toFixed(1);
+  return texto + " s";
+}
+
+function traceBad(r){
+  return /FALHA|permanent_failure|ERRO|failed|error/i.test((r.para || "") + " " + (r.detalhe || ""));
+}
+
+function renderAnchors(list){
+  const sel = $("trace-anchor");
+  const ancoras = (list || []).slice();
+  let wanted = TRACE.key;
+  if(!wanted){ try{ wanted = localStorage.getItem("hub.anchor") || ""; }catch(_){} }
+
+  if(!ancoras.length && !wanted){
+    sel.innerHTML = '<option value="">nenhuma âncora recente</option>';
+    sel.disabled = true;
+    $("trace-notes").textContent =
+      "o proxy ainda não extraiu id nenhum (tvdb, hash do torrent) — sem âncora não há rastro";
+    return;
+  }
+  // A âncora escolhida sobrevive ao refresh mesmo quando sai da janela de dois dias do
+  // `/status`: entra como opção extra, em vez de a página voltar sozinha para a mais recente.
+  if(wanted && !ancoras.some((a) => anchorLabel(a) === wanted)){
+    const sep = wanted.indexOf("=");
+    ancoras.unshift({kind: wanted.slice(0, sep), value: wanted.slice(sep + 1), requests: 0});
+  } else if(!wanted){
+    wanted = anchorLabel(ancoras[0]);
+  }
+
+  sel.disabled = false;
+  sel.innerHTML = ancoras.map((a) =>
+    '<option value="' + esc(anchorLabel(a)) + '">' + esc(a.kind + "=" + short(a.value, 26)) +
+    " · " + (a.requests || 0) + " req</option>").join("");
+  sel.value = wanted;
+  if(wanted !== TRACE.key) selectAnchor(wanted);
+}
+
+function selectAnchor(key){
+  if(!key) return;
+  TRACE.key = key;
+  try{ localStorage.setItem("hub.anchor", key); }catch(_){}
+  loadTrace(true);
+}
+
+async function loadTrace(force){
+  if(!TRACE.key || TRACE.inflight) return;
+  // O `/status` de 10 s tambem atualiza o rastro; a guarda de 1,5 s evita dois fetch no mesmo tick
+  // (um vindo da troca de ancora, outro do refresh da pagina). Uma escolha do usuario passa por
+  // cima dela (`force`), senao o clique pareceria nao ter feito nada.
+  if(!force && Date.now() - TRACE.lastLoad < 1500) return;
+  const sep = TRACE.key.indexOf("=");
+  const kind = TRACE.key.slice(0, sep);
+  const valor = TRACE.key.slice(sep + 1);
+  TRACE.inflight = true;
+  TRACE.lastLoad = Date.now();
+  try{
+    const r = await fetch("trace?" + encodeURIComponent(kind) + "=" + encodeURIComponent(valor),
+      {cache:"no-store"});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    TRACE.data = await r.json();
+    renderTrace(TRACE.data);
+  }catch(e){
+    $("trace-stamp").textContent = "falhou";
+    $("trace-body").innerHTML = '<div class="empty">rastro indisponível: ' + esc(e.message) + "</div>";
+  }finally{
+    TRACE.inflight = false;
+  }
+}
+
+function renderTrace(t){
+  const rows = (t.linha_do_tempo || [])
+    .map((r) => ({r, at: Date.parse(r.quando)}))
+    .filter((x) => !Number.isNaN(x.at));
+
+  // A janela do waterfall: do primeiro carimbo ao fim da ultima barra. Tudo e' posicionado nela,
+  // entao uma transacao de 2 s nao some ao lado de um comando de 40 s.
+  const t0 = rows.length ? Math.min(...rows.map((x) => x.at)) : 0;
+  const tEnd = rows.length ? Math.max(...rows.map((x) => x.at + (x.r.ms || 0))) : 0;
+  const span = Math.max(1, tEnd - t0);
+
+  $("trace-stamp").textContent = rows.length
+    ? "fim " + rel(rows[rows.length - 1].r.quando) + " · janela " + fmtDur(span)
+    : "sem linhas";
+  $("trace-meta").innerHTML =
+    "<span><b>" + (t.do_proxy || 0) + "</b> proxy</span>" +
+    "<span><b>" + (t.do_hub || 0) + "</b> eventos</span>" +
+    "<span><b>" + (t.do_entregas || 0) + "</b> entregas</span>" +
+    "<span>" + (t.correlacionado ? "correlacionado" : "um lado só") + "</span>";
+
+  const body = $("trace-body");
+  if(!rows.length){
+    body.innerHTML = '<div class="empty">nada na janela desta âncora</div>';
+  } else {
+    body.innerHTML = rows.map(({r, at}) => {
+      const late = Math.max(0, at - t0);
+      const left = (late / span) * 100;
+      const cls = r.fonte === "proxy" ? "proxy" : (r.fonte === "entrega" ? "entrega" : "hub");
+      const bad = traceBad(r) ? " bad" : "";
+      const dur = r.ms == null ? null : Math.max(0, Number(r.ms));
+      const marca = dur == null
+        // Marcador: a fonte tem carimbo de tempo, nao duracao (evento do hub, entrega sem tentativa).
+        ? '<span class="wf-mark ' + cls + bad + '" style="left:' + left.toFixed(2) + '%"></span>'
+        : '<span class="wf-bar ' + cls + bad + '" style="left:' + left.toFixed(2) + '%;width:' +
+          Math.max(0.7, (dur / span) * 100).toFixed(2) + '%"></span>';
+      const rotulo = r.o_que || "";
+      const sub = [r.quem && r.para ? r.quem + " → " + r.para : (r.para || r.quem || ""), r.detalhe]
+        .filter(Boolean).join(" · ");
+      return '<div class="wf-row">' +
+        '<div class="wf-l">' +
+          '<span class="wf-src ' + cls + bad + '">' + esc(r.fonte) + "</span>" +
+          '<span class="t" title="' + esc(r.quando + " · " + rotulo) + '">' + esc(rotulo) + "</span>" +
+          '<span class="off">+' + esc(fmtDur(late)) + (dur == null ? "" : " · " + esc(fmtDur(dur))) + "</span>" +
+        "</div>" +
+        '<div class="wf-track">' + marca + "</div>" +
+        '<div class="wf-sub' + bad + '">' + esc(sub) + "</div>" +
+      "</div>";
+    }).join("");
+  }
+
+  // Chaves do mesmo titulo, com o TIPO junto: o hash do torrent leva ao tvdb e vice-versa, sem
+  // adivinhar o tipo pelo formato do valor.
+  $("trace-chips").innerHTML = (t.relacionadas || []).map((c) =>
+    '<button class="chip" data-kind="' + esc(c.kind) + '" data-valor="' + esc(c.valor) + '">' +
+    esc(c.kind + "=" + short(c.valor, 24)) + "</button>").join("");
+
+  const avisos = t.avisos || [];
+  const ruim = avisos.some((a) => /FALHA/.test(a));
+  const notes = $("trace-notes");
+  notes.className = "wf-note" + (ruim ? " bad" : "");
+  notes.innerHTML = avisos.map((a) => esc(a)).join("<br>");
 }
 
 // ---------------------------------------------------------------- detail sheet
@@ -931,6 +1142,26 @@ function showView(name){
 }
 $("tab-graph").addEventListener("click", () => showView("graph"));
 $("tab-list").addEventListener("click", () => showView("list"));
+
+$("trace-anchor").addEventListener("change", (ev) => selectAnchor(ev.target.value));
+
+// Pular para uma chave relacionada (hash do torrent -> tvdb e vice-versa). A chave pode nao estar
+// na lista recente do `/status`, entao entra como opcao propria antes de ser selecionada — sem
+// isso o proximo refresh a descartaria.
+$("trace-chips").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button.chip");
+  if(!btn) return;
+  const key = btn.dataset.kind + "=" + btn.dataset.valor;
+  const sel = $("trace-anchor");
+  if(!Array.from(sel.options).some((o) => o.value === key)){
+    const opt = document.createElement("option");
+    opt.value = key;
+    opt.textContent = key;
+    sel.insertBefore(opt, sel.firstChild);
+  }
+  sel.value = key;
+  selectAnchor(key);
+});
 
 let startView = "graph";
 try{ startView = localStorage.getItem("hub.view") || "graph"; }catch(_){}
