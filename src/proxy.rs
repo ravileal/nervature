@@ -45,6 +45,11 @@ pub struct ProxyConfig {
     /// converte string->inteiro em chave de mapa por padrao: com `BTreeMap<u16, _>` o mapa
     /// vinha VAZIO em silencio (bug encontrado no E2E — o proxy dizia "fora do escopo" com a
     /// config aparentemente correta). A conversao e' feita no `destino_por_porta`.
+    ///
+    /// O VALOR e' o nome logico (chave de `destinations`), nao o endereco. Isso importa: as
+    /// regras (`capture_body`, `extract_fields`, `ignore_paths`) sao declaradas por esse nome, e
+    /// traduzir cedo demais para o endereco fazia a regra nunca casar quando o mapa resolve o
+    /// nome (`"sonarr" -> "sonarr-real:8989"`) — extracao vazia, sem erro nenhum.
     #[serde(default)]
     pub ports: BTreeMap<String, String>,
 
@@ -183,6 +188,16 @@ impl ProxyConfig {
                 .parse::<u16>()
                 .map_err(|_| anyhow!("destino '{nome}' -> '{alvo}': porta invalida"))?;
         }
+        // Uma porta que aponta para um nome inexistente e' typo silencioso: o proxy intercepta,
+        // mas o destino logico fica sem significado e nenhuma regra por nome casa. Recusar subir
+        // e' melhor que aceitar e nao extrair nada.
+        for (porta, nome) in &self.ports {
+            if !self.destinations.contains_key(nome) {
+                return Err(anyhow!(
+                    "porta '{porta}' aponta para '{nome}', que nao existe em destinations"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -226,12 +241,14 @@ impl ProxyConfig {
             .any(|x| x.to_lowercase() == h)
     }
 
-    /// Traduz a PORTA local em que a requisicao chegou para o destino declarado.
+    /// Traduz a PORTA local em que a requisicao chegou para o NOME LOGICO do destino declarado.
     /// E' o que faz `proxy:9090` significar `vpn:9091`.
+    ///
+    /// Devolve o NOME (chave de `destinations`), nao o endereco: quem precisa do endereco chama
+    /// `destino_real` depois. Devolver o endereco aqui tirava do resto do handler a unica
+    /// informacao que as regras por rota sabem usar.
     pub fn destino_por_porta(&self, porta: u16) -> Option<String> {
-        self.ports
-            .get(&porta.to_string())
-            .and_then(|nome| self.destinations.get(nome).cloned())
+        self.ports.get(&porta.to_string()).cloned()
     }
 
     /// As portas que o proxy deve escutar: a `listen_port` mais todas as do mapa `ports`.

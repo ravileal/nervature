@@ -118,7 +118,13 @@ async fn encaminhar(
         return (StatusCode::BAD_GATEWAY, "proxy: destino fora do escopo").into_response();
     }
 
+    // O alvo REAL (host:porta) vai para a URL e para o log. As REGRAS (`capture_body`,
+    // `extract_fields`) sao declaradas pelo NOME LOGICO do destino — a chave de `destinations` —,
+    // nao pelo endereco resolvido. Passar o `destino` resolvido para elas fazia a regra declarada
+    // como "sonarr" nunca casar quando `destinations` mapeia "sonarr" -> "sonarr-real:8989":
+    // extracao vazia e captura silenciosamente desligada, sem erro nenhum no boot.
     let destino = state.config.destino_real(&host);
+    let destino_logico = host.clone();
     let esquema = if partes.uri.scheme_str() == Some("https") {
         "https"
     } else {
@@ -143,7 +149,7 @@ async fn encaminhar(
     // E13 etapa 2: a captura do REQUEST precisa ser feita AQUI, antes do corpo ser movido para
     // o `pedido.body(corpo)` (o `Bytes` nao e' `Copy`). Custa um clone do recorte de 4 KB — e so'
     // quando a rota esta' declarada em `capture_body`.
-    let (cap_req, cap_resp) = state.config.captura_corpo(&destino, &caminho);
+    let (cap_req, cap_resp) = state.config.captura_corpo(&destino_logico, &caminho);
     let captura_request = cap_req.then(|| state.config.preparar_corpo(&corpo));
     let mut pedido = state.client.request(
         reqwest::Method::from_bytes(metodo.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
@@ -204,7 +210,7 @@ async fn encaminhar(
     // `preparar_corpo`, o campo que ancora o trace seria perdido pelo teto de 4 KB.
     let extraido = state
         .config
-        .extrair_corpo(&destino, &caminho, &String::from_utf8_lossy(&bytes_resp));
+        .extrair_corpo(&destino_logico, &caminho, &String::from_utf8_lossy(&bytes_resp));
 
     // E13 etapa 2: a captura do request ja' foi montada acima (antes do corpo ser movido).
     let captura = CapturaCorpo {
