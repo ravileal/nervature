@@ -198,6 +198,13 @@ impl EventsConfig {
                 }
             }
         }
+        // Atividade apontando para topico que nao existe agenda um slot que morre em
+        // `topic_not_found` a cada tick — sem erro no boot e sem event entregue. Melhor recusar.
+        for activity in &self.activities {
+            if !self.topics.contains_key(&activity.topic) {
+                faltando.insert(&activity.topic);
+            }
+        }
         if let Some(default) = self
             .default_topic
             .as_deref()
@@ -340,6 +347,42 @@ mod tests {
         let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.topics.remove("not.classified");
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn validar_recusa_atividade_apontando_para_topic_ausente() {
+        let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        c.activities.push(ActivityConfig {
+            slug: "tick".to_string(),
+            name: "Tick".to_string(),
+            topic: "nao.declarado".to_string(),
+            schedule: crate::models::ActivitySchedule {
+                kind: "interval".to_string(),
+                interval_minutes: Some(1),
+                at_time: None,
+                weekday: None,
+                day_of_month: None,
+                once_at: None,
+            },
+            description: None,
+            action: None,
+            payload: None,
+            headers: None,
+            tags: None,
+            pauses: None,
+            starts_at: None,
+            ends_at: None,
+            max_runs: None,
+        });
+        let error = c.validate().expect_err("deveria recusar");
+        assert!(error.contains("nao.declarado"), "mensagem: {error}");
+
+        // com o topico declarado a mesma atividade passa
+        c.topics.insert(
+            "nao.declarado".to_string(),
+            TopicConfig::default(),
+        );
+        assert!(c.validate().is_ok());
     }
 
     #[test]
