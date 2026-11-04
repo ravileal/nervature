@@ -39,6 +39,7 @@ fn app_state(pool: SqlitePool) -> AppState {
         fila: event_hub::fila::FilaAviso::nova(),
         http: event_hub::dashboard::probe_client().expect("probe client"),
         started: Utc::now(),
+        stream: event_hub::stream::StreamHub::new(),
     }
 }
 
@@ -728,6 +729,8 @@ async fn resume_of_a_finished_activity_is_400_activity_finished() {
             kind: "webhook".to_string(),
             command: None,
             timeout_ms: None,
+            output_kind: None,
+            output_topic: None,
         },
     )
     .await
@@ -789,6 +792,8 @@ async fn manual_run_publishes_an_event_and_runs_are_paginated() {
             kind: "webhook".to_string(),
             command: None,
             timeout_ms: None,
+            output_kind: None,
+            output_topic: None,
         },
     )
     .await

@@ -100,6 +100,8 @@ fn webhook_subscriber(url: &str) -> NewSubscriberRequest {
         kind: "webhook".to_string(),
         command: None,
         timeout_ms: None,
+        output_kind: None,
+        output_topic: None,
     }
 }
 
@@ -188,6 +190,7 @@ fn spawn_dispatcher(pool: &SqlitePool, fila: FilaAviso) {
             timeout_ms: 5_000,
             env: Vec::new(),
         },
+        stream: event_hub::stream::StreamHub::new(),
     });
 
     let (recarga_tx, recarga_rx) = tokio::sync::watch::channel(0u64);

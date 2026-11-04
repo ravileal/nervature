@@ -55,6 +55,9 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" event-hub
 - `GET  /` — dashboard (página única; mede na hora se cada destino está de pé)
 - `GET  /status` — JSON que alimenta o dashboard
 - `GET  /trace?tvdb=|torrent=|tmdb=|imdb=|path=` — linha do tempo de um título (proxy + hub + entregas)
+- `POST /stream/{topic}` — publica no canal ao vivo (sem banco, sem retry); corpo = um objeto ou um lote
+- `GET  /stream?topic=a,b` — assina o canal ao vivo (SSE)
+- `GET  /stream/stats` — presença: conexões abertas, publicadas e descartadas
 
 ### Dashboard
 
@@ -103,6 +106,58 @@ o tráfego do proxy, os eventos do hub e as tentativas de entrega de um mesmo t�
   ser id extra, não âncora): é o que faz o rastro atravessar download → comando → import.
 - Falha antiga não vira alarme: entrega concluída depois de falhar aparece como `ok após N
   falhas`; só `FALHA` ativa pede ação.
+
+## Stream (SSE) — canal ao vivo, separado das deliveries
+
+O stream **não é entrega**: nada é gravado, não há retry, não há replay e não há garantia de ordem
+entre reconexões. A mensagem existe só enquanto houver alguém conectado; quem perdeu algo
+ressincroniza por REST (`/trace`, `/deliveries`). Quem publica é fire-and-forget — a resposta diz
+apenas quantas conexões casaram com o tópico.
+
+```bash
+# assina (mantém aberto; -N desliga o buffer do curl)
+curl -N 'localhost:8095/stream?topic=anime.progress'
+
+# publica uma mensagem
+curl -s -X POST localhost:8095/stream/anime.progress -H 'content-type: application/json' \
+     -d '{"ep":7,"stage":"download"}'
+
+# publica um lote (um event SSE por item, na ordem)
+curl -s -X POST localhost:8095/stream/anime.progress -H 'content-type: application/json' \
+     -d '[{"ep":7,"stage":"download"},{"ep":7,"stage":"import"}]'
+```
+
+Formato dos eventos SSE: `ready` (abertura, com a assinatura e a contagem de conexões),
+`message` (`{"topic","seq","received_em","payload"}`), `lag` (`{"skipped"}` quando o cliente
+ficou para trás — o canal tem teto de 1024 por assinante e descarta em vez de travar o produtor) e
+`ping` a cada 15s (keep-alive). A resposta leva `X-Accel-Buffering: no`, senão o nginx bufferiza e
+nada chega ao navegador.
+
+Tópico do stream é independente da tabela `topics`: não passa por provisionamento, aceita
+`[A-Za-z0-9._-]` e até 120 caracteres. Sem `?topic=` a conexão assina todos.
+
+### Output declarado de um `command`
+
+Um subscriber `kind: command` pode declarar para onde vai o **stdout** dele:
+
+```json
+{
+  "name": "progress-publisher",
+  "kind": "command",
+  "command": "anime-progress",
+  "output_kind": "stream",
+  "output_topic": "anime.progress"
+}
+```
+
+- stdout = um objeto JSON → uma mensagem; um array → um lote (um event SSE por item). stdout vazio
+  não publica nada; stdout que não é JSON gera WARN e nada é publicado.
+- O encaminhamento acontece **depois** da entrega ficar `delivered` e nunca muda o status dela:
+  a falha do stream não é falha do command.
+- Declarar output exige `kind=command` (webhook não tem stdout) e `output_topic` válido; a
+  validação responde 400 no create.
+- `GET /stream/stats` e a chave `stream` do `/status` mostram conexões por tópico e quantas
+  mensagens foram publicadas/descartadas desde o boot.
 
 ## Exemplos with curl
 

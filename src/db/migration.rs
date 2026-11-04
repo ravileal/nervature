@@ -22,7 +22,9 @@ CREATE TABLE IF NOT EXISTS subscribers (
     created_at TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'webhook',
     command TEXT,
-    timeout_ms INTEGER
+    timeout_ms INTEGER,
+    output_kind TEXT,
+    output_topic TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -193,11 +195,13 @@ CREATE TABLE subscribers_new (
     created_at TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'webhook',
     command TEXT,
-    timeout_ms INTEGER
+    timeout_ms INTEGER,
+    output_kind TEXT,
+    output_topic TEXT
 );
 INSERT INTO subscribers_new
-    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms)
-    SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms
+    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic)
+    SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic
     FROM subscribers;
 DROP TABLE subscribers;
 ALTER TABLE subscribers_new RENAME TO subscribers;
@@ -234,6 +238,9 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     add_column(pool, "subscribers", "kind", "TEXT NOT NULL DEFAULT 'webhook'").await?;
     add_column(pool, "subscribers", "command", "TEXT").await?;
     add_column(pool, "subscribers", "timeout_ms", "INTEGER").await?;
+    // Ferramenta de output do command (hoje: `stream` + tópico de destino).
+    add_column(pool, "subscribers", "output_kind", "TEXT").await?;
+    add_column(pool, "subscribers", "output_topic", "TEXT").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;
     // E13 etapa 2: o payload das transacoes interceptadas.

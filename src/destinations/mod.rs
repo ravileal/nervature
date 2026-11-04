@@ -30,12 +30,15 @@ impl DestinationKind {
 }
 
 /// Outcome of one delivery attempt.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Outcome {
     pub ok: bool,
     pub code: Option<i32>,
     pub detail: String,
     pub ms: u64,
+    /// stdout bruto do command, sem stderr e sem o corte de 2 KiB do histórico: é o que o
+    /// `output_kind` declarado consome (uma mensagem ou um lote). `None` para webhook.
+    pub stdout: Option<String>,
 }
 
 /// Everything the command executor needs to build its disposable container.
@@ -63,6 +66,9 @@ pub struct DeliveryContext {
     pub http: reqwest::Client,
     pub executor: Executor,
     pub config: ExecutorConfig,
+    /// Canal ao vivo: é para onde vai o stdout de um command que declara `output_kind=stream`.
+    /// Fire-and-forget — publicar aqui nunca muda o status da entrega.
+    pub stream: crate::stream::StreamHub,
 }
 
 pub async fn dispatch(

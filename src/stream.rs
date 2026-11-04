@@ -1,0 +1,364 @@
+//! Stream: live push, deliberately **not** a delivery.
+//!
+//! Entrega (`webhook`/`command`) é registrada: tem linha no banco, retry, histórico de tentativa.
+//! O stream é o oposto por desenho — a mensagem só existe enquanto houver alguém conectado no SSE.
+//! Não há fila, não há retry, nada é gravado: quem publica não espera nada além da contagem de
+//! quem recebeu, e um consumidor que perdeu a mensagem ressincroniza por REST.
+//!
+//! Duas entradas:
+//! - `POST /stream/{topic}` — produtor que só quer o fan-out ao vivo;
+//! - subscriber `command` com `output_kind = "stream"` — o stdout do command (uma mensagem ou um
+//!   batch) é o que alimenta o tópico.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::Utc;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+/// Teto do canal de cada assinante. Estourado, o assinante lento recebe `lag` (com a contagem do
+/// que perdeu) e continua vivo: o stream nunca bloqueia quem publica nem derruba quem lê devagar.
+pub const CAPACITY: usize = 1024;
+
+/// Corte do stdout que vira mensagem de stream (o `OUTPUT_LIMIT` de 2 KiB é para o histórico da
+/// tentativa, não para o payload).
+pub const STDOUT_LIMIT: usize = 262_144;
+
+/// Mensagem como viaja até o assinante.
+#[derive(Debug, Clone)]
+pub struct StreamMessage {
+    pub topic: String,
+    /// Sequência do processo (não é id de banco): só serve de ordenação dentro de uma conexão.
+    pub seq: u64,
+    pub received_em: String,
+    pub payload: Value,
+}
+
+impl StreamMessage {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "topic": self.topic,
+            "seq": self.seq,
+            "received_em": self.received_em,
+            "payload": self.payload,
+        })
+    }
+}
+
+/// Resultado de uma publicação: o que o produtor pode saber sem esperar ninguém.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Publication {
+    pub published: u64,
+    pub receivers: usize,
+    pub dropped: u64,
+}
+
+#[derive(Default)]
+struct Estado {
+    /// id da conexão -> tópicos assinados (vazio = todos).
+    connections: BTreeMap<u64, Vec<String>>,
+    published: u64,
+    dropped: u64,
+    next_connection: u64,
+}
+
+#[derive(Clone)]
+pub struct StreamHub {
+    tx: broadcast::Sender<Arc<StreamMessage>>,
+    seq: Arc<AtomicU64>,
+    state: Arc<Mutex<Estado>>,
+}
+
+impl Default for StreamHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamHub {
+    pub fn new() -> Self {
+        let (tx, _rx) = broadcast::channel(CAPACITY);
+        Self {
+            tx,
+            seq: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(Mutex::new(Estado::default())),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Estado> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Abre uma conexão de leitura. `topics` vazio assina todos os tópicos.
+    ///
+    /// A inscrição no canal acontece antes de a conexão entrar no mapa de presença: uma mensagem
+    /// publicada no meio não pode contar a conexão como recebedora sem que ela tenha o receptor.
+    pub fn connect(&self, topics: Vec<String>) -> Connection {
+        let rx = self.tx.subscribe();
+        let id = {
+            let mut estado = self.lock();
+            estado.next_connection += 1;
+            let id = estado.next_connection;
+            estado.connections.insert(id, topics.clone());
+            id
+        };
+        Connection {
+            hub: self.clone(),
+            id,
+            topics,
+            rx,
+        }
+    }
+
+    /// Publica uma mensagem. Fire-and-forget: sem assinante interessado ela é descartada e
+    /// contabilizada — não existe caminho de retry aqui.
+    pub fn publish(&self, topic: &str, payload: Value) -> Publication {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let message = Arc::new(StreamMessage {
+            topic: topic.to_string(),
+            seq,
+            received_em: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            payload,
+        });
+
+        let receivers = {
+            let estado = self.lock();
+            estado
+                .connections
+                .values()
+                .filter(|topicos| receives(topicos, topic))
+                .count()
+        };
+
+        // `send` falha quando não há NENHUM receptor vivo; isso não é erro do produto.
+        let _ = self.tx.send(message);
+
+        let dropped = u64::from(receivers == 0);
+        {
+            let mut estado = self.lock();
+            estado.published += 1;
+            estado.dropped += dropped;
+        }
+
+        Publication {
+            published: 1,
+            receivers,
+            dropped,
+        }
+    }
+
+    /// Publica um lote na ordem recebida (batch de um command, por exemplo).
+    ///
+    /// `receivers` é a contagem de conexões que casaram com o tópico (a mesma para todo o lote),
+    /// não a soma por mensagem; `dropped` é por mensagem, porque é o que de fato se perdeu.
+    pub fn publish_batch(&self, topic: &str, payloads: Vec<Value>) -> Publication {
+        let mut total = Publication::default();
+        for payload in payloads {
+            let one = self.publish(topic, payload);
+            total.published += one.published;
+            total.receivers = total.receivers.max(one.receivers);
+            total.dropped += one.dropped;
+        }
+        total
+    }
+
+    /// Presença medida em memória: quem está conectado agora, quantos quiseram cada tópico e
+    /// quantas mensagens foram publicadas/descartadas desde o boot.
+    pub fn presence(&self) -> Presence {
+        let estado = self.lock();
+        let mut by_topic: BTreeMap<String, usize> = BTreeMap::new();
+        let mut wildcard = 0;
+        for topics in estado.connections.values() {
+            if topics.is_empty() {
+                wildcard += 1;
+                continue;
+            }
+            for topic in topics {
+                *by_topic.entry(topic.clone()).or_insert(0) += 1;
+            }
+        }
+        Presence {
+            connections: estado.connections.len(),
+            wildcard,
+            published: estado.published,
+            dropped: estado.dropped,
+            topics: by_topic,
+        }
+    }
+}
+
+fn receives(subscribed: &[String], topic: &str) -> bool {
+    subscribed.is_empty() || subscribed.iter().any(|t| t == topic)
+}
+
+#[derive(Debug, Clone)]
+pub struct Presence {
+    pub connections: usize,
+    pub wildcard: usize,
+    pub published: u64,
+    pub dropped: u64,
+    pub topics: BTreeMap<String, usize>,
+}
+
+impl Presence {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "connections": self.connections,
+            "wildcard": self.wildcard,
+            "published": self.published,
+            "dropped": self.dropped,
+            "topics": self.topics,
+        })
+    }
+}
+
+/// Conexão de leitura. Existe enquanto o SSE existir: o `Drop` é o que baixa a presença quando o
+/// cliente fecha a aba ou o processo cai.
+pub struct Connection {
+    hub: StreamHub,
+    id: u64,
+    topics: Vec<String>,
+    pub rx: broadcast::Receiver<Arc<StreamMessage>>,
+}
+
+impl Connection {
+    pub fn topics(&self) -> &[String] {
+        &self.topics
+    }
+
+    pub fn matches(&self, topic: &str) -> bool {
+        receives(&self.topics, topic)
+    }
+
+    pub fn wildcard(&self) -> bool {
+        self.topics.is_empty()
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.hub.lock().connections.remove(&self.id);
+    }
+}
+
+/// O que um command devolve no stdout: um objeto = uma mensagem, um array = um lote.
+///
+/// Vazio não é erro (o command pode não ter nada a dizer). Texto que não é JSON é erro — quem
+/// chama loga e segue, porque falha de saída não transforma entrega bem-sucedida em falha.
+pub fn messages_from_stdout(stdout: &str) -> Result<Vec<Value>, String> {
+    let texto = stdout.trim();
+    if texto.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_str(texto)
+        .map_err(|e| format!("stdout is not JSON ({e})"))?;
+    match value {
+        Value::Object(_) => Ok(vec![value]),
+        Value::Array(items) => {
+            if let Some(invalido) = items.iter().find(|item| item.is_null()) {
+                return Err(format!("batch carries a null message: {invalido}"));
+            }
+            Ok(items)
+        }
+        outro => Err(format!(
+            "stdout is not an object or array of messages (got {})",
+            tipo_do_json(&outro)
+        )),
+    }
+}
+
+fn tipo_do_json(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Nome de tópico aceito pelo stream: independente da tabela `topics` (o stream não passa por
+/// provisionamento), mas sem espaço, barra ou query string para o path do endpoint dar conta.
+pub fn valid_topic(topic: &str) -> bool {
+    !topic.is_empty()
+        && topic.len() <= 120
+        && topic
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdout_object_is_one_message_and_array_is_a_batch() {
+        assert_eq!(messages_from_stdout(r#"{"a":1}"#).unwrap().len(), 1);
+        assert_eq!(
+            messages_from_stdout(r#"[{"a":1},{"b":2}]"#).unwrap().len(),
+            2
+        );
+        assert!(messages_from_stdout("   ").unwrap().is_empty());
+        assert!(messages_from_stdout("download ok").is_err());
+        assert!(messages_from_stdout("42").is_err());
+        assert!(messages_from_stdout("[null]").is_err());
+    }
+
+    #[test]
+    fn publish_without_listener_counts_as_dropped_and_never_panics() {
+        let hub = StreamHub::new();
+        let out = hub.publish("anime.progress", json!({"ep": 1}));
+        assert_eq!(out.receivers, 0);
+        assert_eq!(out.dropped, 1);
+        assert_eq!(hub.presence().dropped, 1);
+    }
+
+    #[test]
+    fn topic_filter_decides_who_receives() {
+        let hub = StreamHub::new();
+        let filtrada = hub.connect(vec!["anime.progress".to_string()]);
+        let tudo = hub.connect(vec![]);
+
+        let out = hub.publish("anime.progress", json!({"ep": 1}));
+        assert_eq!(out.receivers, 2);
+
+        let out = hub.publish("outro.topico", json!({"x": 1}));
+        assert_eq!(out.receivers, 1);
+
+        drop(filtrada);
+        drop(tudo);
+        assert_eq!(hub.presence().connections, 0);
+        assert_eq!(hub.publish("anime.progress", json!({})).receivers, 0);
+    }
+
+    #[tokio::test]
+    async fn message_carries_the_topic_and_the_filter_is_decided_by_the_connection() {
+        let hub = StreamHub::new();
+        let mut conexao = hub.connect(vec!["anime.progress".to_string()]);
+        // O canal do hub entrega tudo a todos os receptores; quem descarta o que não interessa é a
+        // conexão (handler do SSE). Aqui provamos as duas metades.
+        hub.publish("anime.outro", json!({"ignorado": true}));
+        hub.publish("anime.progress", json!({"ep": 7}));
+
+        let primeira = conexao.rx.recv().await.expect("mensagem");
+        assert_eq!(primeira.topic, "anime.outro");
+        assert!(!conexao.matches(&primeira.topic));
+
+        let segunda = conexao.rx.recv().await.expect("mensagem");
+        assert_eq!(segunda.topic, "anime.progress");
+        assert!(conexao.matches(&segunda.topic));
+        assert_eq!(segunda.payload["ep"], 7);
+    }
+
+    #[test]
+    fn topic_name_validation() {
+        assert!(valid_topic("anime.progress"));
+        assert!(valid_topic("a_b-c.1"));
+        assert!(!valid_topic(""));
+        assert!(!valid_topic("a/b"));
+        assert!(!valid_topic("a b"));
+    }
+}

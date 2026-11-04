@@ -20,6 +20,7 @@ pub async fn deliver(
             code: None,
             detail: "subscriber kind=webhook without url".to_string(),
             ms: 0,
+            stdout: None,
         };
     };
 
@@ -53,6 +54,7 @@ pub async fn deliver(
                     code: Some(code),
                     detail: String::new(),
                     ms,
+                    stdout: None,
                 }
             } else {
                 Outcome {
@@ -60,6 +62,7 @@ pub async fn deliver(
                     code: Some(code),
                     detail: format!("HTTP {code}"),
                     ms,
+                    stdout: None,
                 }
             }
         }
@@ -68,6 +71,7 @@ pub async fn deliver(
             code: None,
             detail: e.to_string(),
             ms,
+            stdout: None,
         },
     }
 }

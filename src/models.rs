@@ -46,6 +46,10 @@ pub struct Subscriber {
     pub kind: String,
     pub command: Option<String>,
     pub timeout_ms: Option<i64>,
+    /// Ferramenta de output do command: hoje só `stream` (fan-out ao vivo).
+    pub output_kind: Option<String>,
+    /// Tópico do stream que recebe o stdout do command.
+    pub output_topic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -136,6 +140,9 @@ pub struct NewSubscriberRequest {
     pub kind: String,
     pub command: Option<String>,
     pub timeout_ms: Option<i64>,
+    /// Ferramenta de output do stdout do command. Hoje: `stream`.
+    pub output_kind: Option<String>,
+    pub output_topic: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,6 +156,8 @@ pub struct SubscriberSummary {
     pub kind: String,
     pub command: Option<String>,
     pub timeout_ms: Option<i64>,
+    pub output_kind: Option<String>,
+    pub output_topic: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

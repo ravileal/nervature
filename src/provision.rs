@@ -65,6 +65,8 @@ fn para_request(cfg: &SubscriberConfig) -> NewSubscriberRequest {
         kind: cfg.kind.clone(),
         command: cfg.command.clone(),
         timeout_ms: cfg.timeout_ms,
+        output_kind: cfg.output_kind.clone(),
+        output_topic: cfg.output_topic.clone(),
     }
 }
 
@@ -77,6 +79,8 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || atual.url != req.url
         || atual.command != req.command
         || atual.timeout_ms != req.timeout_ms
+        || atual.output_kind != req.output_kind
+        || atual.output_topic != req.output_topic
         || atual.max_attempts != req.max_attempts.unwrap_or(5)
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
 }

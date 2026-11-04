@@ -20,6 +20,19 @@ pub struct CachedSubscriber {
     pub kind: DestinationKind,
     pub command: Option<String>,
     pub timeout_ms: Option<i64>,
+    /// `Some("stream")` quando o stdout do command vira mensagem no stream.
+    pub output_kind: Option<String>,
+    pub output_topic: Option<String>,
+}
+
+impl CachedSubscriber {
+    /// Tópico do stream que deve receber o stdout deste subscriber, se ele declarou um.
+    pub fn stream_topic(&self) -> Option<&str> {
+        match self.output_kind.as_deref() {
+            Some("stream") => self.output_topic.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// In-memory mirror of the `subscribers` table, indexed by topic and by id.
@@ -74,6 +87,8 @@ impl SubscriberCache {
                 kind: DestinationKind::from_db(&subscriber.kind),
                 command: subscriber.command,
                 timeout_ms: subscriber.timeout_ms,
+                output_kind: subscriber.output_kind,
+                output_topic: subscriber.output_topic,
             };
 
             by_topic.entry(topic_name).or_default().push(cached.clone());

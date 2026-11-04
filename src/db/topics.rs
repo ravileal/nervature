@@ -58,6 +58,8 @@ pub async fn list_topics(pool: &SqlitePool) -> Result<Vec<TopicComAssinantes>> {
                 kind: a.kind.clone(),
                 command: a.command.clone(),
                 timeout_ms: a.timeout_ms,
+                output_kind: a.output_kind.clone(),
+                output_topic: a.output_topic.clone(),
             })
             .collect();
 

@@ -68,6 +68,7 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         fila: event_hub::fila::FilaAviso::nova(),
         http: event_hub::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
+        stream: event_hub::stream::StreamHub::new(),
     }
 }
 

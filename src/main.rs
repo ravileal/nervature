@@ -205,6 +205,10 @@ async fn main() -> Result<()> {
         }
     };
 
+    // Um único canal ao vivo para o processo: o dispatcher publica o stdout de comandos com
+    // output declarado e o `AppState` serve o SSE. Nada passa pelo banco.
+    let stream = event_hub::stream::StreamHub::new();
+
     let ctx = Arc::new(DeliveryContext {
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -217,6 +221,7 @@ async fn main() -> Result<()> {
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
         },
+        stream: stream.clone(),
     });
 
     let fila = fila::FilaAviso::nova();
@@ -279,6 +284,7 @@ async fn main() -> Result<()> {
         fila,
         http: event_hub::dashboard::probe_client()?,
         started: chrono::Utc::now(),
+        stream,
     };
 
     let app = api::router(estado);

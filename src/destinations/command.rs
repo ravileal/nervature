@@ -13,9 +13,10 @@ use futures_util::StreamExt;
 use std::process::Stdio;
 use tokio::process::Command;
 
-use super::{ExecutorConfig, DeliveryContext, Executor, Outcome};
+use super::{DeliveryContext, Executor, ExecutorConfig, Outcome};
 use crate::cache::CachedSubscriber;
 use crate::models::Event;
+use crate::stream::STDOUT_LIMIT;
 
 /// Tamanho maximo of stdout+stderr persistido in `attempts.output`.
 pub const OUTPUT_LIMIT: usize = 2000;
@@ -32,6 +33,8 @@ pub async fn deliver(
     }
 
     let timeout = duracao_timeout(subscriber.timeout_ms, ctx.config.timeout_ms);
+    // Só quem declarou um output paga a segunda leitura do log (stdout puro) no caminho Docker.
+    let wants_stdout = subscriber.stream_topic().is_some();
     let mut env = montar_env(event, attempt_number);
     let (extras, ausentes) =
         coletar_env_executor(&ctx.config.env, |name| std::env::var(name).ok());
@@ -44,9 +47,9 @@ pub async fn deliver(
 
     match &ctx.executor {
         Executor::Docker(docker) => {
-            docker_deliver(docker, &ctx.config, &command, &env, timeout).await
+            docker_deliver(docker, &ctx.config, &command, &env, timeout, wants_stdout).await
         }
-        Executor::Local => local_deliver(&command, &env, timeout).await,
+        Executor::Local => local_deliver(&command, &env, timeout, wants_stdout).await,
         Executor::Unavailable(motivo) => failure(&format!("docker unavailable: {motivo}")),
     }
 }
@@ -63,6 +66,7 @@ async fn docker_deliver(
     command: &str,
     env: &[(String, String)],
     timeout: Duration,
+    wants_stdout: bool,
 ) -> Outcome {
     let start = Instant::now();
 
@@ -129,7 +133,14 @@ async fn docker_deliver(
         }
     };
 
-    let logs = docker_logs(docker, &id).await;
+    let logs = docker_logs(docker, &id, true).await;
+
+    // stdout puro (sem stderr): é o que vira mensagem no stream. Lido antes de remover.
+    let stdout = if wants_stdout {
+        Some(truncate_stdout(&docker_logs(docker, &id, false).await))
+    } else {
+        None
+    };
 
     let _ = docker
         .remove_container(
@@ -149,6 +160,7 @@ async fn docker_deliver(
             code: None,
             detail: format!("timeout of {}ms{}", timeout.as_millis(), suffix(&logs)),
             ms,
+            stdout: None,
         };
     }
     if let Some(error) = error {
@@ -157,6 +169,7 @@ async fn docker_deliver(
             code: None,
             detail: format!("docker: {error}{}", suffix(&logs)),
             ms,
+            stdout: None,
         };
     }
 
@@ -165,13 +178,14 @@ async fn docker_deliver(
         code: code.map(|c| c as i32),
         detail: truncate(&logs),
         ms,
+        stdout,
     }
 }
 
-async fn docker_logs(docker: &Docker, id: &str) -> String {
+async fn docker_logs(docker: &Docker, id: &str, stderr: bool) -> String {
     let opcoes = LogsOptions::<String> {
         stdout: true,
-        stderr: true,
+        stderr,
         tail: "all".to_string(),
         ..Default::default()
     };
@@ -187,7 +201,12 @@ async fn docker_logs(docker: &Docker, id: &str) -> String {
     buffer
 }
 
-async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duration) -> Outcome {
+async fn local_deliver(
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    wants_stdout: bool,
+) -> Outcome {
     let start = Instant::now();
 
     let mut cmd = Command::new(command);
@@ -225,11 +244,15 @@ async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duratio
                 };
             }
 
+            let stdout = wants_stdout
+                .then(|| truncate_stdout(String::from_utf8_lossy(&output.stdout).as_ref()));
+
             Outcome {
                 ok: code == Some(0),
                 code,
                 detail,
                 ms,
+                stdout,
             }
         }
         Ok(Err(e)) => failure_ms(&format!("executando command local: {e}"), start),
@@ -238,6 +261,7 @@ async fn local_deliver(command: &str, env: &[(String, String)], timeout: Duratio
             code: None,
             detail: format!("timeout of {}ms", timeout.as_millis()),
             ms: start.elapsed().as_millis() as u64,
+            stdout: None,
         },
     }
 }
@@ -284,6 +308,16 @@ fn truncate(text: &str) -> String {
     format!("{cortado}...[truncado]")
 }
 
+/// Corte do stdout que vira mensagem de stream. Teto maior que o do histórico porque aqui o dado
+/// é o produto (um lote de N mensagens), não um resumo de log.
+fn truncate_stdout(text: &str) -> String {
+    if text.chars().count() <= STDOUT_LIMIT {
+        return text.to_string();
+    }
+    let cortado: String = text.chars().take(STDOUT_LIMIT).collect();
+    format!("{cortado}...[truncado]")
+}
+
 fn suffix(output: &str) -> String {
     if output.trim().is_empty() {
         String::new()
@@ -298,6 +332,7 @@ fn failure(motivo: &str) -> Outcome {
         code: None,
         detail: motivo.to_string(),
         ms: 0,
+        stdout: None,
     }
 }
 
@@ -307,6 +342,7 @@ fn failure_ms(motivo: &str, start: Instant) -> Outcome {
         code: None,
         detail: motivo.to_string(),
         ms: start.elapsed().as_millis() as u64,
+        stdout: None,
     }
 }
 

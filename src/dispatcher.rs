@@ -8,7 +8,7 @@ use tracing::{error, info, warn};
 
 use crate::cache::SubscriberCache;
 use crate::db;
-use crate::destinations::{self, DeliveryContext, DestinationKind};
+use crate::destinations::{self, DeliveryContext, DestinationKind, Outcome};
 use crate::models::Delivery;
 
 const TETO_BACKOFF_MS: u64 = 3_600_000;
@@ -228,6 +228,8 @@ async fn process(
                 kind: DestinationKind::from_db(&a.kind),
                 command: a.command,
                 timeout_ms: a.timeout_ms,
+                output_kind: a.output_kind,
+                output_topic: a.output_topic,
             },
             None => {
                 db::marcar_failure(
@@ -280,6 +282,7 @@ async fn process(
             code.unwrap_or(0),
             ms
         );
+        publish_output(ctx, &subscriber, &result);
     } else {
         agendar_ou_falhar(
             pool,
@@ -296,6 +299,51 @@ async fn process(
     }
 
     Ok(())
+}
+
+/// Encaminha o stdout do command para o output declarado (`output_kind=stream`).
+///
+/// Best-effort por desenho: a entrega já está `delivered` e nada aqui pode mudá-la. Se não houver
+/// ninguém conectado, a mensagem é descartada e só o log registra — o stream não tem retry.
+fn publish_output(
+    ctx: &DeliveryContext,
+    subscriber: &crate::cache::CachedSubscriber,
+    result: &Outcome,
+) {
+    let Some(topic) = subscriber.stream_topic() else {
+        return;
+    };
+
+    let stdout = result.stdout.as_deref().unwrap_or_default();
+    let messages = match crate::stream::messages_from_stdout(stdout) {
+        Ok(messages) => messages,
+        Err(e) => {
+            warn!(
+                subscriber = %subscriber.name,
+                "output: {e}; nothing published to '{topic}'"
+            );
+            return;
+        }
+    };
+
+    if messages.is_empty() {
+        info!(
+            subscriber = %subscriber.name,
+            "output: stdout empty; nothing published to '{topic}'"
+        );
+        return;
+    }
+
+    let total = messages.len();
+    let out = ctx.stream.publish_batch(topic, messages);
+    info!(
+        subscriber = %subscriber.name,
+        topic,
+        published = total,
+        receivers = out.receivers,
+        dropped = out.dropped,
+        "output: stdout encaminhado ao stream"
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

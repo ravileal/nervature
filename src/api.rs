@@ -1,17 +1,22 @@
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::header::{HeaderValue, CACHE_CONTROL};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde::Serialize;
 use crate::trace;
 use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
+use std::convert::Infallible;
 use std::sync::Arc;
-use tokio::sync::watch;
+use std::time::Duration;
+use tokio::sync::{broadcast, watch};
 use tracing::error;
 
 use crate::cache::SubscriberCache;
@@ -36,6 +41,9 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Quando este processo subiu — o dashboard mostra o uptime.
     pub started: DateTime<Utc>,
+    /// Canal ao vivo (SSE). Produto separado das deliveries: sem banco, sem retry, sem
+    /// histórico. Ver `src/stream.rs`.
+    pub stream: crate::stream::StreamHub,
 }
 
 impl AppState {
@@ -60,6 +68,10 @@ pub fn router(state: AppState) -> Router {
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
         .route("/proxied", get(list_proxied))
         .route("/trace", get(get_trace))
+        // Stream ao vivo (SSE): produto separado das deliveries — sem banco, sem retry.
+        .route("/stream", get(stream_live))
+        .route("/stream/stats", get(stream_stats))
+        .route("/stream/{topic}", post(publish_stream))
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
         .merge(crate::api_activities::router())
@@ -105,7 +117,13 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
     )
     .await
     {
-        Ok(value) => (StatusCode::OK, Json(value)),
+        Ok(mut value) => {
+            // Presença do stream medida em memória (o `/status` não pode sondar conexão SSE).
+            if let Some(map) = value.as_object_mut() {
+                map.insert("stream".to_string(), state.stream.presence().to_json());
+            }
+            (StatusCode::OK, Json(value))
+        }
         Err(e) => {
             error!("falha ao montar /status: {e}");
             error_internal(&e)
@@ -202,6 +220,13 @@ async fn create_subscriber(
         );
     }
 
+    if let Err(mensagem) = validar_output(&req) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": mensagem })),
+        );
+    }
+
     match db::create_subscriber(&state.pool, topic.id, &req).await {
         Ok(subscriber) => {
             state.sinalizar_recarga();
@@ -218,11 +243,166 @@ async fn create_subscriber(
                     "kind": subscriber.kind,
                     "command": subscriber.command,
                     "timeout_ms": subscriber.timeout_ms,
+                    "output_kind": subscriber.output_kind,
+                    "output_topic": subscriber.output_topic,
                 })),
             )
         }
         Err(e) => error_internal(&e),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stream (SSE): fire-and-forget. Quem publica não espera resposta de ninguém, nada é gravado e
+// não existe retry — o consumidor que perdeu uma mensagem ressincroniza por REST.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct StreamQuery {
+    /// Um tópico, ou vários separados por vírgula. Ausente = todos.
+    topic: Option<String>,
+}
+
+fn parse_topics(raw: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut topics: Vec<String> = Vec::new();
+    for item in raw.split(',') {
+        let name = item.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !crate::stream::valid_topic(name) {
+            return Err(format!(
+                "invalid topic '{name}': use letters, digits, '.', '_' or '-'"
+            ));
+        }
+        if !topics.iter().any(|t| t == name) {
+            topics.push(name.to_string());
+        }
+    }
+    Ok(topics)
+}
+
+/// `GET /stream?topic=a` (repetido por vírgula) — mantém a conexão aberta e empurra cada mensagem
+/// publicada no(s) tópico(s). Não há replay: conectar no meio do fluxo perde o que passou.
+async fn stream_live(
+    State(state): State<AppState>,
+    Query(query): Query<StreamQuery>,
+) -> Response {
+    let topics = match parse_topics(query.topic.as_deref()) {
+        Ok(topics) => topics,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+
+    let connection = state.stream.connect(topics.clone());
+    let ready = json!({
+        "subscription": if topics.is_empty() { json!("*") } else { json!(topics) },
+        "connections": state.stream.presence().connections,
+        "hint": "live only: no replay, no retry — resync by REST",
+    });
+    let body_ready = serde_json::to_string(&ready).unwrap_or_default();
+
+    let abertura = futures_util::stream::once(async move {
+        Ok::<_, Infallible>(Event::default().event("ready").data(body_ready))
+    });
+
+    let ao_vivo = futures_util::stream::unfold(connection, |mut conexao| async move {
+        loop {
+            match conexao.rx.recv().await {
+                Ok(message) => {
+                    if !conexao.matches(&message.topic) {
+                        continue;
+                    }
+                    let corpo = serde_json::to_string(&message.to_json()).unwrap_or_default();
+                    let event = Event::default()
+                        .event("message")
+                        .id(message.seq.to_string())
+                        .data(corpo);
+                    return Some((Ok::<_, Infallible>(event), conexao));
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    let corpo = json!({
+                        "skipped": skipped,
+                        "hint": "the client fell behind; resync by REST",
+                    })
+                    .to_string();
+                    let event = Event::default().event("lag").data(corpo);
+                    return Some((Ok::<_, Infallible>(event), conexao));
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+
+    let mut response = Sse::new(abertura.chain(ao_vivo))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    // O nginx bufferiza a resposta inteira por default; sem isto o SSE só chega no fim (nunca).
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
+}
+
+/// `POST /stream/{topic}` — um objeto = uma mensagem, um array = um lote. 202 sempre que o corpo
+/// é válido, mesmo sem ninguém escutando: descartar é o desenho, não é erro.
+async fn publish_stream(
+    State(state): State<AppState>,
+    Path(topic): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !crate::stream::valid_topic(&topic) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid topic: use letters, digits, '.', '_' or '-'" })),
+        )
+            .into_response();
+    }
+
+    let texto = match std::str::from_utf8(&body) {
+        Ok(texto) => texto,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "body is not valid UTF-8 JSON" })),
+            )
+                .into_response()
+        }
+    };
+
+    let messages = match crate::stream::messages_from_stdout(texto) {
+        Ok(messages) if messages.is_empty() => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "empty body: nothing to publish" })),
+            )
+                .into_response()
+        }
+        Ok(messages) => messages,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    };
+
+    let out = state.stream.publish_batch(&topic, messages);
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "topic": topic,
+            "published": out.published,
+            "receivers": out.receivers,
+            "dropped": out.dropped,
+        })),
+    )
+        .into_response()
+}
+
+async fn stream_stats(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.stream.presence().to_json())
 }
 
 fn validar_destination(req: &NewSubscriberRequest) -> Result<(), String> {
@@ -244,6 +424,41 @@ fn validar_destination(req: &NewSubscriberRequest) -> Result<(), String> {
             }
         }
         _ => Err("kind invalid: use 'webhook' or 'command'".to_string()),
+    }
+}
+
+/// A "ferramenta de output" do command: o que fazer com o que ele devolveu no stdout.
+///
+/// Hoje só existe `stream` (fan-out ao vivo, fire-and-forget). Declarar output exige `kind=command`
+/// — webhook não tem stdout para encaminhar.
+fn validar_output(req: &NewSubscriberRequest) -> Result<(), String> {
+    let kind = req.output_kind.as_deref().map(str::trim).unwrap_or_default();
+    let topic = req.output_topic.as_deref().map(str::trim).unwrap_or_default();
+
+    if kind.is_empty() {
+        if !topic.is_empty() {
+            return Err("output_topic requires output_kind".to_string());
+        }
+        return Ok(());
+    }
+
+    if req.kind.trim() != "command" {
+        return Err("output requires kind=command".to_string());
+    }
+
+    match kind {
+        "stream" => {
+            if topic.is_empty() {
+                return Err("output_topic is required for output_kind=stream".to_string());
+            }
+            if !crate::stream::valid_topic(topic) {
+                return Err(format!(
+                    "output_topic invalid '{topic}': use letters, digits, '.', '_' or '-'"
+                ));
+            }
+            Ok(())
+        }
+        outro => Err(format!("output_kind invalid: '{outro}' (use 'stream')")),
     }
 }
 

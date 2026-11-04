@@ -27,6 +27,7 @@ fn app_state(pool: SqlitePool) -> AppState {
         fila: event_hub::fila::FilaAviso::nova(),
         http: event_hub::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
+        stream: event_hub::stream::StreamHub::new(),
     }
 }
 
@@ -72,6 +73,8 @@ fn new_subscriber(name: &str, url: &str) -> NewSubscriberRequest {
         kind: "webhook".to_string(),
         command: None,
         timeout_ms: None,
+        output_kind: None,
+        output_topic: None,
     }
 }
 

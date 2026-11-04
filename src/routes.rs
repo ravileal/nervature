@@ -66,6 +66,11 @@ pub struct SubscriberConfig {
     pub backoff_ms: Option<i64>,
     #[serde(default)]
     pub timeout_ms: Option<i64>,
+    /// Ferramenta de output do stdout do command (`stream`); ausente = só o histórico da entrega.
+    #[serde(default)]
+    pub output_kind: Option<String>,
+    #[serde(default)]
+    pub output_topic: Option<String>,
 }
 
 fn default_kind() -> String {

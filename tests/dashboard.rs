@@ -36,6 +36,7 @@ fn estado(pool: SqlitePool) -> AppState {
         fila: event_hub::fila::FilaAviso::nova(),
         http: event_hub::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
+        stream: event_hub::stream::StreamHub::new(),
     }
 }
 
@@ -49,6 +50,8 @@ fn sub(name: &str, kind: &str, url: Option<String>, command: Option<&str>) -> Ne
         kind: kind.to_string(),
         command: command.map(str::to_string),
         timeout_ms: None,
+        output_kind: None,
+        output_topic: None,
     }
 }
 

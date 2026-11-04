@@ -21,3 +21,4 @@ pub mod routes;
 pub mod schedule;
 pub mod scheduler;
 pub mod service;
+pub mod stream;
