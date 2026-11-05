@@ -41,6 +41,12 @@ pub struct Outcome {
     pub stdout: Option<String>,
 }
 
+/// Where the disposable container sees the commands directory.
+///
+/// It is a contract shared with `executor/runner.py` (whose default `EVENT_HUB_SCRIPTS_DIR` is
+/// this same path), so the hub never has to pass an environment variable around.
+pub const EXECUTOR_SCRIPTS_TARGET: &str = "/scripts";
+
 /// Everything the command executor needs to build its disposable container.
 #[derive(Debug, Clone)]
 pub struct ExecutorConfig {
@@ -50,6 +56,9 @@ pub struct ExecutorConfig {
     pub timeout_ms: u64,
     /// Names of hub environment variables forwarded into the command container.
     pub env: Vec<String>,
+    /// HOST directory mounted read-only at `EXECUTOR_SCRIPTS_TARGET`. Empty = no mount: the
+    /// container dispatches only what its image carries.
+    pub scripts: String,
 }
 
 #[derive(Clone)]

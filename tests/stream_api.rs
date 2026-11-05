@@ -254,6 +254,7 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
             network: String::new(),
             timeout_ms: 10_000,
             env: Vec::new(),
+            scripts: String::new(),
         },
         stream: stream.clone(),
     });

@@ -189,6 +189,7 @@ fn spawn_dispatcher(pool: &SqlitePool, fila: FilaAviso) {
             network: String::new(),
             timeout_ms: 5_000,
             env: Vec::new(),
+            scripts: String::new(),
         },
         stream: event_hub::stream::StreamHub::new(),
     });

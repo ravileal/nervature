@@ -7,7 +7,7 @@ use bollard::container::{
     StartContainerOptions, WaitContainerOptions,
 };
 use bollard::errors::Error as ErrorDocker;
-use bollard::models::HostConfig;
+use bollard::models::{HostConfig, Mount, MountTypeEnum};
 use bollard::Docker;
 use futures_util::StreamExt;
 use std::process::Stdio;
@@ -60,6 +60,27 @@ pub async fn deliver(
 /// of the hub, and the filtro by image levaria container alheio junto.
 pub const ROTULO_EXECUTOR: &str = "event-hub.executor";
 
+/// Bind mount of the configured scripts directory into the disposable container, read-only.
+///
+/// The commands live OUTSIDE the image on purpose: a new script is a new file in this
+/// directory, picked up by the next delivery — no `docker build`, no restart. Empty config
+/// means "no mount", and then the container dispatches only what its image carries.
+///
+/// `source` must be an absolute path of the HOST: the Docker daemon resolves it, not the hub.
+fn scripts_mount(dir: &str) -> Option<Mount> {
+    let source = dir.trim();
+    if source.is_empty() {
+        return None;
+    }
+    Some(Mount {
+        typ: Some(MountTypeEnum::BIND),
+        source: Some(source.to_string()),
+        target: Some(crate::destinations::EXECUTOR_SCRIPTS_TARGET.to_string()),
+        read_only: Some(true),
+        ..Default::default()
+    })
+}
+
 async fn docker_deliver(
     docker: &Docker,
     config: &ExecutorConfig,
@@ -77,6 +98,7 @@ async fn docker_deliver(
         } else {
             Some(config.network.clone())
         },
+        mounts: scripts_mount(&config.scripts).map(|mount| vec![mount]),
         ..Default::default()
     };
     let body = Config {
@@ -348,7 +370,8 @@ fn failure_ms(motivo: &str, start: Instant) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::coletar_env_executor;
+    use super::{coletar_env_executor, scripts_mount};
+    use bollard::models::MountTypeEnum;
 
     #[test]
     fn executor_env_repassa_presentes_e_lista_ausentes() {
@@ -368,5 +391,21 @@ mod tests {
         let (presentes, ausentes) = coletar_env_executor(&[], |_| Some("x".to_string()));
         assert!(presentes.is_empty());
         assert!(ausentes.is_empty());
+    }
+
+    #[test]
+    fn scripts_dir_becomes_read_only_bind_mount_at_scripts() {
+        let mount = scripts_mount("  /srv/commands  ").expect("mount");
+
+        assert_eq!(mount.source.as_deref(), Some("/srv/commands"));
+        assert_eq!(mount.target.as_deref(), Some("/scripts"));
+        assert_eq!(mount.typ, Some(MountTypeEnum::BIND));
+        assert_eq!(mount.read_only, Some(true));
+    }
+
+    #[test]
+    fn empty_scripts_dir_mounts_nothing() {
+        assert!(scripts_mount("").is_none());
+        assert!(scripts_mount("   ").is_none());
     }
 }

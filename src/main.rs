@@ -64,6 +64,14 @@ struct Args {
     #[arg(long, default_value = "")]
     executor_network: String,
 
+    /// Directory of the HOST with the commands, mounted read-only at /scripts in the container
+    /// of the executor (empty = nothing mounted: only what the image carries runs).
+    ///
+    /// It has to be an absolute path of the HOST, not of the hub container: the Docker API
+    /// resolves the mount source on the daemon side, not inside this process.
+    #[arg(long, default_value = "")]
+    executor_scripts: String,
+
     /// Name of variavel of environment of the hub repassada to the container of the executor
     /// (repetivel; same contrato of `docker run -e NOME`)
     #[arg(long = "executor-env", value_name = "NAME")]
@@ -101,6 +109,22 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+
+    // Diretorio dos commands do executor: a flag vence e a variavel HUB_EXECUTOR_SCRIPTS e' o
+    // canal do compose. O env existe por compatibilidade — uma image ANTIGA do hub nao conhece a
+    // flag e recusaria o boot se o compose a passasse; variavel de ambiente desconhecida ela
+    // simplesmente ignora (e segue servindo o que estiver na propria image).
+    let executor_scripts = {
+        let from_flag = args.executor_scripts.trim();
+        if from_flag.is_empty() {
+            std::env::var("HUB_EXECUTOR_SCRIPTS")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        } else {
+            from_flag.to_string()
+        }
+    };
 
     let pool = db::init(&args.db).await?;
 
@@ -194,6 +218,31 @@ async fn main() -> Result<()> {
                     ),
                 }
             }
+            // O diretorio dos commands tambem e' pre-requisito: a image nao leva script nenhum, o
+            // que vale e' o que esta montado em /scripts. A checagem aqui e' SO de forma: o path
+            // e' do HOST e este processo nao o enxerga (o hub nao monta o diretorio). Quem valida
+            // existencia e conteudo e' o deploy (setup.sh / pre-flight do sandbox); no run, um
+            // path inexistente aparece no create do container, com o erro do daemon no output.
+            if !executor_scripts.is_empty() {
+                let dir = std::path::Path::new(&executor_scripts);
+                if !dir.is_absolute() {
+                    warn!(
+                        "executor: scripts dir '{executor_scripts}' nao e' absoluto — a API do \
+                         Docker resolve no HOST, nao aqui; as entregas por `command` vao falhar \
+                         com 'unknown command'"
+                    );
+                } else {
+                    info!(
+                        "executor: scripts dir '{executor_scripts}' (path do host) montado em {}",
+                        event_hub::destinations::EXECUTOR_SCRIPTS_TARGET
+                    );
+                }
+            } else {
+                info!(
+                    "executor: sem --executor-scripts — a image roda apenas o que ela carrega \
+                     (nenhum command, se for a image oficial)"
+                );
+            }
             Executor::Docker(docker)
         }
         Err(e) => {
@@ -220,6 +269,7 @@ async fn main() -> Result<()> {
             network: args.executor_network.clone(),
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
+            scripts: executor_scripts.clone(),
         },
         stream: stream.clone(),
     });
