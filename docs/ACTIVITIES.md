@@ -35,6 +35,35 @@ próximo slot acontece normalmente. Tópico inexistente no momento do disparo vi
 Quando o próximo slot não existe mais — teto de `max_runs` atingido ou janela `ends_at`
 ultrapassada — a atividade vira `status = finished` e `next_run_at` fica `NULL`.
 
+## Custo de um tick (medido)
+
+O tick é o **piso** da cadência, e hoje o piso declarado é maior que ele: `TICK` é 5 s
+(`src/scheduler.rs`) e `interval_minutes` é inteiro a partir de `1` (`src/schedule.rs`),
+logo o menor intervalo que uma atividade consegue declarar é **1 minuto**. Um intervalo de
+5 s, se existisse, cairia no primeiro tick seguinte ao slot — cadência efetiva entre 5 e
+10 s, consequência do tick e não um número medido —, sem sobreposição, porque o slot é
+reivindicado antes de executar. Para valer 5 s de verdade falta um campo próprio
+(`interval_seconds`, mutuamente exclusivo com `interval_minutes`), com migração e cálculo
+de slot; o contrato atual não comporta.
+
+Custo medido num hub descartável (imagem do hub + imagem do executor, na rede do sandbox,
+rodando um `command` real — o sampler de progresso do anime):
+
+| Passo | Tempo |
+| --- | --- |
+| spawn de container no-op, primeiro (frio) | 974 ms |
+| spawn de container no-op, seguintes (quente) | 330–357 ms |
+| script inteiro com o gate fechado (sem consumidor) | 356–375 ms |
+| RPC do Transmission (handshake 409 + `torrent-get`) | 8 ms + 6 ms |
+| script inteiro com o gate aberto | 394–453 ms |
+| um `POST /events/{topic}` (inclui o `curl` do cliente) | 586–677 ms |
+| 50 publicações em sequência | 798 ms de parede, 15 ms por evento |
+
+O custo dominante de um tick é o **spawn do container**, não a publicação: 50 eventos
+custaram 1,5 ms de CPU do hub cada. Por isso baixar a cadência multiplica spawns — a 1 min
+é um spawn por minuto; a 5 s seriam doze (≈4 s de container por minuto, derivado destes
+números, não medido a 5 s).
+
 ## O JSON de uma atividade
 
 Resposta de `GET /activities/{id_or_slug}`:
