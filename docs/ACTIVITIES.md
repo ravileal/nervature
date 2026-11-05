@@ -16,7 +16,7 @@ agendado e evento recebido por HTTP.
 
 ## Como funciona
 
-O agendador roda um tick a cada **5 segundos**:
+O agendador roda um tick a cada **1 segundo**:
 
 1. busca as atividades `active` com `next_run_at <= agora` (máximo **20 por tick**, os
    slots mais antigos primeiro);
@@ -37,15 +37,20 @@ ultrapassada — a atividade vira `status = finished` e `next_run_at` fica `NULL
 
 ## Custo de um tick (medido)
 
-O tick é o **piso** da cadência: `TICK` é 5 s (`src/scheduler.rs`) e o menor passo
-declarável é **15 s**, o piso de `interval_seconds` (`src/schedule.rs`). `interval_minutes`
-continua sendo a forma grossa (>= 1 minuto) e `interval_seconds` a fina (`15..=31536000`),
-mutuamente exclusivas no mesmo `schedule`. **Medido** no hub local com
-`interval_seconds: 15`: cinco slots em **15,0 s cada** (desvio <= 8 ms entre publicações),
-porque 15 s é múltiplo do tick. Um passo que não seja múltiplo do tick cai no primeiro tick
-seguinte, então a cadência efetiva é o passo mais até um tick de folga. Não há sobreposição:
-o slot é reivindicado antes de executar. Abaixo de 15 s o intervalo é recusado no `validate`
-(`invalid_interval_seconds`), em vez de prometer uma cadência que a varredura não cumpre.
+O tick é o **piso** da cadência, e o piso é o próprio tick: `TICK` é **1 s**
+(`src/scheduler.rs`) e `MIN_INTERVAL_SECONDS` é lido dele (`src/schedule.rs`), então os dois
+não podem divergir. `interval_minutes` continua sendo a forma grossa (>= 1 minuto) e
+`interval_seconds` a fina (`1..=31536000`), mutuamente exclusivas no mesmo `schedule`.
+**Medido** no hub local com `interval_seconds: 1`: 25 slots em **1,003 s de média** (mínimo
+1,001 s, máximo 1,020 s), todos `published`. Com `interval_seconds: 15` a cadência é 15,0 s
+(desvio <= 8 ms), porque 15 s é múltiplo do tick. Um passo que não seja múltiplo do tick cai no
+primeiro tick seguinte, então a cadência efetiva é o passo mais até um tick de folga. Não há
+sobreposição: o slot é reivindicado antes de executar. Abaixo de 1 s o intervalo é recusado no
+`validate` (`invalid_interval_seconds`), em vez de prometer uma cadência que a varredura não
+cumpre.
+
+O tick em si custa pouco: com `TICK` = 1 s o hub do sandbox, ocioso, gastou **187 ms de CPU em
+60 s** (0,31% de um núcleo) — o que pesa é o que cada slot dispara, na tabela abaixo.
 
 Custo medido num hub descartável (imagem do hub + imagem do executor, na rede do sandbox,
 rodando um `command` real — o sampler de progresso do anime):
@@ -62,8 +67,8 @@ rodando um `command` real — o sampler de progresso do anime):
 
 O custo dominante de um tick é o **spawn do container**, não a publicação: 50 eventos
 custaram 1,5 ms de CPU do hub cada. Por isso baixar a cadência multiplica spawns — a 1 min
-é um spawn por minuto; a 5 s seriam doze (≈4 s de container por minuto, derivado destes
-números, não medido a 5 s).
+é um spawn por minuto; a 1 s seriam sessenta (≈20 s de container por minuto, a 330–357 ms
+cada — derivação destes números, não medido a 1 s).
 
 ## O JSON de uma atividade
 
@@ -129,7 +134,7 @@ Datas são RFC3339 em UTC; as gravadas pelo hub levam microssegundos
 | --- | --- | --- |
 | `kind` | string | todos: `interval`, `once`, `daily`, `weekly`, `monthly` |
 | `interval_minutes` | inteiro >= 1 | `interval` (passo em minutos) |
-| `interval_seconds` | inteiro >= 15 | `interval` (passo em segundos; exclusivo com `interval_minutes`) |
+| `interval_seconds` | inteiro >= 1 | `interval` (passo em segundos; exclusivo com `interval_minutes`) |
 | `at_time` | string `HH:MM` | `daily`, `weekly`, `monthly` |
 | `weekday` | inteiro 0..6 | `weekly` (0 = segunda … 6 = domingo) |
 | `day_of_month` | inteiro 1..31 | `monthly` |

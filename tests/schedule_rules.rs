@@ -522,11 +522,12 @@ fn validate_interval_bounds() {
 
 #[test]
 fn validate_interval_seconds_bounds() {
-    // 15 s is the floor: below that the 5 s sweep cannot honour the cadence.
+    // One sweep (1 s) is the floor: below that the worker cannot honour the cadence.
+    assert!(validate(&interval_secs(1)).is_ok());
     assert!(validate(&interval_secs(15)).is_ok());
     assert!(validate(&interval_secs(30)).is_ok());
     assert!(validate(&interval_secs(525_600 * 60)).is_ok());
-    for bad in [0, -15, 14] {
+    for bad in [0, -15] {
         assert_eq!(
             validate(&interval_secs(bad)).unwrap_err().code(),
             "invalid_interval_seconds",

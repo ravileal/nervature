@@ -16,10 +16,10 @@ use crate::models::{Activity, ActivitySchedule};
 /// Upper bound for `interval_minutes`: one year (365 days).
 pub const MAX_INTERVAL_MINUTES: i64 = 525_600;
 
-/// Floor for `interval_seconds`. The worker only sweeps once per [`crate::scheduler::TICK`] (5 s)
-/// and a slot is claimed before it runs, so anything finer than 15 s would be a cadence the engine
-/// cannot honour — it would just look like a lie on the wire.
-pub const MIN_INTERVAL_SECONDS: i64 = 15;
+/// Floor for `interval_seconds`: one sweep, read from [`crate::scheduler::TICK`] itself so the two
+/// cannot drift. A slot is claimed before it runs, so anything finer than the sweep would be a
+/// cadence the engine cannot honour — it would just look like a lie on the wire.
+pub const MIN_INTERVAL_SECONDS: i64 = crate::scheduler::TICK.as_secs() as i64;
 
 /// Upper bound for `interval_seconds`: the same one year as [`MAX_INTERVAL_MINUTES`].
 pub const MAX_INTERVAL_SECONDS: i64 = MAX_INTERVAL_MINUTES * 60;
@@ -422,7 +422,7 @@ fn interval_step_seconds(schedule: &ActivitySchedule) -> Option<i64> {
 
 /// `interval`: the first term of `base + k * step` strictly after `anchor`, where the base is the
 /// last run, else the window start, else the creation time, and the step is one minute or more
-/// (`interval_minutes`) or 15 s or more (`interval_seconds`).
+/// (`interval_minutes`) or one second or more (`interval_seconds`).
 fn interval_candidate(activity: &Activity, anchor: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let seconds = interval_step_seconds(&activity.schedule)?;
     let base_text = activity

@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS activities (
     headers TEXT,
     schedule_kind TEXT NOT NULL,          -- interval | once | daily | weekly | monthly
     interval_minutes INTEGER,             -- interval (passo em minutos)
-    interval_seconds INTEGER,             -- interval (passo em segundos, >= 15)
+    interval_seconds INTEGER,             -- interval (passo em segundos, >= 1)
     at_time TEXT,                         -- daily|weekly|monthly, 'HH:MM' UTC
     weekday INTEGER,                      -- weekly: 0=Monday … 6=Sunday
     day_of_month INTEGER,                 -- monthly: 1..31 (clampado no último dia do mês)
@@ -162,7 +162,7 @@ próximo disparo **estritamente maior** que `after`.
 Validação da agenda (`fn validate(schedule: &ActivitySchedule) -> Result<(), String>`):
 - `kind` ∈ {interval, once, daily, weekly, monthly}.
 - `interval`: exatamente um de `interval_minutes` (`1..=525_600`) ou `interval_seconds`
-  (`15..=31_536_000`); os dois juntos → `conflicting_interval`, nenhum →
+  (`1..=31_536_000`); os dois juntos → `conflicting_interval`, nenhum →
   `invalid_interval_minutes`; demais campos ausentes.
 - `once`: `once_at` RFC3339 parseável; demais ausentes.
 - `daily`: `at_time` `HH:MM` (00..23 / 00..59); demais ausentes.
@@ -192,11 +192,11 @@ interno 500 com a mensagem, como `error_internal` já faz.
 
 ### 2.6 Ciclo de vida de uma execução (`src/scheduler.rs`)
 
-- Tick a cada **5 s** (`TICK`), mais `shutdown` por `watch::Receiver<bool>`.
+- Tick a cada **1 s** (`TICK`), mais `shutdown` por `watch::Receiver<bool>`.
 - `pub async fn tick_once(pool: &SqlitePool) -> anyhow::Result<usize>`: processa o que está
   vencido (`status='active' AND next_run_at IS NOT NULL AND next_run_at <= now`, ordem
   `next_run_at`, máx **20** por tick, `begin immediate` não é necessário). Devolve quantas
-  atividades dispararam. `run()` é só o laço que chama `tick_once` — assim o teste não espera 5 s.
+  atividades dispararam. `run()` é só o laço que chama `tick_once` — assim o teste não espera 1 s.
 - Claim por UPDATE condicional (`... WHERE id=? AND next_run_at=?`) → quem perder a corrida
   não publica duas vezes.
 - Insere `activity_runs` com `status='running'`, `scheduled_for=<next_run_at claimed>`,
@@ -320,7 +320,7 @@ Aceite: `cargo test --test schedule_rules` verde.
 Arquivo: `src/scheduler.rs` (novo). Registrar `pub mod scheduler;` em `src/lib.rs`
 (exceção autorizada: só a sua linha).
 
-`pub const TICK: Duration = Duration::from_secs(5);`
+`pub const TICK: Duration = Duration::from_secs(1);`
 `pub async fn tick_once(pool: &SqlitePool) -> anyhow::Result<usize>` (§2.6).
 `pub async fn run(pool: SqlitePool, shutdown: watch::Receiver<bool>)` — laço `tokio::select!`
 entre `TICK` e `shutdown.changed()`, logando `info!` por disparo e `warn!` por erro.
@@ -371,7 +371,7 @@ Aceite: nada de comando; conteúdo conferido contra este contrato (não invente 
 Arquivos: `src/api.rs`, `src/main.rs`, `Cargo.toml` (só `version = "1.1.0"`).
 `api::router`: `.merge(crate::api_activities::router())`.
 `main.rs`: depois do dispatcher, `tokio::spawn` de `scheduler::run(pool.clone(), encerrar_rx.clone())`,
-com log `info!("scheduler: enabled, tick 5s")`; incluir a task no desligamento que o arquivo
+com log `info!(tick_secs = scheduler::TICK.as_secs(), "scheduler: enabled")`; incluir a task no desligamento que o arquivo
 já faz (o `encerrar_tx` manda `true` e o laço sai).
 Aceite: `cargo build`, `cargo test` completo verde.
 

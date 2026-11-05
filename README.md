@@ -291,7 +291,7 @@ curl -s -X POST 'localhost:8095/ingest?origem=sonarr' \
 O hub agenda sozinho a publicação de um evento: uma **atividade** diz *quando* disparar e
 *para qual tópico*, e o caminho de entrega é o de sempre — o evento gerado entra na mesma
 função do `POST /events/{topic}`, com idempotência por slot, e vira delivery para os
-subscribers do tópico. O agendador roda a cada 5 s e grava cada execução em
+subscribers do tópico. O agendador roda a cada 1 s e grava cada execução em
 `activity_runs`.
 
 ```bash

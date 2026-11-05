@@ -21,8 +21,8 @@ use crate::models::{Activity, AcceptedEvent};
 use crate::schedule;
 use crate::service::{self, ErrorIngestao};
 
-/// How often the worker looks for due activities.
-pub const TICK: Duration = Duration::from_secs(5);
+/// How often the worker looks for due activities — also the floor of every cadence.
+pub const TICK: Duration = Duration::from_secs(1);
 
 /// Slots fired per tick. A backlog drains over consecutive ticks instead of in one long burst.
 const MAX_PER_TICK: i64 = 20;

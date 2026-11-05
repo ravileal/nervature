@@ -246,12 +246,12 @@ async fn main() -> Result<()> {
         .await;
     });
 
-    // Agendador das atividades: tick de 5 s, no ar enquanto o processo viver.
+    // Agendador das atividades: um tick por `scheduler::TICK`, no ar enquanto o processo viver.
     let pool_scheduler = pool.clone();
     let mut scheduler_task = tokio::spawn(async move {
         scheduler::run(pool_scheduler, encerrar_rx_scheduler).await;
     });
-    info!("scheduler: enabled, tick 5s");
+    info!(tick_secs = scheduler::TICK.as_secs(), "scheduler: enabled");
 
     let pool_retention = pool.clone();
     let days = args.retention_days;
