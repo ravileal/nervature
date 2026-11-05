@@ -27,6 +27,14 @@ fn interval(minutes: i64) -> ActivitySchedule {
     }
 }
 
+fn interval_secs(seconds: i64) -> ActivitySchedule {
+    ActivitySchedule {
+        kind: "interval".to_string(),
+        interval_seconds: Some(seconds),
+        ..Default::default()
+    }
+}
+
 fn base_request(name: &str, schedule: ActivitySchedule) -> NewActivityRequest {
     NewActivityRequest {
         name: Some(name.to_string()),
@@ -34,6 +42,29 @@ fn base_request(name: &str, schedule: ActivitySchedule) -> NewActivityRequest {
         schedule: Some(schedule),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn interval_seconds_roundtrips_through_the_database() {
+    let (pool, _dir) = pool_temporario().await;
+    let request = base_request("Anime download progress tick", interval_secs(15));
+    let criada = db::create_activity(&pool, &request)
+        .await
+        .unwrap_or_else(|error| panic!("create with interval_seconds: {error:#}"));
+
+    assert_eq!(criada.schedule.interval_seconds, Some(15));
+    assert_eq!(criada.schedule.interval_minutes, None);
+
+    // An update switching back to the coarse form must clear the fine one, not leave both set.
+    let patch = NewActivityRequest {
+        schedule: Some(interval(1)),
+        ..Default::default()
+    };
+    let atualizada = db::update_activity(&pool, criada.id, &patch)
+        .await
+        .expect("update to interval_minutes");
+    assert_eq!(atualizada.schedule.interval_minutes, Some(1));
+    assert_eq!(atualizada.schedule.interval_seconds, None);
 }
 
 #[tokio::test]

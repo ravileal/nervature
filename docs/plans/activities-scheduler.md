@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS activities (
     payload TEXT NOT NULL DEFAULT '{}',
     headers TEXT,
     schedule_kind TEXT NOT NULL,          -- interval | once | daily | weekly | monthly
-    interval_minutes INTEGER,             -- interval
+    interval_minutes INTEGER,             -- interval (passo em minutos)
+    interval_seconds INTEGER,             -- interval (passo em segundos, >= 15)
     at_time TEXT,                         -- daily|weekly|monthly, 'HH:MM' UTC
     weekday INTEGER,                      -- weekly: 0=Monday … 6=Sunday
     day_of_month INTEGER,                 -- monthly: 1..31 (clampado no último dia do mês)
@@ -143,7 +144,8 @@ próximo disparo **estritamente maior** que `after`.
 2. `max_runs` definido e `runs_count >= max_runs` → `None`.
 3. Candidato pelo tipo:
    - `interval`: base = `last_run_at`, senão `starts_at`, senão `created_at`. Primeiro
-     candidato `> after` da progressão `base + k*interval_minutes`.
+     candidato `> after` da progressão `base + k*passo`, com passo em minutos
+     (`interval_minutes`) ou em segundos (`interval_seconds`).
    - `once`: `runs_count > 0` → `None`; senão `max(once_at, after + 1µs)` → dispara na hora
      se o horário já passou.
    - `daily`: `at_time` no dia de `after`; se `<= after`, dia seguinte.
@@ -159,7 +161,9 @@ próximo disparo **estritamente maior** que `after`.
 
 Validação da agenda (`fn validate(schedule: &ActivitySchedule) -> Result<(), String>`):
 - `kind` ∈ {interval, once, daily, weekly, monthly}.
-- `interval`: `interval_minutes` em `1..=525_600` (1 ano); demais campos ausentes.
+- `interval`: exatamente um de `interval_minutes` (`1..=525_600`) ou `interval_seconds`
+  (`15..=31_536_000`); os dois juntos → `conflicting_interval`, nenhum →
+  `invalid_interval_minutes`; demais campos ausentes.
 - `once`: `once_at` RFC3339 parseável; demais ausentes.
 - `daily`: `at_time` `HH:MM` (00..23 / 00..59); demais ausentes.
 - `weekly`: + `weekday` 0..=6; `day_of_month`/`interval_minutes`/`once_at` ausentes.

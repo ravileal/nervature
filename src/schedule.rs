@@ -16,6 +16,14 @@ use crate::models::{Activity, ActivitySchedule};
 /// Upper bound for `interval_minutes`: one year (365 days).
 pub const MAX_INTERVAL_MINUTES: i64 = 525_600;
 
+/// Floor for `interval_seconds`. The worker only sweeps once per [`crate::scheduler::TICK`] (5 s)
+/// and a slot is claimed before it runs, so anything finer than 15 s would be a cadence the engine
+/// cannot honour — it would just look like a lie on the wire.
+pub const MIN_INTERVAL_SECONDS: i64 = 15;
+
+/// Upper bound for `interval_seconds`: the same one year as [`MAX_INTERVAL_MINUTES`].
+pub const MAX_INTERVAL_SECONDS: i64 = MAX_INTERVAL_MINUTES * 60;
+
 /// How many times a slot may be recomputed while walking over the window and the pauses.
 const MAX_RECALC: usize = 10_000;
 
@@ -34,6 +42,9 @@ pub enum ScheduleError {
     InvalidDayOfMonth,
     InvalidOnceAt,
     InvalidIntervalMinutes,
+    InvalidIntervalSeconds,
+    /// `interval` arrived with both `interval_minutes` and `interval_seconds`: ambiguous step.
+    ConflictingInterval,
     /// A field that does not belong to the chosen `kind` was sent.
     UnsupportedScheduleField,
     InvalidWindow,
@@ -51,6 +62,8 @@ impl ScheduleError {
             ScheduleError::InvalidDayOfMonth => "invalid_day_of_month",
             ScheduleError::InvalidOnceAt => "invalid_once_at",
             ScheduleError::InvalidIntervalMinutes => "invalid_interval_minutes",
+            ScheduleError::InvalidIntervalSeconds => "invalid_interval_seconds",
+            ScheduleError::ConflictingInterval => "conflicting_interval",
             ScheduleError::UnsupportedScheduleField => "unsupported_schedule_field",
             ScheduleError::InvalidWindow => "invalid_window",
             ScheduleError::InvalidMaxRuns => "invalid_max_runs",
@@ -72,6 +85,7 @@ impl std::error::Error for ScheduleError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     IntervalMinutes,
+    IntervalSeconds,
     AtTime,
     Weekday,
     DayOfMonth,
@@ -82,6 +96,7 @@ impl Field {
     fn present(self, schedule: &ActivitySchedule) -> bool {
         match self {
             Field::IntervalMinutes => schedule.interval_minutes.is_some(),
+            Field::IntervalSeconds => schedule.interval_seconds.is_some(),
             Field::AtTime => schedule.at_time.is_some(),
             Field::Weekday => schedule.weekday.is_some(),
             Field::DayOfMonth => schedule.day_of_month.is_some(),
@@ -104,11 +119,22 @@ fn require_absent(schedule: &ActivitySchedule, fields: &[Field]) -> Result<(), S
 pub fn validate(schedule: &ActivitySchedule) -> Result<(), ScheduleError> {
     match schedule.kind.as_str() {
         "interval" => {
-            let minutes = schedule
-                .interval_minutes
-                .ok_or(ScheduleError::InvalidIntervalMinutes)?;
-            if !(1..=MAX_INTERVAL_MINUTES).contains(&minutes) {
-                return Err(ScheduleError::InvalidIntervalMinutes);
+            // One step, never two: `interval_minutes` is the coarse form and `interval_seconds`
+            // the fine one, and sending both leaves the engine guessing which one wins.
+            match (schedule.interval_minutes, schedule.interval_seconds) {
+                (Some(_), Some(_)) => return Err(ScheduleError::ConflictingInterval),
+                (None, None) => return Err(ScheduleError::InvalidIntervalMinutes),
+                _ => {}
+            }
+            if let Some(minutes) = schedule.interval_minutes {
+                if !(1..=MAX_INTERVAL_MINUTES).contains(&minutes) {
+                    return Err(ScheduleError::InvalidIntervalMinutes);
+                }
+            }
+            if let Some(seconds) = schedule.interval_seconds {
+                if !(MIN_INTERVAL_SECONDS..=MAX_INTERVAL_SECONDS).contains(&seconds) {
+                    return Err(ScheduleError::InvalidIntervalSeconds);
+                }
             }
             require_absent(
                 schedule,
@@ -132,6 +158,7 @@ pub fn validate(schedule: &ActivitySchedule) -> Result<(), ScheduleError> {
                 schedule,
                 &[
                     Field::IntervalMinutes,
+                    Field::IntervalSeconds,
                     Field::AtTime,
                     Field::Weekday,
                     Field::DayOfMonth,
@@ -150,6 +177,7 @@ pub fn validate(schedule: &ActivitySchedule) -> Result<(), ScheduleError> {
                 schedule,
                 &[
                     Field::IntervalMinutes,
+                    Field::IntervalSeconds,
                     Field::Weekday,
                     Field::DayOfMonth,
                     Field::OnceAt,
@@ -170,7 +198,12 @@ pub fn validate(schedule: &ActivitySchedule) -> Result<(), ScheduleError> {
             }
             require_absent(
                 schedule,
-                &[Field::IntervalMinutes, Field::DayOfMonth, Field::OnceAt],
+                &[
+                    Field::IntervalMinutes,
+                    Field::IntervalSeconds,
+                    Field::DayOfMonth,
+                    Field::OnceAt,
+                ],
             )
         }
         "monthly" => {
@@ -189,7 +222,12 @@ pub fn validate(schedule: &ActivitySchedule) -> Result<(), ScheduleError> {
             }
             require_absent(
                 schedule,
-                &[Field::IntervalMinutes, Field::Weekday, Field::OnceAt],
+                &[
+                    Field::IntervalMinutes,
+                    Field::IntervalSeconds,
+                    Field::Weekday,
+                    Field::OnceAt,
+                ],
             )
         }
         _ => Err(ScheduleError::InvalidKind),
@@ -371,13 +409,22 @@ fn next_candidate(activity: &Activity, anchor: DateTime<Utc>) -> Option<DateTime
     }
 }
 
-/// `interval`: the first term of `base + k * interval_minutes` strictly after `anchor`, where the
-/// base is the last run, else the window start, else the creation time.
-fn interval_candidate(activity: &Activity, anchor: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let minutes = activity.schedule.interval_minutes?;
-    if minutes < 1 {
-        return None;
+/// Step of an `interval` schedule in seconds: `interval_seconds` when that is the field used, else
+/// `interval_minutes` converted. A schedule that carries neither (or both) has no step to honour,
+/// so the slot simply does not exist.
+fn interval_step_seconds(schedule: &ActivitySchedule) -> Option<i64> {
+    match (schedule.interval_minutes, schedule.interval_seconds) {
+        (Some(minutes), None) if minutes >= 1 => minutes.checked_mul(60),
+        (None, Some(seconds)) if seconds >= MIN_INTERVAL_SECONDS => Some(seconds),
+        _ => None,
     }
+}
+
+/// `interval`: the first term of `base + k * step` strictly after `anchor`, where the base is the
+/// last run, else the window start, else the creation time, and the step is one minute or more
+/// (`interval_minutes`) or 15 s or more (`interval_seconds`).
+fn interval_candidate(activity: &Activity, anchor: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let seconds = interval_step_seconds(&activity.schedule)?;
     let base_text = activity
         .last_run_at
         .as_deref()
@@ -390,7 +437,7 @@ fn interval_candidate(activity: &Activity, anchor: DateTime<Utc>) -> Option<Date
         return Some(base);
     }
 
-    let step = Duration::minutes(minutes).num_microseconds()?;
+    let step = Duration::seconds(seconds).num_microseconds()?;
     let elapsed = anchor.signed_duration_since(base).num_microseconds()?;
     let steps = elapsed / step + 1;
     let offset = steps.checked_mul(step)?;

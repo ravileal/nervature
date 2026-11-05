@@ -359,6 +359,7 @@ mod tests {
             schedule: crate::models::ActivitySchedule {
                 kind: "interval".to_string(),
                 interval_minutes: Some(1),
+                interval_seconds: None,
                 at_time: None,
                 weekday: None,
                 day_of_month: None,

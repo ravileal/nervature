@@ -15,6 +15,7 @@ fn schedule(kind: &str) -> ActivitySchedule {
     ActivitySchedule {
         kind: kind.to_string(),
         interval_minutes: None,
+        interval_seconds: None,
         at_time: None,
         weekday: None,
         day_of_month: None,
@@ -25,6 +26,13 @@ fn schedule(kind: &str) -> ActivitySchedule {
 fn interval(minutes: i64) -> ActivitySchedule {
     ActivitySchedule {
         interval_minutes: Some(minutes),
+        ..schedule("interval")
+    }
+}
+
+fn interval_secs(seconds: i64) -> ActivitySchedule {
+    ActivitySchedule {
+        interval_seconds: Some(seconds),
         ..schedule("interval")
     }
 }
@@ -120,6 +128,37 @@ fn interval_lands_on_the_progression_not_on_now() {
     assert_eq!(
         next_run(&activity, ts("2026-03-01T12:07:00Z")),
         Some(ts("2026-03-01T12:30:00Z"))
+    );
+}
+
+#[test]
+fn interval_seconds_lands_on_the_progression_not_on_now() {
+    // A 15 s cadence is the finest step the 5 s sweep can honour.
+    let mut activity = activity(interval_secs(15));
+    activity.last_run_at = Some(formatar(ts("2026-03-01T10:00:00Z")));
+
+    assert_eq!(
+        next_run(&activity, ts("2026-03-01T10:00:16Z")),
+        Some(ts("2026-03-01T10:00:30Z"))
+    );
+    // Strictly greater: the slot already used is never returned again.
+    assert_eq!(
+        next_run(&activity, ts("2026-03-01T10:00:30Z")),
+        Some(ts("2026-03-01T10:00:45Z"))
+    );
+}
+
+#[test]
+fn interval_seconds_first_run_counts_from_created_at() {
+    let activity = activity(interval_secs(15));
+
+    assert_eq!(
+        first_run(&activity, ts("2026-01-01T00:00:00Z")),
+        Some(ts("2026-01-01T00:00:00Z"))
+    );
+    assert_eq!(
+        first_run(&activity, ts("2026-01-01T00:00:20Z")),
+        Some(ts("2026-01-01T00:00:30Z"))
     );
 }
 
@@ -482,6 +521,37 @@ fn validate_interval_bounds() {
 }
 
 #[test]
+fn validate_interval_seconds_bounds() {
+    // 15 s is the floor: below that the 5 s sweep cannot honour the cadence.
+    assert!(validate(&interval_secs(15)).is_ok());
+    assert!(validate(&interval_secs(30)).is_ok());
+    assert!(validate(&interval_secs(525_600 * 60)).is_ok());
+    for bad in [0, -15, 14] {
+        assert_eq!(
+            validate(&interval_secs(bad)).unwrap_err().code(),
+            "invalid_interval_seconds",
+            "interval_seconds {bad} should be rejected"
+        );
+    }
+    assert_eq!(
+        validate(&interval_secs(525_600 * 60 + 1))
+            .unwrap_err()
+            .code(),
+        "invalid_interval_seconds"
+    );
+}
+
+#[test]
+fn validate_interval_rejects_two_steps() {
+    let mut ambiguous = interval(1);
+    ambiguous.interval_seconds = Some(15);
+    assert_eq!(
+        validate(&ambiguous).unwrap_err().code(),
+        "conflicting_interval"
+    );
+}
+
+#[test]
 fn validate_interval_rejects_other_kind_fields() {
     let mut invalid = interval(30);
     invalid.at_time = Some("03:00".to_string());
@@ -492,6 +562,14 @@ fn validate_interval_rejects_other_kind_fields() {
 
     let mut invalid = interval(30);
     invalid.once_at = Some("2026-01-01T00:00:00Z".to_string());
+    assert_eq!(
+        validate(&invalid).unwrap_err().code(),
+        "unsupported_schedule_field"
+    );
+
+    // The seconds form belongs to `interval` alone, same as the minutes form.
+    let mut invalid = daily("03:00");
+    invalid.interval_seconds = Some(30);
     assert_eq!(
         validate(&invalid).unwrap_err().code(),
         "unsupported_schedule_field"

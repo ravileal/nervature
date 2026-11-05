@@ -180,6 +180,7 @@ struct ActivityRow {
     headers: Option<String>,
     schedule_kind: String,
     interval_minutes: Option<i64>,
+    interval_seconds: Option<i64>,
     at_time: Option<String>,
     weekday: Option<i64>,
     day_of_month: Option<i64>,
@@ -196,8 +197,8 @@ struct ActivityRow {
 }
 
 const ACTIVITY_COLUMNS: &str = "a.id, a.slug, a.name, a.description, a.action, a.topic, \
-     a.payload, a.headers, a.schedule_kind, a.interval_minutes, a.at_time, a.weekday, \
-     a.day_of_month, a.once_at, a.starts_at, a.ends_at, a.max_runs, a.runs_count, a.status, \
+     a.payload, a.headers, a.schedule_kind, a.interval_minutes, a.interval_seconds, \
+     a.at_time, a.weekday, a.day_of_month, a.once_at, a.starts_at, a.ends_at, a.max_runs, a.runs_count, a.status, \
      a.next_run_at, a.last_run_at, a.created_at, a.updated_at";
 
 /// `payload` is a JSON value in the API and text in the bank. A row that somehow holds something
@@ -231,6 +232,7 @@ fn schedule_from(row: &ActivityRow) -> ActivitySchedule {
     ActivitySchedule {
         kind: row.schedule_kind.clone(),
         interval_minutes: row.interval_minutes,
+        interval_seconds: row.interval_seconds,
         at_time: row.at_time.clone(),
         weekday: row.weekday,
         day_of_month: row.day_of_month,
@@ -579,9 +581,10 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO activities \
              (slug, name, description, action, topic, payload, headers, schedule_kind, \
-              interval_minutes, at_time, weekday, day_of_month, once_at, starts_at, ends_at, \
-              max_runs, runs_count, status, next_run_at, last_run_at, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', NULL, NULL, ?, ?) \
+              interval_minutes, interval_seconds, at_time, weekday, day_of_month, once_at, \
+              starts_at, ends_at, max_runs, runs_count, status, next_run_at, last_run_at, \
+              created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', NULL, NULL, ?, ?) \
          RETURNING id",
     )
     .bind(&slug)
@@ -593,6 +596,7 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
     .bind(headers_text(req.headers.as_ref().and_then(|value| value.as_ref())))
     .bind(&schedule.kind)
     .bind(schedule.interval_minutes)
+    .bind(schedule.interval_seconds)
     .bind(&schedule.at_time)
     .bind(schedule.weekday)
     .bind(schedule.day_of_month)
@@ -666,8 +670,9 @@ pub async fn update_activity(
 
     let updated = sqlx::query(
         "UPDATE activities SET slug = ?, name = ?, description = ?, action = ?, topic = ?, \
-             payload = ?, headers = ?, schedule_kind = ?, interval_minutes = ?, at_time = ?, \
-             weekday = ?, day_of_month = ?, once_at = ?, starts_at = ?, ends_at = ?, \
+             payload = ?, headers = ?, schedule_kind = ?, interval_minutes = ?, \
+             interval_seconds = ?, at_time = ?, weekday = ?, day_of_month = ?, once_at = ?, \
+             starts_at = ?, ends_at = ?, \
              max_runs = ?, updated_at = ? \
          WHERE id = ?",
     )
@@ -680,6 +685,7 @@ pub async fn update_activity(
     .bind(&headers)
     .bind(&schedule.kind)
     .bind(schedule.interval_minutes)
+    .bind(schedule.interval_seconds)
     .bind(&schedule.at_time)
     .bind(schedule.weekday)
     .bind(schedule.day_of_month)

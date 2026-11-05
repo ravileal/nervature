@@ -208,8 +208,13 @@ pub struct AcceptedEvent {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivitySchedule {
     pub kind: String,
+    /// `interval`: step in whole minutes, `1..=525_600`. Use `interval_seconds` below a minute.
     #[serde(default)]
     pub interval_minutes: Option<i64>,
+    /// `interval`: step in whole seconds, `15..=31_536_000`, for cadences finer than a minute.
+    /// Exactly one of `interval_minutes`/`interval_seconds` describes an `interval`.
+    #[serde(default)]
+    pub interval_seconds: Option<i64>,
     /// `HH:MM` in UTC for `daily`/`weekly`/`monthly`.
     #[serde(default)]
     pub at_time: Option<String>,

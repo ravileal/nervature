@@ -37,14 +37,15 @@ ultrapassada — a atividade vira `status = finished` e `next_run_at` fica `NULL
 
 ## Custo de um tick (medido)
 
-O tick é o **piso** da cadência, e hoje o piso declarado é maior que ele: `TICK` é 5 s
-(`src/scheduler.rs`) e `interval_minutes` é inteiro a partir de `1` (`src/schedule.rs`),
-logo o menor intervalo que uma atividade consegue declarar é **1 minuto**. Um intervalo de
-5 s, se existisse, cairia no primeiro tick seguinte ao slot — cadência efetiva entre 5 e
-10 s, consequência do tick e não um número medido —, sem sobreposição, porque o slot é
-reivindicado antes de executar. Para valer 5 s de verdade falta um campo próprio
-(`interval_seconds`, mutuamente exclusivo com `interval_minutes`), com migração e cálculo
-de slot; o contrato atual não comporta.
+O tick é o **piso** da cadência: `TICK` é 5 s (`src/scheduler.rs`) e o menor passo
+declarável é **15 s**, o piso de `interval_seconds` (`src/schedule.rs`). `interval_minutes`
+continua sendo a forma grossa (>= 1 minuto) e `interval_seconds` a fina (`15..=31536000`),
+mutuamente exclusivas no mesmo `schedule`. **Medido** no hub local com
+`interval_seconds: 15`: cinco slots em **15,0 s cada** (desvio <= 8 ms entre publicações),
+porque 15 s é múltiplo do tick. Um passo que não seja múltiplo do tick cai no primeiro tick
+seguinte, então a cadência efetiva é o passo mais até um tick de folga. Não há sobreposição:
+o slot é reivindicado antes de executar. Abaixo de 15 s o intervalo é recusado no `validate`
+(`invalid_interval_seconds`), em vez de prometer uma cadência que a varredura não cumpre.
 
 Custo medido num hub descartável (imagem do hub + imagem do executor, na rede do sandbox,
 rodando um `command` real — o sampler de progresso do anime):
@@ -127,7 +128,8 @@ Datas são RFC3339 em UTC; as gravadas pelo hub levam microssegundos
 | Campo | Tipo | Usado por |
 | --- | --- | --- |
 | `kind` | string | todos: `interval`, `once`, `daily`, `weekly`, `monthly` |
-| `interval_minutes` | inteiro | `interval` |
+| `interval_minutes` | inteiro >= 1 | `interval` (passo em minutos) |
+| `interval_seconds` | inteiro >= 15 | `interval` (passo em segundos; exclusivo com `interval_minutes`) |
 | `at_time` | string `HH:MM` | `daily`, `weekly`, `monthly` |
 | `weekday` | inteiro 0..6 | `weekly` (0 = segunda … 6 = domingo) |
 | `day_of_month` | inteiro 1..31 | `monthly` |
@@ -211,21 +213,25 @@ Todos os tipos devolvem o próximo disparo **estritamente maior que agora**. Uma
 `paused` ou `finished` não tem próximo disparo, e `max_runs` já atingido também devolve
 nada.
 
-### `interval` — de N em N minutos
+### `interval` — de N em N minutos (ou em N segundos)
 
-`interval_minutes` entre `1` e `525600` (um ano). A base da progressão é `last_run_at`;
+`interval_minutes` entre `1` e `525600` (um ano), ou `interval_seconds` entre `15` e
+`31536000` (também um ano) — um dos dois, nunca os dois (`conflicting_interval`). A base da
+progressão é `last_run_at`;
 sem ele, `starts_at`; sem os dois, `created_at`. O próximo slot é o primeiro múltiplo da
 base que ainda está no futuro — não há recuperação dos slots perdidos durante um downtime,
 apenas o próximo.
 
 ```json
 {"kind": "interval", "interval_minutes": 30}
+{"kind": "interval", "interval_seconds": 15}
 ```
 
 | Situação | `next_run_at` |
 | --- | --- |
 | criada 12:00, `interval_minutes: 30`, sem `last_run_at` | `12:30` |
 | última execução 12:10, `interval_minutes: 30`, tick às 12:20 | `12:40` |
+| última execução 12:00:00, `interval_seconds: 15`, tick às 12:00:16 | `12:00:30` |
 
 ### `once` — uma vez
 
