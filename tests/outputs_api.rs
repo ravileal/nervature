@@ -235,7 +235,7 @@ async fn outputs_event_e_stream_publicam_os_dois() {
     );
     assert_eq!(
         evento.idempotency_key.as_deref(),
-        Some(format!("cmd:{subscriber_id}:{origem}:0").as_str())
+        Some(format!("cmd:{subscriber_id}:{origem}:duravel:0").as_str())
     );
 
     let headers: Value =
@@ -250,6 +250,56 @@ async fn outputs_event_e_stream_publicam_os_dois() {
         .await
         .expect("status da delivery");
     assert_eq!(status_delivery, "delivered");
+}
+
+/// Dois sinks `event` no MESMO subscriber: cada tópico recebe o event. A chave carrega o tópico de
+/// destino justamente para que o segundo sink não seja confundido com replay do primeiro.
+#[tokio::test]
+async fn dois_sinks_event_publicam_nos_dois_topicos() {
+    let (pool, dir) = pool_temporario().await;
+    let stream = StreamHub::new();
+    let app = router(estado(pool.clone(), stream.clone()));
+
+    criar_topic(&pool, "origem").await;
+    criar_topic(&pool, "duravel_a").await;
+    criar_topic(&pool, "duravel_b").await;
+
+    let comando = script(&dir, r#"{"ep":1}"#);
+    let (status, body) = post(
+        app,
+        "/topics/origem/subscribers",
+        &corpo_com_outputs(
+            "fanout",
+            &comando,
+            json!([
+                {"kind": "event", "topic": "duravel_a"},
+                {"kind": "event", "topic": "duravel_b"}
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let subscriber_id = body["id"].as_i64().expect("id");
+
+    subir_dispatcher(pool.clone(), Arc::new(SubscriberCache::new()), ctx(&stream)).await;
+    let origem = ingerir(&pool, &SubscriberCache::new(), "origem", r#"{"x":9}"#).await;
+
+    for topico in ["duravel_a", "duravel_b"] {
+        let eventos = esperar_events(&pool, topico, 1).await;
+        assert_eq!(
+            eventos.len(),
+            1,
+            "tópico {topico} devia receber o event: {eventos:?}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&eventos[0].payload).expect("payload json"),
+            json!({"ep": 1})
+        );
+        assert_eq!(
+            eventos[0].idempotency_key.as_deref(),
+            Some(format!("cmd:{subscriber_id}:{origem}:{topico}:0").as_str())
+        );
+    }
 }
 
 #[tokio::test]
@@ -446,7 +496,7 @@ async fn idempotency_key_impede_duplicata_no_replay() {
     let eventos = esperar_events(&pool, "duravel", 1).await;
     assert_eq!(eventos.len(), 1, "{eventos:?}");
     let chave = eventos[0].idempotency_key.clone().expect("chave");
-    assert_eq!(chave, format!("cmd:{subscriber_id}:{origem}:0"));
+    assert_eq!(chave, format!("cmd:{subscriber_id}:{origem}:duravel:0"));
 
     // Mesmo event de origem e mesmo índice: a chave é a mesma, então um segundo ingest com ela
     // (o que um retry da entrega faria) devolve `duplicado` e não cria linha nova.

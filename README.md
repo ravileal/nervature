@@ -155,7 +155,7 @@ O stdout de um subscriber `kind: command` pode ir para **N destinos**:
 
 - `kind: event` publica **um event durável por item** do stdout (objeto = 1, array = N) pelo caminho
   normal de ingestão: o tópico precisa existir, os subscribers dele recebem, e a idempotency key
-  `cmd:<subscriber_id>:<event_id>:<index>` impede duplicata em retry/replay.
+  `cmd:<subscriber_id>:<event_id>:<topic>:<index>` impede duplicata em retry/replay.
 - `kind: stream` publica uma mensagem SSE por item, ao vivo e sem garantia nenhuma.
 - stdout vazio não publica nada; stdout que não é JSON gera WARN e nada é publicado em sink algum.
 - Os events vão primeiro (duráveis), o stream depois. Tudo acontece **depois** da entrega ficar

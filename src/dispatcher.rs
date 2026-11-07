@@ -317,13 +317,11 @@ async fn process(
 /// processo cair no meio, o que se perde é o que já era descartável.
 ///
 /// `event`: um event por elemento do stdout (objeto único = 1 event), pelo caminho normal de
-/// ingestão, com `idempotency_key = "cmd:<subscriber_id>:<event_id>:<index>"`: reprocessar a mesma
-/// entrega insere o mesmo event zero vezes. Um array NÃO vira um único event com o payload sendo a
-/// lista — essa é a diferença de contrato em relação ao stream.
+/// ingestão, com `idempotency_key = "cmd:<subscriber_id>:<event_id>:<topic>:<index>"`: reprocessar a
+/// mesma entrega insere o mesmo event zero vezes. Um array NÃO vira um único event com o payload
+/// sendo a lista — essa é a diferença de contrato em relação ao stream.
 ///
-/// Limitações documentadas em `docs/OUTPUTS.md`: falha ao publicar event só gera ERROR (sem retry)
-/// e a chave de idempotência é por subscriber/event/índice, então dois sinks `event` no mesmo
-/// subscriber disputam a mesma chave — use um sink `event` por subscriber.
+/// Limitação documentada em `docs/OUTPUTS.md`: falha ao publicar event só gera ERROR (sem retry).
 #[allow(clippy::too_many_arguments)]
 async fn publish_output(
     ctx: &DeliveryContext,
@@ -407,9 +405,12 @@ async fn publicar_event(
     message: &serde_json::Value,
 ) -> Result<u64> {
     let body = serde_json::to_vec(message).context("serializando o item do stdout")?;
+    // O tópico de destino faz parte da chave: `db::event_por_key` procura a chave sem escopo de
+    // tópico, então sem ele dois sinks `event` do mesmo subscriber colidiriam e o segundo sink
+    // veria `duplicado`, publicando nada.
     let key = format!(
-        "cmd:{}:{}:{}",
-        subscriber.id, delivery.event_id, index
+        "cmd:{}:{}:{}:{}",
+        subscriber.id, delivery.event_id, sink.topic, index
     );
     let headers = serde_json::json!({
         "origin": "command",

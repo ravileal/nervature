@@ -58,21 +58,18 @@ Cada item é publicado em **todos** os sinks declarados. A diferença de contrat
 ## Idempotency key do event
 
 ```
-cmd:<subscriber_id>:<event_id>:<index>
+cmd:<subscriber_id>:<event_id>:<topic>:<index>
 ```
 
 - `subscriber_id`: id do subscriber `command` que gerou o stdout;
 - `event_id`: id do event de ORIGEM (o que disparou a entrega), não o event criado;
+- `topic`: tópico de destino do sink `event`;
 - `index`: posição do item no stdout (0 para objeto único).
 
 Reprocessar a mesma entrega (retry, replay manual, dois workers que pegaram a mesma linha) insere o
-mesmo event **zero** vezes: `service::ingest_event` encontra a chave e devolve `duplicado: true`.
-
-**Limite conhecido:** a chave não inclui o tópico de destino. Um subscriber com **dois** sinks
-`event` usa a mesma chave para os dois e o segundo sink vê `duplicado` — ou seja, publica nada.
-Para fan-out durável em mais de um tópico, declare **dois subscribers** `command` (cada um com seu
-sink `event`) em vez de dois sinks no mesmo subscriber. Um sink `event` por subscriber é o uso
-suportado.
+mesmo event **zero** vezes: `service::ingest_event` encontra a chave e devolve `duplicado: true`. O
+tópico entra na chave porque a busca por chave é global (não escopada por tópico): sem ele, dois
+sinks `event` no mesmo subscriber se confundiriam e o segundo publicaria nada.
 
 ## Headers do event criado
 
