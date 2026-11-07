@@ -59,6 +59,10 @@ pub struct ExecutorConfig {
     /// HOST directory mounted read-only at `EXECUTOR_SCRIPTS_TARGET`. Empty = no mount: the
     /// container dispatches only what its image carries.
     pub scripts: String,
+    /// Teto do `timeout_ms` de uma execução síncrona (`POST /run`). Um pedido acima disto é
+    /// limitado, não recusado; o default de um run sem `timeout_ms` é o menor entre este teto e
+    /// `timeout_ms`.
+    pub run_timeout_max_ms: u64,
 }
 
 #[derive(Clone)]

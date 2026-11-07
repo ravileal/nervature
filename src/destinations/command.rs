@@ -21,6 +21,58 @@ use crate::stream::STDOUT_LIMIT;
 /// Tamanho maximo of stdout+stderr persistido in `attempts.output`.
 pub const OUTPUT_LIMIT: usize = 2000;
 
+/// Which log streams an execution captures.
+///
+/// `combined` is the historical `attempts.output`: stdout and stderr interleaved exactly as the
+/// container wrote them. `stdout`/`stderr` are the separate streams; the synchronous `POST /run`
+/// asks for both, the delivery path only asks for stdout when the subscriber declared an output.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Capture {
+    pub stdout: bool,
+    pub stderr: bool,
+    pub combined: bool,
+}
+
+/// One execution of the disposable container, with the delivery detail already computed.
+///
+/// `detail` keeps the exact text `deliver()` used to persist in `attempts.output`; the sync path
+/// ignores it and takes the raw `stdout`/`stderr` instead.
+#[derive(Debug, Clone, Default)]
+pub struct ExecRun {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub detail: String,
+    pub ms: u64,
+    pub timed_out: bool,
+    /// Transport failure (create/start/wait/spawn). `None` when the command itself ran, whatever
+    /// its exit code. `detail` already carries the human-readable version.
+    pub error: Option<String>,
+}
+
+/// The one lifecycle both `/run` and the delivery path use: create → start → wait/timeout → read
+/// the requested logs → remove. The only thing that differs is `Capture`.
+pub async fn execute(
+    executor: &Executor,
+    config: &ExecutorConfig,
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    capture: Capture,
+) -> ExecRun {
+    match executor {
+        Executor::Docker(docker) => {
+            docker_run(docker, config, command, env, timeout, capture).await
+        }
+        Executor::Local => local_run(command, env, timeout, capture).await,
+        Executor::Unavailable(motivo) => ExecRun {
+            detail: format!("docker unavailable: {motivo}"),
+            error: Some(format!("docker unavailable: {motivo}")),
+            ..Default::default()
+        },
+    }
+}
+
 pub async fn deliver(
     ctx: &DeliveryContext,
     event: &Event,
@@ -36,22 +88,90 @@ pub async fn deliver(
     // Só quem declarou um output paga a segunda leitura do log (stdout puro) no caminho Docker.
     let wants_stdout = subscriber.stream_topic().is_some();
     let mut env = montar_env(event, attempt_number);
+    env.extend(env_do_executor(&ctx.config));
+
+    let capture = Capture {
+        stdout: wants_stdout,
+        stderr: false,
+        combined: true,
+    };
+    let run = execute(&ctx.executor, &ctx.config, &command, &env, timeout, capture).await;
+
+    Outcome {
+        ok: run.error.is_none() && !run.timed_out && run.code == Some(0),
+        code: run.code,
+        detail: run.detail,
+        ms: run.ms,
+        // O caminho histórico só expõe stdout quando a execução terminou sem erro nem timeout.
+        stdout: (wants_stdout && run.error.is_none() && !run.timed_out)
+            .then(|| truncate_stdout(&run.stdout)),
+    }
+}
+
+/// Repassa ao executor as variáveis pedidas em `--executor-env` (mesmo contrato de
+/// `docker run -e NOME`). Ausente no ambiente do hub não entra na execução; fica o aviso.
+pub fn env_do_executor(config: &ExecutorConfig) -> Vec<(String, String)> {
     let (extras, ausentes) =
-        coletar_env_executor(&ctx.config.env, |name| std::env::var(name).ok());
+        coletar_env_executor(&config.env, |name| std::env::var(name).ok());
     for name in ausentes {
         tracing::warn!(
             "executor-env: {name} missing in environment of hub; not repassada to executor"
         );
     }
-    env.extend(extras);
+    extras
+}
 
-    match &ctx.executor {
-        Executor::Docker(docker) => {
-            docker_deliver(docker, &ctx.config, &command, &env, timeout, wants_stdout).await
+/// Id de uma execução síncrona (UUID v4), usado como `EVENT_HUB_EVENT_ID`.
+///
+/// Não existe linha em `events`: o id é só a identidade daquela execução para quem a pediu.
+pub fn novo_id_run() -> String {
+    use std::io::Read;
+
+    let mut bytes = [0u8; 16];
+    if let Ok(mut arquivo) = std::fs::File::open("/dev/urandom") {
+        if arquivo.read_exact(&mut bytes).is_ok() {
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            return format!(
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-\
+                 {:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3],
+                bytes[4],
+                bytes[5],
+                bytes[6],
+                bytes[7],
+                bytes[8],
+                bytes[9],
+                bytes[10],
+                bytes[11],
+                bytes[12],
+                bytes[13],
+                bytes[14],
+                bytes[15]
+            );
         }
-        Executor::Local => local_deliver(&command, &env, timeout, wants_stdout).await,
-        Executor::Unavailable(motivo) => failure(&format!("docker unavailable: {motivo}")),
     }
+
+    // Sem /dev/urandom (não é o caso do Linux em produção): ainda assim um id único o bastante
+    // para correlacionar a execução no log.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+        (agora >> 32) as u32,
+        (agora >> 16) as u16,
+        (agora & 0xfff) as u16,
+        (seq & 0xfff) as u16,
+        agora & 0xffff_ffff_ffff
+    )
 }
 
 /// Rotulo that the hub poe in every container of the executor — and the that the faxina of the boot filtra.
@@ -81,14 +201,14 @@ fn scripts_mount(dir: &str) -> Option<Mount> {
     })
 }
 
-async fn docker_deliver(
+async fn docker_run(
     docker: &Docker,
     config: &ExecutorConfig,
     command: &str,
     env: &[(String, String)],
     timeout: Duration,
-    wants_stdout: bool,
-) -> Outcome {
+    capture: Capture,
+) -> ExecRun {
     let start = Instant::now();
 
     let host_config = HostConfig {
@@ -124,7 +244,15 @@ async fn docker_deliver(
         .await
     {
         Ok(response) => response.id,
-        Err(e) => return failure_ms(&format!("docker create: {e}"), start),
+        Err(e) => {
+            let detail = format!("docker create: {e}");
+            return ExecRun {
+                detail: detail.clone(),
+                ms: start.elapsed().as_millis() as u64,
+                error: Some(detail),
+                ..Default::default()
+            };
+        }
     };
 
     let wait = async {
@@ -155,13 +283,22 @@ async fn docker_deliver(
         }
     };
 
-    let logs = docker_logs(docker, &id, true).await;
-
-    // stdout puro (sem stderr): é o que vira mensagem no stream. Lido antes de remover.
-    let stdout = if wants_stdout {
-        Some(truncate_stdout(&docker_logs(docker, &id, false).await))
+    // Tudo é lido ANTES de remover. `combined` é o texto histórico de `attempts.output`;
+    // `stdout`/`stderr` puros só são lidos quando quem chamou os pediu (um run síncrono).
+    let logs = if capture.combined {
+        docker_logs(docker, &id, true, true).await
     } else {
-        None
+        String::new()
+    };
+    let stdout = if capture.stdout {
+        docker_logs(docker, &id, true, false).await
+    } else {
+        String::new()
+    };
+    let stderr = if capture.stderr {
+        docker_logs(docker, &id, false, true).await
+    } else {
+        String::new()
     };
 
     let _ = docker
@@ -177,36 +314,42 @@ async fn docker_deliver(
     let ms = start.elapsed().as_millis() as u64;
 
     if estourou {
-        return Outcome {
-            ok: false,
+        return ExecRun {
             code: None,
+            stdout,
+            stderr,
             detail: format!("timeout of {}ms{}", timeout.as_millis(), suffix(&logs)),
             ms,
-            stdout: None,
+            timed_out: true,
+            error: None,
         };
     }
     if let Some(error) = error {
-        return Outcome {
-            ok: false,
+        return ExecRun {
             code: None,
+            stdout,
+            stderr,
             detail: format!("docker: {error}{}", suffix(&logs)),
             ms,
-            stdout: None,
+            timed_out: false,
+            error: Some(error),
         };
     }
 
-    Outcome {
-        ok: code == Some(0),
+    ExecRun {
         code: code.map(|c| c as i32),
+        stdout,
+        stderr,
         detail: truncate(&logs),
         ms,
-        stdout,
+        timed_out: false,
+        error: None,
     }
 }
 
-async fn docker_logs(docker: &Docker, id: &str, stderr: bool) -> String {
+async fn docker_logs(docker: &Docker, id: &str, stdout: bool, stderr: bool) -> String {
     let opcoes = LogsOptions::<String> {
-        stdout: true,
+        stdout,
         stderr,
         tail: "all".to_string(),
         ..Default::default()
@@ -223,12 +366,12 @@ async fn docker_logs(docker: &Docker, id: &str, stderr: bool) -> String {
     buffer
 }
 
-async fn local_deliver(
+async fn local_run(
     command: &str,
     env: &[(String, String)],
     timeout: Duration,
-    wants_stdout: bool,
-) -> Outcome {
+    capture: Capture,
+) -> ExecRun {
     let start = Instant::now();
 
     let mut cmd = Command::new(command);
@@ -242,19 +385,28 @@ async fn local_deliver(
 
     let filho = match cmd.spawn() {
         Ok(filho) => filho,
-        Err(e) => return failure_ms(&format!("executando command local: {e}"), start),
+        Err(e) => {
+            let detail = format!("executando command local: {e}");
+            return ExecRun {
+                detail: detail.clone(),
+                ms: start.elapsed().as_millis() as u64,
+                error: Some(detail),
+                ..Default::default()
+            };
+        }
     };
 
     match tokio::time::timeout(timeout, filho.wait_with_output()).await {
         Ok(Ok(output)) => {
             let ms = start.elapsed().as_millis() as u64;
-            let mut text = String::from_utf8_lossy(&output.stdout).to_string();
-            let error = String::from_utf8_lossy(&output.stderr);
-            if !error.is_empty() {
+            let stdout_full = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr_full = String::from_utf8_lossy(&output.stderr).to_string();
+            let mut text = stdout_full.clone();
+            if !stderr_full.is_empty() {
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(&error);
+                text.push_str(&stderr_full);
             }
 
             let code = output.status.code();
@@ -266,24 +418,39 @@ async fn local_deliver(
                 };
             }
 
-            let stdout = wants_stdout
-                .then(|| truncate_stdout(String::from_utf8_lossy(&output.stdout).as_ref()));
-
-            Outcome {
-                ok: code == Some(0),
+            ExecRun {
                 code,
+                stdout: if capture.stdout {
+                    stdout_full
+                } else {
+                    String::new()
+                },
+                stderr: if capture.stderr {
+                    stderr_full
+                } else {
+                    String::new()
+                },
                 detail,
                 ms,
-                stdout,
+                timed_out: false,
+                error: None,
             }
         }
-        Ok(Err(e)) => failure_ms(&format!("executando command local: {e}"), start),
-        Err(_) => Outcome {
-            ok: false,
+        Ok(Err(e)) => {
+            let detail = format!("executando command local: {e}");
+            ExecRun {
+                detail: detail.clone(),
+                ms: start.elapsed().as_millis() as u64,
+                error: Some(detail),
+                ..Default::default()
+            }
+        }
+        Err(_) => ExecRun {
             code: None,
             detail: format!("timeout of {}ms", timeout.as_millis()),
             ms: start.elapsed().as_millis() as u64,
-            stdout: None,
+            timed_out: true,
+            ..Default::default()
         },
     }
 }
@@ -354,16 +521,6 @@ fn failure(motivo: &str) -> Outcome {
         code: None,
         detail: motivo.to_string(),
         ms: 0,
-        stdout: None,
-    }
-}
-
-fn failure_ms(motivo: &str, start: Instant) -> Outcome {
-    Outcome {
-        ok: false,
-        code: None,
-        detail: motivo.to_string(),
-        ms: start.elapsed().as_millis() as u64,
         stdout: None,
     }
 }

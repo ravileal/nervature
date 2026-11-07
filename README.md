@@ -45,6 +45,7 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" event-hub
 
 - `POST /events/{topic}` — publica um event (JSON livre)
 - `POST /ingest?origem=<name>` — receives o payload cru do producer e roteia pelos tópicos (precisa de `--routes`; sem auth)
+- `POST /run` — executa um command no container descartável e devolve `{exit_code,stdout}` na mesma request (sem auth)
 - `POST /topics` — creates tópico
 - `GET  /topics` — lista tópicos com subscribers
 - `POST /topics/{topic}/subscribers` — creates subscriber
@@ -158,6 +159,47 @@ Um subscriber `kind: command` pode declarar para onde vai o **stdout** dele:
   validação responde 400 no create.
 - `GET /stream/stats` e a chave `stream` do `/status` mostram conexões por tópico e quantas
   mensagens foram publicadas/descartadas desde o boot.
+
+## `POST /run` — command síncrono
+
+O caminho de entrega por `command` **sem a entrega**: o chamador manda o nome do script, o hub sobe
+o mesmo container descartável (`--executor-image`, `--executor-network`, mount de
+`--executor-scripts` em `/scripts`, `--executor-env`), espera terminar e devolve o stdout na mesma
+request. Não há tópico, subscriber, attempt, retry nem linha em `deliveries`/`attempts`; a única
+marca é um `tracing::info!` por execução (`command`, `exit_code`, `ms`, `timed_out`).
+
+```bash
+curl -s -X POST localhost:8095/run -H 'content-type: application/json' \
+  -d '{"command":"torrent-health","event":{"info_hash":"..."},"timeout_ms":20000}'
+```
+
+```json
+{
+  "ok": true,
+  "command": "torrent-health",
+  "exit_code": 0,
+  "timed_out": false,
+  "ms": 812,
+  "stdout": "<stdout completo, sem corte>",
+  "stderr": "<fim do stderr, até 2000 chars>",
+  "result": { "verdict": "no_peers" }
+}
+```
+
+- `command` é obrigatório, 1..64 chars, `^[a-z0-9][a-z0-9._-]*$`, e viaja como `argv[1]` do runner —
+  nunca por shell.
+- `event` é obrigatório e precisa ser um objeto JSON; vira `EVENT_HUB_EVENT`. O env é o da entrega,
+  sem identidade de delivery: `EVENT_HUB_EVENT_ID` é o id (UUID v4) **daquela execução**,
+  `EVENT_HUB_ATTEMPT` é `"1"`, mais os `--executor-env`.
+- `timeout_ms` é opcional, inteiro positivo. Sem ele o timeout é
+  `min(--executor-timeout-ms, --run-timeout-max-ms)`; um valor acima do teto é **limitado**, não
+  recusado. O teto padrão é 60000 ms.
+- `200` = a execução aconteceu, qualquer que seja o exit code. `ok` é `exit_code == 0`.
+  `result` é o stdout parseado quando é objeto ou array; caso contrário `null`.
+- `timed_out: true` e `exit_code: null` quando o container precisou ser morto; `ok` é `false`.
+- `400 {"error":"..."}` para corpo inválido (validado antes de criar qualquer container).
+- `503 {"error":"docker unavailable: ..."}` quando o executor não está disponível.
+- **Sem autenticação**, como o resto do hub: é um endpoint da rede da stack, não da internet.
 
 ## Exemplos with curl
 

@@ -28,6 +28,7 @@ fn app_state(pool: SqlitePool) -> AppState {
         http: event_hub::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
         stream: event_hub::stream::StreamHub::new(),
+        executor: None,
     }
 }
 

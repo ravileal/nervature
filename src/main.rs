@@ -81,6 +81,13 @@ struct Args {
     #[arg(long, default_value_t = 60000)]
     executor_timeout_ms: u64,
 
+    /// Teto do `timeout_ms` de uma execução síncrona (`POST /run`), em ms.
+    ///
+    /// Um pedido acima do teto é limitado, não recusado. Run sem `timeout_ms` usa o menor entre
+    /// este teto e `--executor-timeout-ms`.
+    #[arg(long, default_value_t = 60000)]
+    run_timeout_max_ms: u64,
+
     /// Config of the fluxo of events: routes of the POST /ingest + secao `topics`, that the hub
     /// reconcilia in the boot (empty = routing and provisioning desligados)
     #[arg(long = "config", default_value = "")]
@@ -270,9 +277,13 @@ async fn main() -> Result<()> {
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
             scripts: executor_scripts.clone(),
+            run_timeout_max_ms: args.run_timeout_max_ms,
         },
         stream: stream.clone(),
     });
+    // O `/run` usa o MESMO executor do dispatcher; o `Arc` é compartilhado antes de o contexto
+    // ser movido para a task do dispatcher.
+    let ctx_run = ctx.clone();
 
     let fila = fila::FilaAviso::nova();
     let fila_dispatcher = fila.clone();
@@ -335,6 +346,7 @@ async fn main() -> Result<()> {
         http: event_hub::dashboard::probe_client()?,
         started: chrono::Utc::now(),
         stream,
+        executor: Some(ctx_run),
     };
 
     let app = api::router(estado);

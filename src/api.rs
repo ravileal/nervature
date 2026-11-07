@@ -21,6 +21,8 @@ use tracing::error;
 
 use crate::cache::SubscriberCache;
 use crate::db;
+use crate::destinations::command;
+use crate::destinations::{DeliveryContext, Executor};
 use crate::ingest::{self, ErrorIngest};
 use crate::models::{NewSubscriberRequest, NewTipoRequest};
 use crate::routes::EventsConfig;
@@ -44,6 +46,9 @@ pub struct AppState {
     /// Canal ao vivo (SSE). Produto separado das deliveries: sem banco, sem retry, sem
     /// histórico. Ver `src/stream.rs`.
     pub stream: crate::stream::StreamHub,
+    /// Executor do `POST /run` (execução síncrona). `None` = endpoint indisponível; o binário
+    /// sempre preenche, os testes que não exercitam `/run` deixam vazio.
+    pub executor: Option<Arc<DeliveryContext>>,
 }
 
 impl AppState {
@@ -63,6 +68,9 @@ pub fn router(state: AppState) -> Router {
         .route("/topics/{topic}/subscribers", post(create_subscriber))
         .route("/events/{topic}", post(receber_event))
         .route("/ingest", post(ingest))
+        // Execução síncrona: um command no container descartável, resposta com stdout/exit code.
+        // Não é delivery: nada vai para `deliveries`/`attempts`.
+        .route("/run", post(run_command))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
@@ -403,6 +411,192 @@ async fn publish_stream(
 
 async fn stream_stats(State(state): State<AppState>) -> impl IntoResponse {
     Json(state.stream.presence().to_json())
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /run — execução síncrona de um command.
+//
+// É o caminho de entrega sem a entrega: mesmo container descartável, mesma imagem, mesma rede,
+// mesmo env forwarding e a mesma função de ciclo de vida (`destinations::command::execute`).
+// Não existe tópico, subscriber, attempt nem retry — o chamador espera e recebe stdout/exit code.
+// ---------------------------------------------------------------------------------------------
+
+/// Corpo do `POST /run`. Tudo em `Value` para que cada violação tenha o seu 400, em vez do 422
+/// genérico do extractor de `Json<T>`.
+#[derive(Debug, Default, Deserialize)]
+struct RunRequest {
+    command: Option<Value>,
+    event: Option<Value>,
+    timeout_ms: Option<Value>,
+}
+
+#[derive(Debug)]
+struct RunValidado {
+    command: String,
+    event: Map<String, Value>,
+    timeout: Duration,
+}
+
+/// `^[a-z0-9][a-z0-9._-]*$`, 1..=64 chars. O nome vira `argv[1]` do runner, nunca passa por shell.
+fn comando_valido(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes[1..].iter().all(|b| {
+            matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_')
+        })
+}
+
+fn validar_run(
+    req: RunRequest,
+    timeout_default_ms: u64,
+    timeout_max_ms: u64,
+) -> Result<RunValidado, String> {
+    let command = match req.command {
+        Some(Value::String(name)) if !name.is_empty() => name,
+        Some(Value::String(_)) | None => return Err("command is required".to_string()),
+        Some(_) => return Err("command must be a string".to_string()),
+    };
+    if !comando_valido(&command) {
+        return Err(
+            "command invalid: use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$".to_string(),
+        );
+    }
+
+    let event = match req.event {
+        Some(Value::Object(event)) => event,
+        Some(_) => return Err("event must be a JSON object".to_string()),
+        None => return Err("event is required and must be a JSON object".to_string()),
+    };
+
+    let teto = timeout_max_ms.max(1);
+    let default = timeout_default_ms.min(teto).max(1);
+    let timeout = match req.timeout_ms {
+        None => default,
+        Some(Value::Number(number)) => match number.as_u64() {
+            Some(ms) if ms > 0 => ms.min(teto),
+            _ => return Err("timeout_ms must be a positive integer".to_string()),
+        },
+        Some(_) => return Err("timeout_ms must be a positive integer".to_string()),
+    };
+
+    Ok(RunValidado {
+        command,
+        event,
+        timeout: Duration::from_millis(timeout.max(1)),
+    })
+}
+
+/// `result`: stdout parseado quando é objeto ou array; qualquer outra coisa (texto, número,
+/// JSON inválido, stdout vazio) vira `null`. O hub não conserta nem re-serializa o JSON do command.
+fn resultado_do_stdout(stdout: &str) -> Value {
+    match serde_json::from_str::<Value>(stdout) {
+        Ok(value) if value.is_object() || value.is_array() => value,
+        _ => Value::Null,
+    }
+}
+
+/// Fim do stderr, em chars (o começo de um traceback é o que menos importa para quem pediu).
+fn cauda(texto: &str, limite: usize) -> String {
+    let chars: Vec<char> = texto.chars().collect();
+    let total = chars.len();
+    if total <= limite {
+        return texto.to_string();
+    }
+    chars[total - limite..].iter().collect()
+}
+
+async fn run_command(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(ctx) = state.executor.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "run unavailable: executor not configured" })),
+        )
+            .into_response();
+    };
+
+    if let Executor::Unavailable(motivo) = &ctx.executor {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": format!("docker unavailable: {motivo}") })),
+        )
+            .into_response();
+    }
+
+    let req: RunRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("body is not valid JSON: {e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    let validado = match validar_run(req, ctx.config.timeout_ms, ctx.config.run_timeout_max_ms) {
+        Ok(validado) => validado,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+        }
+    };
+
+    let event = Value::Object(validado.event);
+    let run_id = command::novo_id_run();
+    let mut env = vec![
+        ("EVENT_HUB_EVENT_ID".to_string(), run_id),
+        ("EVENT_HUB_ATTEMPT".to_string(), "1".to_string()),
+        (
+            "EVENT_HUB_EVENT".to_string(),
+            serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string()),
+        ),
+    ];
+    env.extend(command::env_do_executor(&ctx.config));
+
+    let run = command::execute(
+        &ctx.executor,
+        &ctx.config,
+        &validado.command,
+        &env,
+        validado.timeout,
+        command::Capture {
+            stdout: true,
+            stderr: true,
+            combined: false,
+        },
+    )
+    .await;
+
+    tracing::info!(
+        command = %validado.command,
+        exit_code = ?run.code,
+        ms = run.ms,
+        timed_out = run.timed_out,
+        "run"
+    );
+
+    // Falha de transporte: o comando não chegou a rodar (create/start/spawn). Timeout é outra
+    // coisa: a execução começou, então vira 200 com `timed_out: true`.
+    if let Some(error) = run.error {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error })))
+            .into_response();
+    }
+
+    let result = resultado_do_stdout(&run.stdout);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": run.code == Some(0),
+            "command": validado.command,
+            "exit_code": run.code,
+            "timed_out": run.timed_out,
+            "ms": run.ms,
+            "stdout": run.stdout,
+            "stderr": cauda(&run.stderr, 2000),
+            "result": result,
+        })),
+    )
+        .into_response()
 }
 
 fn validar_destination(req: &NewSubscriberRequest) -> Result<(), String> {
@@ -799,8 +993,11 @@ async fn retry_delivery(
 
 #[cfg(test)]
 mod tests {
-    use super::idempotency_key;
+    use super::{
+        cauda, comando_valido, idempotency_key, resultado_do_stdout, validar_run, RunRequest,
+    };
     use axum::http::{HeaderMap, HeaderValue};
+    use serde_json::{json, Value};
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -841,5 +1038,110 @@ mod tests {
     fn value_is_trimmed() {
         let map = headers(&[("X-Idempotency", "  abc  ")]);
         assert_eq!(idempotency_key(&map), Some("abc".to_string()));
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // POST /run — validação, parsing do result e clamp do timeout.
+    // ---------------------------------------------------------------------------------------
+
+    fn req(command: Value, event: Value, timeout: Value) -> RunRequest {
+        RunRequest {
+            command: (command != Value::Null).then_some(command),
+            event: (event != Value::Null).then_some(event),
+            timeout_ms: (timeout != Value::Null).then_some(timeout),
+        }
+    }
+
+    fn validar(command: Value, event: Value, timeout: Value) -> Result<super::RunValidado, String> {
+        validar_run(req(command, event, timeout), 20_000, 60_000)
+    }
+
+    #[test]
+    fn run_command_pattern_accepts_the_contract_examples() {
+        for name in ["echo", "echo.py", "a", "torrent-health", "a0._-"] {
+            assert!(comando_valido(name), "{name} deveria ser válido");
+        }
+        assert!(comando_valido(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn run_command_pattern_rejects_everything_else() {
+        for name in [
+            "",
+            "-echo",
+            ".echo",
+            "Echo",
+            "echo py",
+            "echo/py",
+            "echo\npy",
+            &"a".repeat(65),
+        ] {
+            assert!(!comando_valido(name), "{name:?} deveria ser inválido");
+        }
+    }
+
+    #[test]
+    fn run_400_when_command_is_missing_empty_or_not_a_string() {
+        assert!(validar(Value::Null, json!({"a": 1}), Value::Null).is_err());
+        assert!(validar(json!(""), json!({"a": 1}), Value::Null).is_err());
+        assert!(validar(json!(42), json!({"a": 1}), Value::Null).is_err());
+        assert!(validar(json!("Echo"), json!({"a": 1}), Value::Null).is_err());
+    }
+
+    #[test]
+    fn run_400_when_event_is_absent_or_not_an_object() {
+        assert!(validar(json!("echo"), Value::Null, Value::Null).is_err());
+        assert!(validar(json!("echo"), json!([1, 2]), Value::Null).is_err());
+        assert!(validar(json!("echo"), json!("texto"), Value::Null).is_err());
+        assert!(validar(json!("echo"), json!(null), Value::Null).is_err());
+    }
+
+    #[test]
+    fn run_400_when_timeout_is_not_a_positive_integer() {
+        for timeout in [json!(0), json!(-1), json!(1.5), json!("1000"), json!(true)] {
+            assert!(
+                validar(json!("echo"), json!({"a": 1}), timeout.clone()).is_err(),
+                "{timeout} deveria ser recusado"
+            );
+        }
+    }
+
+    #[test]
+    fn run_default_timeout_is_the_smaller_of_executor_and_run_cap() {
+        let padrao = validar(json!("echo"), json!({"a": 1}), Value::Null).expect("válido");
+        assert_eq!(padrao.timeout.as_millis(), 20_000);
+
+        let cap_menor = validar_run(req(json!("echo"), json!({"a": 1}), Value::Null), 90_000, 25_000)
+            .expect("válido");
+        assert_eq!(cap_menor.timeout.as_millis(), 25_000);
+    }
+
+    #[test]
+    fn run_requested_timeout_is_clamped_not_rejected() {
+        let pedido = validar(json!("echo"), json!({"a": 1}), json!(120_000)).expect("válido");
+        assert_eq!(pedido.timeout.as_millis(), 60_000);
+
+        let menor = validar(json!("echo"), json!({"a": 1}), json!(750)).expect("válido");
+        assert_eq!(menor.timeout.as_millis(), 750);
+    }
+
+    #[test]
+    fn run_result_parses_object_and_array_only() {
+        assert_eq!(
+            resultado_do_stdout(r#"{"verdict":"no_peers"}"#),
+            json!({"verdict": "no_peers"})
+        );
+        assert_eq!(resultado_do_stdout("[1,2]"), json!([1, 2]));
+        assert_eq!(resultado_do_stdout("\"texto\""), Value::Null);
+        assert_eq!(resultado_do_stdout("42"), Value::Null);
+        assert_eq!(resultado_do_stdout("not json"), Value::Null);
+        assert_eq!(resultado_do_stdout(""), Value::Null);
+    }
+
+    #[test]
+    fn run_stderr_is_the_tail() {
+        assert_eq!(cauda("abc", 2000), "abc");
+        assert_eq!(cauda("abcdef", 3), "def");
+        assert_eq!(cauda("ação", 2), "ão");
     }
 }

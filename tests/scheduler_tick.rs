@@ -190,6 +190,7 @@ fn spawn_dispatcher(pool: &SqlitePool, fila: FilaAviso) {
             timeout_ms: 5_000,
             env: Vec::new(),
             scripts: String::new(),
+            run_timeout_max_ms: 60_000,
         },
         stream: event_hub::stream::StreamHub::new(),
     });

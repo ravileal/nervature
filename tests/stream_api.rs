@@ -47,6 +47,7 @@ fn estado(pool: SqlitePool, stream: StreamHub) -> AppState {
         http: event_hub::dashboard::probe_client().expect("cliente de probe"),
         started: Utc::now(),
         stream,
+        executor: None,
     }
 }
 
@@ -255,6 +256,7 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
             timeout_ms: 10_000,
             env: Vec::new(),
             scripts: String::new(),
+            run_timeout_max_ms: 60_000,
         },
         stream: stream.clone(),
     });
