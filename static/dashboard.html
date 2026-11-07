@@ -93,6 +93,7 @@
   .legend span{display:inline-flex;align-items:center;gap:5px}
   .legend i{width:8px;height:8px;border-radius:50%;display:inline-block}
   .legend i.ok{background:var(--ok)} .legend i.bad{background:var(--bad)} .legend i.idle{background:#4b5f75}
+  .legend i.warn{background:var(--warn)}
   .node.sel .body{stroke-width:3}
   .node.sel .halo{opacity:.4}
 
@@ -116,6 +117,51 @@
   .right .sub{font-size:11px;color:var(--mut);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .empty{padding:11px 12px;color:var(--mut);font-size:13px}
   .retired{opacity:.55}
+
+  /* ---- sequence (event flow) ---- */
+  .seq{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  .seq-head{padding:9px 12px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .seq-head select{
+    font:inherit;font-size:12.5px;color:var(--txt);background:var(--card2);border:1px solid var(--line);
+    border-radius:9px;padding:6px 8px;min-width:0;flex:1 1 140px;
+  }
+  .seq-head .stamp{font-size:11px;color:var(--mut);white-space:nowrap}
+  .ev{display:flex;gap:9px;padding:0 12px}
+  .ev + .ev{border-top:1px solid rgba(34,48,64,.55)}
+  .ev .when{flex:0 0 46px;text-align:right;font-size:11px;color:var(--mut);font-variant-numeric:tabular-nums;padding:9px 0 0}
+  /* A coluna da esquerda E' a lifeline: sem folga no cartao, a linha atravessa os events e vira
+     o eixo de tempo da sequencia. As setas saem dela. */
+  .ev .lane{flex:1;min-width:0;border-left:2px solid rgba(100,116,139,.45);padding:8px 0 9px 10px}
+  .ev.ok .lane{border-left-color:rgba(52,211,153,.55)}
+  .ev.warn .lane{border-left-color:rgba(251,191,36,.55)}
+  .ev.bad .lane{border-left-color:rgba(248,113,113,.6)}
+  .ev.nested{margin-left:14px}
+  .ev.nested .lane{border-left-style:dashed}
+  .src-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--mut)}
+  .src{font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;border-radius:5px;padding:1px 5px;background:var(--card2);color:var(--mut)}
+  .src.activity{background:#12283f;color:#93c5fd}
+  .src.command{background:#2a2210;color:#fcd34d}
+  .src.http{background:#0f2a22;color:#6ee7b7}
+  .cause{font-size:10.5px;color:#93c5fd;white-space:nowrap}
+  .ev-id{margin-left:auto;color:#4b5f75;font-variant-numeric:tabular-nums}
+  .msg{display:flex;align-items:baseline;gap:6px;min-width:0;margin-top:6px}
+  .msg .arr{flex:0 0 auto;color:var(--mut);font-size:12px}
+  .msg .what{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .msg.topic .what{
+    font:600 12.5px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#bfdbfe;
+  }
+  .deliveries{list-style:none;margin:3px 0 0;padding:0}
+  .deliveries li{display:flex;align-items:baseline;gap:6px;min-width:0;margin-top:3px;font-size:12.5px}
+  .deliveries .br{flex:0 0 auto;color:#3f5570;font-size:11.5px}
+  .deliveries .who{font-weight:560;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .deliveries .st{font-size:11px;white-space:nowrap;margin-left:auto;font-variant-numeric:tabular-nums}
+  .deliveries .st.ok{color:var(--ok)} .deliveries .st.warn{color:var(--warn)}
+  .deliveries .st.bad{color:var(--bad)} .deliveries .st.off{color:var(--mut)}
+  .deliveries .note{margin-left:0;color:var(--mut)}
+  @media(max-width:430px){
+    .ev .when{flex-basis:38px;font-size:10.5px}
+    .deliveries .badge{display:none}
+  }
 
   /* ---- schedules ---- */
   .sched{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
@@ -214,6 +260,7 @@
   <div class="seg" role="tablist">
     <button id="tab-graph" class="on" role="tab" aria-selected="true">Graph</button>
     <button id="tab-list" role="tab" aria-selected="false">List</button>
+    <button id="tab-seq" role="tab" aria-selected="false">Sequence</button>
   </div>
   <button id="fit" class="icon-btn" title="fit the whole graph">fit</button>
 </div>
@@ -237,6 +284,23 @@
     <div class="empty-graph" id="empty-graph" hidden>no topics declared</div>
   </div>
   <div id="view-list" class="view" hidden></div>
+  <div id="view-seq" class="view" hidden>
+    <div class="seq">
+      <div class="seq-head">
+        <select id="seq-topic" aria-label="topic filter"></select>
+        <select id="seq-per" aria-label="events per topic"></select>
+        <span class="stamp" id="seq-stamp"></span>
+      </div>
+      <div id="seq-list"></div>
+    </div>
+    <div class="legend">
+      <span><i class="ok"></i>delivered</span>
+      <span><i class="warn"></i>queued / retrying</span>
+      <span><i class="bad"></i>failed</span>
+      <span><i class="idle"></i>no subscriber</span>
+      <span>· time runs top to bottom</span>
+    </div>
+  </div>
 </main>
 
 <section id="schedules-section">
@@ -562,6 +626,7 @@ function render(d){
 
   syncNodes(d);
   renderList(d);
+  syncSeqTopics();
   renderSchedules(d);
   renderAnchors(d.anchors);
   if(TRACE.key) loadTrace();
@@ -663,6 +728,157 @@ function renderList(d){
   }).join("") : '<div class="empty">no topics declared</div>';
   $("view-list").innerHTML = '<h2>Connection points</h2>' + html;
 }
+
+// ---------------------------------------------------------------- sequence view
+
+// Fluxo dos events: um cartao por EVENT, com as entregas dele embaixo. O `/deliveries` responde
+// por ENTREGA (um event com tres destinos aparece tres vezes, sem o horario do event e sem os
+// events que nao tem subscriber nenhum), entao a fonte aqui e' o `/flow`, que corta a janela POR
+// TOPICO — num hub com sampler de 15 s, um `LIMIT` global devolveria so' os ticks do mesmo topico.
+// Nada nesta tela e' animacao sintetica: cada linha e' uma delivery ou um event que existe no banco.
+let FLOW = {data: null, inflight: false, per: 3, topic: "", last: 0};
+let CURRENT = "graph";
+
+const PER_OPTIONS = [3, 5, 10];
+
+function flowState(status, attempts){
+  if(status === "delivered") return {k:"ok", label:"delivered"};
+  if(status === "pending" || status === "delivering") return {k:"warn", label:status};
+  if(status === "temporary_failure"){
+    return {k:"warn", label:"retrying" + (attempts > 1 ? " " + attempts + "x" : "")};
+  }
+  if(status === "permanent_failure" || status === "failed"){
+    return {k:"bad", label:String(status).replace("permanent_", "")};
+  }
+  return {k:"off", label:status || "unknown"};
+}
+
+const RANK = {bad: 3, warn: 2, ok: 1, off: 0};
+
+// Cor do cartao = pior entrega dele. Um event que ainda nao teve entrega fica neutro, nao "ok".
+function flowEventState(ev){
+  let pior = "off";
+  for(const d of (ev.deliveries || [])){
+    const k = flowState(d.status, d.attempts).k;
+    if((RANK[k] || 0) > (RANK[pior] || 0)) pior = k;
+  }
+  return pior;
+}
+
+function hhmmss(iso){
+  const t = new Date(iso);
+  if(Number.isNaN(t.getTime())) return "";
+  return [t.getHours(), t.getMinutes(), t.getSeconds()]
+    .map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+function flowRow(ev, ids){
+  const k = flowEventState(ev);
+  const src = ev.source || {kind: "http", name: null};
+  // Encadeamento: um event publicado pelo sink `outputs` de um command carrega o event de origem.
+  // Se a origem esta na janela, o cartao entra recuado; se ja' saiu, o vinculo aparece pelo numero.
+  const nested = !!(ev.cause && ids.has(ev.cause.event_id));
+  const causa = ev.cause
+    ? '<span class="cause">↰ #' + esc(ev.cause.event_id) +
+      (ev.cause.subscriber ? " via " + esc(ev.cause.subscriber) : "") + '</span>'
+    : "";
+
+  const subs = ev.deliveries || [];
+  const entregas = subs.length ? subs.map((d, i) => {
+    const st = flowState(d.status, d.attempts);
+    const bits = [st.label];
+    if(d.ms != null) bits.push(fmtDur(d.ms));
+    else if(d.attempts > 1) bits.push(d.attempts + " attempts");
+    if(d.exit_code != null && d.exit_code !== 0) bits.push("exit " + d.exit_code);
+    return '<li><span class="br">' + (i === subs.length - 1 ? "└▶" : "├▶") + '</span>' +
+      '<span class="who" title="' + esc(d.subscriber) + '">' + esc(d.subscriber) + '</span>' +
+      '<span class="badge">' + esc(d.kind) + '</span>' +
+      '<span class="st ' + st.k + '">' + esc(bits.join(" · ")) + '</span></li>';
+  }).join("") : '<li class="note">no subscriber on this topic</li>';
+
+  return '<div class="ev ' + k + (nested ? " nested" : "") + '">' +
+    '<div class="when">' + esc(hhmmss(ev.received_em)) + '</div>' +
+    '<div class="lane">' +
+      '<div class="src-row"><span class="src ' + esc(src.kind) + '">' + esc(src.kind) + '</span>' +
+        (src.name ? '<span>' + esc(src.name) + '</span>' : "") + causa +
+        '<span class="ev-id">#' + esc(ev.id) + '</span></div>' +
+      '<div class="msg topic"><span class="arr">→</span>' +
+        '<span class="what" title="' + esc(ev.topic) + '">' + esc(ev.topic) + '</span></div>' +
+      '<ul class="deliveries">' + entregas + '</ul>' +
+    '</div></div>';
+}
+
+function renderFlow(){
+  const d = FLOW.data || {};
+  const events = d.events || [];
+  const ids = new Set(events.map((e) => e.id));
+  $("seq-stamp").textContent = events.length
+    ? events.length + " events · " + (d.per_topic || FLOW.per) + "/topic"
+    : "no events";
+  $("seq-list").innerHTML = events.length
+    ? events.map((e) => flowRow(e, ids)).join("")
+    : '<div class="empty">no events yet</div>';
+}
+
+// A lista de topicos vem do `/status` (a mesma que alimenta o grafo); reconstruir so' quando ela
+// muda, senao cada refresh de 10 s fecharia o select aberto no celular.
+function syncSeqTopics(){
+  const topics = (M.data && M.data.topics) || [];
+  const nomes = topics.map((t) => t.name);
+  if(FLOW.topic && nomes.indexOf(FLOW.topic) < 0){
+    FLOW.topic = "";
+    try{ localStorage.removeItem("hub.seq.topic"); }catch(_){}
+  }
+  const sel = $("seq-topic");
+  const sig = nomes.join("|");
+  if(sel.dataset.sig === sig) return;
+  sel.dataset.sig = sig;
+  sel.innerHTML = '<option value="">all topics</option>' + nomes.map((n) =>
+    '<option value="' + esc(n) + '"' + (n === FLOW.topic ? " selected" : "") + '>' +
+    esc(n) + '</option>').join("");
+}
+
+async function loadFlow(force){
+  if(FLOW.inflight) return;
+  // O boot chama a sequencia duas vezes (o `/status` que volta e a troca de aba). A guarda evita
+  // dois fetches no mesmo instante; a escolha do usuario (`force`) passa por cima dela.
+  if(!force && Date.now() - FLOW.last < 1500) return;
+  FLOW.inflight = true;
+  FLOW.last = Date.now();
+  const url = "flow?per_topic=" + FLOW.per +
+    (FLOW.topic ? "&topic=" + encodeURIComponent(FLOW.topic) : "");
+  try{
+    const r = await fetch(url, {cache: "no-store"});
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    FLOW.data = await r.json();
+    renderFlow();
+  }catch(e){
+    $("seq-list").innerHTML = '<div class="empty">flow unavailable: ' + esc(e.message) + '</div>';
+  }finally{
+    FLOW.inflight = false;
+  }
+}
+
+try{
+  const per = Number(localStorage.getItem("hub.seq.per"));
+  if(PER_OPTIONS.indexOf(per) >= 0) FLOW.per = per;
+  FLOW.topic = localStorage.getItem("hub.seq.topic") || "";
+}catch(_){}
+
+$("seq-per").innerHTML = PER_OPTIONS.map((n) =>
+  '<option value="' + n + '"' + (n === FLOW.per ? " selected" : "") + '>' + n + "/topic</option>").join("");
+
+$("seq-per").addEventListener("change", (ev) => {
+  FLOW.per = Number(ev.target.value) || 3;
+  try{ localStorage.setItem("hub.seq.per", String(FLOW.per)); }catch(_){}
+  loadFlow(true);
+});
+
+$("seq-topic").addEventListener("change", (ev) => {
+  FLOW.topic = ev.target.value;
+  try{ localStorage.setItem("hub.seq.topic", FLOW.topic); }catch(_){}
+  loadFlow(true);
+});
 
 // ---------------------------------------------------------------- schedules
 
@@ -1128,20 +1344,31 @@ window.addEventListener("resize", () => {
 
 // ---------------------------------------------------------------- views
 
+// Tres visoes: grafo (padrao), lista e sequencia. `CURRENT` existe porque a sequencia precisa
+// saber que esta' na tela para se atualizar no mesmo tick de 10 s do `/status`.
+const VIEWS = ["graph", "list", "seq"];
+
 function showView(name){
-  const graph = name !== "list";
-  $("view-graph").hidden = !graph;
-  $("view-list").hidden = graph;
-  $("tab-graph").classList.toggle("on", graph);
-  $("tab-list").classList.toggle("on", !graph);
-  $("tab-graph").setAttribute("aria-selected", String(graph));
-  $("tab-list").setAttribute("aria-selected", String(!graph));
-  $("fit").style.visibility = graph ? "visible" : "hidden";
+  if(VIEWS.indexOf(name) < 0) name = "graph";
+  CURRENT = name;
+  for(const v of VIEWS){
+    $("view-" + v).hidden = v !== name;
+    $("tab-" + v).classList.toggle("on", v === name);
+    $("tab-" + v).setAttribute("aria-selected", String(v === name));
+  }
+  $("fit").style.visibility = name === "graph" ? "visible" : "hidden";
   try{ localStorage.setItem("hub.view", name); }catch(_){}
-  if(graph) fit();
+  if(name === "graph") fit();
+  if(name === "seq"){
+    // A lista de topicos e a janela de events vem de rotas diferentes: sem o `/status` carregado
+    // o select nasce vazio, e o proximo tick de 10 s corrige.
+    syncSeqTopics();
+    loadFlow();
+  }
 }
 $("tab-graph").addEventListener("click", () => showView("graph"));
 $("tab-list").addEventListener("click", () => showView("list"));
+$("tab-seq").addEventListener("click", () => showView("seq"));
 
 $("trace-anchor").addEventListener("change", (ev) => selectAnchor(ev.target.value));
 
@@ -1165,7 +1392,7 @@ $("trace-chips").addEventListener("click", (ev) => {
 
 let startView = "graph";
 try{ startView = localStorage.getItem("hub.view") || "graph"; }catch(_){}
-showView(startView === "list" ? "list" : "graph");
+showView(VIEWS.indexOf(startView) >= 0 ? startView : "graph");
 
 // ---------------------------------------------------------------- poll
 
@@ -1175,6 +1402,9 @@ async function load(){
     if(!r.ok) throw new Error("HTTP " + r.status);
     render(await r.json());
     $("banner").style.display = "none";
+    // A sequencia vive de outra rota: o tick do `/status` tambem a atualiza, senao ela so' mudaria
+    // ao trocar de aba.
+    if(CURRENT === "seq") loadFlow();
   }catch(e){
     $("banner").style.display = "block";
     $("banner").textContent = "hub unreachable: " + e.message;

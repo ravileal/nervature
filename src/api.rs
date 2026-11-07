@@ -76,6 +76,8 @@ pub fn router(state: AppState) -> Router {
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
         .route("/proxied", get(list_proxied))
         .route("/trace", get(get_trace))
+        // Visao de sequencia do dashboard: events recentes com o fan-out de cada um.
+        .route("/flow", get(get_flow))
         // Stream ao vivo (SSE): produto separado das deliveries — sem banco, sem retry.
         .route("/stream", get(stream_live))
         .route("/stream/stats", get(stream_stats))
@@ -841,6 +843,35 @@ async fn list_proxied(
     .await
     {
         Ok(itens) => json_status(StatusCode::OK, &itens),
+        Err(e) => error_internal(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FiltroFlow {
+    per_topic: Option<i64>,
+    topic: Option<String>,
+}
+
+/// Visao de sequencia do dashboard: os events mais recentes (os `per_topic` ultimos de cada
+/// topico) com as entregas de cada um, do mais antigo para o mais novo.
+///
+/// A janela e' por topico de proposito: um `LIMIT` global num hub com sampler devolve so' os ticks
+/// do mesmo topico e esconde o resto da topologia. `per_topic` e' limitado a 20 para a tela nao
+/// receber uma consulta sem teto.
+async fn get_flow(
+    State(state): State<AppState>,
+    Query(filtro): Query<FiltroFlow>,
+) -> impl IntoResponse {
+    let per_topic = filtro.per_topic.unwrap_or(3).clamp(1, 20);
+    match db::list_flow(&state.pool, per_topic, filtro.topic.as_deref()).await {
+        Ok(events) => {
+            let total = events.len();
+            json_status(
+                StatusCode::OK,
+                &json!({ "per_topic": per_topic, "events_total": total, "events": events }),
+            )
+        }
         Err(e) => error_internal(&e),
     }
 }

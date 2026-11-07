@@ -56,6 +56,7 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" event-hub
 - `GET  /` — dashboard (página única; mede na hora se cada destino está de pé)
 - `GET  /status` — JSON que alimenta o dashboard
 - `GET  /trace?tvdb=|torrent=|tmdb=|imdb=|path=` — linha do tempo de um título (proxy + hub + entregas)
+- `GET  /flow?per_topic=&topic=` — os events recentes com o fan-out de cada um (visão de sequência)
 - `POST /stream/{topic}` — publica no canal ao vivo (sem banco, sem retry); corpo = um objeto ou um lote
 - `GET  /stream?topic=a,b` — assina o canal ao vivo (SSE)
 - `GET  /stream/stats` — presença: conexões abertas, publicadas e descartadas
@@ -76,7 +77,7 @@ no request**, não inferido do histórico:
 O probe roda de dentro da rede do Docker (os names `translator`, `sonarr` só
 resolvem ali), e a página busca `/status` com `cache: no-store`.
 
-A página tem duas visões, no mesmo HTML (sem build de front, sem CDN):
+A página tem três visões, no mesmo HTML (sem build de front, sem CDN):
 
 - **Graph** (padrão): `hub` no centro, um nó por topic e um nó por subscriber
   (o mesmo subscriber aparece uma vez só, ligado a todos os topics que o
@@ -87,6 +88,19 @@ A página tem duas visões, no mesmo HTML (sem build de front, sem CDN):
   pinch/scroll para o zoom e tocar num nó para ver a ficha (destino, probe em
   ms, última delivery, contagem de events).
 - **List**: a mesma informação em cartões, para leitura rápida no celular.
+- **Sequence**: o fluxo dos events no tempo, um cartão por event — quem publicou
+  (atividade do agendador, `command` de um sink `outputs`, ou HTTP), o topic em
+  que entrou e cada entrega que ele criou, na ordem em que aconteceram. A
+  entrega mostra o estado e a duração **medida** da última tentativa
+  (`attempts.ms`); event encadeado (publicado pelo stdout de um command) entra
+  recuado com o `#id` do event de origem, e topic sem subscriber aparece com
+  `no subscriber on this topic` em vez de desaparecer.
+
+A janela da sequência é **por topic** (`per_topic`, padrão 3, teto 20), não um
+`LIMIT` global: num hub com sampler de 15s os últimos 40 events seriam 40 ticks
+do mesmo topic e nenhum fluxo real entraria na tela. A fonte é `/flow`, que
+responde por event; `/deliveries` responde por entrega e desenharia o mesmo
+event três vezes, sem horário e sem os events sem destino.
 
 `/status` publica, por topic, `events` (total recebido) e `last_event_at`; o
 total é o que permite a contagem por diferença — sem ele a animação teria que
