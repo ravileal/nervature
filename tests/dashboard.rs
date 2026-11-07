@@ -53,6 +53,7 @@ fn sub(name: &str, kind: &str, url: Option<String>, command: Option<&str>) -> Ne
         timeout_ms: None,
         output_kind: None,
         output_topic: None,
+        outputs: None,
     }
 }
 

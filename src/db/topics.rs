@@ -60,6 +60,11 @@ pub async fn list_topics(pool: &SqlitePool) -> Result<Vec<TopicComAssinantes>> {
                 timeout_ms: a.timeout_ms,
                 output_kind: a.output_kind.clone(),
                 output_topic: a.output_topic.clone(),
+                outputs: crate::outputs::from_stored(
+                    a.outputs.as_deref(),
+                    a.output_kind.as_deref(),
+                    a.output_topic.as_deref(),
+                ),
             })
             .collect();
 

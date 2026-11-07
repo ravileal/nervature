@@ -86,7 +86,7 @@ pub async fn deliver(
 
     let timeout = duracao_timeout(subscriber.timeout_ms, ctx.config.timeout_ms);
     // Só quem declarou um output paga a segunda leitura do log (stdout puro) no caminho Docker.
-    let wants_stdout = subscriber.stream_topic().is_some();
+    let wants_stdout = !subscriber.sinks().is_empty();
     let mut env = montar_env(event, attempt_number);
     env.extend(env_do_executor(&ctx.config));
 

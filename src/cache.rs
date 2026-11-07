@@ -23,15 +23,14 @@ pub struct CachedSubscriber {
     /// `Some("stream")` quando o stdout do command vira mensagem no stream.
     pub output_kind: Option<String>,
     pub output_topic: Option<String>,
+    /// Sinks resolvidos: `outputs` da linha + par legado normalizado. Vazio = nada é publicado.
+    pub outputs: Vec<crate::outputs::OutputSink>,
 }
 
 impl CachedSubscriber {
-    /// Tópico do stream que deve receber o stdout deste subscriber, se ele declarou um.
-    pub fn stream_topic(&self) -> Option<&str> {
-        match self.output_kind.as_deref() {
-            Some("stream") => self.output_topic.as_deref(),
-            _ => None,
-        }
+    /// Destinos declarados, na ordem em que foram gravados.
+    pub fn sinks(&self) -> &[crate::outputs::OutputSink] {
+        &self.outputs
     }
 }
 
@@ -87,8 +86,13 @@ impl SubscriberCache {
                 kind: DestinationKind::from_db(&subscriber.kind),
                 command: subscriber.command,
                 timeout_ms: subscriber.timeout_ms,
-                output_kind: subscriber.output_kind,
-                output_topic: subscriber.output_topic,
+                output_kind: subscriber.output_kind.clone(),
+                output_topic: subscriber.output_topic.clone(),
+                outputs: crate::outputs::from_stored(
+                    subscriber.outputs.as_deref(),
+                    subscriber.output_kind.as_deref(),
+                    subscriber.output_topic.as_deref(),
+                ),
             };
 
             by_topic.entry(topic_name).or_default().push(cached.clone());

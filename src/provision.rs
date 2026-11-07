@@ -55,8 +55,24 @@ impl Summary {
     }
 }
 
-fn para_request(cfg: &SubscriberConfig) -> NewSubscriberRequest {
-    NewSubscriberRequest {
+/// Builds the create/PATCH-shaped request of one subscriber of the file.
+///
+/// The legacy `output_kind`/`output_topic` pair is normalized into a single
+/// `{"kind":"stream", ...}` sink and written to the `outputs` column; a subscriber that declares
+/// both shapes is ambiguous and refuses the boot (same rule as the create route).
+///
+/// Sinks that are shaped right but point at a missing `event` topic are rejected by the caller,
+/// which owns the map of known topics.
+fn para_request(cfg: &SubscriberConfig) -> Result<NewSubscriberRequest> {
+    let sinks = crate::outputs::resolve(
+        &cfg.kind,
+        cfg.outputs.as_deref(),
+        cfg.output_kind.as_deref(),
+        cfg.output_topic.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("subscriber {}: {}", cfg.name, e))?;
+
+    Ok(NewSubscriberRequest {
         name: cfg.name.clone(),
         url: cfg.url.clone(),
         secret: cfg.secret.clone(),
@@ -65,9 +81,36 @@ fn para_request(cfg: &SubscriberConfig) -> NewSubscriberRequest {
         kind: cfg.kind.clone(),
         command: cfg.command.clone(),
         timeout_ms: cfg.timeout_ms,
-        output_kind: cfg.output_kind.clone(),
-        output_topic: cfg.output_topic.clone(),
+        output_kind: None,
+        output_topic: None,
+        outputs: Some(sinks),
+    })
+}
+
+/// `kind=event` só publica num tópico que existe: o event cairia em `unclassified` silencioso.
+///
+/// `topics` é o mapa nome→id já carregado do banco (mais os criados nesta passada) — o mesmo que
+/// o reconcile usa para casar subscribers, então não há uma segunda fonte de verdade.
+fn validar_outputs(
+    name: &str,
+    req: &NewSubscriberRequest,
+    topics: &BTreeMap<String, i64>,
+) -> Result<()> {
+    for sink in req
+        .outputs
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|sink| sink.kind == crate::outputs::EVENT)
+    {
+        if !topics.contains_key(&sink.topic) {
+            anyhow::bail!(
+                "subscriber {name}: output event topic '{}' does not exist in the `topics` section",
+                sink.topic
+            );
+        }
     }
+    Ok(())
 }
 
 /// Compara the that the file pede with the that is in the banco.
@@ -79,8 +122,7 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || atual.url != req.url
         || atual.command != req.command
         || atual.timeout_ms != req.timeout_ms
-        || atual.output_kind != req.output_kind
-        || atual.output_topic != req.output_topic
+        || !crate::outputs::same(&atual.outputs, req.outputs.as_deref().unwrap_or(&[]))
         || atual.max_attempts != req.max_attempts.unwrap_or(5)
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
 }
@@ -263,7 +305,9 @@ pub async fn aplicar(
             .unwrap_or(&empty);
 
         for cfg in &topic.subscribers {
-            let req = para_request(cfg);
+            let req = para_request(cfg)?;
+            // Roda mesmo em dry_run: um arquivo com output quebrado não pode "passar no teste".
+            validar_outputs(&cfg.name, &req, &ids)?;
             match atuais.iter().find(|a| a.name == cfg.name) {
                 None => {
                     if dry_run {

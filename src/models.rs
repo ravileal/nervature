@@ -46,10 +46,13 @@ pub struct Subscriber {
     pub kind: String,
     pub command: Option<String>,
     pub timeout_ms: Option<i64>,
-    /// Ferramenta de output do command: hoje só `stream` (fan-out ao vivo).
+    /// Ferramenta de output do command: legado, só `stream` (fan-out ao vivo).
     pub output_kind: Option<String>,
-    /// Tópico do stream que recebe o stdout do command.
+    /// Tópico do stream que recebe o stdout do command (legado, par de `output_kind`).
     pub output_topic: Option<String>,
+    /// Destinos declarados do stdout (`[{"kind":"event"|"stream","topic":"..."}]`), em JSON.
+    /// Quando presente é a fonte da verdade; o par acima só vale para linhas antigas.
+    pub outputs: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -140,9 +143,15 @@ pub struct NewSubscriberRequest {
     pub kind: String,
     pub command: Option<String>,
     pub timeout_ms: Option<i64>,
-    /// Ferramenta de output do stdout do command. Hoje: `stream`.
+    /// Ferramenta de output do stdout do command. Legado: use `outputs`.
     pub output_kind: Option<String>,
+    /// Tópico do stream que recebe o stdout do command. Legado: use `outputs`.
     pub output_topic: Option<String>,
+    /// Destinos declarados do stdout: `[{"kind":"event"|"stream","topic":"..."}]`.
+    ///
+    /// Lista vazia = ausente. Declarar isto junto do par legado é ambíguo e vira 400.
+    #[serde(default)]
+    pub outputs: Option<Vec<crate::outputs::OutputSink>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,8 +165,11 @@ pub struct SubscriberSummary {
     pub kind: String,
     pub command: Option<String>,
     pub timeout_ms: Option<i64>,
+    /// Par legado, preservado na resposta para quem já consumia a topologia assim.
     pub output_kind: Option<String>,
     pub output_topic: Option<String>,
+    /// Sinks normalizados (o par legado acima já convertido, quando é o caso). É o que vale.
+    pub outputs: Vec<crate::outputs::OutputSink>,
 }
 
 #[derive(Debug, Serialize)]

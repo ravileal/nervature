@@ -102,6 +102,7 @@ fn webhook_subscriber(url: &str) -> NewSubscriberRequest {
         timeout_ms: None,
         output_kind: None,
         output_topic: None,
+        outputs: None,
     }
 }
 

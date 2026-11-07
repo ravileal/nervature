@@ -11,11 +11,17 @@ pub async fn create_subscriber(
 ) -> Result<Subscriber> {
     let max_attempts = req.max_attempts.unwrap_or(5);
     let backoff_ms = req.backoff_ms.unwrap_or(30000);
+    // `outputs` é gravado como JSON; o par legado continua indo para as colunas dele (uma linha
+    // antiga escrita por outro caminho segue legível pelo fallback do `outputs::from_stored`).
+    let outputs = req
+        .outputs
+        .as_deref()
+        .and_then(crate::outputs::to_json);
 
     let subscriber = sqlx::query_as::<_, Subscriber>(
         "INSERT INTO subscribers \
-             (topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic) \
-         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+             (topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs) \
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     )
     .bind(topic_id)
     .bind(&req.name)
@@ -29,6 +35,7 @@ pub async fn create_subscriber(
     .bind(req.timeout_ms)
     .bind(&req.output_kind)
     .bind(&req.output_topic)
+    .bind(outputs)
     .fetch_one(pool)
     .await
     .context("inserindo subscriber")?;
@@ -60,11 +67,15 @@ pub async fn update_subscriber(
 ) -> Result<Subscriber> {
     let max_attempts = req.max_attempts.unwrap_or(5);
     let backoff_ms = req.backoff_ms.unwrap_or(30000);
+    let outputs = req
+        .outputs
+        .as_deref()
+        .and_then(crate::outputs::to_json);
     let subscriber = sqlx::query_as::<_, Subscriber>(
         "UPDATE subscribers \
             SET name = ?, url = ?, max_attempts = ?, backoff_ms = ?, \
                 kind = ?, command = ?, timeout_ms = ?, \
-                output_kind = ?, output_topic = ? \
+                output_kind = ?, output_topic = ?, outputs = ? \
           WHERE id = ? RETURNING *",
     )
     .bind(&req.name)
@@ -76,6 +87,7 @@ pub async fn update_subscriber(
     .bind(req.timeout_ms)
     .bind(&req.output_kind)
     .bind(&req.output_topic)
+    .bind(outputs)
     .bind(id)
     .fetch_one(pool)
     .await

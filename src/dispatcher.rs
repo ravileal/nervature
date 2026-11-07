@@ -136,7 +136,7 @@ async fn worker(
             Ok(lote) if !lote.is_empty() => {
                 let quantos = lote.len();
                 for delivery in lote {
-                    if let Err(e) = process(&ctx, &pool, &cache, delivery).await {
+                    if let Err(e) = process(&ctx, &pool, &cache, &fila, delivery).await {
                         error!(worker = id, "erro ao processar delivery: {}", e);
                     }
                 }
@@ -207,6 +207,7 @@ async fn process(
     ctx: &DeliveryContext,
     pool: &SqlitePool,
     cache: &SubscriberCache,
+    fila: &crate::fila::FilaAviso,
     delivery: Delivery,
 ) -> Result<()> {
     let event = db::find_event(pool, delivery.event_id)
@@ -228,8 +229,13 @@ async fn process(
                 kind: DestinationKind::from_db(&a.kind),
                 command: a.command,
                 timeout_ms: a.timeout_ms,
-                output_kind: a.output_kind,
-                output_topic: a.output_topic,
+                output_kind: a.output_kind.clone(),
+                output_topic: a.output_topic.clone(),
+                outputs: crate::outputs::from_stored(
+                    a.outputs.as_deref(),
+                    a.output_kind.as_deref(),
+                    a.output_topic.as_deref(),
+                ),
             },
             None => {
                 db::marcar_failure(
@@ -282,7 +288,7 @@ async fn process(
             code.unwrap_or(0),
             ms
         );
-        publish_output(ctx, &subscriber, &result);
+        publish_output(ctx, pool, cache, fila, &subscriber, &delivery, &result).await;
     } else {
         agendar_ou_falhar(
             pool,
@@ -301,18 +307,37 @@ async fn process(
     Ok(())
 }
 
-/// Encaminha o stdout do command para o output declarado (`output_kind=stream`).
+/// Encaminha o stdout do command para os outputs declarados.
 ///
-/// Best-effort por desenho: a entrega já está `delivered` e nada aqui pode mudá-la. Se não houver
-/// ninguém conectado, a mensagem é descartada e só o log registra — o stream não tem retry.
-fn publish_output(
+/// Roda **depois** de a entrega ficar `delivered` e nada aqui pode mudá-la: nem um event que
+/// falhou, nem um stream sem ninguém conectado, viram `failure`. A entrega (webhook/command) é um
+/// produto; o output é outro.
+///
+/// Ordem fixa: os sinks `event` (duráveis) primeiro, os `stream` (best-effort) depois — se o
+/// processo cair no meio, o que se perde é o que já era descartável.
+///
+/// `event`: um event por elemento do stdout (objeto único = 1 event), pelo caminho normal de
+/// ingestão, com `idempotency_key = "cmd:<subscriber_id>:<event_id>:<index>"`: reprocessar a mesma
+/// entrega insere o mesmo event zero vezes. Um array NÃO vira um único event com o payload sendo a
+/// lista — essa é a diferença de contrato em relação ao stream.
+///
+/// Limitações documentadas em `docs/OUTPUTS.md`: falha ao publicar event só gera ERROR (sem retry)
+/// e a chave de idempotência é por subscriber/event/índice, então dois sinks `event` no mesmo
+/// subscriber disputam a mesma chave — use um sink `event` por subscriber.
+#[allow(clippy::too_many_arguments)]
+async fn publish_output(
     ctx: &DeliveryContext,
+    pool: &SqlitePool,
+    cache: &SubscriberCache,
+    fila: &crate::fila::FilaAviso,
     subscriber: &crate::cache::CachedSubscriber,
+    delivery: &Delivery,
     result: &Outcome,
 ) {
-    let Some(topic) = subscriber.stream_topic() else {
+    let sinks = subscriber.sinks();
+    if sinks.is_empty() {
         return;
-    };
+    }
 
     let stdout = result.stdout.as_deref().unwrap_or_default();
     let messages = match crate::stream::messages_from_stdout(stdout) {
@@ -320,7 +345,7 @@ fn publish_output(
         Err(e) => {
             warn!(
                 subscriber = %subscriber.name,
-                "output: {e}; nothing published to '{topic}'"
+                "output: {e}; nothing published to any sink"
             );
             return;
         }
@@ -329,21 +354,94 @@ fn publish_output(
     if messages.is_empty() {
         info!(
             subscriber = %subscriber.name,
-            "output: stdout empty; nothing published to '{topic}'"
+            "output: stdout empty; nothing published to any sink"
         );
         return;
     }
 
-    let total = messages.len();
-    let out = ctx.stream.publish_batch(topic, messages);
+    let mut deliveries_created = 0u64;
+    for sink in sinks.iter().filter(|s| s.kind == crate::outputs::EVENT) {
+        for (index, message) in messages.iter().enumerate() {
+            match publicar_event(pool, cache, subscriber, delivery, sink, index, message).await {
+                Ok(created) => deliveries_created += created,
+                Err(e) => error!(
+                    subscriber = %subscriber.name,
+                    topic = %sink.topic,
+                    index,
+                    "output: failed to publish event: {e}"
+                ),
+            }
+        }
+    }
+
+    for sink in sinks.iter().filter(|s| s.kind == crate::outputs::STREAM) {
+        let total = messages.len();
+        let out = ctx.stream.publish_batch(&sink.topic, messages.clone());
+        info!(
+            subscriber = %subscriber.name,
+            topic = %sink.topic,
+            published = total,
+            receivers = out.receivers,
+            dropped = out.dropped,
+            "output: stdout encaminhado ao stream"
+        );
+    }
+
+    // Os events criados geraram deliveries: acorda os workers agora em vez de esperar o polling
+    // de fallback. Só depois do commit de cada ingest — o aviso nunca anuncia trabalho inexistente.
+    if deliveries_created > 0 {
+        fila.acordar();
+    }
+}
+
+/// Publica UM elemento do stdout como event durável no tópico do sink.
+///
+/// Devolve quantas deliveries o event criou, para o chamador decidir se vale acordar a fila.
+async fn publicar_event(
+    pool: &SqlitePool,
+    cache: &SubscriberCache,
+    subscriber: &crate::cache::CachedSubscriber,
+    delivery: &Delivery,
+    sink: &crate::outputs::OutputSink,
+    index: usize,
+    message: &serde_json::Value,
+) -> Result<u64> {
+    let body = serde_json::to_vec(message).context("serializando o item do stdout")?;
+    let key = format!(
+        "cmd:{}:{}:{}",
+        subscriber.id, delivery.event_id, index
+    );
+    let headers = serde_json::json!({
+        "origin": "command",
+        "subscriber": subscriber.name,
+        "source_event_id": delivery.event_id,
+    })
+    .to_string();
+
+    let accepted = crate::service::ingest_event(
+        pool,
+        cache,
+        None,
+        &sink.topic,
+        &body,
+        Some(headers.as_str()),
+        Some(key.as_str()),
+        "",
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{:?}", e))?;
+
     info!(
         subscriber = %subscriber.name,
-        topic,
-        published = total,
-        receivers = out.receivers,
-        dropped = out.dropped,
-        "output: stdout encaminhado ao stream"
+        topic = %sink.topic,
+        event = accepted.id,
+        index,
+        idempotency_key = %key,
+        duplicado = accepted.duplicado,
+        "output: item publicado como event"
     );
+
+    Ok(accepted.deliveries_created)
 }
 
 #[allow(clippy::too_many_arguments)]

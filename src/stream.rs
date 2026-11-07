@@ -7,8 +7,9 @@
 //!
 //! Duas entradas:
 //! - `POST /stream/{topic}` — produtor que só quer o fan-out ao vivo;
-//! - subscriber `command` com `output_kind = "stream"` — o stdout do command (uma mensagem ou um
-//!   batch) é o que alimenta o tópico.
+//! - subscriber `command` com um sink `{"kind":"stream","topic":"..."}` em `outputs` (ou o par
+//!   legado `output_kind = "stream"`) — o stdout do command (uma mensagem ou um batch) é o que
+//!   alimenta o tópico. Ver `docs/OUTPUTS.md`.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

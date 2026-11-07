@@ -66,11 +66,16 @@ pub struct SubscriberConfig {
     pub backoff_ms: Option<i64>,
     #[serde(default)]
     pub timeout_ms: Option<i64>,
-    /// Ferramenta de output do stdout do command (`stream`); ausente = só o histórico da entrega.
+    /// Ferramenta de output do stdout do command (`stream`); legado — prefira `outputs`.
     #[serde(default)]
     pub output_kind: Option<String>,
     #[serde(default)]
     pub output_topic: Option<String>,
+    /// Destinos declarados do stdout: `[{"kind":"event"|"stream","topic":"..."}]`.
+    ///
+    /// Declarar junto do par legado acima é ambíguo e recusa o boot.
+    #[serde(default)]
+    pub outputs: Option<Vec<crate::outputs::OutputSink>>,
 }
 
 fn default_kind() -> String {

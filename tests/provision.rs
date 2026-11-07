@@ -232,3 +232,165 @@ async fn prune_dry_run_nao_aposenta() {
         .expect("jellyfin-refresh");
     assert_eq!(subscriber.active, 1, "dry-run not pode aposentar");
 }
+
+
+// ---------------------------------------------------------------------------------------------
+// Outputs declarativos (§ `docs/OUTPUTS.md`)
+// ---------------------------------------------------------------------------------------------
+
+/// Devolve o subscriber `nome` do tópico `topic` na topologia lida do banco.
+async fn subscriber_no_banco(
+    pool: &SqlitePool,
+    topic: &str,
+    nome: &str,
+) -> event_hub::models::SubscriberSummary {
+    db::topics::list_topics(pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|t| t.name == topic)
+        .expect("topic")
+        .subscribers
+        .into_iter()
+        .find(|a| a.name == nome)
+        .expect("subscriber")
+}
+
+#[tokio::test]
+async fn outputs_do_arquivo_sao_reconciliados_e_idempotentes() {
+    let pool = pool_test("outputs").await;
+    let mut cfg = config();
+    cfg.topics
+        .get_mut("media.imported")
+        .expect("topic")
+        .subscribers
+        .iter_mut()
+        .find(|a| a.name == "import-progressivo")
+        .expect("subscriber")
+        .outputs = Some(vec![
+        event_hub::outputs::OutputSink {
+            kind: "event".to_string(),
+            topic: "media.imported".to_string(),
+        },
+        event_hub::outputs::OutputSink {
+            kind: "stream".to_string(),
+            topic: "import.progress".to_string(),
+        },
+    ]);
+
+    provision::aplicar(&pool, &cfg, false, false).await.expect("1a");
+    let salvo = subscriber_no_banco(&pool, "media.imported", "import-progressivo").await;
+    assert_eq!(salvo.outputs.len(), 2);
+    assert_eq!(salvo.outputs[0].kind, "event");
+
+    let r = provision::aplicar(&pool, &cfg, false, false).await.expect("2a");
+    assert!(!r.mudou(), "a segunda passada mexeu: {r:?}");
+}
+
+#[tokio::test]
+async fn boot_recusa_event_para_topico_inexistente() {
+    let pool = pool_test("outputs-topic").await;
+    let mut cfg = config();
+    cfg.topics
+        .get_mut("media.imported")
+        .expect("topic")
+        .subscribers
+        .iter_mut()
+        .find(|a| a.name == "import-progressivo")
+        .expect("subscriber")
+        .outputs = Some(vec![event_hub::outputs::OutputSink {
+        kind: "event".to_string(),
+        topic: "nao.existe".to_string(),
+    }]);
+
+    let erro = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect_err("o boot deveria recusar");
+    assert!(erro.to_string().contains("nao.existe"), "{erro}");
+
+    // A recusa vem antes de escrever AQUELE subscriber: ele não nasce sem o tópico de destino.
+    let topicos = db::topics::list_topics(&pool).await.expect("list");
+    let importados = topicos
+        .iter()
+        .find(|t| t.name == "media.imported")
+        .expect("media.imported");
+    assert!(
+        !importados
+            .subscribers
+            .iter()
+            .any(|a| a.name == "import-progressivo"),
+        "subscriber com output inválido não pode ser criado"
+    );
+}
+
+#[tokio::test]
+async fn boot_recusa_kind_invalido_e_as_duas_formas_juntas() {
+    let pool = pool_test("outputs-kind").await;
+    let mut cfg = config();
+    let alvo = cfg
+        .topics
+        .get_mut("media.imported")
+        .expect("topic")
+        .subscribers
+        .iter_mut()
+        .find(|a| a.name == "import-progressivo")
+        .expect("subscriber");
+    alvo.outputs = Some(vec![event_hub::outputs::OutputSink {
+        kind: "queue".to_string(),
+        topic: "media.imported".to_string(),
+    }]);
+    let erro = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect_err("kind invalido deveria recusar");
+    assert!(erro.to_string().contains("kind invalid"), "{erro}");
+
+    let mut cfg = config();
+    let alvo = cfg
+        .topics
+        .get_mut("media.imported")
+        .expect("topic")
+        .subscribers
+        .iter_mut()
+        .find(|a| a.name == "import-progressivo")
+        .expect("subscriber");
+    alvo.outputs = Some(vec![event_hub::outputs::OutputSink {
+        kind: "stream".to_string(),
+        topic: "s".to_string(),
+    }]);
+    alvo.output_kind = Some("stream".to_string());
+    alvo.output_topic = Some("s".to_string());
+    let erro = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect_err("as duas formas deveriam recusar");
+    assert!(erro.to_string().contains("cannot be declared together"), "{erro}");
+}
+
+/// Um arquivo com o par legado é normalizado para `outputs` e continua valendo boot após boot.
+#[tokio::test]
+async fn par_legado_do_arquivo_e_normalizado_para_outputs() {
+    let pool = pool_test("outputs-legado").await;
+    let mut cfg = config();
+    let alvo = cfg
+        .topics
+        .get_mut("media.imported")
+        .expect("topic")
+        .subscribers
+        .iter_mut()
+        .find(|a| a.name == "import-progressivo")
+        .expect("subscriber");
+    alvo.output_kind = Some("stream".to_string());
+    alvo.output_topic = Some("import.progress".to_string());
+
+    provision::aplicar(&pool, &cfg, false, false).await.expect("1a");
+    let salvo = subscriber_no_banco(&pool, "media.imported", "import-progressivo").await;
+    assert_eq!(
+        salvo.outputs,
+        vec![event_hub::outputs::OutputSink {
+            kind: "stream".to_string(),
+            topic: "import.progress".to_string(),
+        }]
+    );
+
+    let r = provision::aplicar(&pool, &cfg, false, false).await.expect("2a");
+    assert!(!r.mudou(), "normalizar uma vez não pode reescrever sempre: {r:?}");
+}

@@ -238,6 +238,7 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
             timeout_ms: Some(10_000),
             output_kind: Some("stream".to_string()),
             output_topic: Some("anime.progress".to_string()),
+            outputs: None,
         },
     )
     .await

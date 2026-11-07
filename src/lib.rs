@@ -10,6 +10,7 @@ pub mod dispatcher;
 pub mod ingest;
 pub mod cleanup;
 pub mod models;
+pub mod outputs;
 pub mod provision;
 pub mod extract;
 pub mod fila;

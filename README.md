@@ -139,26 +139,36 @@ Tópico do stream é independente da tabela `topics`: não passa por provisionam
 
 ### Output declarado de um `command`
 
-Um subscriber `kind: command` pode declarar para onde vai o **stdout** dele:
+O stdout de um subscriber `kind: command` pode ir para **N destinos**:
 
 ```json
 {
   "name": "progress-publisher",
   "kind": "command",
   "command": "anime-progress",
-  "output_kind": "stream",
-  "output_topic": "anime.progress"
+  "outputs": [
+    {"kind": "event",  "topic": "media.imported"},
+    {"kind": "stream", "topic": "anime.progress"}
+  ]
 }
 ```
 
-- stdout = um objeto JSON → uma mensagem; um array → um lote (um event SSE por item). stdout vazio
-  não publica nada; stdout que não é JSON gera WARN e nada é publicado.
-- O encaminhamento acontece **depois** da entrega ficar `delivered` e nunca muda o status dela:
-  a falha do stream não é falha do command.
-- Declarar output exige `kind=command` (webhook não tem stdout) e `output_topic` válido; a
-  validação responde 400 no create.
+- `kind: event` publica **um event durável por item** do stdout (objeto = 1, array = N) pelo caminho
+  normal de ingestão: o tópico precisa existir, os subscribers dele recebem, e a idempotency key
+  `cmd:<subscriber_id>:<event_id>:<index>` impede duplicata em retry/replay.
+- `kind: stream` publica uma mensagem SSE por item, ao vivo e sem garantia nenhuma.
+- stdout vazio não publica nada; stdout que não é JSON gera WARN e nada é publicado em sink algum.
+- Os events vão primeiro (duráveis), o stream depois. Tudo acontece **depois** da entrega ficar
+  `delivered` e nunca muda o status dela: falha ao publicar não é falha do command.
+- Declarar output exige `kind=command` (webhook não tem stdout), `topic` válido e, para `event`,
+  tópico existente na tabela `topics`; a validação responde 400 no create e o boot recusa o arquivo.
+- O par antigo `output_kind`/`output_topic` continua aceito e é normalizado para
+  `[{"kind":"stream","topic":<output_topic>}]`. Não declare as duas formas juntas.
 - `GET /stream/stats` e a chave `stream` do `/status` mostram conexões por tópico e quantas
   mensagens foram publicadas/descartadas desde o boot.
+
+Contrato completo, limites (incluindo o caso de dois sinks `event` no mesmo subscriber) e exemplos
+de `events.json`: [`docs/OUTPUTS.md`](docs/OUTPUTS.md).
 
 ## `POST /run` — command síncrono
 

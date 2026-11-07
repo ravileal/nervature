@@ -24,7 +24,8 @@ CREATE TABLE IF NOT EXISTS subscribers (
     command TEXT,
     timeout_ms INTEGER,
     output_kind TEXT,
-    output_topic TEXT
+    output_topic TEXT,
+    outputs TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -198,11 +199,12 @@ CREATE TABLE subscribers_new (
     command TEXT,
     timeout_ms INTEGER,
     output_kind TEXT,
-    output_topic TEXT
+    output_topic TEXT,
+    outputs TEXT
 );
 INSERT INTO subscribers_new
-    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic)
-    SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic
+    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs)
+    SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs
     FROM subscribers;
 DROP TABLE subscribers;
 ALTER TABLE subscribers_new RENAME TO subscribers;
@@ -242,6 +244,9 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     // Ferramenta de output do command (hoje: `stream` + tópico de destino).
     add_column(pool, "subscribers", "output_kind", "TEXT").await?;
     add_column(pool, "subscribers", "output_topic", "TEXT").await?;
+    // Outputs declarativos: JSON array `[{"kind":"event"|"stream","topic":"..."}]`. O par acima
+    // fica como compatibilidade de leitura para linhas escritas antes desta coluna existir.
+    add_column(pool, "subscribers", "outputs", "TEXT").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;
     // E13 etapa 2: o payload das transacoes interceptadas.

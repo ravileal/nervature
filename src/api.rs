@@ -228,12 +228,27 @@ async fn create_subscriber(
         );
     }
 
-    if let Err(mensagem) = validar_output(&req) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": mensagem })),
-        );
-    }
+    let sinks = match validar_outputs(&state.pool, &req).await {
+        Ok(sinks) => sinks,
+        Err(mensagem) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": mensagem })),
+            )
+        }
+    };
+
+    // Normalização: daqui pra frente `outputs` é a única fonte da verdade. O par legado é zerado
+    // para o banco não guardar duas versões da mesma declaração (e o PATCH seguinte não parecer
+    // ambíguo por causa de uma coluna que o chamador nem mandou).
+    let mut req = req;
+    req.output_kind = None;
+    req.output_topic = None;
+    req.outputs = if sinks.is_empty() {
+        None
+    } else {
+        Some(sinks.clone())
+    };
 
     match db::create_subscriber(&state.pool, topic.id, &req).await {
         Ok(subscriber) => {
@@ -253,6 +268,7 @@ async fn create_subscriber(
                     "timeout_ms": subscriber.timeout_ms,
                     "output_kind": subscriber.output_kind,
                     "output_topic": subscriber.output_topic,
+                    "outputs": sinks,
                 })),
             )
         }
@@ -621,39 +637,19 @@ fn validar_destination(req: &NewSubscriberRequest) -> Result<(), String> {
     }
 }
 
-/// A "ferramenta de output" do command: o que fazer com o que ele devolveu no stdout.
+/// Outputs declarados do stdout do command (create/PATCH).
 ///
-/// Hoje só existe `stream` (fan-out ao vivo, fire-and-forget). Declarar output exige `kind=command`
-/// — webhook não tem stdout para encaminhar.
-fn validar_output(req: &NewSubscriberRequest) -> Result<(), String> {
-    let kind = req.output_kind.as_deref().map(str::trim).unwrap_or_default();
-    let topic = req.output_topic.as_deref().map(str::trim).unwrap_or_default();
-
-    if kind.is_empty() {
-        if !topic.is_empty() {
-            return Err("output_topic requires output_kind".to_string());
-        }
-        return Ok(());
-    }
-
-    if req.kind.trim() != "command" {
-        return Err("output requires kind=command".to_string());
-    }
-
-    match kind {
-        "stream" => {
-            if topic.is_empty() {
-                return Err("output_topic is required for output_kind=stream".to_string());
-            }
-            if !crate::stream::valid_topic(topic) {
-                return Err(format!(
-                    "output_topic invalid '{topic}': use letters, digits, '.', '_' or '-'"
-                ));
-            }
-            Ok(())
-        }
-        outro => Err(format!("output_kind invalid: '{outro}' (use 'stream')")),
-    }
+/// Aceita a lista nova (`outputs`) ou o par legado (`output_kind`/`output_topic`), nunca os dois.
+/// A validação de forma mora em `outputs::from_request` (compartilhada com o reconcile do boot);
+/// aqui só falta a existência dos tópicos, que exige banco: um `kind=event` para um tópico que não
+/// existe cairia em `unclassified` silencioso, e essa falha silenciosa é o que queremos impedir.
+async fn validar_outputs(
+    pool: &SqlitePool,
+    req: &NewSubscriberRequest,
+) -> Result<Vec<crate::outputs::OutputSink>, String> {
+    let sinks = crate::outputs::from_request(req)?;
+    crate::outputs::validate_event_topics(pool, &sinks).await?;
+    Ok(sinks)
 }
 
 async fn receber_event(

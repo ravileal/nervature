@@ -76,6 +76,7 @@ fn new_subscriber(name: &str, url: &str) -> NewSubscriberRequest {
         timeout_ms: None,
         output_kind: None,
         output_topic: None,
+        outputs: None,
     }
 }
 
