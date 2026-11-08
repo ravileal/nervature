@@ -198,10 +198,15 @@ jobs:
           if [ -n "${NPMJS_TOKEN:-}" ]; then export NODE_AUTH_TOKEN="$NPMJS_TOKEN"; fi
           npm publish --access public
       - name: Verify npm version is consumable
+        # npm answers "Your package is being processed and may take a few minutes":
+        # publish returns 201 while the version endpoint keeps answering 404 during
+        # the registry's async propagation. A 100s window made a good release fail
+        # verification, so the npm window is ~10 minutes (PyPI propagates faster and
+        # keeps the shorter one).
         run: |
           V='${{ needs.release.outputs.version }}'
           url="https://registry.npmjs.org/@ravileal%2fevent-hub/$V"
-          for i in $(seq 1 10); do
+          for i in $(seq 1 40); do
             body=$(curl -s -w '\n%{http_code}' -H 'Cache-Control: no-cache' "$url?cb=$(date +%s)$RANDOM")
             status=$(printf '%s' "$body" | tail -n1)
             payload=$(printf '%s' "$body" | sed '$d')
@@ -210,8 +215,8 @@ jobs:
               echo "npm: version $V is available on the registry"
               exit 0
             fi
-            echo "npm: attempt $i/10, version $V not available yet (HTTP $status)"
-            sleep 10
+            echo "npm: attempt $i/40, version $V not available yet (HTTP $status)"
+            sleep 15
           done
           echo "npm: version $V never became available (last HTTP $status)"
           exit 1
