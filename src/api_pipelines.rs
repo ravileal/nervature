@@ -9,20 +9,27 @@
 //! run. Nothing is executed inline in the handler.
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::error;
 
 use crate::api::{self, AppState};
 use crate::db;
 
-/// All pipeline routes. GET handlers can be merged here without touching `api.rs`.
+/// All pipeline routes. The read handlers live next to the write trigger so `api.rs` keeps a
+/// single merge point and the route tree stays in one file.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/pipelines/{slug}/run", post(run))
+    Router::new()
+        .route("/pipelines", get(list))
+        .route("/pipelines/{slug}", get(show))
+        .route("/pipelines/{slug}/runs", get(list_runs))
+        .route("/pipeline-runs/{id}", get(run_detail))
+        .route("/pipelines/{slug}/run", post(run))
 }
 
 fn bad_request(code: &str) -> (StatusCode, Json<Value>) {
@@ -39,6 +46,174 @@ fn internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
         StatusCode::INTERNAL_SERVER_ERROR,
         &json!({ "error": error.to_string() }),
     )
+}
+
+/// Read handlers never leak a SQL message: callers get a stable code, the log keeps the detail.
+fn read_internal(code: &str, error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
+    error!("pipeline api: {code}: {error}");
+    api::json_status(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": code }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only views. `StageConfig`/`OutputSink` already derive `Serialize`, so stages are rendered
+// from the normalized config the worker reads, not from a second shape defined here.
+// ---------------------------------------------------------------------------------------------
+
+fn json_value(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+}
+
+fn stored_json(text: Option<&str>) -> Value {
+    text.map(json_value).unwrap_or(Value::Null)
+}
+
+fn pipeline_json(pipeline: &db::pipelines::Pipeline) -> Value {
+    json!({
+        "slug": pipeline.slug,
+        "name": pipeline.name,
+        "description": pipeline.description,
+        "stages": pipeline.stages,
+        "enabled": pipeline.enabled != 0,
+    })
+}
+
+/// A run summary always omits `steps` and the internal `pipeline_id`: M2b reads the summary from
+/// `/runs` and the full tree only from `/pipeline-runs/{id}`.
+fn run_json(run: &db::pipelines::Run) -> Value {
+    json!({
+        "id": run.id,
+        "pipeline_slug": run.pipeline_slug,
+        "trigger": run.trigger,
+        "trigger_key": run.trigger_key,
+        "status": run.status,
+        "input": stored_json(run.input.as_deref()),
+        "error": run.error,
+        "created_at": run.created_at,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+    })
+}
+
+fn attempt_json(attempt: &db::pipelines::StepAttempt) -> Value {
+    json!({
+        "id": attempt.id,
+        "step_id": attempt.step_id,
+        "attempt": attempt.attempt,
+        "exit_code": attempt.exit_code,
+        "output": stored_json(attempt.output.as_deref()),
+        "error": attempt.error,
+        "ms": attempt.ms,
+        "created_at": attempt.created_at,
+    })
+}
+
+fn step_json(step: &db::pipelines::Step) -> Value {
+    json!({
+        "id": step.id,
+        "idx": step.idx,
+        "name": step.name,
+        "command": step.command,
+        "status": step.status,
+        "attempt_count": step.attempts,
+        "exit_code": step.exit_code,
+        "output": stored_json(step.output.as_deref()),
+        "error": step.error,
+        "created_at": step.created_at,
+        "started_at": step.started_at,
+        "finished_at": step.finished_at,
+        "timeout_ms": step.timeout_ms,
+        "docker": step.docker,
+        "env": step.env,
+        "outputs": step.outputs,
+        "max_attempts": step.max_attempts,
+        "backoff_ms": step.backoff_ms,
+        "attempts": step.attempts_rows.iter().map(attempt_json).collect::<Vec<_>>(),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET handlers.
+// ---------------------------------------------------------------------------------------------
+
+/// `GET /pipelines` → all rows in reconcile order, including disabled ones.
+async fn list(State(state): State<AppState>) -> impl IntoResponse {
+    match db::pipelines::list_pipelines(&state.pool).await {
+        Ok(pipelines) => api::json_status(
+            StatusCode::OK,
+            &pipelines.iter().map(pipeline_json).collect::<Vec<_>>(),
+        ),
+        Err(err) => read_internal("pipeline_db_error", &err),
+    }
+}
+
+/// `GET /pipelines/{slug}` → one pipeline or 404. Disabled is readable (it is still in the list).
+async fn show(State(state): State<AppState>, Path(slug): Path<String>) -> impl IntoResponse {
+    match db::pipelines::get_pipeline(&state.pool, &slug).await {
+        Ok(Some(pipeline)) => api::json_status(StatusCode::OK, &pipeline_json(&pipeline)),
+        Ok(None) => not_found("pipeline_not_found"),
+        Err(err) => read_internal("pipeline_db_error", &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RunsQuery {
+    /// Kept as text so junk can be rejected with the repo's `{"error":"snake_code"}` shape
+    /// instead of axum's plain-text query rejection.
+    limite: Option<String>,
+}
+
+fn parse_limit(raw: Option<String>) -> Result<i64, (StatusCode, Json<Value>)> {
+    match raw {
+        None => Ok(50),
+        Some(text) => text
+            .parse::<i64>()
+            .map(|limit| limit.clamp(1, 1000))
+            .map_err(|_| bad_request("invalid_limit")),
+    }
+}
+
+/// `GET /pipelines/{slug}/runs?limite=50` → summaries, newest first. An unknown slug is 404;
+/// a known pipeline with no runs returns `[]`.
+async fn list_runs(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<RunsQuery>,
+) -> impl IntoResponse {
+    let limit = match parse_limit(query.limite) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    match db::pipelines::get_pipeline(&state.pool, &slug).await {
+        Ok(None) => return not_found("pipeline_not_found"),
+        Ok(Some(_)) => {}
+        Err(err) => return read_internal("pipeline_db_error", &err),
+    }
+    match db::pipelines::list_runs(&state.pool, &slug, limit).await {
+        Ok(runs) => api::json_status(
+            StatusCode::OK,
+            &runs.iter().map(run_json).collect::<Vec<_>>(),
+        ),
+        Err(err) => read_internal("pipeline_db_error", &err),
+    }
+}
+
+/// `GET /pipeline-runs/{id}` → run + steps ordered by `idx` + their attempts ordered by number.
+async fn run_detail(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let id = match id.parse::<i64>() {
+        Ok(id) => id,
+        Err(_) => return bad_request("invalid_run_id"),
+    };
+    match db::pipelines::get_run_detail(&state.pool, id).await {
+        Ok(Some(detail)) => api::json_status(
+            StatusCode::OK,
+            &json!({
+                "run": run_json(&detail.run),
+                "steps": detail.steps.iter().map(step_json).collect::<Vec<_>>(),
+            }),
+        ),
+        Ok(None) => not_found("pipeline_run_not_found"),
+        Err(err) => read_internal("pipeline_db_error", &err),
+    }
 }
 
 /// Empty body means no input (`NULL` in `pipeline_runs.input`); any JSON other than an object is a

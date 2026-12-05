@@ -239,25 +239,44 @@ pub fn normalize_stages(stages: &[StageConfig]) -> Vec<StageConfig> {
         .collect()
 }
 
+type PipelineRow = (i64, String, String, Option<String>, String, i64);
+
+fn pipeline_from(row: PipelineRow) -> Pipeline {
+    let (id, slug, name, description, stages, enabled) = row;
+    Pipeline {
+        id,
+        slug,
+        name,
+        description,
+        stages: serde_json::from_str(&stages).unwrap_or_default(),
+        enabled,
+    }
+}
+
+/// All pipelines in the order the boot reconcile first inserted them (that is the declared
+/// config order). `id` survives upserts and disables, so later reboots do not shuffle the list.
 pub async fn list_pipelines(pool: &SqlitePool) -> Result<Vec<Pipeline>> {
-    let rows: Vec<(i64, String, String, Option<String>, String, i64)> = sqlx::query_as(
-        "SELECT id, slug, name, description, stages, enabled FROM pipelines ORDER BY slug",
+    let rows: Vec<PipelineRow> = sqlx::query_as(
+        "SELECT id, slug, name, description, stages, enabled FROM pipelines ORDER BY id",
     )
     .fetch_all(pool)
     .await
     .context("listando pipelines")?;
 
-    Ok(rows
-        .into_iter()
-        .map(|(id, slug, name, description, stages, enabled)| Pipeline {
-            id,
-            slug,
-            name,
-            description,
-            stages: serde_json::from_str(&stages).unwrap_or_default(),
-            enabled,
-        })
-        .collect())
+    Ok(rows.into_iter().map(pipeline_from).collect())
+}
+
+/// One pipeline by slug, regardless of `enabled`: disabled pipelines keep their history and must
+/// still be readable by the API. `None` means no row, not a database error.
+pub async fn get_pipeline(pool: &SqlitePool, slug: &str) -> Result<Option<Pipeline>> {
+    let row: Option<PipelineRow> = sqlx::query_as(
+        "SELECT id, slug, name, description, stages, enabled FROM pipelines WHERE slug = ?",
+    )
+    .bind(slug)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("lendo o pipeline {slug}"))?;
+    Ok(row.map(pipeline_from))
 }
 
 /// True when the slug names an enabled pipeline. Used by trigger validation to answer `404`
