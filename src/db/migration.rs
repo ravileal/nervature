@@ -150,6 +150,70 @@ CREATE TABLE IF NOT EXISTS activity_runs (
     UNIQUE (activity_id, scheduled_for)
 );
 CREATE INDEX IF NOT EXISTS idx_activity_runs_activity ON activity_runs(activity_id, started_at);
+
+-- M2a pipelines: the declarative definition (`pipelines`, upserted by slug) and the durable
+-- execution history. Status vocabulary:
+--   run:  queued | running | succeeded | failed | interrupted
+--   step: pending | running | succeeded | failed | interrupted
+-- A pipeline that leaves the file is disabled (`enabled = 0`), never deleted, so the FK from the
+-- runs survives. `trigger_key` is the idempotency key of the trigger (`activity:<slug>:<slot>` or
+-- `manual:<uuid>`).
+CREATE TABLE IF NOT EXISTS pipelines (
+    id INTEGER PRIMARY KEY,
+    slug TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    stages TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id INTEGER PRIMARY KEY,
+    pipeline_id INTEGER NOT NULL REFERENCES pipelines(id),
+    trigger TEXT NOT NULL,
+    trigger_key TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL,
+    input TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipeline ON pipeline_runs(pipeline_id, created_at);
+-- At most one `running` run per pipeline: the worker takes the slot, and a second claim fails at
+-- the database instead of on a read-then-write race.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_runs_one_running
+    ON pipeline_runs(pipeline_id) WHERE status = 'running';
+CREATE TABLE IF NOT EXISTS pipeline_steps (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES pipeline_runs(id),
+    idx INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    command TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    exit_code INTEGER,
+    output TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE (run_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_steps_run ON pipeline_steps(run_id, idx);
+CREATE TABLE IF NOT EXISTS pipeline_step_attempts (
+    id INTEGER PRIMARY KEY,
+    step_id INTEGER NOT NULL REFERENCES pipeline_steps(id),
+    attempt INTEGER NOT NULL,
+    exit_code INTEGER,
+    output TEXT,
+    error TEXT,
+    ms INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_step_attempts_step
+    ON pipeline_step_attempts(step_id, attempt);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.

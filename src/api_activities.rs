@@ -33,6 +33,7 @@ use crate::schedule;
 use crate::service::{self, ErrorIngestao};
 
 /// Longest slug the contract allows (`^[a-z0-9][a-z0-9-]{0,63}$`).
+#[cfg(test)]
 const SLUG_MAX: usize = 64;
 
 /// Page size defaults/bounds of the two listings (§2.5).
@@ -127,17 +128,7 @@ impl From<anyhow::Error> for Failure {
 /// `^[a-z0-9][a-z0-9-]{0,63}$`, checked on the explicit slug only (a derived one is built by
 /// `db::slugify`, which can only produce valid characters).
 fn valid_slug(slug: &str) -> bool {
-    let bytes = slug.as_bytes();
-    if bytes.is_empty() || bytes.len() > SLUG_MAX {
-        return false;
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    crate::routes::slug_valido(slug)
 }
 
 /// `headers` accepts `null` or an object whose values are strings (§2.3).

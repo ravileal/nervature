@@ -24,7 +24,7 @@ use crate::models::{
     Activity, ActivityFilter, ActivityPause, NewActivityRequest, NewSubscriberRequest,
     SubscriberSummary,
 };
-use crate::routes::{ActivityConfig, EventsConfig, SubscriberConfig};
+use crate::routes::{ActivityConfig, EventsConfig, PipelineConfig, SubscriberConfig};
 use crate::schedule;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -40,6 +40,12 @@ pub struct Summary {
     pub activities_updated: u64,
     /// Activities paused because `prune` and the file no longer declares them.
     pub activities_pruned: u64,
+    /// Pipelines created from the `pipelines` section.
+    pub pipelines_created: u64,
+    /// Pipelines whose stored row diverged from the file and were rewritten (or re-enabled).
+    pub pipelines_updated: u64,
+    /// Pipelines disabled because the file no longer declares them (never deleted).
+    pub pipelines_disabled: u64,
 }
 
 impl Summary {
@@ -51,6 +57,9 @@ impl Summary {
             + self.activities_created
             + self.activities_updated
             + self.activities_pruned
+            + self.pipelines_created
+            + self.pipelines_updated
+            + self.pipelines_disabled
             > 0
     }
 }
@@ -245,6 +254,17 @@ fn divergiu_atividade(atual: &Activity, cfg: &ActivityConfig) -> bool {
         }
     }
     false
+}
+
+/// Does the stored pipeline differ from what the file declares?
+///
+/// `enabled` is part of the comparison on purpose: a disabled pipeline that the file declares
+/// again must be rewritten (re-enabled), and that shows up as one update, not a create.
+fn divergiu_pipeline(atual: &db::pipelines::Pipeline, cfg: &PipelineConfig) -> bool {
+    atual.name != cfg.name
+        || atual.description != cfg.description
+        || atual.stages != cfg.stages
+        || atual.enabled != 1
 }
 
 /// Gives a freshly created activity its first slot.
@@ -475,6 +495,69 @@ pub async fn aplicar(
                 );
             }
             summary.activities_pruned += 1;
+        }
+    }
+
+    // 6) pipelines (§M2a): upsert by slug, then disable the ones that left the file. A missing
+    // pipeline keeps its row and every run: only the `enabled` flag moves, so the FK from
+    // `pipeline_runs` never breaks. `prune` is not required — that is the documented contract —
+    // but an absent/empty section still means "this file does not manage pipelines", and nothing
+    // is disabled (same guard as `activities`).
+    let pipelines = db::pipelines::list_pipelines(pool).await?;
+    let mut slugs: BTreeSet<&str> = BTreeSet::new();
+    for cfg in &config.pipelines {
+        if !slugs.insert(cfg.slug.as_str()) {
+            anyhow::bail!(
+                "pipeline {}: declared twice in the section `pipelines`",
+                cfg.slug
+            );
+        }
+        match pipelines.iter().find(|atual| atual.slug == cfg.slug) {
+            None => {
+                if dry_run {
+                    info!("[dry_run] criaria o pipeline {}", cfg.slug);
+                } else {
+                    db::pipelines::upsert_pipeline(pool, cfg)
+                        .await
+                        .with_context(|| format!("criando o pipeline {}", cfg.slug))?;
+                    info!("pipeline {}: created", cfg.slug);
+                }
+                summary.pipelines_created += 1;
+            }
+            Some(atual) => {
+                if !divergiu_pipeline(atual, cfg) {
+                    continue;
+                }
+                if dry_run {
+                    info!("[dry_run] atualizaria o pipeline {}", cfg.slug);
+                } else {
+                    db::pipelines::upsert_pipeline(pool, cfg)
+                        .await
+                        .with_context(|| format!("atualizando o pipeline {}", cfg.slug))?;
+                    info!("pipeline {}: updated (divergia of file)", cfg.slug);
+                }
+                summary.pipelines_updated += 1;
+            }
+        }
+    }
+
+    if !config.pipelines.is_empty() {
+        let declarados: BTreeSet<&str> = config
+            .pipelines
+            .iter()
+            .map(|cfg| cfg.slug.as_str())
+            .collect();
+        for atual in &pipelines {
+            if declarados.contains(atual.slug.as_str()) || atual.enabled == 0 {
+                continue;
+            }
+            if dry_run {
+                info!("[dry_run] desabilitaria o pipeline {}", atual.slug);
+            } else {
+                db::pipelines::disable_pipeline(pool, atual.id).await?;
+                warn!("pipeline {}: disabled (not esta in file)", atual.slug);
+            }
+            summary.pipelines_disabled += 1;
         }
     }
 

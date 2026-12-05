@@ -149,32 +149,39 @@ async fn main() -> Result<()> {
         let config = EventsConfig::load(PathBuf::from(&args.routes).as_path())?;
         // Recusa subir if the file citar topic that not exists in the secao `topics`.
         config.validate().map_err(anyhow::Error::msg)?;
-        if !config.topics.is_empty() {
+        if config.has_declarative_section() {
             let summary =
                 provision::aplicar(&pool, &config, args.config_dry_run, args.config_prune)
                     .await?;
             let declared: usize = config.topics.values().map(|t| t.subscribers.len()).sum();
             if !summary.mudou() {
                 info!(
-                    "topologia of file confere with o banco ({} topic(s), {} subscriber(s) declared)",
+                    "topologia of file confere with o banco ({} topic(s), {} subscriber(s), {} pipeline(s) declared)",
                     config.topics.len(),
-                    declared
+                    declared,
+                    config.pipelines.len()
                 );
             } else if args.config_dry_run {
                 warn!(
-                    "[dry_run] a topologia divergiria: {} topic(s) and {} subscriber(s) a create, {} a update, {} a aposentar — NADA was escrito",
+                    "[dry_run] a topologia divergiria: {} topic(s) and {} subscriber(s) a create, {} a update, {} a aposentar, {} pipeline(s) a create, {} a update, {} a desabilitar — NADA was escrito",
                     summary.topics_criados,
                     summary.subscribers_criados,
                     summary.subscribers_atualizados,
-                    summary.subscribers_pruned
+                    summary.subscribers_pruned,
+                    summary.pipelines_created,
+                    summary.pipelines_updated,
+                    summary.pipelines_disabled
                 );
             } else {
                 info!(
-                    "topologia aplicada of file: {} topic(s) and {} subscriber(s) created(s), {} updated(s), {} retired(s)",
+                    "topologia aplicada of file: {} topic(s) and {} subscriber(s) created(s), {} updated(s), {} retired(s), {} pipeline(s) created(s), {} updated(s), {} disabled(s)",
                     summary.topics_criados,
                     summary.subscribers_criados,
                     summary.subscribers_atualizados,
-                    summary.subscribers_pruned
+                    summary.subscribers_pruned,
+                    summary.pipelines_created,
+                    summary.pipelines_updated,
+                    summary.pipelines_disabled
                 );
             }
         }

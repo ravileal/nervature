@@ -25,7 +25,7 @@ use crate::destinations::command;
 use crate::destinations::{DeliveryContext, Executor};
 use crate::ingest::{self, ErrorIngest};
 use crate::models::{NewSubscriberRequest, NewTipoRequest};
-use crate::routes::EventsConfig;
+use crate::routes::{comando_valido, EventsConfig};
 use crate::service::{self, ErrorIngestao};
 
 #[derive(Clone)]
@@ -456,15 +456,8 @@ struct RunValidado {
 }
 
 /// `^[a-z0-9][a-z0-9._-]*$`, 1..=64 chars. O nome vira `argv[1]` do runner, nunca passa por shell.
-fn comando_valido(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
-        && bytes[1..].iter().all(|b| {
-            matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_')
-        })
-}
-
+///
+/// The implementation lives in `routes` so the config validation and this route share one rule.
 fn validar_run(
     req: RunRequest,
     timeout_default_ms: u64,
