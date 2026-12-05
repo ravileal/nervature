@@ -13,7 +13,7 @@ use event_hub::api::{self, AppState};
 use event_hub::cache::SubscriberCache;
 use event_hub::destinations::{ExecutorConfig, DeliveryContext, Executor};
 use event_hub::routes::EventsConfig;
-use event_hub::{backup, db, dispatcher, cleanup, provision, retention, proxy, proxy_server, scheduler};
+use event_hub::{backup, db, dispatcher, cleanup, pipelines, provision, retention, proxy, proxy_server, scheduler};
 #[derive(Debug, Parser)]
 #[command(name = "event-hub", version, about = "Hub of events by webhook")]
 struct Args {
@@ -204,6 +204,15 @@ async fn main() -> Result<()> {
         info!("boot: no stuck delivery in 'delivering'");
     }
 
+    // Pipeline runs left `running` by a crash are closed before the worker starts: they are NOT
+    // resumed. Queued runs stay in the queue and are drained normally once the loop is up.
+    let pipeline_recovered = pipelines::PipelineWorker::recover_on_boot(&pool).await;
+    if pipeline_recovered > 0 {
+        warn!("boot: {pipeline_recovered} pipeline run(s) stuck in 'running' interrupted");
+    } else {
+        info!("boot: no pipeline run stuck in 'running'");
+    }
+
     let cache = Arc::new(SubscriberCache::new());
     let total = cache.load(&pool).await?;
     tracing::info!("{} active subscribers loaded into cache", total);
@@ -304,9 +313,10 @@ async fn main() -> Result<()> {
 
     let pool_dispatcher = pool.clone();
     let cache_dispatcher = cache.clone();
-    // O scheduler desliga pelo MESMO canal do dispatcher. O clone tem que sair daqui, antes de o
-    // `encerrar_rx` ser movido para a task do dispatcher.
+    // O scheduler e o worker desligam pelo MESMO canal do dispatcher. Os clones tem que sair
+    // daqui, antes de o `encerrar_rx` ser movido para a task do dispatcher.
     let encerrar_rx_scheduler = encerrar_rx.clone();
+    let encerrar_rx_pipelines = encerrar_rx.clone();
     let mut dispatcher_task = tokio::spawn(async move {
         dispatcher::run(
             pool_dispatcher,
@@ -326,6 +336,17 @@ async fn main() -> Result<()> {
         scheduler::run(pool_scheduler, encerrar_rx_scheduler).await;
     });
     info!(tick_secs = scheduler::TICK.as_secs(), "scheduler: enabled");
+
+    // O coordenador de pipelines usa o MESMO pool, executor/contexto e StreamHub — nenhum segundo
+    // cliente Docker, nenhum segundo pool. Task 4 expõe `request` ao scheduler e à API.
+    let pipeline_worker = pipelines::PipelineWorker::spawn_with_shutdown(
+        pool.clone(),
+        ctx_run.clone(),
+        fila.clone(),
+        pipelines::MAX_RUNS_PADRAO,
+        encerrar_rx_pipelines,
+    );
+    pipeline_worker.notify();
 
     let pool_retention = pool.clone();
     let days = args.retention_days;
@@ -433,6 +454,12 @@ async fn main() -> Result<()> {
 
     info!("servidor http encerrado; aguardando deliveries in voo (until 15s)");
     let _ = encerrar_tx.send(true);
+
+    // O worker observa o mesmo sinal; aqui só aguardamos a saída antes de encerrar o processo.
+    match tokio::time::timeout(Duration::from_secs(5), pipeline_worker.shutdown()).await {
+        Ok(_) => info!("pipeline worker encerrado"),
+        Err(_) => warn!("timeout aguardando pipeline worker"),
+    }
 
     match tokio::time::timeout(Duration::from_secs(15), &mut dispatcher_task).await {
         Ok(_) => info!("dispatcher encerrado without deliveries in voo"),

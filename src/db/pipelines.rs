@@ -192,7 +192,9 @@ async fn load_run(pool: &SqlitePool, run_id: i64) -> Result<Option<Run>> {
     Ok(row.map(run_from))
 }
 
-async fn stages_for_pipeline(pool: &SqlitePool, pipeline_id: i64) -> Result<Vec<StageConfig>> {
+/// Stages stored for a pipeline, from the same JSON the boot reconcile normalized. The worker
+/// needs the count (to walk steps in order) and the execution settings of each stage.
+pub async fn stages_for_pipeline(pool: &SqlitePool, pipeline_id: i64) -> Result<Vec<StageConfig>> {
     let raw: Option<String> = sqlx::query_scalar("SELECT stages FROM pipelines WHERE id = ?")
         .bind(pipeline_id)
         .fetch_optional(pool)

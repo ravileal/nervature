@@ -60,12 +60,14 @@ pub async fn execute(
     timeout: Duration,
     capture: Capture,
 ) -> ExecRun {
-    execute_with_docker(executor, config, command, env, timeout, capture, false).await
+    execute_with_access(executor, config, command, env, timeout, capture, false).await
 }
 
-/// Same lifecycle as `execute`, plus the per-subscriber `docker` flag that decides whether the
-/// container gets the Docker socket and the stack directory. The sync `POST /run` never sets it.
-async fn execute_with_docker(
+/// Same lifecycle as `execute`, plus the `docker_access` flag that decides whether the container
+/// gets the Docker socket and the stack directory. The sync `POST /run` never sets it; pipeline
+/// stages take the value from their stored `docker` setting. `deliver()` keeps its historical
+/// per-subscriber flag and its own semantics — this entry point only exposes the shared executor.
+pub async fn execute_with_access(
     executor: &Executor,
     config: &ExecutorConfig,
     command: &str,
@@ -118,7 +120,7 @@ pub async fn deliver(
         stderr: false,
         combined: true,
     };
-    let run = execute_with_docker(
+    let run = execute_with_access(
         &ctx.executor,
         &ctx.config,
         &command,
