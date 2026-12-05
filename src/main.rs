@@ -330,23 +330,33 @@ async fn main() -> Result<()> {
         .await;
     });
 
-    // Agendador das atividades: um tick por `scheduler::TICK`, no ar enquanto o processo viver.
-    let pool_scheduler = pool.clone();
-    let mut scheduler_task = tokio::spawn(async move {
-        scheduler::run(pool_scheduler, encerrar_rx_scheduler).await;
-    });
-    info!(tick_secs = scheduler::TICK.as_secs(), "scheduler: enabled");
-
     // O coordenador de pipelines usa o MESMO pool, executor/contexto e StreamHub — nenhum segundo
     // cliente Docker, nenhum segundo pool. Task 4 expõe `request` ao scheduler e à API.
-    let pipeline_worker = pipelines::PipelineWorker::spawn_with_shutdown(
+    let pipeline_worker = Arc::new(pipelines::PipelineWorker::spawn_with_shutdown(
         pool.clone(),
         ctx_run.clone(),
         fila.clone(),
         pipelines::MAX_RUNS_PADRAO,
         encerrar_rx_pipelines,
-    );
+    ));
     pipeline_worker.notify();
+    // One shared instance for the scheduler (activity triggers) and one for the HTTP API (manual
+    // triggers). No second pool, no second executor, no second Docker client.
+    let pipeline_worker_scheduler = pipeline_worker.clone();
+    let pipeline_worker_api = pipeline_worker.clone();
+
+    // Agendador das atividades: um tick por `scheduler::TICK`, no ar enquanto o processo viver.
+    // Ele dispara `run_pipeline` pelo MESMO worker que atende a API manual.
+    let pool_scheduler = pool.clone();
+    let mut scheduler_task = tokio::spawn(async move {
+        scheduler::run(
+            pool_scheduler,
+            Some(pipeline_worker_scheduler),
+            encerrar_rx_scheduler,
+        )
+        .await;
+    });
+    info!(tick_secs = scheduler::TICK.as_secs(), "scheduler: enabled");
 
     let pool_retention = pool.clone();
     let days = args.retention_days;
@@ -381,6 +391,7 @@ async fn main() -> Result<()> {
         started: chrono::Utc::now(),
         stream,
         executor: Some(ctx_run),
+        pipeline_worker: Some(pipeline_worker_api),
     };
 
     let app = api::router(estado);

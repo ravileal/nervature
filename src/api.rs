@@ -49,6 +49,9 @@ pub struct AppState {
     /// Executor do `POST /run` (execução síncrona). `None` = endpoint indisponível; o binário
     /// sempre preenche, os testes que não exercitam `/run` deixam vazio.
     pub executor: Option<Arc<DeliveryContext>>,
+    /// Shared coordinator used by the activity scheduler and the manual `/pipelines/.../run` API.
+    /// `None` in tests that do not trigger pipelines; the binary always fills it.
+    pub pipeline_worker: Option<Arc<crate::pipelines::PipelineWorker>>,
 }
 
 impl AppState {
@@ -85,6 +88,7 @@ pub fn router(state: AppState) -> Router {
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
         .merge(crate::api_activities::router())
+        .merge(crate::api_pipelines::router())
         .with_state(state)
 }
 
@@ -95,7 +99,7 @@ fn error_internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
     )
 }
 
-fn json_status<T: Serialize>(status: StatusCode, value: &T) -> (StatusCode, Json<Value>) {
+pub(crate) fn json_status<T: Serialize>(status: StatusCode, value: &T) -> (StatusCode, Json<Value>) {
     match serde_json::to_value(value) {
         Ok(value) => (status, Json(value)),
         Err(e) => {

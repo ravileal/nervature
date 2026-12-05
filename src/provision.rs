@@ -154,7 +154,8 @@ fn para_request_atividade(cfg: &ActivityConfig) -> NewActivityRequest {
                 .clone()
                 .unwrap_or_else(|| String::from("publish_event")),
         ),
-        topic: Some(cfg.topic.clone()),
+        topic: cfg.topic.clone(),
+        pipeline: cfg.pipeline.clone(),
         payload: cfg.payload.clone().map(Some),
         headers: cfg.headers.clone().map(Some),
         schedule: Some(cfg.schedule.clone()),
@@ -200,12 +201,19 @@ fn pauses_key(pauses: &[ActivityPause]) -> Vec<(String, String, Option<String>)>
 /// second boot rewrites nothing. Fields the file does declare are compared with the same
 /// normalization the database applies on write (defaults, tags, pauses).
 fn divergiu_atividade(atual: &Activity, cfg: &ActivityConfig) -> bool {
-    if atual.name != cfg.name || atual.topic != cfg.topic || atual.schedule != cfg.schedule {
+    let topic = cfg.topic.as_deref().unwrap_or_default();
+    if atual.name != cfg.name || atual.topic != topic || atual.schedule != cfg.schedule {
         return true;
     }
     let action = cfg.action.as_deref().unwrap_or("publish_event");
     if atual.action != action {
         return true;
+    }
+    if action == "run_pipeline" {
+        let pipeline = cfg.pipeline.as_deref().unwrap_or_default();
+        if atual.pipeline.as_deref().unwrap_or_default() != pipeline {
+            return true;
+        }
     }
     if let Some(description) = cfg.description.as_deref() {
         if atual.description.as_deref() != Some(description) {
@@ -417,6 +425,22 @@ pub async fn aplicar(
         // A schedule the engine cannot honour would be born broken; refuse it with the slug.
         schedule::validate(&cfg.schedule)
             .map_err(|err| anyhow::anyhow!("activity {}: {}", cfg.slug, err.code()))?;
+        let action = cfg.action.as_deref().unwrap_or("publish_event");
+        if action == "run_pipeline" {
+            if cfg
+                .pipeline
+                .as_deref()
+                .map(str::trim)
+                .filter(|slug| !slug.is_empty())
+                .is_none()
+            {
+                anyhow::bail!("activity {}: pipeline required for run_pipeline", cfg.slug);
+            }
+        } else if action != "publish_event" {
+            anyhow::bail!("activity {}: unsupported action '{action}'", cfg.slug);
+        } else if cfg.topic.as_deref().unwrap_or_default().trim().is_empty() {
+            anyhow::bail!("activity {}: topic required for publish_event", cfg.slug);
+        }
         // The slug is the identity of the row; two entries with the same one would make the
         // second boot fight the first (and the create would die on the UNIQUE index).
         if !vistos.insert(cfg.slug.as_str()) {
@@ -431,7 +455,9 @@ pub async fn aplicar(
                 if dry_run {
                     info!(
                         "[dry_run] criaria a activity {} ({} {})",
-                        cfg.slug, cfg.schedule.kind, cfg.topic
+                        cfg.slug,
+                        cfg.schedule.kind,
+                        cfg.topic.as_deref().unwrap_or("-")
                     );
                     summary.activities_created += 1;
                     continue;

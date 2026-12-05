@@ -60,6 +60,7 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
         started: Utc::now(),
         stream: event_hub::stream::StreamHub::new(),
         executor: Some(ctx),
+        pipeline_worker: None,
     })
 }
 

@@ -1135,7 +1135,12 @@ async fn shutdown_drains_the_in_flight_run() {
         .await
         .expect("request");
     drop(seeder);
-    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 2);
+    let worker = Arc::new(PipelineWorker::spawn(
+        pool.clone(),
+        ctx(StreamHub::new()),
+        FilaAviso::nova(),
+        2,
+    ));
     worker.notify();
     wait_for!(
         "gated stage running",
@@ -1147,7 +1152,7 @@ async fn shutdown_drains_the_in_flight_run() {
         "DURING: one detached run handle is tracked"
     );
 
-    let shutdown = tokio::spawn(worker.shutdown());
+    let shutdown = tokio::spawn(async move { worker.shutdown().await });
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         !shutdown.is_finished(),

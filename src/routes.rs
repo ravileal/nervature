@@ -139,13 +139,18 @@ pub struct ActivityConfig {
     /// `^[a-z0-9][a-z0-9-]{0,63}$`. Identidade estável: the reconcile casa por aqui.
     pub slug: String,
     pub name: String,
-    pub topic: String,
+    /// Required for `publish_event`; optional (and normally absent) for `run_pipeline`.
+    #[serde(default)]
+    pub topic: Option<String>,
     pub schedule: ActivitySchedule,
     #[serde(default)]
     pub description: Option<String>,
-    /// `publish_event` when absent (the only action the scheduler implements today).
+    /// `publish_event` (the default) or `run_pipeline`.
     #[serde(default)]
     pub action: Option<String>,
+    /// Pipeline slug for `run_pipeline`; ignored otherwise.
+    #[serde(default)]
+    pub pipeline: Option<String>,
     #[serde(default)]
     pub payload: Option<Value>,
     #[serde(default)]
@@ -276,8 +281,12 @@ impl EventsConfig {
             // Atividade apontando para topico que nao existe agenda um slot que morre em
             // `topic_not_found` a cada tick — sem erro no boot e sem event entregue. Melhor recusar.
             for activity in &self.activities {
-                if !self.topics.contains_key(&activity.topic) {
-                    faltando.insert(&activity.topic);
+                // Only `publish_event` needs a topic; `run_pipeline` publishes nothing.
+                if activity.action.as_deref().unwrap_or("publish_event") != "run_pipeline" {
+                    let topic = activity.topic.as_deref().unwrap_or_default();
+                    if !self.topics.contains_key(topic) {
+                        faltando.insert(topic);
+                    }
                 }
             }
             if let Some(default) = self
@@ -295,6 +304,43 @@ impl EventsConfig {
                     "topics citados in the routes but ausentes of secao `topics`: {}",
                     faltando.into_iter().collect::<Vec<_>>().join(", ")
                 ));
+            }
+        }
+        for activity in &self.activities {
+            match activity.action.as_deref().unwrap_or("publish_event") {
+                "publish_event" => {
+                    if activity.topic.as_deref().unwrap_or_default().trim().is_empty() {
+                        return Err(format!(
+                            "activity '{}': topic is required for publish_event",
+                            activity.slug
+                        ));
+                    }
+                }
+                "run_pipeline" => {
+                    let Some(pipeline) = activity
+                        .pipeline
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|slug| !slug.is_empty())
+                    else {
+                        return Err(format!(
+                            "activity '{}': pipeline is required for run_pipeline",
+                            activity.slug
+                        ));
+                    };
+                    if !self.pipelines.iter().any(|p| p.slug == pipeline) {
+                        return Err(format!(
+                            "activity '{}': pipeline '{}' is not declared in `pipelines`",
+                            activity.slug, pipeline
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "activity '{}': unsupported action '{other}'",
+                        activity.slug
+                    ))
+                }
             }
         }
         self.validate_pipelines()
@@ -499,7 +545,7 @@ mod tests {
         c.activities.push(ActivityConfig {
             slug: "tick".to_string(),
             name: "Tick".to_string(),
-            topic: "nao.declarado".to_string(),
+            topic: Some("nao.declarado".to_string()),
             schedule: crate::models::ActivitySchedule {
                 kind: "interval".to_string(),
                 interval_minutes: Some(1),
@@ -511,6 +557,7 @@ mod tests {
             },
             description: None,
             action: None,
+            pipeline: None,
             payload: None,
             headers: None,
             tags: None,

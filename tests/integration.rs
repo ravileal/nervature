@@ -29,6 +29,7 @@ fn app_state(pool: SqlitePool) -> AppState {
         started: chrono::Utc::now(),
         stream: event_hub::stream::StreamHub::new(),
         executor: None,
+        pipeline_worker: None,
     }
 }
 

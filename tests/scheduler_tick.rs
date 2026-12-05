@@ -60,6 +60,7 @@ fn new_activity(name: &str, topic: &str, schedule: ActivitySchedule) -> NewActiv
         description: None,
         action: None,
         topic: Some(topic.to_string()),
+        pipeline: None,
         payload: Some(Some(json!({"scope": "all"}))),
         headers: Some(Some(json!({"x-source": "scheduler"}))),
         schedule: Some(schedule),

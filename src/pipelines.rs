@@ -42,7 +42,9 @@ pub struct PipelineWorker {
     ctx: Arc<DeliveryContext>,
     max_runs: usize,
     shutdown: watch::Sender<bool>,
-    task: Option<JoinHandle<()>>,
+    /// Behind a mutex so the shared `Arc<PipelineWorker>` held by the API and the scheduler can
+    /// still await the loop once at shutdown.
+    task: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// Detached run tasks. Tracked so `shutdown()` can drain runs that are still in flight.
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -116,7 +118,7 @@ impl PipelineWorker {
             ctx,
             max_runs,
             shutdown,
-            task: Some(task),
+            task: Arc::new(Mutex::new(Some(task))),
             tasks,
         }
     }
@@ -144,9 +146,14 @@ impl PipelineWorker {
     }
 
     /// Stops the loop, then drains every in-flight run. The shared pool/executor are untouched.
-    pub async fn shutdown(mut self) {
+    pub async fn shutdown(&self) {
         let _ = self.shutdown.send(true);
-        if let Some(task) = self.task.take() {
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(task) = task {
             let _ = task.await;
         }
         // The loop has stopped, so no new run task can be spawned after this point.

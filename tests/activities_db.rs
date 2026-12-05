@@ -652,6 +652,7 @@ async fn json_shape_matches_the_contract() {
             "next_run_at",
             "pauses",
             "payload",
+            "pipeline",
             "runs_count",
             "schedule",
             "slug",

@@ -98,6 +98,8 @@ CREATE TABLE IF NOT EXISTS activities (
     description TEXT,
     action TEXT NOT NULL DEFAULT 'publish_event',
     topic TEXT NOT NULL,
+    -- Only `run_pipeline` may leave `topic` empty; the slug of the pipeline it triggers.
+    pipeline TEXT,
     payload TEXT NOT NULL DEFAULT '{}',
     headers TEXT,
     schedule_kind TEXT NOT NULL,
@@ -339,6 +341,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         for (column, definicao) in [
             ("description", "TEXT"),
             ("action", "TEXT NOT NULL DEFAULT 'publish_event'"),
+            ("pipeline", "TEXT"),
             ("payload", "TEXT NOT NULL DEFAULT '{}'"),
             ("headers", "TEXT"),
             ("interval_minutes", "INTEGER"),

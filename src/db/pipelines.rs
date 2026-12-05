@@ -260,6 +260,18 @@ pub async fn list_pipelines(pool: &SqlitePool) -> Result<Vec<Pipeline>> {
         .collect())
 }
 
+/// True when the slug names an enabled pipeline. Used by trigger validation to answer `404`
+/// instead of letting a request fall through to an opaque worker error.
+pub async fn pipeline_enabled(pool: &SqlitePool, slug: &str) -> Result<bool> {
+    let enabled: Option<i64> =
+        sqlx::query_scalar("SELECT enabled FROM pipelines WHERE slug = ?")
+            .bind(slug)
+            .fetch_optional(pool)
+            .await
+            .with_context(|| format!("consultando o pipeline {slug}"))?;
+    Ok(enabled == Some(1))
+}
+
 /// Creates the pipeline or rewrites it in place (same `id`, so the run history survives) and
 /// re-enables it. `created_at` is preserved on conflict; `updated_at` moves with the write.
 /// Stages are normalized before serialization so what the worker reads matches what boot checked.

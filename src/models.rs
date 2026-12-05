@@ -268,7 +268,10 @@ pub struct Activity {
     pub name: String,
     pub description: Option<String>,
     pub action: String,
+    /// Empty for `run_pipeline` activities, which publish no event.
     pub topic: String,
+    /// Pipeline slug for `run_pipeline`; `None` for `publish_event`.
+    pub pipeline: Option<String>,
     /// JSON value; stored as text in the `payload` column.
     pub payload: serde_json::Value,
     /// JSON object of string headers, or `null`.
@@ -324,6 +327,9 @@ pub struct NewActivityRequest {
     pub action: Option<String>,
     #[serde(default)]
     pub topic: Option<String>,
+    /// Pipeline slug; required for `action: "run_pipeline"`, ignored otherwise.
+    #[serde(default)]
+    pub pipeline: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub payload: Option<Option<serde_json::Value>>,
     #[serde(default, deserialize_with = "double_option")]

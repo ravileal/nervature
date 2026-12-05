@@ -76,6 +76,7 @@ fn activity(schedule: ActivitySchedule) -> Activity {
         description: None,
         action: "publish_event".to_string(),
         topic: "anime.scan".to_string(),
+        pipeline: None,
         payload: serde_json::json!({}),
         headers: None,
         schedule,

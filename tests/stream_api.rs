@@ -48,6 +48,7 @@ fn estado(pool: SqlitePool, stream: StreamHub) -> AppState {
         started: Utc::now(),
         stream,
         executor: None,
+        pipeline_worker: None,
     }
 }
 

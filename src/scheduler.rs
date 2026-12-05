@@ -11,13 +11,16 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
 use crate::cache::SubscriberCache;
 use crate::db;
 use crate::models::{Activity, AcceptedEvent};
+use crate::pipelines::PipelineWorker;
 use crate::schedule;
 use crate::service::{self, ErrorIngestao};
 
@@ -27,9 +30,9 @@ pub const TICK: Duration = Duration::from_secs(1);
 /// Slots fired per tick. A backlog drains over consecutive ticks instead of in one long burst.
 const MAX_PER_TICK: i64 = 20;
 
-/// The only action the hub knows today (`publish_event`); anything else is recorded as an error
-/// instead of publishing the wrong thing.
 const ACTION_PUBLISH_EVENT: &str = "publish_event";
+/// Enqueues a declarative pipeline run instead of publishing an event.
+const ACTION_RUN_PIPELINE: &str = "run_pipeline";
 
 /// One pass over the due activities.
 ///
@@ -41,6 +44,14 @@ const ACTION_PUBLISH_EVENT: &str = "publish_event";
 /// in `claim_due`, so two ticks (or two hubs on the same file) can run concurrently and the loser
 /// simply skips. An error inside one activity is logged and does not abort the rest of the tick.
 pub async fn tick_once(pool: &SqlitePool) -> Result<usize> {
+    tick_once_with(pool, None).await
+}
+
+/// Same pass, with the pipeline worker available to `run_pipeline` activities.
+///
+/// `None` keeps the pre-trigger contract: a `run_pipeline` slot is recorded as an error instead
+/// of silently disappearing. The binary always passes its worker.
+pub async fn tick_once_with(pool: &SqlitePool, worker: Option<&PipelineWorker>) -> Result<usize> {
     let now = Utc::now();
     let stamp = db::formatar(now);
 
@@ -54,7 +65,7 @@ pub async fn tick_once(pool: &SqlitePool) -> Result<usize> {
         let Some(scheduled_for) = activity.next_run_at.clone() else {
             continue;
         };
-        match fire_one(pool, &activity, &scheduled_for, now).await {
+        match fire_one(pool, &activity, &scheduled_for, now, worker).await {
             Ok(true) => fired += 1,
             // Lost the claim race (or the slot was already recorded): another worker owns it.
             Ok(false) => {}
@@ -77,7 +88,11 @@ pub async fn tick_once(pool: &SqlitePool) -> Result<usize> {
 ///
 /// A failing tick is logged and the loop keeps running — the scheduler never propagates an error
 /// out of here, otherwise a single transient database error would kill scheduling for good.
-pub async fn run(pool: SqlitePool, mut shutdown: watch::Receiver<bool>) {
+pub async fn run(
+    pool: SqlitePool,
+    worker: Option<Arc<PipelineWorker>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     tracing::info!(tick_secs = TICK.as_secs(), "scheduler: worker started");
 
     loop {
@@ -87,7 +102,7 @@ pub async fn run(pool: SqlitePool, mut shutdown: watch::Receiver<bool>) {
 
         tokio::select! {
             _ = tokio::time::sleep(TICK) => {
-                match tick_once(&pool).await {
+                match tick_once_with(&pool, worker.as_deref()).await {
                     Ok(0) => {}
                     Ok(fired) => tracing::info!(fired, "scheduler: tick fired activities"),
                     Err(err) => tracing::warn!(error = %err, "scheduler: tick failed"),
@@ -111,6 +126,7 @@ async fn fire_one(
     activity: &Activity,
     scheduled_for: &str,
     now: DateTime<Utc>,
+    worker: Option<&PipelineWorker>,
 ) -> Result<bool> {
     let stamp = db::formatar(now);
 
@@ -158,11 +174,11 @@ async fn fire_one(
         }
     };
 
-    let outcome = publish(pool, activity, scheduled_for).await;
+    let outcome = dispatch(pool, activity, scheduled_for, worker).await;
     let finished_at = Utc::now();
 
     match outcome {
-        Ok(accepted) => {
+        Ok(Outcome::Event(accepted)) => {
             // Closing the run and bumping the counter are bookkeeping: if either write fails the
             // slot is still published, so the activity must go back on the schedule instead of
             // staying claimed at `next_run_at = NULL` until the hub restarts.
@@ -210,6 +226,51 @@ async fn fire_one(
                 deliveries_created = accepted.deliveries_created,
                 duplicate = accepted.duplicado,
                 "scheduler: activity published"
+            );
+            Ok(true)
+        }
+        Ok(Outcome::Pipeline(pipeline_run_id)) => {
+            // A pipeline request is a successful slot too: close the activity run, consume the run
+            // budget and advance the schedule exactly as a published event would.
+            if let Err(err) = db::finish_run(
+                pool,
+                run_id,
+                "published",
+                None,
+                Some(&format!("pipeline_run:{pipeline_run_id}")),
+                &db::formatar(finished_at),
+            )
+            .await
+            {
+                tracing::warn!(
+                    activity_id = activity.id,
+                    slug = %activity.slug,
+                    error = %err,
+                    "scheduler: could not close run as published"
+                );
+            }
+
+            let mut counted = true;
+            if let Err(err) = db::bump_run(pool, activity.id, &db::formatar(finished_at)).await {
+                tracing::warn!(
+                    activity_id = activity.id,
+                    slug = %activity.slug,
+                    error = %err,
+                    "scheduler: could not increment runs_count"
+                );
+                counted = false;
+            }
+
+            let updated = activity_view(activity, counted, &db::formatar(finished_at));
+            let next = schedule::next_run(&updated, finished_at);
+            store_next_run(pool, &updated, next).await?;
+
+            tracing::info!(
+                activity_id = activity.id,
+                slug = %activity.slug,
+                pipeline = %activity.pipeline.as_deref().unwrap_or("-"),
+                pipeline_run_id,
+                "scheduler: activity requested a pipeline run"
             );
             Ok(true)
         }
@@ -301,6 +362,78 @@ async fn store_next_run(
         }
     }
     Ok(())
+}
+
+/// What a claimed slot actually did. Both variants are a successful slot and get the same
+/// bookkeeping; only the evidence stored on the activity run differs.
+enum Outcome {
+    Event(AcceptedEvent),
+    Pipeline(i64),
+}
+
+/// Dispatches by action. `publish_event` takes the old ingest path; `run_pipeline` enqueues a run
+/// in the shared worker. Any other action is a run error, never a silent no-op.
+async fn dispatch(
+    pool: &SqlitePool,
+    activity: &Activity,
+    scheduled_for: &str,
+    worker: Option<&PipelineWorker>,
+) -> std::result::Result<Outcome, String> {
+    match activity.action.as_str() {
+        ACTION_PUBLISH_EVENT => publish(pool, activity, scheduled_for)
+            .await
+            .map(Outcome::Event),
+        ACTION_RUN_PIPELINE => {
+            let Some(worker) = worker else {
+                return Err("pipeline_worker_unavailable".to_string());
+            };
+            request_pipeline_run(worker, activity, scheduled_for)
+                .await
+                .map(Outcome::Pipeline)
+        }
+        other => Err(format!("unsupported_action: {other}")),
+    }
+}
+
+/// Enqueues a run for the pipeline named by the activity. The worker owns the trigger-key format:
+/// passing `activity` with `scheduled_for` in the input yields
+/// `activity:<pipeline_slug>:<scheduled_for>`, so a replay of the slot cannot create a second run.
+pub async fn request_pipeline_run(
+    worker: &PipelineWorker,
+    activity: &Activity,
+    scheduled_for: &str,
+) -> std::result::Result<i64, String> {
+    let Some(slug) = activity
+        .pipeline
+        .as_deref()
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+    else {
+        return Err("missing_field_pipeline".to_string());
+    };
+    let input = pipeline_input(activity, scheduled_for);
+    worker
+        .request(slug, "activity", input)
+        .await
+        .map_err(|err| format!("pipeline_request_failed: {err}"))
+}
+
+/// The activity payload is the run input; `scheduled_for` rides along so the worker can derive the
+/// slot's idempotency key. Non-object payloads are kept under `payload` rather than discarded.
+fn pipeline_input(activity: &Activity, scheduled_for: &str) -> Value {
+    let mut input = activity.payload.clone();
+    match &mut input {
+        Value::Object(map) => {
+            map.insert("scheduled_for".to_string(), json!(scheduled_for));
+        }
+        _ => {
+            input = json!({
+                "scheduled_for": scheduled_for,
+                "payload": activity.payload,
+            });
+        }
+    }
+    input
 }
 
 /// Publishes the event through the ingest path, without HTTP and without signature (there is no
