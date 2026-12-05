@@ -8,9 +8,12 @@
 //! stuck run.
 
 use anyhow::{anyhow, Context, Result};
+use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use std::sync::Arc;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -40,6 +43,8 @@ pub struct PipelineWorker {
     max_runs: usize,
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+    /// Detached run tasks. Tracked so `shutdown()` can drain runs that are still in flight.
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl PipelineWorker {
@@ -93,6 +98,7 @@ impl PipelineWorker {
         let loop_ctx = ctx.clone();
         let loop_fila = fila.clone();
         let cache = Arc::new(SubscriberCache::new());
+        let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let task = tokio::spawn(run_loop(
             loop_pool,
             loop_ctx,
@@ -100,6 +106,7 @@ impl PipelineWorker {
             cache.clone(),
             max_runs,
             shutdown_rx,
+            tasks.clone(),
         ));
         info!(max_runs, "pipeline worker: awaiting queued runs");
 
@@ -110,6 +117,7 @@ impl PipelineWorker {
             max_runs,
             shutdown,
             task: Some(task),
+            tasks,
         }
     }
 
@@ -123,16 +131,37 @@ impl PipelineWorker {
         self.max_runs
     }
 
+    /// Number of run tasks still in flight. Finished handles are pruned on read.
+    pub fn active_runs(&self) -> usize {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|err| err.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.len()
+    }
+
     /// The shared executor context, the same instance the background loop uses.
     pub fn context(&self) -> &Arc<DeliveryContext> {
         &self.ctx
     }
 
-    /// Asks the loop to stop and waits for it. The shared pool/executor are untouched.
+    /// Stops the loop, then drains every in-flight run. The shared pool/executor are untouched.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
+        }
+        // The loop has stopped, so no new run task can be spawned after this point.
+        loop {
+            let task = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .pop();
+            match task {
+                Some(task) => {
+                    let _ = task.await;
+                }
+                None => break,
+            }
         }
     }
 
@@ -220,12 +249,17 @@ async fn run_loop(
     cache: Arc<SubscriberCache>,
     max_runs: usize,
     mut shutdown: watch::Receiver<bool>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) {
     let semaphore = Arc::new(Semaphore::new(max_runs));
     loop {
         if *shutdown.borrow() {
             break;
         }
+        tasks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|task| !task.is_finished());
         // Read the generation BEFORE claiming: a notify that arrives mid-work must not be lost.
         let vista = fila.geracao();
 
@@ -244,29 +278,22 @@ async fn run_loop(
                 let run_ctx = ctx.clone();
                 let run_fila = fila.clone();
                 let run_cache = cache.clone();
-                tokio::spawn(async move {
-                    if let Err(err) =
-                        execute_run(&run_pool, &run_ctx, &run_fila, &run_cache, run).await
-                    {
-                        error!(run_id, error = %err, "pipeline run: coordination failed");
-                        // An internal error must not strand a run in `running`. The WHERE guard
-                        // keeps a run already closed by `execute_run` untouched.
-                        let reason = format!("worker error: {err}");
-                        if let Err(close) = sqlx::query(
-                            "UPDATE pipeline_runs SET status = 'failed', error = ?, finished_at = ? \
-                             WHERE id = ? AND status = 'running'",
-                        )
-                        .bind(&reason)
-                        .bind(db::now())
-                        .bind(run_id)
-                        .execute(&run_pool)
-                        .await
-                        {
-                            warn!(run_id, error = %close, "failed to close run after worker error");
-                        }
-                    }
+                let run_tasks = tasks.clone();
+                let handle = tokio::spawn(async move {
+                    // `supervise_run` catches both Err and panic. Without it a panic would skip
+                    // cleanup and wedge the pipeline behind its still-`running` run.
+                    supervise_run(
+                        &run_pool,
+                        run_id,
+                        execute_run(&run_pool, &run_ctx, &run_fila, &run_cache, run),
+                    )
+                    .await;
                     drop(permit); // frees the slot for the next queued run
                 });
+                run_tasks
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(handle);
                 continue; // there may be more claimable runs
             }
             Ok(None) => drop(permit),
@@ -282,6 +309,72 @@ async fn run_loop(
         }
     }
     info!("pipeline worker: stopped");
+}
+
+/// Supervises one claimed run. Both an `Err` and a panic close the run and any step still open:
+/// otherwise the partial unique index would block every later run of the same pipeline until a
+/// restart. `catch_unwind` is applied to the future as a whole, so a panic anywhere in the stage
+/// loop is caught before the task ends.
+pub async fn supervise_run<F>(pool: &SqlitePool, run_id: i64, future: F)
+where
+    F: Future<Output = Result<()>>,
+{
+    let outcome = AssertUnwindSafe(future).catch_unwind().await;
+    let reason = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => {
+            error!(run_id, error = %err, "pipeline run: coordination failed");
+            Some(format!("worker error: {err}"))
+        }
+        Err(panic) => {
+            let message = panic_message(panic.as_ref());
+            error!(run_id, panic = %message, "pipeline run: worker panicked");
+            Some(format!("panic in pipeline worker: {message}"))
+        }
+    };
+    if let Some(reason) = reason {
+        close_failed_run(pool, run_id, &reason).await;
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Closes the run and every step left `running`. The `WHERE status = 'running'` guards keep a run
+/// or step already closed by `execute_run` untouched.
+async fn close_failed_run(pool: &SqlitePool, run_id: i64, reason: &str) {
+    let now = db::now();
+    if let Err(err) = sqlx::query(
+        "UPDATE pipeline_steps SET status = 'interrupted', error = ?, finished_at = ? \
+         WHERE run_id = ? AND status = 'running'",
+    )
+    .bind(reason)
+    .bind(&now)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    {
+        warn!(run_id, error = %err, "failed to close a step after worker failure");
+    }
+    if let Err(err) = sqlx::query(
+        "UPDATE pipeline_runs SET status = 'failed', error = ?, finished_at = ? \
+         WHERE id = ? AND status = 'running'",
+    )
+    .bind(reason)
+    .bind(&now)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    {
+        warn!(run_id, error = %err, "failed to close the run after worker failure");
+    }
 }
 
 /// Evidence of the last execution of a stage. `error` is `None` only when the stage succeeded.

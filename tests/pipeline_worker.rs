@@ -207,10 +207,13 @@ async fn failed_stage_retries_until_success_and_records_every_attempt() {
     let pool = pool_test("retry-ok").await;
     let dir = tempfile::tempdir().expect("tempdir");
     let counter = dir.path().join("counter");
+    let attempts = dir.path().join("attempts.txt");
     let body = format!(
         "n=0; [ -f '{c}' ] && n=$(cat '{c}'); n=$((n+1)); echo $n > '{c}'; \
+         printf '%s\\n' \"$EVENT_HUB_ATTEMPT\" >> '{t}'; \
          if [ $n -lt 3 ]; then echo 'boom' >&2; exit 1; fi; echo '{{\"ok\":true}}'",
-        c = counter.display()
+        c = counter.display(),
+        t = attempts.display()
     );
     let command = script(dir.path(), "flaky.sh", &body);
     seed(
@@ -284,6 +287,11 @@ async fn failed_stage_retries_until_success_and_records_every_attempt() {
     assert!(rows[0].error.as_deref().is_some_and(|e| e.contains("boom")));
     assert!(rows[1].error.is_some(), "second attempt failed too");
     assert!(rows[2].error.is_none(), "third attempt succeeded");
+    assert_eq!(
+        std::fs::read_to_string(&attempts).expect("attempt env trace"),
+        "1\n2\n3\n",
+        "EVENT_HUB_ATTEMPT increments on every attempt"
+    );
     worker.shutdown().await;
 }
 
@@ -983,4 +991,241 @@ async fn boot_recovery_interrupts_running_runs_and_steps_but_keeps_queued() {
         0,
         "recovery is idempotent"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review fix: panic supervision, shutdown drain and retry/output pins
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn panic_in_supervised_run_closes_run_and_step_and_unblocks_the_pipeline() {
+    let pool = pool_test("panic").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let command = script(dir.path(), "noop.sh", "true");
+    seed(
+        &pool,
+        json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "panicky", "name": "Panicky",
+                "stages": [{"name": "one", "command": command}]
+            }]
+        }),
+    )
+    .await;
+
+    let worker = inert_worker(&pool, ctx(StreamHub::new()), FilaAviso::nova());
+    let wedged = worker
+        .request("panicky", "manual", json!({"trigger_key": "manual:wedged"}))
+        .await
+        .expect("wedged run");
+    db::pipelines::claim_next_run(&pool)
+        .await
+        .expect("claim")
+        .expect("claimed");
+    db::pipelines::start_step(&pool, wedged, 0)
+        .await
+        .expect("open step");
+    assert_eq!(
+        status(&pool, wedged).await.0,
+        "running",
+        "BEFORE: run running"
+    );
+    assert_eq!(
+        db::pipelines::get_run_detail(&pool, wedged)
+            .await
+            .expect("detail")
+            .expect("run")
+            .steps[0]
+            .status,
+        "running",
+        "BEFORE: step running"
+    );
+
+    // The supervised future panics instead of returning Err: the supervisor must catch it.
+    pipelines::supervise_run(&pool, wedged, async {
+        panic!("supervised boom");
+    })
+    .await;
+
+    let (state, _started, finished, error) = status(&pool, wedged).await;
+    assert_eq!(state, "failed", "AFTER: panicked run is closed");
+    assert!(finished.is_some(), "AFTER: finished_at stamped");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|e| e.contains("panic") && e.contains("supervised boom")),
+        "AFTER: error names the panic: {error:?}"
+    );
+    let detail = db::pipelines::get_run_detail(&pool, wedged)
+        .await
+        .expect("detail")
+        .expect("run");
+    assert_eq!(
+        detail.steps[0].status, "interrupted",
+        "AFTER: open step is closed too"
+    );
+    assert!(
+        detail.steps[0].finished_at.is_some(),
+        "AFTER: step finished_at stamped"
+    );
+    assert!(detail.steps[0]
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("panic")));
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM pipeline_steps WHERE run_id = ? AND status = 'running'"
+        )
+        .await,
+        0,
+        "negative assertion: no step was left running"
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM pipeline_runs WHERE status = 'running'"
+        )
+        .await,
+        0,
+        "negative assertion: no run was left running"
+    );
+
+    // The partial unique index must not block the next run of the same pipeline.
+    let later = worker
+        .request("panicky", "manual", json!({"trigger_key": "manual:later"}))
+        .await
+        .expect("later run");
+    let claimed = db::pipelines::claim_next_run(&pool)
+        .await
+        .expect("claim later")
+        .expect("later run must be claimable after a panic");
+    assert_eq!(claimed.id, later, "a different run was claimed");
+}
+
+#[tokio::test]
+async fn shutdown_drains_the_in_flight_run() {
+    let pool = pool_test("shutdown-drain").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = dir.path().join("gate");
+    let command = script(
+        dir.path(),
+        "gated.sh",
+        &format!(
+            "while [ ! -f '{}' ]; do sleep 0.05; done; echo done",
+            gate.display()
+        ),
+    );
+    seed(
+        &pool,
+        json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "gated", "name": "Gated",
+                "stages": [{"name": "wait", "command": command}]
+            }]
+        }),
+    )
+    .await;
+
+    let seeder = inert_worker(&pool, ctx(StreamHub::new()), FilaAviso::nova());
+    let run_id = seeder
+        .request("gated", "manual", json!({}))
+        .await
+        .expect("request");
+    drop(seeder);
+    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 2);
+    worker.notify();
+    wait_for!(
+        "gated stage running",
+        status(&pool, run_id).await.0 == "running"
+    );
+    assert_eq!(
+        worker.active_runs(),
+        1,
+        "DURING: one detached run handle is tracked"
+    );
+
+    let shutdown = tokio::spawn(worker.shutdown());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown must wait for the in-flight run, not just the loop"
+    );
+    std::fs::write(&gate, "go").expect("release gate");
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("shutdown finished within 5s")
+        .expect("shutdown task joined");
+    let (state, _, _, error) = status(&pool, run_id).await;
+    assert_eq!(state, "succeeded", "in-flight run completed: {error:?}");
+}
+
+#[tokio::test]
+async fn retry_then_success_with_an_output_sink_publishes_exactly_once() {
+    let pool = pool_test("retry-output").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let counter = dir.path().join("counter");
+    let command = script(
+        dir.path(),
+        "flaky-output.sh",
+        &format!(
+            "n=0; [ -f '{c}' ] && n=$(cat '{c}'); n=$((n+1)); echo $n > '{c}'; \
+             printf '%s' '{{\"image\":\"once\"}}'; \
+             if [ $n -lt 2 ]; then echo 'boom' >&2; exit 1; fi",
+            c = counter.display()
+        ),
+    );
+    seed(
+        &pool,
+        json!({
+            "topics": {"pipeline.deployable": {}},
+            "pipelines": [{
+                "slug": "retry-output", "name": "Retry output",
+                "stages": [{
+                    "name": "emit", "command": command,
+                    "max_attempts": 2, "backoff_ms": 20,
+                    "outputs": [{"kind": "event", "topic": "pipeline.deployable"}]
+                }]
+            }]
+        }),
+    )
+    .await;
+
+    let seeder = inert_worker(&pool, ctx(StreamHub::new()), FilaAviso::nova());
+    let run_id = seeder
+        .request("retry-output", "manual", json!({}))
+        .await
+        .expect("request");
+    drop(seeder);
+    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 1);
+    worker.notify();
+    wait_for!("run to finish", status(&pool, run_id).await.2.is_some());
+    assert_eq!(status(&pool, run_id).await.0, "succeeded");
+    let detail = db::pipelines::get_run_detail(&pool, run_id)
+        .await
+        .expect("detail")
+        .expect("run");
+    assert_eq!(
+        detail.steps[0].attempts, 2,
+        "first attempt failed, second succeeded"
+    );
+    assert_eq!(detail.steps[0].attempts_rows.len(), 2);
+
+    let key = format!("pipeline:{run_id}:0:pipeline.deployable:0");
+    let published = event(&pool, &key).await.expect("event published on retry");
+    assert_eq!(published.payload, r#"{"image":"once"}"#);
+    let by_key: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE idempotency_key = ?")
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("count by key");
+    assert_eq!(by_key, 1, "retry did not duplicate the event");
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM events").await,
+        1,
+        "negative assertion: no event from the failed attempt or a second index"
+    );
+    worker.shutdown().await;
 }
