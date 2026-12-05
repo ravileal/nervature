@@ -263,7 +263,9 @@ fn divergiu_atividade(atual: &Activity, cfg: &ActivityConfig) -> bool {
 fn divergiu_pipeline(atual: &db::pipelines::Pipeline, cfg: &PipelineConfig) -> bool {
     atual.name != cfg.name
         || atual.description != cfg.description
-        || atual.stages != cfg.stages
+        // The upsert stores normalized stages; comparing against the raw file would report a
+        // change on every boot when a name, env name or output topic carries padding.
+        || atual.stages != db::pipelines::normalize_stages(&cfg.stages)
         || atual.enabled != 1
 }
 
