@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use event_hub::cache::SubscriberCache;
 use event_hub::db;
+use event_hub::destinations::command::{self, Capture};
 use event_hub::destinations::{DeliveryContext, Executor, ExecutorConfig};
 use event_hub::fila::FilaAviso;
 use event_hub::outputs::OutputSink;
@@ -1231,6 +1232,103 @@ async fn retry_then_success_with_an_output_sink_publishes_exactly_once() {
         count(&pool, "SELECT COUNT(*) FROM events").await,
         1,
         "negative assertion: no event from the failed attempt or a second index"
+    );
+    worker.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live rollout fix: M1 scripts require EVENT_HUB_EVENT_ID
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stage_sees_event_hub_event_id_equal_to_the_run_id() {
+    let pool = pool_test("event-id").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let trace = dir.path().join("event-id.txt");
+    let command = script(
+        dir.path(),
+        "capture.sh",
+        &format!(
+            "if [ -z \"$EVENT_HUB_EVENT_ID\" ]; then \
+                 echo 'capture: missing PIPELINE_IMAGE, EVENT_HUB_EVENT_ID (nothing published)' >&2; \
+                 exit 64; \
+             fi; \
+             printf '%s|%s\\n' \"$EVENT_HUB_RUN_ID\" \"$EVENT_HUB_EVENT_ID\" >> '{}'",
+            trace.display()
+        ),
+    );
+
+    // Negative control: the very same command without the variable exits 64, exactly as the live
+    // capture stage did. Without the fix this is also what a pipeline stage would do.
+    let without = command::execute(
+        &Executor::Local,
+        &ExecutorConfig {
+            socket: String::new(),
+            image: String::new(),
+            network: String::new(),
+            timeout_ms: 5_000,
+            env: Vec::new(),
+            scripts: String::new(),
+            stack_dir: String::new(),
+            run_timeout_max_ms: 5_000,
+        },
+        &command,
+        &[],
+        Duration::from_secs(5),
+        Capture::default(),
+    )
+    .await;
+    assert_eq!(
+        without.code,
+        Some(64),
+        "the script really requires the variable"
+    );
+
+    seed(
+        &pool,
+        json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "m1-capture", "name": "M1 capture",
+                "stages": [{"name": "capture", "command": command}]
+            }]
+        }),
+    )
+    .await;
+    let seeder = inert_worker(&pool, ctx(StreamHub::new()), FilaAviso::nova());
+    let run_id = seeder
+        .request("m1-capture", "manual", json!({}))
+        .await
+        .expect("request");
+    drop(seeder);
+    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 1);
+    worker.notify();
+    wait_for!("stage to finish", status(&pool, run_id).await.2.is_some());
+    let (state, _, _, error) = status(&pool, run_id).await;
+    assert_eq!(
+        state, "succeeded",
+        "the M1 script must work unchanged: {error:?}"
+    );
+    assert!(error.is_none(), "negative assertion: no stage failure");
+
+    let detail = db::pipelines::get_run_detail(&pool, run_id)
+        .await
+        .expect("detail")
+        .expect("run");
+    assert_eq!(detail.steps[0].status, "succeeded");
+    assert_eq!(detail.steps[0].exit_code, Some(0));
+    assert!(
+        detail.steps[0]
+            .output
+            .as_deref()
+            .map_or(true, |out| !out.contains("exit 64")),
+        "negative assertion: the stage did not take the missing-variable branch"
+    );
+    let printed = std::fs::read_to_string(&trace).expect("event id trace");
+    assert_eq!(
+        printed,
+        format!("{run_id}|{run_id}\n"),
+        "EVENT_HUB_EVENT_ID and EVENT_HUB_RUN_ID both carry the run id"
     );
     worker.shutdown().await;
 }

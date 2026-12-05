@@ -581,6 +581,9 @@ fn stage_env(
     let mut env = vec![
         ("EVENT_HUB_PIPELINE".to_string(), run.pipeline_slug.clone()),
         ("EVENT_HUB_RUN_ID".to_string(), run.id.to_string()),
+        // The M1 command scripts (pipeline-capture.sh, deploy.sh) already require this name.
+        // Keeping both aliases on the same value lets them run unchanged inside a pipeline stage.
+        ("EVENT_HUB_EVENT_ID".to_string(), run.id.to_string()),
         ("EVENT_HUB_STAGE".to_string(), stage.name.clone()),
         ("EVENT_HUB_STAGE_INDEX".to_string(), idx.to_string()),
         ("EVENT_HUB_ATTEMPT".to_string(), attempt.to_string()),
