@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 use crate::cache::SubscriberCache;
 use crate::db;
-use crate::models::{Activity, AcceptedEvent};
+use crate::models::{AcceptedEvent, Activity};
 use crate::pipelines::PipelineWorker;
 use crate::schedule;
 use crate::service::{self, ErrorIngestao};
@@ -302,8 +302,9 @@ async fn fire_one(
             tracing::warn!(
                 activity_id = activity.id,
                 slug = %activity.slug,
+                action = %activity.action,
                 detail = %detail,
-                "scheduler: activity failed to publish"
+                "scheduler: activity run failed"
             );
             Ok(true)
         }
@@ -420,10 +421,16 @@ pub async fn request_pipeline_run(
 
 /// The activity payload is the run input; `scheduled_for` rides along so the worker can derive the
 /// slot's idempotency key. Non-object payloads are kept under `payload` rather than discarded.
+///
+/// A `trigger_key` in the payload is removed: `PipelineWorker::trigger_key_for` gives that field
+/// precedence, so leaving it in would let a caller hijack the slot identity — two slots could
+/// collapse into one run, and a replay with a different key could create a duplicate. The
+/// scheduler, not the payload, owns the identity of a scheduled slot.
 fn pipeline_input(activity: &Activity, scheduled_for: &str) -> Value {
     let mut input = activity.payload.clone();
     match &mut input {
         Value::Object(map) => {
+            map.remove("trigger_key");
             map.insert("scheduled_for".to_string(), json!(scheduled_for));
         }
         _ => {
@@ -448,8 +455,8 @@ async fn publish(
         return Err(format!("unsupported_action: {}", activity.action));
     }
 
-    let body = serde_json::to_vec(&activity.payload)
-        .map_err(|err| format!("invalid_payload: {err}"))?;
+    let body =
+        serde_json::to_vec(&activity.payload).map_err(|err| format!("invalid_payload: {err}"))?;
     // Same rule as `db::activities`: `null` headers mean no headers at all.
     let headers = match activity.headers.as_ref() {
         None | Some(serde_json::Value::Null) => None,

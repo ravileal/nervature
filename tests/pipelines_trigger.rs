@@ -328,6 +328,67 @@ async fn run_pipeline_slot_creates_one_run_and_slot_replay_does_not_duplicate_it
 }
 
 #[tokio::test]
+async fn hostile_payload_trigger_key_cannot_hijack_the_slot_identity() {
+    let pool = pool_test("hostile-key").await;
+    seed_pipeline(&pool, "anime-tracker", "/bin/true").await;
+
+    // Two different slots carry the SAME hostile payload. If the payload's `trigger_key` reached
+    // the worker, both slots would collapse into a single run (or replay would pick a different
+    // identity), so the derived key must come only from the schedule.
+    let hostile = json!({"trigger_key": "attacker-key", "url": "same-payload"});
+    let mut dues = Vec::new();
+    for (index, slug) in ["hostile-one", "hostile-two"].into_iter().enumerate() {
+        let due = db::formatar(Utc::now() - Duration::seconds(20 - index as i64));
+        let req = NewActivityRequest {
+            slug: Some(slug.to_string()),
+            name: Some(slug.to_string()),
+            action: Some("run_pipeline".to_string()),
+            topic: None,
+            pipeline: Some("anime-tracker".to_string()),
+            payload: Some(Some(hostile.clone())),
+            schedule: Some(once_schedule(&due)),
+            ..Default::default()
+        };
+        seed_due_activity(&pool, &req, &due).await;
+        dues.push(due);
+    }
+
+    let worker = inert_worker(&pool);
+    let fired = scheduler::tick_once_with(&pool, Some(&worker))
+        .await
+        .expect("tick");
+    assert_eq!(fired, 2, "both hostile slots fired");
+
+    let runs = pipeline_runs(&pool).await;
+    assert_eq!(runs.len(), 2, "two slots must create two runs: {runs:?}");
+    let keys: Vec<&str> = runs.iter().map(|run| run.2.as_str()).collect();
+    for due in &dues {
+        let derived = format!("activity:anime-tracker:{due}");
+        assert!(
+            keys.contains(&derived.as_str()),
+            "missing derived key {derived}: {keys:?}"
+        );
+    }
+    assert!(
+        keys.iter().all(|key| *key != "attacker-key"),
+        "payload must not own the trigger key: {keys:?}"
+    );
+    for run in &runs {
+        let input: Value =
+            serde_json::from_str(run.4.as_deref().expect("run input")).expect("input JSON");
+        assert!(
+            input.get("trigger_key").is_none(),
+            "hostile key stripped from the input: {input}"
+        );
+        assert_eq!(
+            input["url"],
+            json!("same-payload"),
+            "rest of payload survives"
+        );
+    }
+}
+
+#[tokio::test]
 async fn run_pipeline_passes_the_activity_payload_to_the_stage() {
     let pool = pool_test("input").await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -354,7 +415,13 @@ async fn run_pipeline_passes_the_activity_payload_to_the_stage() {
         .await
         .expect("tick");
     assert_eq!(fired, 1);
-    wait_for!("stage to run", trace.exists());
+    // The shell creates the file before `printf` writes it: wait for the content, not existence.
+    wait_for!(
+        "stage to write the event",
+        std::fs::read_to_string(&trace)
+            .map(|text| text.contains("magnet"))
+            .unwrap_or(false)
+    );
     let seen: Value =
         serde_json::from_str(&std::fs::read_to_string(&trace).expect("trace")).expect("stage JSON");
     assert_eq!(seen["url"], json!("magnet:?xt=abc"));
