@@ -143,8 +143,15 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
 /// Absent optional fields stay `None`, which is exactly "do not touch" for `update_activity` and
 /// "take the default" for `create_activity`. The clearable fields are `Option<Option<T>>`: a value
 /// declared in the file becomes `Some(Some(value))`; the file has no way to express `null`, so it
-/// can never clear a column.
+/// can never clear a column. The one exception is a `run_pipeline` activity without `topic`: an
+/// explicit empty string tells `update_activity` to clear the stale M1 topic rather than "keep".
 fn para_request_atividade(cfg: &ActivityConfig) -> NewActivityRequest {
+    // A config that declares a topic for `run_pipeline` keeps it; only an absent topic becomes the
+    // explicit clear. Validation rejects the symmetric case (topic-less `publish_event`).
+    let topic = match (cfg.action.as_deref(), cfg.topic.as_deref()) {
+        (Some("run_pipeline"), None) => Some(String::new()),
+        _ => cfg.topic.clone(),
+    };
     NewActivityRequest {
         slug: Some(cfg.slug.clone()),
         name: Some(cfg.name.clone()),
@@ -154,7 +161,7 @@ fn para_request_atividade(cfg: &ActivityConfig) -> NewActivityRequest {
                 .clone()
                 .unwrap_or_else(|| String::from("publish_event")),
         ),
-        topic: cfg.topic.clone(),
+        topic,
         pipeline: cfg.pipeline.clone(),
         payload: cfg.payload.clone().map(Some),
         headers: cfg.headers.clone().map(Some),

@@ -639,8 +639,9 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
 }
 
 /// Applies a partial update: an absent field keeps the stored value, `null` in a clearable field
-/// clears the column, and `tags`/`pauses` present replace the whole set. Status, counters and next
-/// fire time are the scheduler's business and are never touched here.
+/// clears the column, and `tags`/`pauses` present replace the whole set. An explicit empty `topic`
+/// also clears the column, but only on a `run_pipeline` activity. Status, counters and next fire
+/// time are the scheduler's business and are never touched here.
 pub async fn update_activity(
     pool: &SqlitePool,
     id: i64,
@@ -663,13 +664,15 @@ pub async fn update_activity(
     let name = req.name.clone().unwrap_or_else(|| current.name.clone());
     let description = merge_clearable(&req.description, current.description.clone());
     let action = req.action.clone().unwrap_or_else(|| current.action.clone());
-    let topic = req
-        .topic
-        .as_deref()
-        .map(str::trim)
-        .filter(|topic| !topic.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| current.topic.clone());
+    // An absent topic still means "keep the stored value". An explicit empty topic is a clear,
+    // but only `run_pipeline` may hold an empty topic (a stale M1 topic has to be erasable); for
+    // `publish_event` the empty value falls through to the stored topic and the guard below still
+    // rejects a genuinely topic-less activity.
+    let topic = match req.topic.as_deref().map(str::trim) {
+        Some("") if action == "run_pipeline" => String::new(),
+        Some(topic) if !topic.is_empty() => topic.to_string(),
+        _ => current.topic.clone(),
+    };
     if action != "run_pipeline" && topic.is_empty() {
         return Err(anyhow!("missing_field: topic"));
     }

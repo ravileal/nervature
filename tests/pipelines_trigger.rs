@@ -426,6 +426,16 @@ async fn run_pipeline_passes_the_activity_payload_to_the_stage() {
         serde_json::from_str(&std::fs::read_to_string(&trace).expect("trace")).expect("stage JSON");
     assert_eq!(seen["url"], json!("magnet:?xt=abc"));
 
+    // The stage writes the trace before the worker closes the run: wait for the terminal
+    // status instead of racing it (a busy machine can otherwise observe `running` here).
+    wait_for!(
+        "run to reach a terminal status",
+        pipeline_runs(&pool)
+            .await
+            .first()
+            .map(|run| run.3 == "succeeded")
+            .unwrap_or(false)
+    );
     let runs = pipeline_runs(&pool).await;
     assert_eq!(runs[0].3, "succeeded", "the stage ran to completion");
     worker.shutdown().await;
@@ -710,4 +720,118 @@ async fn reconcile_keeps_a_topicless_run_pipeline_activity_unchanged() {
         activity.topic, "",
         "topic-less is stored as an empty string"
     );
+}
+
+#[tokio::test]
+async fn reconcile_clears_a_stale_topic_from_a_run_pipeline_activity() {
+    let pool = pool_test("reconcile-stale-topic").await;
+
+    // BEFORE: the live M1 row still carries the old topic, while the M2 file declares no topic.
+    let mut stale = activity_request(
+        "run_pipeline",
+        Some("pipeline.requested"),
+        Some("anime-tracker"),
+        json!({}),
+        ActivitySchedule {
+            kind: "interval".to_string(),
+            interval_minutes: Some(15),
+            ..ActivitySchedule::default()
+        },
+    );
+    stale.slug = Some("pipeline-poll".to_string());
+    stale.name = Some("Pipeline poll".to_string());
+    let before = db::create_activity(&pool, &stale)
+        .await
+        .expect("seed stale activity");
+    assert_eq!(before.topic, "pipeline.requested");
+
+    let config = json!({
+        "topics": {},
+        "pipelines": [{
+            "slug": "anime-tracker",
+            "name": "Anime tracker",
+            "stages": [{"name": "capture", "command": "pipeline-capture"}]
+        }],
+        "activities": [{
+            "slug": "pipeline-poll",
+            "name": "Pipeline poll",
+            "action": "run_pipeline",
+            "pipeline": "anime-tracker",
+            "schedule": {"kind": "interval", "interval_minutes": 15}
+        }]
+    });
+    let cfg: EventsConfig = serde_json::from_value(config.clone()).expect("config parses");
+    assert!(cfg.validate().is_ok(), "topic-less run_pipeline is valid");
+
+    // DURING: reconcile notices the stale topic and clears it once.
+    let first = seed_config(&pool, config.clone()).await;
+    assert_eq!(
+        first.activities_updated, 1,
+        "the stale topic must be rewritten exactly once: {first:?}"
+    );
+    let after = db::get_activity(&pool, "pipeline-poll")
+        .await
+        .expect("load activity")
+        .expect("activity exists");
+    assert_eq!(after.action, "run_pipeline");
+    assert_eq!(after.pipeline.as_deref(), Some("anime-tracker"));
+    assert_eq!(after.topic, "", "stale M1 topic must be cleared");
+
+    // AFTER: a second reconcile sees no divergence at all — no "updated" summary, no write.
+    // A sentinel timestamp makes an unnoticed rewrite observable even within the same second.
+    sqlx::query("UPDATE activities SET updated_at = 'SENTINEL' WHERE slug = 'pipeline-poll'")
+        .execute(&pool)
+        .await
+        .expect("set sentinel");
+    let second = seed_config(&pool, config).await;
+    assert_eq!(
+        second.activities_updated, 0,
+        "second boot must not report an update: {second:?}"
+    );
+    assert!(!second.mudou(), "second boot must not diverge: {second:?}");
+    let settled = db::get_activity(&pool, "pipeline-poll")
+        .await
+        .expect("load activity")
+        .expect("activity exists");
+    assert_eq!(settled.topic, "", "topic stays empty");
+    assert_eq!(
+        settled.updated_at, "SENTINEL",
+        "row was not rewritten on the second boot"
+    );
+
+    // Negative: clearing a topic is a `run_pipeline`-only privilege. `publish_event` with an
+    // empty topic is refused by config validation and by the reconcile, leaving the row alone.
+    let bad = json!({
+        "topics": {},
+        "pipelines": [{
+            "slug": "anime-tracker",
+            "name": "Anime tracker",
+            "stages": [{"name": "capture", "command": "pipeline-capture"}]
+        }],
+        "activities": [{
+            "slug": "pipeline-poll",
+            "name": "Pipeline poll",
+            "action": "publish_event",
+            "topic": "",
+            "schedule": {"kind": "interval", "interval_minutes": 15}
+        }]
+    });
+    let bad_cfg: EventsConfig = serde_json::from_value(bad).expect("config parses");
+    assert!(
+        bad_cfg.validate().is_err(),
+        "publish_event without a topic must fail validation"
+    );
+    let err = provision::aplicar(&pool, &bad_cfg, false, false)
+        .await
+        .expect_err("publish_event without a topic must be refused");
+    assert!(
+        err.to_string().contains("topic required for publish_event"),
+        "unexpected error: {err}"
+    );
+    let unchanged = db::get_activity(&pool, "pipeline-poll")
+        .await
+        .expect("load activity")
+        .expect("activity exists");
+    assert_eq!(unchanged.topic, "", "rejected config changed nothing");
+    assert_eq!(unchanged.updated_at, "SENTINEL");
 }
