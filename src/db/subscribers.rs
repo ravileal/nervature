@@ -20,8 +20,8 @@ pub async fn create_subscriber(
 
     let subscriber = sqlx::query_as::<_, Subscriber>(
         "INSERT INTO subscribers \
-             (topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs) \
-         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+             (topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs, docker) \
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     )
     .bind(topic_id)
     .bind(&req.name)
@@ -36,6 +36,7 @@ pub async fn create_subscriber(
     .bind(&req.output_kind)
     .bind(&req.output_topic)
     .bind(outputs)
+    .bind(req.docker.unwrap_or(false))
     .fetch_one(pool)
     .await
     .context("inserindo subscriber")?;
@@ -75,7 +76,7 @@ pub async fn update_subscriber(
         "UPDATE subscribers \
             SET name = ?, url = ?, max_attempts = ?, backoff_ms = ?, \
                 kind = ?, command = ?, timeout_ms = ?, \
-                output_kind = ?, output_topic = ?, outputs = ? \
+                output_kind = ?, output_topic = ?, outputs = ?, docker = ? \
           WHERE id = ? RETURNING *",
     )
     .bind(&req.name)
@@ -88,6 +89,7 @@ pub async fn update_subscriber(
     .bind(&req.output_kind)
     .bind(&req.output_topic)
     .bind(outputs)
+    .bind(req.docker.unwrap_or(false))
     .bind(id)
     .fetch_one(pool)
     .await

@@ -53,6 +53,8 @@ pub struct Subscriber {
     /// Destinos declarados do stdout (`[{"kind":"event"|"stream","topic":"..."}]`), em JSON.
     /// Quando presente é a fonte da verdade; o par acima só vale para linhas antigas.
     pub outputs: Option<String>,
+    /// Executor container gets the Docker socket (rw) and the stack dir (ro at `/stack`).
+    pub docker: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -152,6 +154,9 @@ pub struct NewSubscriberRequest {
     /// Lista vazia = ausente. Declarar isto junto do par legado é ambíguo e vira 400.
     #[serde(default)]
     pub outputs: Option<Vec<crate::outputs::OutputSink>>,
+    /// Gives the executor container the Docker socket (rw) and the stack dir (ro at `/stack`).
+    #[serde(default)]
+    pub docker: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -170,6 +175,8 @@ pub struct SubscriberSummary {
     pub output_topic: Option<String>,
     /// Sinks normalizados (o par legado acima já convertido, quando é o caso). É o que vale.
     pub outputs: Vec<crate::outputs::OutputSink>,
+    /// Whether the executor container gets the Docker socket and the stack dir.
+    pub docker: bool,
 }
 
 #[derive(Debug, Serialize)]

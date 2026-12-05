@@ -733,7 +733,9 @@ async fn resume_of_a_finished_activity_is_400_activity_finished() {
             output_kind: None,
             output_topic: None,
             outputs: None,
-        },
+        
+            docker: None,
+},
     )
     .await
     .expect("creating subscriber");
@@ -797,6 +799,7 @@ async fn manual_run_publishes_an_event_and_runs_are_paginated() {
             output_kind: None,
             output_topic: None,
             outputs: None,
+            docker: None,
         },
     )
     .await

@@ -76,6 +76,9 @@ pub struct SubscriberConfig {
     /// Declarar junto do par legado acima é ambíguo e recusa o boot.
     #[serde(default)]
     pub outputs: Option<Vec<crate::outputs::OutputSink>>,
+    /// Gives the executor container the Docker socket (rw) and the stack dir (ro at `/stack`).
+    #[serde(default)]
+    pub docker: bool,
 }
 
 fn default_kind() -> String {

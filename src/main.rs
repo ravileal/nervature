@@ -72,6 +72,11 @@ struct Args {
     #[arg(long, default_value = "")]
     executor_scripts: String,
 
+    /// HOST directory of the compose stack, mounted read-only at /stack for subscribers that
+    /// declare `docker: true` (empty = no mount).
+    #[arg(long, default_value = "")]
+    executor_stack_dir: String,
+
     /// Name of variavel of environment of the hub repassada to the container of the executor
     /// (repetivel; same contrato of `docker run -e NOME`)
     #[arg(long = "executor-env", value_name = "NAME")]
@@ -277,6 +282,7 @@ async fn main() -> Result<()> {
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
             scripts: executor_scripts.clone(),
+            stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,
         },
         stream: stream.clone(),

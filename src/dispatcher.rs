@@ -236,6 +236,7 @@ async fn process(
                     a.output_kind.as_deref(),
                     a.output_topic.as_deref(),
                 ),
+                docker: a.docker != 0,
             },
             None => {
                 db::marcar_failure(

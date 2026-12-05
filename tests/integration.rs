@@ -77,7 +77,9 @@ fn new_subscriber(name: &str, url: &str) -> NewSubscriberRequest {
         output_kind: None,
         output_topic: None,
         outputs: None,
-    }
+    
+        docker: None,
+}
 }
 
 async fn semear_topic_com_event(pool: &SqlitePool, topic: &str) -> i64 {

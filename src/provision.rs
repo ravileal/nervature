@@ -84,6 +84,7 @@ fn para_request(cfg: &SubscriberConfig) -> Result<NewSubscriberRequest> {
         output_kind: None,
         output_topic: None,
         outputs: Some(sinks),
+        docker: Some(cfg.docker),
     })
 }
 
@@ -125,6 +126,7 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || !crate::outputs::same(&atual.outputs, req.outputs.as_deref().unwrap_or(&[]))
         || atual.max_attempts != req.max_attempts.unwrap_or(5)
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
+        || atual.docker != req.docker.unwrap_or(false)
 }
 
 /// Builds the create/PATCH-shaped request of one activity of the file.
@@ -477,4 +479,52 @@ pub async fn aplicar(
     }
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(docker: bool) -> SubscriberSummary {
+        SubscriberSummary {
+            id: 1,
+            name: "exec".to_string(),
+            url: None,
+            active: 1,
+            max_attempts: 5,
+            backoff_ms: 30000,
+            kind: "command".to_string(),
+            command: Some("true".to_string()),
+            timeout_ms: None,
+            output_kind: None,
+            output_topic: None,
+            outputs: Vec::new(),
+            docker,
+        }
+    }
+
+    fn request(docker: bool) -> NewSubscriberRequest {
+        NewSubscriberRequest {
+            name: "exec".to_string(),
+            url: None,
+            secret: None,
+            max_attempts: None,
+            backoff_ms: None,
+            kind: "command".to_string(),
+            command: Some("true".to_string()),
+            timeout_ms: None,
+            output_kind: None,
+            output_topic: None,
+            outputs: Some(Vec::new()),
+            docker: Some(docker),
+        }
+    }
+
+    #[test]
+    fn docker_divergente_entre_file_e_banco_e_divergencia() {
+        assert!(!divergiu(&summary(false), &request(false)));
+        assert!(!divergiu(&summary(true), &request(true)));
+        assert!(divergiu(&summary(false), &request(true)));
+        assert!(divergiu(&summary(true), &request(false)));
+    }
 }

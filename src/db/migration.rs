@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS subscribers (
     timeout_ms INTEGER,
     output_kind TEXT,
     output_topic TEXT,
-    outputs TEXT
+    outputs TEXT,
+    docker INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -300,6 +301,10 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     sqlx::raw_sql(INDICE_CORRELACAO).execute(pool).await?;
     make_url_optional(pool).await?;
     rename_legacy_columns(pool).await?;
+    // Subscribers that declare `docker: true` get the socket and the stack dir in the executor.
+    // Added after `make_url_optional` (which rebuilds the table on old databases) so the column
+    // is not dropped by that rebuild.
+    add_column(pool, "subscribers", "docker", "INTEGER NOT NULL DEFAULT 0").await?;
     Ok(())
 }
 

@@ -54,7 +54,9 @@ fn sub(name: &str, kind: &str, url: Option<String>, command: Option<&str>) -> Ne
         output_kind: None,
         output_topic: None,
         outputs: None,
-    }
+    
+        docker: None,
+}
 }
 
 async fn obter(app: Router, uri: &str) -> (StatusCode, String) {
