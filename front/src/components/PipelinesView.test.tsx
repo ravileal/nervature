@@ -3,11 +3,12 @@ import { describe, expect, it } from 'vitest';
 
 import type { Pipeline, PipelineRun, PipelineRunDetail } from '../api';
 import PipelinesView from './PipelinesView';
+import { RunDetailContent } from './RunDetailDrawer';
 import pipelinesFixture from '../__fixtures__/pipelines.json';
 import pipelineRunFixture from '../__fixtures__/pipeline-run.json';
 
 const pipelines = pipelinesFixture as unknown as Pipeline[];
-const runs = [ (pipelineRunFixture as any).run ] as unknown as PipelineRun[];
+const runs = [(pipelineRunFixture as any).run] as unknown as PipelineRun[];
 const selectedRun = pipelineRunFixture as unknown as PipelineRunDetail;
 
 const count = (html: string, marker: string) => html.split(marker).length - 1;
@@ -53,17 +54,44 @@ describe('PipelinesView', () => {
     expect(failed).toContain('HTTP 500');
   });
 
-  it('renders selected run detail with steps and attempts and output tails', () => {
-    const detail = renderToStaticMarkup(
+  it('renders a Run trigger button per pipeline', () => {
+    expect(count(html, 'hub-run-trigger')).toBe(2);
+    expect(html).toContain('>Run<');
+    expect(html).toContain('aria-label="Run Zeta"');
+    expect(html).toContain('aria-label="Run Alpha"');
+  });
+
+  it('shows trigger loading state for the busy pipeline', () => {
+    const busy = renderToStaticMarkup(
+      <PipelinesView
+        pipelines={pipelines}
+        runs={runs}
+        selectedRun={null}
+        error={null}
+        triggerBusySlug="alpha-pipeline"
+        onTriggerPipeline={noop}
+      />,
+    );
+    expect(busy).toContain('Running…');
+    // other pipeline still shows Run but buttons are disabled while any trigger is busy
+    expect(busy).toContain('disabled=""');
+  });
+
+  it('shows trigger error feedback', () => {
+    const err = renderToStaticMarkup(
+      <PipelinesView pipelines={pipelines} runs={runs} selectedRun={null} error={null} triggerError="HTTP 503" />,
+    );
+    expect(err).toContain('Trigger failed: HTTP 503');
+  });
+
+  it('does not render the old inline run detail section', () => {
+    const withRun = renderToStaticMarkup(
       <PipelinesView pipelines={pipelines} runs={runs} selectedRun={selectedRun} error={null} />,
     );
-    expect(detail).toContain('capture');
-    expect(detail).toContain('deploy');
-    expect(detail).toContain('first');
-    expect(detail).toContain('second');
-    expect(detail).toContain('deployed');
-    expect(count(detail, 'class="hub-step-row')).toBe(2);
-    expect(count(detail, 'class="hub-attempt-row')).toBe(3);
+    // Old inline section rendered a "close" text button and a Section title "Run #42".
+    // The drawer (ui kit) does not SSR-render children; detail content lives in RunDetailDrawer.
+    expect(withRun).not.toContain('>close<');
+    expect(withRun).not.toContain('hub-step-row');
   });
 
   it('accepts callbacks', () => {
@@ -76,8 +104,52 @@ describe('PipelinesView', () => {
         onSelectPipeline={noop}
         onSelectRun={noop}
         onCloseDetail={noop}
+        onTriggerPipeline={noop}
       />,
     );
     expect(html2.length).toBeGreaterThan(0);
+  });
+});
+
+describe('RunDetailContent', () => {
+  it('renders selected run metadata, steps, attempts and outputs', () => {
+    const detail = renderToStaticMarkup(<RunDetailContent run={selectedRun} />);
+    expect(detail).toContain('pipeline');
+    expect(detail).toContain('anime-tracker');
+    expect(detail).toContain('capture');
+    expect(detail).toContain('deploy');
+    expect(detail).toContain('first');
+    expect(detail).toContain('second');
+    expect(detail).toContain('deployed');
+    expect(detail).toContain('plain output');
+    expect(detail).toContain('Copy output');
+    expect(count(detail, 'class="hub-step-row"')).toBe(2);
+    expect(count(detail, 'class="hub-attempt-row"')).toBe(3);
+  });
+
+  it('shows approve/reject actions when run is waiting', () => {
+    const waiting: PipelineRunDetail = {
+      run: { ...selectedRun.run, status: 'waiting' },
+      steps: selectedRun.steps,
+    };
+    const html = renderToStaticMarkup(
+      <RunDetailContent run={waiting} onApprove={noop} onReject={noop} actionBusy={null} actionError={null} />,
+    );
+    expect(html).toContain('Waiting for approval');
+    expect(html).toContain('Approve');
+    expect(html).toContain('Reject');
+  });
+
+  it('shows action loading and error feedback', () => {
+    const waiting: PipelineRunDetail = {
+      run: { ...selectedRun.run, status: 'waiting' },
+      steps: selectedRun.steps,
+    };
+    const html = renderToStaticMarkup(
+      <RunDetailContent run={waiting} onApprove={noop} onReject={noop} actionBusy="approve" actionError="HTTP 409" />,
+    );
+    expect(html).toContain('Approving…');
+    expect(html).toContain('HTTP 409');
+    expect(html).toContain('disabled=""');
   });
 });

@@ -372,8 +372,8 @@ export function fetchPipelineRun(id: number | string): Promise<PipelineRunDetail
   return getJson<PipelineRunDetail>(pipelineRunUrl(id));
 }
 
-async function postJson<T>(path: string): Promise<T> {
-  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+async function postJson<T>(path: string, body: unknown = {}): Promise<T> {
+  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as T;
 }
@@ -384,4 +384,21 @@ export function approvePipelineRun(id: number | string): Promise<unknown> {
 
 export function rejectPipelineRun(id: number | string): Promise<unknown> {
   return postJson(`pipeline-runs/${encodeURIComponent(String(id))}/reject`);
+}
+
+export interface TriggerPipelineResponse {
+  id?: number | string;
+  run_id?: number | string;
+  run?: { id?: number | string };
+}
+
+export function triggerPipeline(slug: string, input?: unknown): Promise<TriggerPipelineResponse> {
+  return postJson<TriggerPipelineResponse>(`pipelines/${encodeURIComponent(slug)}/run`, input ?? {});
+}
+
+export function triggeredRunId(response: TriggerPipelineResponse | null | undefined): number | string | null {
+  if (!response) return null;
+  const candidate = response.id ?? response.run_id ?? response.run?.id;
+  if (typeof candidate === 'number' || typeof candidate === 'string') return candidate;
+  return null;
 }

@@ -11,9 +11,8 @@ import { useState } from 'react';
 
 import type { Pipeline, PipelineRun, PipelineRunDetail } from '../api';
 import { rel } from '../format';
-import DetailSheet from './DetailSheet';
-import type { DetailNode } from './DetailSheet';
 import PipelineDiagram from './PipelineDiagram';
+import RunDetailDrawer from './RunDetailDrawer';
 
 export interface PipelinesViewProps {
   pipelines?: Pipeline[] | null;
@@ -27,47 +26,19 @@ export interface PipelinesViewProps {
   onCloseDetail?: () => void;
   onApproveRun?: (id: number | string) => void;
   onRejectRun?: (id: number | string) => void;
+  onTriggerPipeline?: (slug: string) => void;
+  triggerBusySlug?: string | null;
+  triggerError?: string | null;
+  runActionBusy?: 'approve' | 'reject' | null;
+  runActionError?: string | null;
 }
 
 function runTone(status: string): Tone {
   const s = String(status || '').toLowerCase();
   if (s === 'succeeded' || s === 'success' || s === 'completed' || s === 'ok') return 'success';
-  if (s === 'failed' || s === 'error' || s === 'cancelled') return 'danger';
-  if (s === 'running' || s === 'pending' || s === 'queued') return 'warning';
+  if (s === 'failed' || s === 'error' || s === 'cancelled' || s === 'rejected') return 'danger';
+  if (s === 'running' || s === 'pending' || s === 'queued' || s === 'waiting') return 'warning';
   return 'neutral';
-}
-
-function outputText(value: unknown): string {
-  if (value == null) return '';
-  if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
-
-function tail(value: unknown, n = 240): string {
-  const text = outputText(value);
-  if (text.length <= n) return text;
-  return `…${text.slice(-n)}`;
-}
-
-function toDetailNode(detail: PipelineRunDetail): DetailNode {
-  const run = detail.run;
-  return {
-    title: `Run #${run.id}`,
-    kind: 'run',
-    rows: [
-      { label: 'status', value: run.status },
-      { label: 'trigger', value: run.trigger },
-      { label: 'trigger_key', value: run.trigger_key },
-      { label: 'started', value: run.started_at ?? '—' },
-      { label: 'finished', value: run.finished_at ?? '—' },
-      { label: 'error', value: run.error ?? '—' },
-    ],
-    note: (Array.isArray(detail.steps) ? detail.steps : []).map((step) => `${step.name} (${step.status})`).join(' · '),
-  };
 }
 
 const MODE_TABS = [
@@ -78,6 +49,8 @@ const MODE_TABS = [
 export default function PipelinesView(props: PipelinesViewProps) {
   const { pipelines, runs, selectedRun, error, loading, selectedPipeline } = props;
   const { onSelectPipeline, onSelectRun, onCloseDetail, onApproveRun, onRejectRun } = props;
+  const { onTriggerPipeline, triggerBusySlug = null, triggerError = null } = props;
+  const { runActionBusy = null, runActionError = null } = props;
   const pipelineList = Array.isArray(pipelines) ? pipelines : [];
   const runList = Array.isArray(runs) ? runs : [];
   const [mode, setMode] = useState<'list' | 'diagram'>('list');
@@ -97,10 +70,6 @@ export default function PipelinesView(props: PipelinesViewProps) {
     onSelectRun?.(id);
   };
 
-  const notifyClose = () => {
-    onCloseDetail?.();
-  };
-
   return (
     <>
       <Section title="Pipelines" contentClassName="hub-flush">
@@ -113,40 +82,60 @@ export default function PipelinesView(props: PipelinesViewProps) {
             size="sm"
           />
         </div>
+        {triggerError ? (
+          <div className="hub-action-error hub-action-error--section" role="alert">
+            {`Trigger failed: ${triggerError}`}
+          </div>
+        ) : null}
         {loading ? (
           <div className="hub-empty-row">loading pipelines…</div>
         ) : pipelineList.length ? (
-          pipelineList.map((pipeline) => (
-            <ListRow
-              key={pipeline.slug}
-              className={`hub-pipeline-row${currentPipeline === pipeline.slug ? ' hub-pipeline-row--selected' : ''}`}
-              style={{ alignItems: 'flex-start', gap: 10, padding: '10px 20px', cursor: 'pointer' }}
-              onClick={() => notifyPipeline(pipeline.slug)}
-            >
-              <StatusDot
-                className="hub-row-dot"
-                tone={pipeline.enabled ? 'success' : 'neutral'}
-                title={pipeline.enabled ? 'enabled' : 'disabled'}
-              />
-              <div className="hub-who">
-                <div className="hub-name">
-                  <span>{pipeline.name}</span>
-                  <Badge variant="outline" tone="neutral">
-                    {pipeline.slug}
-                  </Badge>
+          pipelineList.map((pipeline) => {
+            const triggering = triggerBusySlug === pipeline.slug;
+            return (
+              <ListRow
+                key={pipeline.slug}
+                className={`hub-pipeline-row${currentPipeline === pipeline.slug ? ' hub-pipeline-row--selected' : ''}`}
+                style={{ alignItems: 'flex-start', gap: 10, padding: '10px 20px', cursor: 'pointer' }}
+                onClick={() => notifyPipeline(pipeline.slug)}
+              >
+                <StatusDot
+                  className="hub-row-dot"
+                  tone={pipeline.enabled ? 'success' : 'neutral'}
+                  title={pipeline.enabled ? 'enabled' : 'disabled'}
+                />
+                <div className="hub-who">
+                  <div className="hub-name">
+                    <span>{pipeline.name}</span>
+                    <Badge variant="outline" tone="neutral">
+                      {pipeline.slug}
+                    </Badge>
+                  </div>
+                  <div className="hub-target" title={pipeline.description ?? ''}>
+                    {pipeline.description ?? 'no description'}
+                  </div>
                 </div>
-                <div className="hub-target" title={pipeline.description ?? ''}>
-                  {pipeline.description ?? 'no description'}
+                <div className="hub-right hub-pipeline-actions">
+                  <ToneText tone={pipeline.enabled ? 'success' : 'neutral'} size="md">
+                    {pipeline.enabled ? 'enabled' : 'disabled'}
+                  </ToneText>
+                  <div className="hub-sub">{`${Array.isArray(pipeline.stages) ? pipeline.stages.length : 0} stages`}</div>
+                  <button
+                    type="button"
+                    className="hub-run-trigger"
+                    aria-label={`Run ${pipeline.name}`}
+                    disabled={triggerBusySlug != null}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTriggerPipeline?.(pipeline.slug);
+                    }}
+                  >
+                    {triggering ? 'Running…' : 'Run'}
+                  </button>
                 </div>
-              </div>
-              <div className="hub-right">
-                <ToneText tone={pipeline.enabled ? 'success' : 'neutral'} size="md">
-                  {pipeline.enabled ? 'enabled' : 'disabled'}
-                </ToneText>
-                <div className="hub-sub">{`${Array.isArray(pipeline.stages) ? pipeline.stages.length : 0} stages`}</div>
-              </div>
-            </ListRow>
-          ))
+              </ListRow>
+            );
+          })
         ) : error ? (
           <div className="hub-empty-row">{`pipelines unavailable: ${error}`}</div>
         ) : (
@@ -204,56 +193,14 @@ export default function PipelinesView(props: PipelinesViewProps) {
         )}
       </Section>
 
-      {selectedRun ? (
-        <Section title={`Run #${selectedRun.run.id}`} contentClassName="hub-flush">
-          {selectedRun.run.status === 'waiting' ? (
-            <div style={{ padding: '10px 20px', display: 'flex', gap: 8, alignItems: 'center' }}>
-              <ToneText tone="warning" size="md">Aguardando aprovação</ToneText>
-              <button type="button" className="hub-run-detail" onClick={() => onApproveRun?.(selectedRun.run.id)}>approve</button>
-              <button type="button" className="hub-run-close" onClick={() => onRejectRun?.(selectedRun.run.id)}>reject</button>
-            </div>
-          ) : null}
-          {Array.isArray(selectedRun.steps) && selectedRun.steps.length ? (
-            selectedRun.steps.map((step) => (
-              <div key={step.id} className="hub-step-row" style={{ padding: '10px 20px' }}>
-                <div className="hub-name">
-                  <span>{step.name}</span>
-                  <Badge variant="outline" tone="neutral">
-                    {step.status}
-                  </Badge>
-                  <span className="hub-sub">{` · ${step.attempt_count} attempts`}</span>
-                </div>
-                <div className="hub-target">{step.command}</div>
-                <div className="hub-sub">
-                  {`started ${step.started_at ? rel(step.started_at) : '—'} · finished ${step.finished_at ? rel(step.finished_at) : '—'}`}
-                </div>
-                {Array.isArray(step.attempts) && step.attempts.length ? (
-                  <div className="hub-attempts">
-                    {step.attempts.map((attempt) => (
-                      <div key={attempt.id} className="hub-attempt-row" style={{ padding: '6px 0' }}>
-                        <div className="hub-sub">
-                          {`attempt ${attempt.attempt} · exit ${attempt.exit_code ?? '—'} · ${attempt.ms ?? '—'} ms`}
-                        </div>
-                        {attempt.error ? <div className="hub-empty-row">{attempt.error}</div> : null}
-                        <pre className="hub-output-tail">{tail(attempt.output)}</pre>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="hub-empty-row">no attempts</div>
-                )}
-              </div>
-            ))
-          ) : (
-            <div className="hub-empty-row">no steps</div>
-          )}
-          <button type="button" className="hub-run-close" onClick={notifyClose}>
-            close
-          </button>
-        </Section>
-      ) : null}
-
-      <DetailSheet node={selectedRun ? toDetailNode(selectedRun) : null} onClose={notifyClose} />
+      <RunDetailDrawer
+        run={selectedRun ?? null}
+        onClose={onCloseDetail ?? (() => undefined)}
+        onApprove={onApproveRun}
+        onReject={onRejectRun}
+        actionBusy={runActionBusy}
+        actionError={runActionError}
+      />
     </>
   );
 }

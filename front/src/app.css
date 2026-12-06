@@ -406,6 +406,191 @@ body {
   padding: 0 12px 10px;
 }
 
+
+/* ---- pipelines ---- */
+
+.hub-pipeline-row--selected {
+  background: color-mix(in srgb, var(--ui-blue) 8%, transparent);
+}
+
+.hub-pipeline-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.hub-run-trigger,
+.hub-run-detail,
+.hub-run-close {
+  appearance: none;
+  border: 1px solid var(--ui-border);
+  background: transparent;
+  color: var(--ui-text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  padding: 5px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.hub-run-trigger:hover,
+.hub-run-detail:hover,
+.hub-run-close:hover {
+  background: var(--ui-surface-2, rgba(127,127,127,0.08));
+}
+
+.hub-run-trigger:disabled,
+.hub-run-detail:disabled,
+.hub-run-close:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.hub-run-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0;
+}
+
+.hub-run-actions-buttons {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hub-action-error {
+  color: var(--ui-red);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.hub-action-error--section {
+  padding: 8px 20px;
+}
+
+.hub-run-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hub-steps-head {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ui-text);
+}
+
+.hub-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.hub-step-row {
+  padding: 10px 0;
+  border-top: 1px solid var(--ui-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hub-step-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hub-step-meta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hub-step-error {
+  color: var(--ui-red);
+  font-size: 12px;
+}
+
+.hub-output-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hub-output-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hub-output-label {
+  font-size: 11px;
+  color: var(--ui-text-3);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.hub-output-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ui-text);
+  font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.hub-copy-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.hub-attempts-details {
+  margin-top: 2px;
+}
+
+.hub-attempts-summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ui-text-2);
+}
+
+.hub-attempts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.hub-attempt-row {
+  padding: 8px 0;
+  border-top: 1px dashed var(--ui-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hub-attempt-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hub-no-attempts {
+  font-style: italic;
+}
+
 /* ---- pipeline diagram ---- */
 
 .hub-pipeline-diagram.hub-diagram {
