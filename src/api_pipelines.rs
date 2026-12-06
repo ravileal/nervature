@@ -266,7 +266,46 @@ fn parse_input(body: &Bytes) -> Result<Value, (StatusCode, Json<Value>)> {
     }
 }
 
+fn expand_matrix(input: &Value) -> Option<Vec<Value>> {
+    let matrix = input.get("matrix")?.as_object()?;
+    if matrix.is_empty() {
+        return None;
+    }
+    let mut keys: Vec<String> = matrix.keys().cloned().collect();
+    keys.sort();
+    let mut combos: Vec<serde_json::Map<String, Value>> = vec![serde_json::Map::new()];
+    for key in &keys {
+        let values = matrix.get(key).and_then(|v| v.as_array())?;
+        if values.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut next = Vec::new();
+        for combo in &combos {
+            for value in values {
+                let mut c = combo.clone();
+                c.insert(key.clone(), value.clone());
+                next.push(c);
+            }
+        }
+        combos = next;
+    }
+    let base = input.as_object().cloned().unwrap_or_default();
+    Some(
+        combos
+            .into_iter()
+            .enumerate()
+            .map(|(i, params)| {
+                let mut obj = base.clone();
+                obj.insert("params".to_string(), Value::Object(params));
+                obj.insert("matrix_index".to_string(), json!(i));
+                Value::Object(obj)
+            })
+            .collect(),
+    )
+}
+
 /// `POST /pipelines/{slug}/run` → 202 `{"run_id": N}`; 404 for an absent or disabled pipeline.
+/// When `input.matrix` is an object of key -> array, enqueues one run per cartesian combination.
 async fn run(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -292,8 +331,43 @@ async fn run(
         );
     };
 
+    if let Some(expanded) = expand_matrix(&input) {
+        let mut run_ids = Vec::new();
+        for item in expanded {
+            match worker.request(&slug, "manual", item).await {
+                Ok(run_id) => run_ids.push(run_id),
+                Err(err) => return internal(&err),
+            }
+        }
+        return api::json_status(StatusCode::ACCEPTED, &json!({"run_ids": run_ids, "count": run_ids.len()}));
+    }
+
     match worker.request(&slug, "manual", input).await {
         Ok(run_id) => api::json_status(StatusCode::ACCEPTED, &json!({ "run_id": run_id })),
         Err(err) => internal(&err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn expand_matrix_cartesian_product() {
+        let input = json!({"matrix": {"os": ["linux","mac"], "arch": ["amd64","arm64"]}, "environment":"prod"});
+        let out = expand_matrix(&input).expect("some");
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0]["params"]["os"], "linux");
+        assert_eq!(out[0]["params"]["arch"], "amd64");
+        assert_eq!(out[0]["environment"], "prod");
+        assert_eq!(out[0]["matrix_index"], 0);
+        assert_eq!(out[3]["params"]["os"], "mac");
+        assert_eq!(out[3]["params"]["arch"], "arm64");
+    }
+
+    #[test]
+    fn expand_matrix_none_when_absent() {
+        assert!(expand_matrix(&json!({"foo":1})).is_none());
     }
 }
