@@ -1,14 +1,19 @@
 import { Badge } from '@ravileal/ui/components/Badge';
 import { Drawer } from '@ravileal/ui/components/Drawer';
-import KVGrid from '@ravileal/ui/components/KVGrid';
-import type { KVGridItem } from '@ravileal/ui/components/KVGrid';
-import NoteBlock from '@ravileal/ui/components/NoteBlock';
+
+import type { ReactNode } from 'react';
 
 /** What the graph hands to the sheet when a node is tapped. */
+export interface DetailRow {
+  label: string;
+  value: ReactNode;
+  icon?: string;
+}
+
 export interface DetailNode {
   title: string;
   kind: string;
-  rows: KVGridItem[];
+  rows: DetailRow[];
   note?: string;
 }
 
@@ -17,34 +22,63 @@ interface DetailSheetProps {
   onClose: () => void;
 }
 
-/**
- * Bottom detail sheet — the shape the graph will open on a node.
- *
- * Today nothing opens it (the graph is a stub), but the placement, the header
- * badge slot and the key/value body are wired, so the graph only has to call
- * `setSelected(node)`.
- */
+function DetailRows({ rows }: { rows: DetailRow[] }) {
+  return (
+    <div className="hub-detail-grid">
+      {rows.map((row) => (
+        <div key={row.label} className="hub-detail-row">
+          <dt className="hub-detail-label">
+            {row.icon ? <span className="hub-detail-icon" aria-hidden="true">{row.icon}</span> : null}
+            <span>{row.label}</span>
+          </dt>
+          <dd className="hub-detail-value">{row.value}</dd>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function DetailContent({ node }: { node: DetailNode }) {
+  return (
+    <div className="hub-detail">
+      {node.note ? (
+        <section className="hub-detail-section">
+          <div className="hub-detail-section-title">Descrição</div>
+          <p className="hub-detail-description">{node.note}</p>
+        </section>
+      ) : (
+        <section className="hub-detail-section">
+          <div className="hub-detail-section-title">Descrição</div>
+          <p className="hub-detail-description hub-detail-description--empty">Sem descrição configurada.</p>
+        </section>
+      )}
+
+      <section className="hub-detail-section">
+        <div className="hub-detail-section-title">Informações</div>
+        <DetailRows rows={node.rows} />
+      </section>
+    </div>
+  );
+}
+
 export default function DetailSheet({ node, onClose }: DetailSheetProps) {
   return (
     <Drawer
       open={node !== null}
       onClose={onClose}
       placement="right"
-      title={node?.title ?? 'Node'}
+      title={node?.title ?? 'Detalhes'}
       badge={
         <Badge variant="outline" tone="neutral">
-          {node?.kind ?? 'node'}
+          {node?.kind ?? 'item'}
         </Badge>
       }
-      height="62vh"
+      width={420}
     >
       {node ? (
-        <>
-          <KVGrid items={node.rows} columns={2} />
-          {node.note ? <NoteBlock>{node.note}</NoteBlock> : null}
-        </>
+        <DetailContent node={node} />
       ) : (
-        <NoteBlock>no node selected</NoteBlock>
+        <p className="hub-detail-description hub-detail-description--empty">Nenhum item selecionado.</p>
       )}
     </Drawer>
   );

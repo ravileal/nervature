@@ -9,10 +9,12 @@ import type { Tone } from '@ravileal/ui';
 
 import { useState } from 'react';
 
-import type { Pipeline, PipelineRun, PipelineRunDetail } from '../api';
+import type { Pipeline, PipelineRun, PipelineRunDetail, PipelineStage } from '../api';
 import { rel } from '../format';
 import PipelineDiagram from './PipelineDiagram';
 import RunDetailDrawer from './RunDetailDrawer';
+import DetailSheet from './DetailSheet';
+import type { DetailNode } from './DetailSheet';
 
 export interface PipelinesViewProps {
   pipelines?: Pipeline[] | null;
@@ -58,6 +60,7 @@ export default function PipelinesView(props: PipelinesViewProps) {
   const pipelineList = Array.isArray(pipelines) ? pipelines : [];
   const runList = Array.isArray(runs) ? runs : [];
   const [mode, setMode] = useState<'list' | 'diagram'>(initialMode);
+  const [selectedStage, setSelectedStage] = useState<string | null>(null);
 
   const [internalSelected, setInternalSelected] = useState<string | null>(pipelineList[0]?.slug ?? null);
 
@@ -73,6 +76,24 @@ export default function PipelinesView(props: PipelinesViewProps) {
   const notifyRun = (id: number | string) => {
     onSelectRun?.(id);
   };
+
+  const selectedStageObj = (selectedPipelineObj?.stages ?? []).find((s) => s.name === selectedStage) ?? null;
+  const stageDetail: DetailNode | null = selectedStageObj
+    ? {
+        title: selectedStageObj.name,
+        kind: 'stage',
+        note: selectedStageObj.description ?? undefined,
+        rows: [
+          { label: 'Comando', value: selectedStageObj.command || '—', icon: '▣' },
+          { label: 'Timeout', value: selectedStageObj.timeout_ms != null ? `${selectedStageObj.timeout_ms} ms` : 'padrão', icon: '⏱' },
+          { label: 'Docker', value: selectedStageObj.docker ? 'sim' : 'não', icon: '◈' },
+          { label: 'Tentativas', value: selectedStageObj.max_attempts != null ? String(selectedStageObj.max_attempts) : 'padrão', icon: '↻' },
+          { label: 'Backoff', value: selectedStageObj.backoff_ms != null ? `${selectedStageObj.backoff_ms} ms` : 'padrão', icon: '↔' },
+          { label: 'Depende de', value: selectedStageObj.depends_on?.length ? selectedStageObj.depends_on.join(', ') : 'sequencial', icon: '↳' },
+          { label: 'Env', value: selectedStageObj.env?.length ? selectedStageObj.env.join(', ') : '—', icon: '◌' },
+        ],
+      }
+    : null;
 
   return (
     <>
@@ -148,7 +169,14 @@ export default function PipelinesView(props: PipelinesViewProps) {
       </Section>
 
       {mode === 'diagram' ? (
-        <PipelineDiagram pipeline={selectedPipelineObj} run={selectedRun} error={error} loading={loading} />
+        <PipelineDiagram
+          pipeline={selectedPipelineObj}
+          run={selectedRun}
+          error={error}
+          loading={loading}
+          selectedStage={selectedStage}
+          onSelectStage={(name) => setSelectedStage(name)}
+        />
       ) : null}
 
       <Section title="Runs" contentClassName="hub-flush">
@@ -205,6 +233,8 @@ export default function PipelinesView(props: PipelinesViewProps) {
         actionBusy={runActionBusy}
         actionError={runActionError}
       />
+
+      <DetailSheet node={stageDetail} onClose={() => setSelectedStage(null)} />
     </>
   );
 }

@@ -98,11 +98,11 @@ function topicBadge(topic: Topic): string {
 }
 
 function subscriberMeta(sub: Subscriber): string {
-  const state = stateOf(sub);
-  const bits: string[] = [state.label];
-  if (sub.probe && typeof sub.probe.ms === 'number') bits.push(fmtDur(sub.probe.ms));
-  if (sub.last?.updated_at) bits.push(rel(sub.last.updated_at));
-  return bits.filter(Boolean).join(' · ');
+  const bits: string[] = [];
+  if (sub.last?.updated_at) bits.push(`⏱ ${rel(sub.last.updated_at)}`);
+  if (sub.probe && typeof sub.probe.ms === 'number') bits.push(`↔ ${fmtDur(sub.probe.ms)}`);
+  if (!bits.length) bits.push(stateOf(sub).label);
+  return bits.join('  ·  ');
 }
 
 function buildGraph(topics: Topic[]): { nodes: GraphNode[]; edges: Edge[]; width: number; height: number } {
@@ -127,7 +127,7 @@ function buildGraph(topics: Topic[]): { nodes: GraphNode[]; edges: Edge[]; width
       h: TOPIC_H,
       tone: topicTone(topic),
       badge: topicBadge(topic),
-      meta: topic.last_event_at ? `last ${rel(topic.last_event_at)}` : 'no events yet',
+      meta: topic.last_event_at ? `⏱ ${rel(topic.last_event_at)}` : '⏱ sem eventos',
       topic,
     });
 
@@ -179,10 +179,10 @@ function nodeDetail(node: GraphNode): DetailNode {
       title: topic.name,
       kind: 'topic',
       rows: [
-        { label: 'events', value: String(topic.events) },
-        { label: 'subscribers', value: String(subs.length) },
-        { label: 'last event', value: topic.last_event_at ? `${topic.last_event_at} (${rel(topic.last_event_at)})` : 'never' },
-        { label: 'status', value: node.badge },
+        { label: 'Eventos', value: String(topic.events), icon: '◈' },
+        { label: 'Subscribers', value: String(subs.length), icon: '◎' },
+        { label: 'Último evento', value: topic.last_event_at ? `${rel(topic.last_event_at)} (${topic.last_event_at})` : 'nunca', icon: '⏱' },
+        { label: 'Status', value: node.badge, icon: '●' },
       ],
       note: topic.description ?? undefined,
     };
@@ -191,19 +191,19 @@ function nodeDetail(node: GraphNode): DetailNode {
   const sub = node.subscriber!;
   const state = stateOf(sub);
   const rows = [
-    { label: 'kind', value: sub.kind },
-    { label: 'target', value: sub.target ?? '—' },
-    { label: 'active', value: sub.active ? 'yes' : 'no' },
-    { label: 'state', value: state.label },
-    { label: 'last delivery', value: sub.last?.status ?? 'never' },
-    { label: 'last update', value: sub.last?.updated_at ? `${sub.last.updated_at} (${rel(sub.last.updated_at)})` : '—' },
+    { label: 'Tipo', value: sub.kind, icon: '◈' },
+    { label: 'Destino', value: sub.target ?? '—', icon: '↗' },
+    { label: 'Ativo', value: sub.active ? 'sim' : 'não', icon: '●' },
+    { label: 'Estado', value: state.label, icon: '◉' },
+    { label: 'Última execução', value: sub.last?.updated_at ? `${rel(sub.last.updated_at)} (${sub.last.updated_at})` : 'nunca', icon: '⏱' },
+    { label: 'Resultado', value: sub.last?.status ?? 'sem execução', icon: '▣' },
   ];
   if (sub.probe) {
-    rows.push({ label: 'probe', value: sub.probe.online ? 'online' : 'offline' });
-    rows.push({ label: 'probe ms', value: sub.probe.ms != null ? fmtDur(sub.probe.ms) : '—' });
-    if (sub.probe.detail) rows.push({ label: 'probe detail', value: sub.probe.detail });
+    rows.push({ label: 'Probe', value: sub.probe.online ? 'online' : 'offline', icon: '◌' });
+    rows.push({ label: 'Latência', value: sub.probe.ms != null ? fmtDur(sub.probe.ms) : '—', icon: '↔' });
+    if (sub.probe.detail) rows.push({ label: 'Detalhe do probe', value: sub.probe.detail, icon: 'ℹ' });
   }
-  if (sub.last?.error) rows.push({ label: 'last error', value: sub.last.error });
+  if (sub.last?.error) rows.push({ label: 'Último erro', value: sub.last.error, icon: '⚠' });
   return {
     title: sub.name,
     kind: sub.kind,
