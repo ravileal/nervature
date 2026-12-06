@@ -241,8 +241,8 @@ async fn raiz_serve_a_pagina_do_dashboard() {
     assert_eq!(status_code, StatusCode::OK);
     assert!(corpo.contains("Event Hub"), "titulo da pagina");
     assert!(corpo.contains("Connection points"), "secao dos pontos de conexao");
-    assert!(corpo.contains("fetch(\"status\""), "a pagina se alimenta do /status");
-    assert!(corpo.contains("fetch(\"trace?"), "a pagina busca o rastro por ancora");
+    assert!(corpo.contains("hub-pipeline-row"), "a aba Pipelines esta presente no bundle");
+    assert!(corpo.contains("fetch(g.href"), "a pagina se alimenta do /status e /pipelines");
 }
 
 /// Uma transacao do proxy com a chave que o extrator achou — e' o que o seletor de ancora mostra.
