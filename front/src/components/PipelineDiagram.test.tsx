@@ -16,7 +16,7 @@ describe('PipelineDiagram', () => {
 
   it('renders one node per stage', () => {
     const html = renderToStaticMarkup(<PipelineDiagram pipeline={pipeline} />);
-    expect(count(html, 'class="hub-pipeline-node')).toBe(pipeline.stages.length);
+    expect(count(html, 'hub-pipeline-node')).toBe(pipeline.stages.length);
   });
 
   it('shows status from run step by name', () => {
@@ -55,11 +55,49 @@ describe('PipelineDiagram', () => {
     };
     const html = renderToStaticMarkup(<PipelineDiagram pipeline={dag} />);
     // all three nodes present
-    expect(count(html, 'class="hub-pipeline-node')).toBe(3);
+    expect(count(html, 'hub-pipeline-node')).toBe(3);
     // b and c both after a (names present)
     expect(html).toContain('a');
     expect(html).toContain('b');
     expect(html).toContain('c');
+  });
+
+  it('shows "sem execução selecionada" when there is no run/steps and does not show misleading pending status', () => {
+    const html = renderToStaticMarkup(<PipelineDiagram pipeline={pipelineFromRun()} />);
+    expect(html).toContain('sem execução selecionada');
+    // nodes render but should not claim pending/succeeded/failed as execution status
+    expect(html).toContain('sem execução');
+    expect(html).not.toMatch(/hub-diagram-status[^>]*>pending</);
+    expect(html).not.toMatch(/hub-diagram-status[^>]*>succeeded</);
+    expect(html).not.toMatch(/hub-diagram-status[^>]*>failed</);
+  });
+
+  it('renders svg diagram with edges and controls', () => {
+    const html = renderToStaticMarkup(<PipelineDiagram pipeline={pipelineFromRun()} run={runDetail as unknown as PipelineRun} />);
+    expect(html).toContain('<svg');
+    expect(html).toContain('hub-diagram-edge');
+    expect(html).toContain('hub-diagram-btn');
+    expect(html).toContain('fit');
+    expect(html).toContain('reset');
+  });
+
+  it('marks selected stage node', () => {
+    const html = renderToStaticMarkup(<PipelineDiagram pipeline={pipelineFromRun()} run={runDetail as unknown as PipelineRun} selectedStage="deploy" />);
+    expect(html).toContain('is-selected');
+    expect(html).toContain('deploy');
+  });
+
+  it('renders waiting status with distinct label when run has waiting step', () => {
+    const waitingRun: PipelineRunDetail = {
+      run: { ...(runDetail.run as PipelineRun), status: 'waiting' },
+      steps: [
+        { ...(runDetail.steps[0] as any), name: 'capture', status: 'succeeded' },
+        { ...(runDetail.steps[1] as any), name: 'deploy', status: 'waiting' },
+      ],
+    };
+    const html = renderToStaticMarkup(<PipelineDiagram pipeline={pipelineFromRun()} run={waitingRun} />);
+    expect(html).toContain('waiting');
+    expect(html).toContain('succeeded');
   });
 });
 

@@ -405,3 +405,207 @@ body {
 .hub-trace-notes {
   padding: 0 12px 10px;
 }
+
+/* ---- pipeline diagram ---- */
+
+.hub-pipeline-diagram.hub-diagram {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.hub-diagram-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--ui-border, rgba(255,255,255,0.08));
+  flex-wrap: wrap;
+}
+
+.hub-diagram-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hub-diagram-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hub-diagram-note {
+  font-size: 12px;
+  color: var(--ui-warning, #d29922);
+  font-weight: 500;
+}
+
+.hub-diagram-note--muted {
+  color: var(--ui-muted, #8b949e);
+  font-weight: 400;
+}
+
+.hub-diagram-btn {
+  appearance: none;
+  border: 1px solid var(--ui-border, rgba(255,255,255,0.12));
+  background: var(--ui-surface-2, rgba(255,255,255,0.04));
+  color: var(--ui-fg, #e6edf3);
+  font-size: 12px;
+  line-height: 1;
+  padding: 6px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.hub-diagram-btn:hover {
+  background: var(--ui-surface-3, rgba(255,255,255,0.08));
+  border-color: var(--ui-border-strong, rgba(255,255,255,0.2));
+}
+
+.hub-diagram-btn:focus-visible {
+  outline: 2px solid var(--ui-accent, #58a6ff);
+  outline-offset: 2px;
+}
+
+.hub-diagram-zoom {
+  font-size: 11px;
+  color: var(--ui-muted, #8b949e);
+  min-width: 42px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.hub-diagram-viewport {
+  position: relative;
+  width: 100%;
+  min-height: 280px;
+  height: min(56vh, 520px);
+  overflow: hidden;
+  cursor: grab;
+  background:
+    radial-gradient(circle at 1px 1px, var(--ui-border, rgba(255,255,255,0.06)) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-color: var(--ui-surface-1, rgba(0,0,0,0.12));
+  touch-action: none;
+  user-select: none;
+}
+
+.hub-diagram-viewport.is-dragging {
+  cursor: grabbing;
+}
+
+.hub-diagram-svg {
+  display: block;
+  overflow: visible;
+  will-change: transform;
+}
+
+.hub-diagram-edge {
+  stroke: var(--ui-border-strong, #6e7681);
+  stroke-width: 1.75;
+  opacity: 0.85;
+}
+
+.hub-diagram-edge.is-active {
+  stroke: var(--ui-accent, #58a6ff);
+  stroke-width: 2.25;
+  opacity: 1;
+}
+
+.hub-diagram-node-rect {
+  transition: stroke 120ms ease, fill 120ms ease;
+}
+
+.hub-diagram-node:hover .hub-diagram-node-rect {
+  filter: brightness(1.15);
+}
+
+.hub-diagram-node:focus-visible {
+  outline: none;
+}
+
+.hub-diagram-node:focus-visible .hub-diagram-node-rect {
+  stroke: var(--ui-accent, #58a6ff);
+  stroke-width: 2.5;
+}
+
+.hub-diagram-node.is-selected .hub-diagram-node-rect {
+  filter: drop-shadow(0 0 0 rgba(0,0,0,0));
+}
+
+.hub-diagram-node-name {
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--ui-font, inherit);
+}
+
+.hub-diagram-node-desc {
+  font-size: 10px;
+  font-family: var(--ui-font, inherit);
+}
+
+.hub-diagram-node-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.2;
+  font-family: var(--ui-font, inherit);
+  color: var(--ui-muted, #8b949e);
+  white-space: nowrap;
+}
+
+.hub-diagram-status {
+  font-weight: 600;
+  text-transform: lowercase;
+}
+
+.hub-diagram-duration {
+  color: var(--ui-muted, #8b949e);
+  font-variant-numeric: tabular-nums;
+}
+
+.hub-diagram-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--ui-border, rgba(255,255,255,0.08));
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ui-muted, #8b949e);
+}
+
+.hub-diagram-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hub-diagram-legend-item--muted {
+  margin-left: auto;
+  font-style: italic;
+}
+
+.hub-diagram-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: 0 0 auto;
+}
+
+@media (max-width: 700px) {
+  .hub-diagram-viewport {
+    min-height: 240px;
+    height: 50vh;
+  }
+  .hub-diagram-legend-item--muted {
+    margin-left: 0;
+    width: 100%;
+  }
+}

@@ -1,9 +1,8 @@
-import { Badge } from '@ravileal/ui/components/Badge';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react';
+
 import { Section } from '@ravileal/ui/components/Card';
 import EmptyState from '@ravileal/ui/components/EmptyState';
-import { ListRow } from '@ravileal/ui/components/ListScreen';
-import StatusDot from '@ravileal/ui/components/StatusDot';
-import ToneText from '@ravileal/ui/components/ToneText';
 import type { Tone } from '@ravileal/ui';
 
 import type { Pipeline, PipelineRun, PipelineRunDetail, PipelineStage, PipelineStep } from '../api';
@@ -20,12 +19,50 @@ export interface PipelineDiagramProps {
 
 type RunStepSource = PipelineStep & { ms?: number | null; duration_ms?: number | null; durationMs?: number | null };
 
+type NodePos = { x: number; y: number; w: number; h: number };
+
+type Transform = { tx: number; ty: number; scale: number };
+
+const NODE_W = 220;
+const NODE_H = 84;
+const GAP_X = 48;
+const GAP_Y = 88;
+const PAD = 32;
+const MIN_SCALE = 0.35;
+const MAX_SCALE = 2.5;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
 function runTone(status: string): Tone {
   const s = String(status || '').toLowerCase();
   if (s === 'succeeded' || s === 'success' || s === 'completed' || s === 'ok') return 'success';
   if (s === 'failed' || s === 'error' || s === 'cancelled') return 'danger';
-  if (s === 'running' || s === 'pending' || s === 'queued') return 'warning';
+  if (s === 'running' || s === 'pending' || s === 'queued' || s === 'waiting') return 'warning';
   return 'neutral';
+}
+
+function statusColor(status: string, hasExecution: boolean): string {
+  if (!hasExecution) return 'var(--ui-muted, #8b949e)';
+  const s = String(status || '').toLowerCase();
+  if (s === 'succeeded' || s === 'success' || s === 'completed' || s === 'ok') return 'var(--ui-success, #3fb950)';
+  if (s === 'failed' || s === 'error' || s === 'cancelled') return 'var(--ui-danger, #f85149)';
+  if (s === 'running') return 'var(--ui-warning, #d29922)';
+  if (s === 'waiting') return 'var(--ui-info, #58a6ff)';
+  if (s === 'pending' || s === 'queued') return 'var(--ui-warning, #d29922)';
+  return 'var(--ui-muted, #8b949e)';
+}
+
+function statusFill(status: string, hasExecution: boolean): string {
+  if (!hasExecution) return 'color-mix(in srgb, var(--ui-muted, #8b949e) 10%, transparent)';
+  const s = String(status || '').toLowerCase();
+  if (s === 'succeeded' || s === 'success' || s === 'completed' || s === 'ok') return 'color-mix(in srgb, var(--ui-success, #3fb950) 12%, transparent)';
+  if (s === 'failed' || s === 'error' || s === 'cancelled') return 'color-mix(in srgb, var(--ui-danger, #f85149) 12%, transparent)';
+  if (s === 'running') return 'color-mix(in srgb, var(--ui-warning, #d29922) 14%, transparent)';
+  if (s === 'waiting') return 'color-mix(in srgb, var(--ui-info, #58a6ff) 12%, transparent)';
+  if (s === 'pending' || s === 'queued') return 'color-mix(in srgb, var(--ui-warning, #d29922) 10%, transparent)';
+  return 'color-mix(in srgb, var(--ui-muted, #8b949e) 10%, transparent)';
 }
 
 function unwrapSteps(run: PipelineRun | PipelineRunDetail | null | undefined): PipelineStep[] {
@@ -99,7 +136,6 @@ function levelsOf(stages: PipelineStage[]): PipelineStage[][] {
   const groups = new Map<number, PipelineStage[]>();
   stages.forEach((stage) => {
     const level = levelOf(stage.name);
-    // stages with explicit empty depends_on are roots even in linear default? already handled
     if (!groups.has(level)) groups.set(level, []);
     groups.get(level)!.push(stage);
   });
@@ -110,16 +146,129 @@ function levelsOf(stages: PipelineStage[]): PipelineStage[][] {
     const group = groups.get(level);
     if (group && group.length) result.push(group);
   }
-  // preserve original order within levels for determinism
   result.forEach((group) => {
     group.sort((a, b) => stages.indexOf(a) - stages.indexOf(b));
   });
   return result;
 }
 
+function formatMs(ms: number | null): string {
+  if (ms == null) return '—';
+  return `${ms} ms`;
+}
+
+function displayStatus(status: string, hasExecution: boolean): string {
+  if (!hasExecution) return 'sem execução';
+  return status || 'pending';
+}
+
+function edgePath(from: NodePos, to: NodePos): string {
+  const x1 = from.x + from.w / 2;
+  const y1 = from.y + from.h;
+  const x2 = to.x + to.w / 2;
+  const y2 = to.y;
+  const dy = Math.max(28, (y2 - y1) * 0.45);
+  return `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
+}
+
+function computeLayout(levels: PipelineStage[][]): { positions: Map<string, NodePos>; width: number; height: number } {
+  const positions = new Map<string, NodePos>();
+  const maxCols = Math.max(1, ...levels.map((l) => l.length));
+  const totalW = PAD * 2 + maxCols * NODE_W + (maxCols - 1) * GAP_X;
+  levels.forEach((level, levelIndex) => {
+    const levelW = level.length * NODE_W + (level.length - 1) * GAP_X;
+    const offsetX = (totalW - PAD * 2 - levelW) / 2;
+    level.forEach((stage, colIndex) => {
+      positions.set(stage.name, {
+        x: PAD + offsetX + colIndex * (NODE_W + GAP_X),
+        y: PAD + levelIndex * (NODE_H + GAP_Y),
+        w: NODE_W,
+        h: NODE_H,
+      });
+    });
+  });
+  const height = PAD * 2 + levels.length * NODE_H + Math.max(0, levels.length - 1) * GAP_Y;
+  return { positions, width: totalW, height };
+}
+
 export default function PipelineDiagram(props: PipelineDiagramProps) {
   const { pipeline, run, steps: stepsProp, error, loading, selectedStage, onSelectStage } = props;
   const stages = Array.isArray(pipeline?.stages) ? pipeline!.stages : [];
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+  const [transform, setTransform] = useState<Transform>({ tx: 0, ty: 0, scale: 1 });
+  const [dragging, setDragging] = useState(false);
+
+  const steps = useMemo(() => (Array.isArray(stepsProp) ? stepsProp : unwrapSteps(run)), [stepsProp, run]);
+  const hasExecution = steps.length > 0;
+  const levels = useMemo(() => levelsOf(stages), [stages]);
+  const layout = useMemo(() => computeLayout(levels), [levels]);
+  const byName = useMemo(() => new Map(stages.map((stage) => [stage.name, stage])), [stages]);
+
+  const fit = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) {
+      setTransform({ tx: 0, ty: 0, scale: 1 });
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const cw = Math.max(1, rect.width - 16);
+    const ch = Math.max(1, rect.height - 16);
+    const scale = clamp(Math.min(cw / Math.max(1, layout.width), ch / Math.max(1, layout.height), 1), MIN_SCALE, MAX_SCALE);
+    const tx = (cw - layout.width * scale) / 2;
+    const ty = (ch - layout.height * scale) / 2;
+    setTransform({ tx, ty, scale });
+  }, [layout.width, layout.height]);
+
+  const reset = useCallback(() => {
+    setTransform({ tx: 0, ty: 0, scale: 1 });
+  }, []);
+
+  const onWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const px = event.clientX - rect.left;
+    const py = event.clientY - rect.top;
+    setTransform((prev) => {
+      const factor = event.deltaY < 0 ? 1.1 : 0.9;
+      const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
+      const ratio = nextScale / prev.scale;
+      return {
+        scale: nextScale,
+        tx: px - (px - prev.tx) * ratio,
+        ty: py - (py - prev.ty) * ratio,
+      };
+    });
+  }, []);
+
+  const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('[data-diagram-node="true"]')) return;
+    dragRef.current = { x: event.clientX, y: event.clientY, tx: transform.tx, ty: transform.ty };
+    setDragging(true);
+    (event.currentTarget as HTMLDivElement).setPointerCapture?.(event.pointerId);
+  }, [transform.tx, transform.ty]);
+
+  const onPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    setTransform((prev) => ({
+      ...prev,
+      tx: drag.tx + (event.clientX - drag.x),
+      ty: drag.ty + (event.clientY - drag.y),
+    }));
+  }, []);
+
+  const endDrag = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    dragRef.current = null;
+    setDragging(false);
+    if ((event.currentTarget as HTMLDivElement).hasPointerCapture?.(event.pointerId)) {
+      (event.currentTarget as HTMLDivElement).releasePointerCapture(event.pointerId);
+    }
+  }, []);
 
   if (loading) {
     return (
@@ -146,61 +295,158 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
     );
   }
 
-  const steps = Array.isArray(stepsProp) ? stepsProp : unwrapSteps(run);
-  const levels = levelsOf(stages);
-  const byName = new Map(stages.map((stage) => [stage.name, stage]));
+  const edges: Array<{ from: string; to: string }> = [];
+  stages.forEach((stage, index) => {
+    const deps = depsOf(stage, index, stages).filter((dep) => byName.has(dep));
+    deps.forEach((dep) => edges.push({ from: dep, to: stage.name }));
+  });
 
   return (
     <Section title="Pipeline diagram" contentClassName="hub-flush">
       <div className="hub-pipeline-diagram hub-diagram">
-        {levels.map((level, levelIndex) => (
-          <div key={`level-${levelIndex}`} className="hub-pipeline-level hub-level">
-            {level.map((stage) => {
-              const step = stepFor(steps, stage.name);
-              const status = step?.status ?? 'pending';
-              const ms = stepMs(step);
-              const description = stage.description ?? '';
-              const selected = selectedStage === stage.name;
-              const deps = depsOf(stage, stages.indexOf(stage), stages).filter((dep) => byName.has(dep));
-
-              return (
-                <div key={stage.name} className="hub-pipeline-item">
-                  {deps.map((dep) => (
-                    <div
-                      key={`${stage.name}-${dep}`}
-                      className="hub-pipeline-edge hub-edge hub-arrow hub-arr"
-                      aria-hidden="true"
-                    >
-                      {`← ${dep} →`}
-                    </div>
-                  ))}
-                  <ListRow
-                    className={`hub-pipeline-node hub-node hub-stage hub-stage-node${selected ? ' hub-pipeline-node--selected' : ''}`}
-                    style={{ alignItems: 'flex-start', gap: 10, padding: '10px 20px', cursor: onSelectStage ? 'pointer' : undefined }}
-                    onClick={onSelectStage ? () => onSelectStage(stage.name) : undefined}
-                  >
-                    <StatusDot className="hub-row-dot" tone={runTone(status)} title={status} />
-                    <div className="hub-who">
-                      <div className="hub-name">
-                        <span>{stage.name}</span>
-                        <Badge variant="outline" tone="neutral">{status}</Badge>
-                      </div>
-                      {description ? <div className="hub-target" title={description}>{description}</div> : null}
-                    </div>
-                    <div className="hub-right">
-                      <ToneText tone={runTone(status)} size="md">{status}</ToneText>
-                      <div className="hub-sub">{`${ms == null ? '—' : ms} ms`}</div>
-                    </div>
-                  </ListRow>
-                  <div className="hub-pipeline-arrow hub-arrow" aria-hidden="true">↓</div>
-                </div>
-              );
-            })}
-            {levelIndex < levels.length - 1 ? (
-              <div className="hub-pipeline-connector hub-connector hub-edge" aria-hidden="true">→</div>
-            ) : null}
+        <div className="hub-diagram-toolbar">
+          <div className="hub-diagram-toolbar-left">
+            {!hasExecution ? (
+              <span className="hub-diagram-note" role="status">sem execução selecionada</span>
+            ) : (
+              <span className="hub-diagram-note hub-diagram-note--muted">{`run: ${String((run as PipelineRun | undefined)?.id ?? (run as PipelineRunDetail | undefined)?.run?.id ?? 'selecionada')}`}</span>
+            )}
           </div>
-        ))}
+          <div className="hub-diagram-toolbar-right">
+            <button type="button" className="hub-diagram-btn" onClick={fit} aria-label="Ajustar diagrama">fit</button>
+            <button type="button" className="hub-diagram-btn" onClick={reset} aria-label="Resetar zoom">reset</button>
+            <span className="hub-diagram-zoom" aria-label="zoom">{`${Math.round(transform.scale * 100)}%`}</span>
+          </div>
+        </div>
+
+        <div
+          ref={containerRef}
+          className={`hub-diagram-viewport${dragging ? ' is-dragging' : ''}`}
+          onWheel={onWheel}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={endDrag}
+          onPointerLeave={endDrag}
+        >
+          <svg
+            className="hub-diagram-svg"
+            width={Math.max(layout.width, 320)}
+            height={Math.max(layout.height, 180)}
+            viewBox={`0 0 ${Math.max(layout.width, 320)} ${Math.max(layout.height, 180)}`}
+            style={{ transform: `translate(${transform.tx}px, ${transform.ty}px) scale(${transform.scale})`, transformOrigin: '0 0' }}
+            role="img"
+            aria-label="Pipeline diagram"
+          >
+            <defs>
+              <marker id="hub-diagram-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ui-border-strong, #6e7681)" />
+              </marker>
+              <marker id="hub-diagram-arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ui-accent, #58a6ff)" />
+              </marker>
+            </defs>
+
+            <g className="hub-diagram-edges">
+              {edges.map((edge) => {
+                const from = layout.positions.get(edge.from);
+                const to = layout.positions.get(edge.to);
+                if (!from || !to) return null;
+                const active = selectedStage === edge.to || selectedStage === edge.from;
+                return (
+                  <path
+                    key={`${edge.from}-${edge.to}`}
+                    d={edgePath(from, to)}
+                    className={`hub-diagram-edge${active ? ' is-active' : ''}`}
+                    markerEnd={active ? 'url(#hub-diagram-arrow-active)' : 'url(#hub-diagram-arrow)'}
+                    fill="none"
+                  />
+                );
+              })}
+            </g>
+
+            <g className="hub-diagram-nodes">
+              {stages.map((stage, index) => {
+                const pos = layout.positions.get(stage.name);
+                if (!pos) return null;
+                const step = stepFor(steps, stage.name);
+                const rawStatus = step?.status ?? 'pending';
+                const ms = stepMs(step);
+                const selected = selectedStage === stage.name;
+                const tone = hasExecution ? runTone(rawStatus) : 'neutral';
+                const color = statusColor(rawStatus, hasExecution);
+                const fill = statusFill(rawStatus, hasExecution);
+                const label = displayStatus(rawStatus, hasExecution);
+                const deps = depsOf(stage, index, stages).filter((dep) => byName.has(dep));
+                const title = [stage.name, stage.description || null, `status: ${label}`, `duration: ${formatMs(hasExecution ? ms : null)}`, deps.length ? `depends on: ${deps.join(', ')}` : null]
+                  .filter(Boolean)
+                  .join('\n');
+
+                return (
+                  <g
+                    key={stage.name}
+                    className={`hub-pipeline-node hub-diagram-node${selected ? ' is-selected' : ''}${hasExecution ? '' : ' is-idle'}`}
+                    data-diagram-node="true"
+                    transform={`translate(${pos.x}, ${pos.y})`}
+                    onClick={onSelectStage ? () => onSelectStage(stage.name) : undefined}
+                    onKeyDown={onSelectStage ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectStage(stage.name); } } : undefined}
+                    role={onSelectStage ? 'button' : undefined}
+                    tabIndex={onSelectStage ? 0 : undefined}
+                    aria-label={`${stage.name} ${label}`}
+                    aria-pressed={onSelectStage ? selected : undefined}
+                    style={{ cursor: onSelectStage ? 'pointer' : 'default' }}
+                  >
+                    <title>{title}</title>
+                    <rect
+                      x={0}
+                      y={0}
+                      width={pos.w}
+                      height={pos.h}
+                      rx={12}
+                      ry={12}
+                      fill={fill}
+                      stroke={selected ? 'var(--ui-accent, #58a6ff)' : color}
+                      strokeWidth={selected ? 2.5 : 1.5}
+                      className="hub-diagram-node-rect"
+                    />
+                    <circle cx={16} cy={20} r={5} fill={color} className="hub-diagram-node-dot" />
+                    <text x={28} y={24} className="hub-diagram-node-name" fill="var(--ui-fg, #e6edf3)">
+                      {stage.name}
+                    </text>
+                    <foreignObject x={10} y={34} width={pos.w - 20} height={24}>
+                      <div className="hub-diagram-node-meta">
+                        <span className={`hub-diagram-status hub-diagram-status--${tone}`} style={{ color }}>
+                          {label}
+                        </span>
+                        <span className="hub-diagram-duration">{formatMs(hasExecution ? ms : null)}</span>
+                      </div>
+                    </foreignObject>
+                    {stage.description ? (
+                      <text x={14} y={72} className="hub-diagram-node-desc" fill="var(--ui-muted, #8b949e)">
+                        {stage.description.length > 28 ? `${stage.description.slice(0, 27)}…` : stage.description}
+                      </text>
+                    ) : null}
+                  </g>
+                );
+              })}
+            </g>
+          </svg>
+        </div>
+
+        <div className="hub-diagram-legend" aria-label="Status legend">
+          {[
+            { key: 'succeeded', label: 'succeeded' },
+            { key: 'failed', label: 'failed' },
+            { key: 'running', label: 'running' },
+            { key: 'waiting', label: 'waiting' },
+            { key: 'pending', label: 'pending' },
+          ].map((item) => (
+            <span key={item.key} className="hub-diagram-legend-item">
+              <span className="hub-diagram-legend-dot" style={{ background: statusColor(item.key, true) }} />
+              <span>{item.label}</span>
+            </span>
+          ))}
+          {!hasExecution ? <span className="hub-diagram-legend-item hub-diagram-legend-item--muted">(sem execução selecionada)</span> : null}
+        </div>
       </div>
     </Section>
   );
