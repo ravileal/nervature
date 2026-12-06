@@ -1,5 +1,5 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 
 import { Section } from '@ravileal/ui/components/Card';
 import EmptyState from '@ravileal/ui/components/EmptyState';
@@ -232,23 +232,27 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
     setTransform({ tx: 0, ty: 0, scale: 1 });
   }, []);
 
-  const onWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
-    event.preventDefault();
+  useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const px = event.clientX - rect.left;
-    const py = event.clientY - rect.top;
-    setTransform((prev) => {
-      const factor = event.deltaY < 0 ? 1.1 : 0.9;
-      const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
-      const ratio = nextScale / prev.scale;
-      return {
-        scale: nextScale,
-        tx: px - (px - prev.tx) * ratio,
-        ty: py - (py - prev.ty) * ratio,
-      };
-    });
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      setTransform((prev) => {
+        const factor = event.deltaY < 0 ? 1.1 : 0.9;
+        const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          tx: px - (px - prev.tx) * ratio,
+          ty: py - (py - prev.ty) * ratio,
+        };
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
@@ -388,7 +392,6 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
         <div
           ref={containerRef}
           className={`hub-diagram-viewport${dragging ? ' is-dragging' : ''}`}
-          onWheel={onWheel}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={endDrag}
