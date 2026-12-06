@@ -107,6 +107,30 @@ struct Args {
     /// este arquivo sempre existe — a flag vazia serve para rodar o hub sem proxy (testes).
     #[arg(long = "proxy-config", default_value = "")]
     proxy_config: String,
+
+    /// Mesh node name (enables mesh when set together with mesh identity settings).
+    #[arg(long = "mesh-name", default_value = "")]
+    mesh_name: String,
+
+    /// Mesh namespace (defaults to slugified mesh name when omitted).
+    #[arg(long = "mesh-namespace", default_value = "")]
+    mesh_namespace: String,
+
+    /// Mesh shared token (enables mesh when set).
+    #[arg(long = "mesh-token", default_value = "")]
+    mesh_token: String,
+
+    /// Mesh peer base URL (repeatable).
+    #[arg(long = "mesh-peer", value_name = "URL", action = clap::ArgAction::Append)]
+    mesh_peer: Vec<String>,
+
+    /// Public URL announced by this mesh node.
+    #[arg(long = "mesh-public-url", default_value = "")]
+    mesh_public_url: String,
+
+    /// Local mesh registry file path.
+    #[arg(long = "mesh-registry", default_value = "")]
+    mesh_registry: String,
 }
 
 #[tokio::main]
@@ -134,6 +158,48 @@ async fn main() -> Result<()> {
     };
 
     let pool = db::init(&args.db).await?;
+
+    let mesh_config = event_hub::mesh::MeshConfig {
+        name: (!args.mesh_name.trim().is_empty()).then(|| args.mesh_name.trim().to_string()),
+        namespace: (!args.mesh_namespace.trim().is_empty()).then(|| args.mesh_namespace.trim().to_string()),
+        token: (!args.mesh_token.trim().is_empty()).then(|| args.mesh_token.trim().to_string()),
+        peers: args
+            .mesh_peer
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        public_url: (!args.mesh_public_url.trim().is_empty()).then(|| args.mesh_public_url.trim().to_string()),
+        registry_path: (!args.mesh_registry.trim().is_empty()).then(|| args.mesh_registry.trim().to_string()),
+    };
+    let mesh_identity = if mesh_config.enabled() {
+        let name = mesh_config
+            .name
+            .clone()
+            .unwrap_or_else(|| "event-hub".to_string());
+        let namespace = mesh_config
+            .namespace
+            .clone()
+            .unwrap_or_else(|| event_hub::mesh::default_namespace(&name));
+        let identity = db::mesh::ensure_node_identity(
+            &pool,
+            &name,
+            &namespace,
+            env!("CARGO_PKG_VERSION"),
+        )
+        .await?;
+        info!(
+            node_id = %identity.node_id,
+            name = %identity.name,
+            namespace = %identity.namespace,
+            schema_version = identity.schema_version,
+            "mesh enabled"
+        );
+        Some(identity)
+    } else {
+        info!("mesh disabled");
+        None
+    };
 
     // A table (with the secao `topics`) and lida ANTES of the cache: the reconcile creates the topics
     // and the subscribers that faltam, and the `cache.load` logo abaixo already the fetches.
@@ -294,6 +360,7 @@ async fn main() -> Result<()> {
     // O scheduler desliga pelo MESMO canal do dispatcher. O clone tem que sair daqui, antes de o
     // `encerrar_rx` ser movido para a task do dispatcher.
     let encerrar_rx_scheduler = encerrar_rx.clone();
+    let encerrar_rx_mesh = encerrar_rx.clone();
     let mut dispatcher_task = tokio::spawn(async move {
         dispatcher::run(
             pool_dispatcher,
@@ -336,6 +403,7 @@ async fn main() -> Result<()> {
         }))
     };
 
+    let mesh_routes = routes.clone();
     let estado = AppState {
         pool: pool.clone(),
         cache,
@@ -347,9 +415,57 @@ async fn main() -> Result<()> {
         started: chrono::Utc::now(),
         stream,
         executor: Some(ctx_run),
+        mesh: mesh_config.clone(),
     };
 
     let app = api::router(estado);
+
+    // Mesh: registro local (same-PC) + tarefa de sync em background.
+    let mesh_registry_path = if mesh_config.enabled() {
+        Some(event_hub::mesh_sync::registry_path(&mesh_config))
+    } else {
+        None
+    };
+    let mesh_registry_pid = std::process::id();
+    let mesh_registry_node_id = mesh_identity.as_ref().map(|i| i.node_id.clone());
+    if let (Some(path), Some(identity)) = (mesh_registry_path.as_ref(), mesh_identity.as_ref()) {
+        let base_url = mesh_config
+            .public_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", args.port));
+        let entry = event_hub::mesh_sync::LocalRegistryEntry {
+            node_id: identity.node_id.clone(),
+            name: identity.name.clone(),
+            namespace: identity.namespace.clone(),
+            base_url,
+            pid: mesh_registry_pid,
+            started_at: event_hub::mesh::now_rfc3339(),
+            port: args.port,
+        };
+        if let Err(e) = event_hub::mesh_sync::register_local_entry(path, entry) {
+            warn!(error = %e, path = %path.display(), "mesh: falha ao registrar no registry local");
+        } else {
+            info!(path = %path.display(), "mesh: registrado no registry local");
+        }
+    }
+
+    let mut mesh_sync_task = if mesh_config.enabled() {
+        let ctx = event_hub::mesh_sync::SyncContext {
+            pool: pool.clone(),
+            mesh: mesh_config.clone(),
+            routes: mesh_routes.clone(),
+        };
+        let rx = encerrar_rx_mesh;
+        info!(interval_secs = event_hub::mesh_sync::DEFAULT_INTERVAL_SECS, "mesh sync background enabled");
+        Some(tokio::spawn(async move {
+            event_hub::mesh_sync::run_background(ctx, rx).await;
+        }))
+    } else {
+        drop(encerrar_rx_mesh);
+        None
+    };
+
     let endereco = format!("0.0.0.0:{}", args.port);
     let listener = tokio::net::TcpListener::bind(&endereco).await?;
     tracing::info!("event-hub ouvindo in http://{}", endereco);
@@ -448,6 +564,25 @@ async fn main() -> Result<()> {
     // O proxy encerrou junto do http (mesmo `encerrar_tx`); so' aguardamos a task sair.
     if let Some(tarefa) = proxy_task {
         let _ = tokio::time::timeout(Duration::from_secs(5), tarefa).await;
+    }
+
+    if let Some(ref mut tarefa) = mesh_sync_task {
+        match tokio::time::timeout(Duration::from_secs(5), &mut *tarefa).await {
+            Ok(_) => info!("mesh sync encerrado"),
+            Err(_) => {
+                warn!("timeout aguardando mesh sync; abortando");
+                tarefa.abort();
+                let _ = tarefa.await;
+            }
+        }
+    }
+
+    if let (Some(path), Some(node_id)) = (mesh_registry_path.as_ref(), mesh_registry_node_id.as_ref()) {
+        if let Err(e) = event_hub::mesh_sync::unregister_local_entry(path, node_id, mesh_registry_pid) {
+            warn!(error = %e, path = %path.display(), "mesh: falha ao remover registro local");
+        } else {
+            info!(path = %path.display(), "mesh: registro local removido");
+        }
     }
 
     let returned = db::recover_delivering(&pool).await.unwrap_or(0);

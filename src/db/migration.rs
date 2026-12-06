@@ -149,6 +149,62 @@ CREATE TABLE IF NOT EXISTS activity_runs (
     UNIQUE (activity_id, scheduled_for)
 );
 CREATE INDEX IF NOT EXISTS idx_activity_runs_activity ON activity_runs(activity_id, started_at);
+
+-- Mesh (opt-in): node identity, peers, namespace revisions and sync state.
+CREATE TABLE IF NOT EXISTS mesh_node (
+    node_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    private_key TEXT NOT NULL,
+    app_version TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mesh_peers (
+    node_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    public_key TEXT NOT NULL DEFAULT '',
+    app_version TEXT NOT NULL DEFAULT '',
+    schema_version INTEGER NOT NULL DEFAULT 0,
+    trust TEXT NOT NULL DEFAULT 'pending',
+    last_seen_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mesh_revisions (
+    revision_id TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    author_node_id TEXT NOT NULL,
+    prev_hash TEXT NOT NULL DEFAULT '',
+    body_hash TEXT NOT NULL,
+    body_json TEXT NOT NULL,
+    schema_version INTEGER NOT NULL,
+    app_version TEXT NOT NULL DEFAULT '',
+    signature TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mesh_revisions_namespace_created
+    ON mesh_revisions(namespace, created_at);
+CREATE TABLE IF NOT EXISTS mesh_namespace_subscriptions (
+    namespace TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mesh_sync_state (
+    peer_node_id TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    last_seen_revision_id TEXT NOT NULL DEFAULT '',
+    last_sync_at TEXT,
+    status TEXT NOT NULL DEFAULT '',
+    detail TEXT,
+    PRIMARY KEY(peer_node_id, namespace)
+);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.

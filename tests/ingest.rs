@@ -70,6 +70,7 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         started: chrono::Utc::now(),
         stream: event_hub::stream::StreamHub::new(),
         executor: None,
+        mesh: event_hub::mesh::MeshConfig::default(),
     }
 }
 

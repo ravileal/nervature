@@ -49,6 +49,8 @@ pub struct AppState {
     /// Executor do `POST /run` (execução síncrona). `None` = endpoint indisponível; o binário
     /// sempre preenche, os testes que não exercitam `/run` deixam vazio.
     pub executor: Option<Arc<DeliveryContext>>,
+    /// Mesh config (opt-in). No behavior change when disabled.
+    pub mesh: crate::mesh::MeshConfig,
 }
 
 impl AppState {
@@ -59,7 +61,7 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/", get(dashboard))
         .route("/status", get(status))
         .route("/health", get(health))
@@ -84,8 +86,15 @@ pub fn router(state: AppState) -> Router {
         .route("/stream/{topic}", post(publish_stream))
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
-        .merge(crate::api_activities::router())
-        .with_state(state)
+        .merge(crate::api_activities::router());
+
+    let app = if state.mesh.enabled() {
+        app.merge(crate::api_mesh::router())
+    } else {
+        app
+    };
+
+    app.with_state(state)
 }
 
 fn error_internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {

@@ -10,6 +10,7 @@ pub mod proxied;
 pub mod topics;
 pub mod activities;
 pub mod flow;
+pub mod mesh;
 
 pub use subscribers::*;
 pub use deliveries::*;

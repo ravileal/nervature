@@ -29,6 +29,8 @@ hex = "0.4"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 
+uuid = { version = "1", features = ["v4"] }
+
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

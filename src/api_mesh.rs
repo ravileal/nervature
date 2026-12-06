@@ -1,0 +1,1236 @@
+use axum::body::{Body, Bytes};
+use axum::extract::{OriginalUri, Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tracing::{info, warn};
+
+use crate::api::AppState;
+use crate::db;
+use crate::mesh::{self, ConfigManifest, RevisionClassification, RevisionInput, RevisionStatus};
+use crate::provision;
+use crate::routes::EventsConfig;
+
+#[derive(Debug, Serialize)]
+struct IdentityPublic {
+    node_id: String,
+    name: String,
+    namespace: String,
+    public_key: String,
+    app_version: String,
+    schema_version: i64,
+    mesh_schema_version: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct PeerView {
+    node_id: String,
+    name: String,
+    namespace: String,
+    base_url: String,
+    public_key: String,
+    app_version: String,
+    schema_version: i64,
+    trust: String,
+    last_seen_at: Option<String>,
+    last_error: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<crate::db::mesh::PeerRow> for PeerView {
+    fn from(p: crate::db::mesh::PeerRow) -> Self {
+        Self {
+            node_id: p.node_id,
+            name: p.name,
+            namespace: p.namespace,
+            base_url: p.base_url,
+            public_key: p.public_key,
+            app_version: p.app_version,
+            schema_version: p.schema_version,
+            trust: p.trust,
+            last_seen_at: p.last_seen_at,
+            last_error: p.last_error,
+            created_at: p.created_at,
+            updated_at: p.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddPeerRequest {
+    pub name: String,
+    pub base_url: String,
+    pub namespace: Option<String>,
+    pub public_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchPeerRequest {
+    pub name: Option<String>,
+    pub base_url: Option<String>,
+    pub trust: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HelloRequest {
+    pub node_id: String,
+    pub name: String,
+    pub namespace: String,
+    pub base_url: String,
+    pub public_key: Option<String>,
+    pub app_version: Option<String>,
+    pub schema_version: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct HeadView {
+    namespace: String,
+    revision_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProposeRequest {
+    pub manifest: Option<ConfigManifest>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevisionsQuery {
+    pub since: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IngestRevisionRequest {
+    pub revision_id: String,
+    pub namespace: String,
+    pub author_node_id: String,
+    pub prev_hash: String,
+    pub body_hash: String,
+    pub body_json: String,
+    pub schema_version: i64,
+    pub app_version: Option<String>,
+    pub signature: String,
+    pub created_at: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RevisionView {
+    revision_id: String,
+    namespace: String,
+    author_node_id: String,
+    prev_hash: String,
+    body_hash: String,
+    manifest: Value,
+    schema_version: i64,
+    app_version: String,
+    signature: String,
+    status: String,
+    created_at: String,
+}
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/mesh/identity", get(get_identity))
+        .route("/mesh/status", get(get_status))
+        .route("/mesh/peers", get(list_peers).post(add_peer))
+        .route("/mesh/peers/{node_id}", axum::routing::patch(patch_peer))
+        .route(
+            "/mesh/peers/{node_id}/proxy/{*path}",
+            axum::routing::any(proxy_peer),
+        )
+        .route("/mesh/peers/hello", post(hello))
+        .route("/mesh/subscriptions", get(list_subscriptions))
+        .route(
+            "/mesh/subscriptions/{namespace}",
+            axum::routing::put(put_subscription),
+        )
+        .route("/mesh/namespaces/{ns}/propose", post(propose))
+        .route(
+            "/mesh/namespaces/{ns}/revisions",
+            get(get_revisions).post(ingest_revision),
+        )
+        .route("/mesh/namespaces/{ns}/head", get(get_head))
+        .route("/mesh/namespaces/{ns}/resolve", post(resolve_conflict))
+        .route("/mesh/sync", post(trigger_sync))
+        .route(
+            "/mesh/registry/local",
+            get(get_local_registry).post(post_local_registry),
+        )
+}
+
+fn unauthorized() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+}
+
+fn bad_request(msg: &str) -> (StatusCode, Json<Value>) {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": msg })))
+}
+
+fn internal(err: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": err.to_string() })),
+    )
+}
+
+fn require_mesh_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(expected) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let provided = headers
+        .get("x-mesh-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if provided == expected {
+        Ok(())
+    } else {
+        Err(unauthorized())
+    }
+}
+
+fn identity_public(id: crate::mesh::NodeIdentity) -> IdentityPublic {
+    IdentityPublic {
+        node_id: id.node_id,
+        name: id.name,
+        namespace: id.namespace,
+        public_key: id.public_key,
+        app_version: id.app_version,
+        schema_version: id.schema_version,
+        mesh_schema_version: mesh::MESH_SCHEMA_VERSION,
+    }
+}
+
+fn manifest_from_routes(namespace: &str, routes: &EventsConfig) -> ConfigManifest {
+    ConfigManifest {
+        namespace: namespace.to_string(),
+        schema_version: mesh::MESH_SCHEMA_VERSION,
+        producers: routes.producers.clone(),
+        default_topic: routes.default_topic.clone(),
+        topics: routes.topics.clone(),
+        activities: routes.activities.clone(),
+    }
+}
+
+fn redact_manifest_value(body_json: &str) -> Value {
+    match serde_json::from_str::<ConfigManifest>(body_json) {
+        Ok(manifest) => {
+            let mut v = serde_json::to_value(mesh::redact_manifest(manifest))
+                .unwrap_or_else(|_| json!({}));
+            mesh::redact_secrets(&mut v);
+            v
+        }
+        Err(_) => json!({ "_invalid_manifest": true }),
+    }
+}
+
+fn revision_view(row: crate::db::mesh::RevisionRow) -> RevisionView {
+    RevisionView {
+        revision_id: row.revision_id,
+        namespace: row.namespace,
+        author_node_id: row.author_node_id,
+        prev_hash: row.prev_hash,
+        body_hash: row.body_hash,
+        manifest: redact_manifest_value(&row.body_json),
+        schema_version: row.schema_version,
+        app_version: row.app_version,
+        signature: row.signature,
+        status: row.status,
+        created_at: row.created_at,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutSubscriptionRequest {
+    pub mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveRequest {
+    pub revision_id: String,
+    pub action: String,
+}
+
+fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
+    EventsConfig {
+        producers: manifest.producers.clone(),
+        default_topic: manifest.default_topic.clone(),
+        topics: manifest.topics.clone(),
+        activities: manifest.activities.clone(),
+    }
+}
+
+fn mode_allows_apply(mode: &str) -> bool {
+    mode == "apply"
+}
+
+async fn apply_revision_if_allowed(
+    state: &AppState,
+    namespace: &str,
+    revision: &crate::db::mesh::RevisionRow,
+) -> Result<bool, String> {
+    if !mesh::is_schema_supported(revision.schema_version) {
+        warn!(
+            namespace = namespace,
+            revision_id = %revision.revision_id,
+            "mesh apply skipped: schema not supported"
+        );
+        return Ok(false);
+    }
+
+    let subscription = db::mesh::get_subscription(&state.pool, namespace)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mode = subscription
+        .as_ref()
+        .map(|s| s.mode.as_str())
+        .unwrap_or("observe");
+    if !mode_allows_apply(mode) {
+        info!(
+            namespace = namespace,
+            revision_id = %revision.revision_id,
+            mode = mode,
+            "mesh revision stored but not applied (subscription mode does not allow apply)"
+        );
+        return Ok(false);
+    }
+
+    // Safety v1: only apply when namespace matches node's own namespace OR subscription explicitly mode apply.
+    // Explicit apply subscription is present here; log namespace context clearly.
+    let own_namespace = db::mesh::get_node_identity(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|n| n.namespace);
+    let is_own = own_namespace.as_deref() == Some(namespace);
+    if !is_own {
+        info!(
+            namespace = namespace,
+            revision_id = %revision.revision_id,
+            own_namespace = ?own_namespace,
+            "mesh apply: explicit apply subscription for non-local namespace"
+        );
+    } else {
+        info!(
+            namespace = namespace,
+            revision_id = %revision.revision_id,
+            "mesh apply: applying revision for local namespace"
+        );
+    }
+
+    let manifest: ConfigManifest =
+        serde_json::from_str(&revision.body_json).map_err(|e| format!("invalid manifest json: {e}"))?;
+    if manifest.namespace != namespace {
+        return Err("manifest namespace mismatch".to_string());
+    }
+    let config = manifest_to_events_config(&manifest);
+    provision::aplicar(&state.pool, &config, false, false)
+        .await
+        .map_err(|e| e.to_string())?;
+    info!(
+        namespace = namespace,
+        revision_id = %revision.revision_id,
+        "mesh revision applied"
+    );
+    Ok(true)
+}
+
+async fn get_identity(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    match db::mesh::get_node_identity(&state.pool).await {
+        Ok(Some(id)) => {
+            let body = serde_json::to_value(identity_public(id)).unwrap_or_else(|_| json!({}));
+            (StatusCode::OK, Json(body))
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "mesh identity not found" })),
+        ),
+        Err(e) => internal(&e),
+    }
+}
+
+async fn get_status(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let node = match db::mesh::get_node_identity(&state.pool).await {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+    let peers = match db::mesh::list_peers(&state.pool).await {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+    let subscriptions = match db::mesh::list_subscriptions(&state.pool).await {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+    let sync_states = match db::mesh::list_sync_state(&state.pool).await {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+    let conflicts = match db::mesh::list_conflicts(&state.pool, None).await {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+
+    let mut namespaces: Vec<String> = Vec::new();
+    if let Some(id) = node.as_ref() {
+        namespaces.push(id.namespace.clone());
+    }
+    for s in &subscriptions {
+        if !namespaces.iter().any(|n| n == &s.namespace) {
+            namespaces.push(s.namespace.clone());
+        }
+    }
+    for p in &peers {
+        if !p.namespace.is_empty() && !namespaces.iter().any(|n| n == &p.namespace) {
+            namespaces.push(p.namespace.clone());
+        }
+    }
+
+    let mut heads: Vec<HeadView> = Vec::new();
+    for ns in namespaces {
+        match db::mesh::get_namespace_head(&state.pool, &ns).await {
+            Ok(Some(rev)) => heads.push(HeadView {
+                namespace: ns,
+                revision_id: rev.revision_id,
+            }),
+            Ok(None) => {}
+            Err(e) => return internal(&e),
+        }
+    }
+
+    let conflict_views: Vec<RevisionView> = conflicts.into_iter().map(revision_view).collect();
+
+    let body = json!({
+        "node": node.map(identity_public),
+        "peers": peers.into_iter().map(PeerView::from).collect::<Vec<_>>(),
+        "subscriptions": subscriptions,
+        "sync_states": sync_states,
+        "heads": heads,
+        "conflicts": conflict_views,
+        "schema_supported": mesh::MESH_SCHEMA_VERSION,
+    });
+    (StatusCode::OK, Json(body))
+}
+
+async fn list_peers(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    match db::mesh::list_peers(&state.pool).await {
+        Ok(peers) => {
+            let peers: Vec<PeerView> = peers.into_iter().map(PeerView::from).collect();
+            (StatusCode::OK, Json(json!(peers)))
+        }
+        Err(e) => internal(&e),
+    }
+}
+
+async fn add_peer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddPeerRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let name = req.name.trim();
+    let base_url = req.base_url.trim();
+    if name.is_empty() {
+        return bad_request("name obrigatorio");
+    }
+    if base_url.is_empty() {
+        return bad_request("base_url obrigatorio");
+    }
+    let namespace = req
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| mesh::default_namespace(name));
+    let node_id = mesh::generate_node_id();
+    let input = db::mesh::UpsertPeerInput {
+        node_id,
+        name: name.to_string(),
+        namespace,
+        base_url: base_url.to_string(),
+        public_key: req.public_key.unwrap_or_default(),
+        app_version: String::new(),
+        schema_version: 0,
+    };
+    match db::mesh::upsert_peer(&state.pool, &input).await {
+        Ok(peer) => {
+            let body = serde_json::to_value(PeerView::from(peer)).unwrap_or_else(|_| json!({}));
+            (StatusCode::CREATED, Json(body))
+        }
+        Err(e) => internal(&e),
+    }
+}
+
+async fn patch_peer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(req): Json<PatchPeerRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+
+    let existing = match db::mesh::get_peer(&state.pool, &node_id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"peer not found"}))),
+        Err(e) => return internal(&e),
+    };
+
+    if let Some(trust) = req.trust.as_deref() {
+        let trust = trust.trim();
+        if !matches!(trust, "pending" | "trusted" | "blocked") {
+            return bad_request("trust invalido");
+        }
+        if let Err(e) = db::mesh::set_peer_trust(&state.pool, &node_id, trust).await {
+            return internal(&e);
+        }
+    }
+
+    let name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let base_url = req
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if name.is_some() || base_url.is_some() {
+        let input = db::mesh::UpsertPeerInput {
+            node_id: existing.node_id.clone(),
+            name: name.unwrap_or(&existing.name).to_string(),
+            namespace: existing.namespace.clone(),
+            base_url: base_url.unwrap_or(&existing.base_url).to_string(),
+            public_key: existing.public_key.clone(),
+            app_version: existing.app_version.clone(),
+            schema_version: existing.schema_version,
+        };
+        if let Err(e) = db::mesh::upsert_peer(&state.pool, &input).await {
+            return internal(&e);
+        }
+    }
+
+    match db::mesh::get_peer(&state.pool, &node_id).await {
+        Ok(Some(peer)) => {
+            let body = serde_json::to_value(PeerView::from(peer)).unwrap_or_else(|_| json!({}));
+            (StatusCode::OK, Json(body))
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error":"peer not found"}))),
+        Err(e) => internal(&e),
+    }
+}
+
+async fn hello(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<HelloRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+
+    let node_id = req.node_id.trim();
+    let name = req.name.trim();
+    let namespace = req.namespace.trim();
+    let base_url = req.base_url.trim();
+    if node_id.is_empty() || name.is_empty() || namespace.is_empty() || base_url.is_empty() {
+        return bad_request("node_id, name, namespace e base_url obrigatorios");
+    }
+
+    let input = db::mesh::UpsertPeerInput {
+        node_id: node_id.to_string(),
+        name: name.to_string(),
+        namespace: namespace.to_string(),
+        base_url: base_url.to_string(),
+        public_key: req.public_key.unwrap_or_default(),
+        app_version: req.app_version.unwrap_or_default(),
+        schema_version: req.schema_version.unwrap_or(0),
+    };
+
+    let peer = match db::mesh::upsert_peer(&state.pool, &input).await {
+        Ok(p) => p,
+        Err(e) => return internal(&e),
+    };
+    if let Err(e) = db::mesh::touch_peer_seen(&state.pool, &peer.node_id, None).await {
+        return internal(&e);
+    }
+    let peer = match db::mesh::get_peer(&state.pool, &peer.node_id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"peer not found"}))),
+        Err(e) => return internal(&e),
+    };
+
+    let identity = match db::mesh::get_node_identity(&state.pool).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"mesh identity not found"}))),
+        Err(e) => return internal(&e),
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "identity": serde_json::to_value(identity_public(identity)).unwrap_or_else(|_| json!({})),
+            "peer": serde_json::to_value(PeerView::from(peer)).unwrap_or_else(|_| json!({})),
+        })),
+    )
+}
+
+fn parse_optional_json<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> Result<Option<T>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(text).map(Some).map_err(|e| e.to_string())
+}
+
+async fn list_subscriptions(
+    State(state): State<AppState>,
+) -> (StatusCode, Json<Value>) {
+    match db::mesh::list_subscriptions(&state.pool).await {
+        Ok(rows) => (StatusCode::OK, Json(json!(rows))),
+        Err(e) => internal(&e),
+    }
+}
+
+async fn put_subscription(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(namespace): Path<String>,
+    Json(req): Json<PutSubscriptionRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let namespace = namespace.trim().to_string();
+    if namespace.is_empty() {
+        return bad_request("namespace obrigatorio");
+    }
+    let mode = req.mode.trim().to_lowercase();
+    if !matches!(mode.as_str(), "observe" | "apply") {
+        return bad_request("mode invalido (use observe|apply)");
+    }
+    match db::mesh::upsert_subscription(&state.pool, &namespace, &mode).await {
+        Ok(row) => {
+            let body = serde_json::to_value(row).unwrap_or_else(|_| json!({}));
+            (StatusCode::OK, Json(body))
+        }
+        Err(e) => internal(&e),
+    }
+}
+
+async fn propose(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(namespace): Path<String>,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+
+    let req: Option<ProposeRequest> = match parse_optional_json(&body) {
+        Ok(v) => v,
+        Err(e) => return bad_request(&format!("invalid json: {e}")),
+    };
+
+    let namespace = namespace.trim().to_string();
+    if namespace.is_empty() {
+        return bad_request("namespace obrigatorio");
+    }
+
+    let mut manifest = match req.and_then(|r| r.manifest) {
+        Some(m) => m,
+        None => {
+            let Some(routes) = state.routes.as_ref() else {
+                return bad_request("manifest ausente e nenhuma config de rotas carregada");
+            };
+            manifest_from_routes(&namespace, routes.as_ref())
+        }
+    };
+    manifest.namespace = namespace.clone();
+    manifest.schema_version = mesh::MESH_SCHEMA_VERSION;
+
+    if let Err(e) = mesh::validate_manifest(&manifest) {
+        return bad_request(&format!("invalid manifest topology: {e}"));
+    }
+
+    let identity = match db::mesh::get_node_identity(&state.pool).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"mesh identity not found"}))),
+        Err(e) => return internal(&e),
+    };
+
+    let head = match db::mesh::get_namespace_head(&state.pool, &namespace).await {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+    let prev_hash = head.as_ref().map(|h| h.body_hash.clone()).unwrap_or_default();
+    let created_at = mesh::now_rfc3339();
+    let body_hash = match mesh::body_hash(&manifest) {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+    let revision_id = mesh::revision_id_for(&body_hash, &prev_hash, &namespace, &identity.node_id, &created_at);
+    let token = state.mesh.token.clone().unwrap_or_default();
+    let signature = mesh::sign_hmac(&token, &revision_id, &body_hash, &prev_hash, &namespace, &identity.node_id);
+    let body_json = match mesh::canonical_json(&manifest) {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+
+    let new_rev = db::mesh::NewRevision {
+        revision_id: revision_id.clone(),
+        namespace: namespace.clone(),
+        author_node_id: identity.node_id.clone(),
+        prev_hash,
+        body_hash,
+        body_json,
+        schema_version: mesh::MESH_SCHEMA_VERSION,
+        app_version: identity.app_version.clone(),
+        signature,
+        status: RevisionStatus::Active.as_str().to_string(),
+        created_at: created_at.clone(),
+    };
+
+    let row = match db::mesh::insert_revision(&state.pool, &new_rev).await {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+    if let Err(e) = db::mesh::supersede_active_heads(&state.pool, &namespace, &row.revision_id).await {
+        return internal(&e);
+    }
+    // Re-read to return current stored row.
+    let row = match db::mesh::get_revision(&state.pool, &row.revision_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return internal(&"revision missing after insert"),
+        Err(e) => return internal(&e),
+    };
+
+    let body = serde_json::to_value(revision_view(row)).unwrap_or_else(|_| json!({}));
+    (StatusCode::CREATED, Json(body))
+}
+
+async fn get_head(
+    State(state): State<AppState>,
+    Path(namespace): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    match db::mesh::get_namespace_head(&state.pool, &namespace).await {
+        Ok(Some(row)) => {
+            let body = serde_json::to_value(revision_view(row)).unwrap_or_else(|_| json!({}));
+            (StatusCode::OK, Json(body))
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error":"head not found"}))),
+        Err(e) => internal(&e),
+    }
+}
+
+async fn resolve_conflict(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(namespace): Path<String>,
+    Json(req): Json<ResolveRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+
+    let namespace = namespace.trim().to_string();
+    if namespace.is_empty() {
+        return bad_request("namespace obrigatorio");
+    }
+    let revision_id = req.revision_id.trim();
+    if revision_id.is_empty() {
+        return bad_request("revision_id obrigatorio");
+    }
+    let action = req.action.trim().to_lowercase();
+    if !matches!(action.as_str(), "accept" | "reject") {
+        return bad_request("action invalido (use accept|reject)");
+    }
+
+    let revision = match db::mesh::get_revision(&state.pool, revision_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"revision not found"}))),
+        Err(e) => return internal(&e),
+    };
+    if revision.namespace != namespace {
+        return bad_request("revision nao pertence ao namespace");
+    }
+
+    if action == "reject" {
+        if let Err(e) = db::mesh::mark_revision_status(&state.pool, revision_id, RevisionStatus::Rejected.as_str()).await {
+            return internal(&e);
+        }
+        let row = match db::mesh::get_revision(&state.pool, revision_id).await {
+            Ok(Some(v)) => v,
+            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"revision not found"}))),
+            Err(e) => return internal(&e),
+        };
+        info!(namespace = %namespace, revision_id = %revision_id, "mesh revision rejected");
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "namespace": namespace,
+                "revision_id": revision_id,
+                "action": "reject",
+                "applied": false,
+                "revision": serde_json::to_value(revision_view(row)).unwrap_or_else(|_| json!({})),
+            })),
+        );
+    }
+
+    // accept: validate topology before any DB mutation so invalid manifests never become active.
+    let manifest: ConfigManifest = match serde_json::from_str(&revision.body_json) {
+        Ok(m) => m,
+        Err(e) => return bad_request(&format!("invalid manifest json: {e}")),
+    };
+    if let Err(e) = mesh::validate_manifest(&manifest) {
+        return bad_request(&format!("invalid manifest topology: {e}"));
+    }
+
+    if let Err(e) = db::mesh::mark_revision_status(&state.pool, revision_id, RevisionStatus::Active.as_str()).await {
+        return internal(&e);
+    }
+    if let Err(e) = db::mesh::supersede_active_heads(&state.pool, &namespace, revision_id).await {
+        return internal(&e);
+    }
+    let row = match db::mesh::get_revision(&state.pool, revision_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"revision not found"}))),
+        Err(e) => return internal(&e),
+    };
+
+    let applied = match apply_revision_if_allowed(&state, &namespace, &row).await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(
+                namespace = %namespace,
+                revision_id = %revision_id,
+                error = %e,
+                "mesh conflict resolution accepted but apply failed; marking revision rejected"
+            );
+            let _ = db::mesh::mark_revision_status(&state.pool, revision_id, RevisionStatus::Rejected.as_str()).await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": e,
+                    "namespace": namespace,
+                    "revision_id": revision_id,
+                    "action": "accept",
+                    "applied": false,
+                })),
+            );
+        }
+    };
+
+    info!(namespace = %namespace, revision_id = %revision_id, applied = applied, "mesh conflict resolution accepted");
+    (
+        StatusCode::OK,
+        Json(json!({
+            "namespace": namespace,
+            "revision_id": revision_id,
+            "action": "accept",
+            "applied": applied,
+            "revision": serde_json::to_value(revision_view(row)).unwrap_or_else(|_| json!({})),
+        })),
+    )
+}
+
+async fn get_revisions(
+    State(state): State<AppState>,
+    Path(namespace): Path<String>,
+    Query(q): Query<RevisionsQuery>,
+) -> (StatusCode, Json<Value>) {
+    let limit = q.limit.unwrap_or(100);
+    match db::mesh::list_revisions(&state.pool, &namespace, q.since.as_deref(), limit).await {
+        Ok(rows) => {
+            let items: Vec<RevisionView> = rows.into_iter().map(revision_view).collect();
+            (StatusCode::OK, Json(json!(items)))
+        }
+        Err(e) => internal(&e),
+    }
+}
+
+async fn ingest_revision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(namespace): Path<String>,
+    Json(req): Json<IngestRevisionRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+
+    let namespace_path = namespace.trim().to_string();
+    if namespace_path.is_empty() {
+        return bad_request("namespace obrigatorio");
+    }
+    if req.namespace.trim() != namespace_path {
+        return bad_request("namespace do body difere do path");
+    }
+
+    let token = state.mesh.token.clone().unwrap_or_default();
+    let head = match db::mesh::get_namespace_head(&state.pool, &namespace_path).await {
+        Ok(v) => v,
+        Err(e) => return internal(&e),
+    };
+    let head_hash = head.as_ref().map(|h| h.body_hash.as_str());
+    let known = match db::mesh::get_revision(&state.pool, &req.revision_id).await {
+        Ok(v) => v.is_some(),
+        Err(e) => return internal(&e),
+    };
+
+    let input = RevisionInput {
+        revision_id: &req.revision_id,
+        namespace: &req.namespace,
+        author_node_id: &req.author_node_id,
+        prev_hash: &req.prev_hash,
+        body_hash: &req.body_hash,
+        body_json: &req.body_json,
+        schema_version: req.schema_version,
+        signature: &req.signature,
+    };
+    let created_at = req.created_at.clone().unwrap_or_default();
+    let classification = mesh::classify_revision(&input, &created_at, &token, head_hash, known);
+
+    let stored_status = match classification {
+        RevisionClassification::AcceptedFastForward => Some(RevisionStatus::Active.as_str()),
+        RevisionClassification::Conflict => Some(RevisionStatus::Conflict.as_str()),
+        _ => None,
+    };
+
+    let mut stored = false;
+    let mut applied = false;
+    if let Some(status) = stored_status {
+        // Validate topology before any DB mutation so invalid manifests never become active/stored.
+        let manifest: ConfigManifest = match serde_json::from_str(&req.body_json) {
+            Ok(m) => m,
+            Err(e) => return bad_request(&format!("invalid manifest json: {e}")),
+        };
+        if let Err(e) = mesh::validate_manifest(&manifest) {
+            return bad_request(&format!("invalid manifest topology: {e}"));
+        }
+
+        let new_rev = db::mesh::NewRevision {
+            revision_id: req.revision_id.clone(),
+            namespace: req.namespace.clone(),
+            author_node_id: req.author_node_id.clone(),
+            prev_hash: req.prev_hash.clone(),
+            body_hash: req.body_hash.clone(),
+            body_json: req.body_json.clone(),
+            schema_version: req.schema_version,
+            app_version: req.app_version.clone().unwrap_or_default(),
+            signature: req.signature.clone(),
+            status: status.to_string(),
+            created_at: created_at.clone(),
+        };
+        match db::mesh::insert_revision(&state.pool, &new_rev).await {
+            Ok(_) => {
+                stored = true;
+                if matches!(classification, RevisionClassification::AcceptedFastForward) {
+                    if let Err(e) = db::mesh::supersede_active_heads(
+                        &state.pool,
+                        &namespace_path,
+                        &req.revision_id,
+                    )
+                    .await
+                    {
+                        return internal(&e);
+                    }
+                    let row = match db::mesh::get_revision(&state.pool, &req.revision_id).await {
+                        Ok(Some(v)) => v,
+                        Ok(None) => return internal(&"revision missing after insert"),
+                        Err(e) => return internal(&e),
+                    };
+                    match apply_revision_if_allowed(&state, &namespace_path, &row).await {
+                        Ok(v) => applied = v,
+                        Err(e) => {
+                            warn!(
+                                namespace = %namespace_path,
+                                revision_id = %req.revision_id,
+                                error = %e,
+                                "mesh revision apply failed; marking revision rejected"
+                            );
+                            let _ = db::mesh::mark_revision_status(
+                                &state.pool,
+                                &req.revision_id,
+                                RevisionStatus::Rejected.as_str(),
+                            )
+                            .await;
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({
+                                    "error": e,
+                                    "classification": classification.as_str(),
+                                    "stored": stored,
+                                    "applied": false,
+                                    "revision_id": req.revision_id,
+                                    "namespace": namespace_path,
+                                })),
+                            );
+                        }
+                    }
+                } else if matches!(classification, RevisionClassification::Conflict) {
+                    warn!(
+                        namespace = %namespace_path,
+                        revision_id = %req.revision_id,
+                        prev_hash = %req.prev_hash,
+                        "mesh revision stored as conflict (not applied)"
+                    );
+                }
+            }
+            Err(e) => return internal(&e),
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "classification": classification.as_str(),
+            "stored": stored,
+            "applied": applied,
+            "revision_id": req.revision_id,
+            "namespace": namespace_path,
+        })),
+    )
+}
+
+async fn trigger_sync(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let ctx = crate::mesh_sync::SyncContext {
+        pool: state.pool.clone(),
+        mesh: state.mesh.clone(),
+        routes: state.routes.clone(),
+    };
+    let summary = crate::mesh_sync::run_round(&ctx).await;
+    let body = serde_json::to_value(&summary).unwrap_or_else(|_| json!({"ok": false}));
+    (StatusCode::OK, Json(body))
+}
+
+async fn get_local_registry(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let path = crate::mesh_sync::registry_path(&state.mesh);
+    let entries = crate::mesh_sync::read_local_registry(&path);
+    let body = serde_json::to_value(&entries).unwrap_or_else(|_| json!([]));
+    (StatusCode::OK, Json(body))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LocalRegistryAddRequest {
+    pub name: String,
+    pub base_url: Option<String>,
+    pub url: Option<String>,
+    pub namespace: Option<String>,
+    pub node_id: Option<String>,
+    pub port: Option<u16>,
+}
+
+async fn post_local_registry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LocalRegistryAddRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let name = req.name.trim();
+    if name.is_empty() {
+        return bad_request("name obrigatorio");
+    }
+    let base_url = req
+        .base_url
+        .as_deref()
+        .or(req.url.as_deref())
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if base_url.is_empty() {
+        return bad_request("base_url obrigatorio");
+    }
+    let namespace = req
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| mesh::default_namespace(name));
+    let node_id = req
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("manual-{}", mesh::generate_node_id()));
+    let port = req.port.unwrap_or_else(|| {
+        reqwest::Url::parse(&base_url)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(0)
+    });
+    let entry = crate::mesh_sync::LocalRegistryEntry {
+        node_id,
+        name: name.to_string(),
+        namespace,
+        base_url,
+        pid: 0,
+        started_at: mesh::now_rfc3339(),
+        port,
+    };
+    let path = crate::mesh_sync::registry_path(&state.mesh);
+    if let Err(e) = crate::mesh_sync::register_local_entry(&path, entry.clone()) {
+        return internal(&e);
+    }
+    let body = serde_json::to_value(entry).unwrap_or_else(|_| json!({}));
+    (StatusCode::CREATED, Json(body))
+}
+
+fn normalize_proxy_path(tail: &str) -> String {
+    let trimmed = tail.trim_start_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", trimmed)
+    }
+}
+
+fn is_proxy_path_allowed(path: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        "/api/health",
+        "/health",
+        "/topics",
+        "/subscribers",
+        "/activities",
+        "/pipelines",
+        "/runs",
+        "/mesh/identity",
+        "/mesh/status",
+    ];
+    let p = normalize_proxy_path(path);
+    ALLOWED
+        .iter()
+        .any(|a| p == *a || p.starts_with(&format!("{a}/")) || p.starts_with(&format!("{a}?")))
+}
+
+async fn proxy_peer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    method: Method,
+    OriginalUri(original_uri): OriginalUri,
+    Path((node_id, tail)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e.into_response();
+    }
+
+    let normalized = normalize_proxy_path(&tail);
+    if !is_proxy_path_allowed(&normalized) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "proxy path not allowed"})),
+        )
+            .into_response();
+    }
+
+    let peer = match db::mesh::get_peer(&state.pool, &node_id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "peer not found"})),
+            )
+                .into_response()
+        }
+        Err(e) => return internal(&e).into_response(),
+    };
+
+    let base_url = peer.base_url.trim().trim_end_matches('/').to_string();
+    if base_url.is_empty() {
+        return bad_request("peer has no base_url").into_response();
+    }
+
+    let mut target = format!("{}{}", base_url, normalized);
+    if let Some(q) = original_uri.query() {
+        if !q.is_empty() {
+            target.push('?');
+            target.push_str(q);
+        }
+    }
+
+    let reqwest_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return bad_request("invalid method").into_response(),
+    };
+    let mut req = state.http.request(reqwest_method, &target);
+    if let Some(token) = state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        req = req.header("x-mesh-token", token);
+    }
+
+    // Forward content-type if present; avoid forwarding hop-by-hop/host headers.
+    if let Some(ct) = headers.get(axum::http::header::CONTENT_TYPE) {
+        req = req.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    if let Some(accept) = headers.get(axum::http::header::ACCEPT) {
+        req = req.header(axum::http::header::ACCEPT, accept);
+    }
+
+    if !body.is_empty() && method != Method::GET && method != Method::HEAD {
+        req = req.body(body.to_vec());
+    }
+
+    let upstream = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("proxy request failed: {e}")})),
+            )
+                .into_response()
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let bytes = match upstream.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("proxy read failed: {e}")})),
+            )
+                .into_response()
+        }
+    };
+
+    let mut resp = Response::builder().status(status);
+    if let Some(ct) = content_type {
+        resp = resp.header(axum::http::header::CONTENT_TYPE, ct);
+    }
+    resp.body(Body::from(bytes)).unwrap_or_else(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "proxy response build failed").into_response()
+    })
+}

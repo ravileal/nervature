@@ -226,6 +226,51 @@
   #banner{display:none;background:#3a1418;border:1px solid #7f2d33;color:#ffd9dc;border-radius:10px;padding:9px 11px;font-size:13px;margin-bottom:12px}
   footer{margin-top:14px;font-size:11px;color:var(--off);text-align:center}
 
+  /* ---- mesh ---- */
+  .mesh-wrap{display:grid;gap:10px}
+  .mesh-card{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  .mesh-card > .head{padding:10px 12px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+  .mesh-card .name{font-weight:640;font-size:15px}
+  .mesh-card .desc{font-size:12px;color:var(--mut);margin-top:2px}
+  .mesh-meta{display:grid;grid-template-columns:repeat(2,1fr);gap:8px 12px;padding:10px 12px}
+  @media(min-width:620px){.mesh-meta{grid-template-columns:repeat(4,1fr)}}
+  .mesh-meta .k{font-size:10.5px;color:var(--mut);text-transform:uppercase;letter-spacing:.6px}
+  .mesh-meta .v{font-size:13px;font-weight:600;margin-top:2px;word-break:break-word}
+  .mesh-meta .v.mono{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:500;color:var(--txt)}
+  .mesh-form{display:flex;flex-wrap:wrap;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);align-items:flex-end}
+  .mesh-form label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--mut);min-width:120px;flex:1 1 140px}
+  .mesh-form input,.mesh-form select,.mesh-inline-select{
+    font:inherit;font-size:12.5px;color:var(--txt);background:var(--card2);border:1px solid var(--line);
+    border-radius:9px;padding:7px 9px;min-width:0;width:100%;
+  }
+  .m-btn{
+    font:inherit;font-size:12.5px;font-weight:600;color:var(--txt);background:var(--card2);border:1px solid var(--line);
+    border-radius:9px;padding:7px 12px;cursor:pointer;white-space:nowrap;
+  }
+  .m-btn:hover{border-color:#3a4f66}
+  .m-btn:active{background:#18222e}
+  .m-btn.primary{border-color:#2f5f93;background:#12283f;color:#bfdbfe}
+  .m-btn.danger{border-color:#6b2d33;color:#fca5a5}
+  .m-btn.small{padding:4px 8px;font-size:11.5px;border-radius:7px}
+  .mesh-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .mesh-row{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-top:1px solid rgba(34,48,64,.6)}
+  .mesh-row:first-child{border-top:0}
+  .mesh-row .who{min-width:0;flex:1}
+  .mesh-row .name{font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .mesh-row .meta-line{font:12px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--mut);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .mesh-row .subline{font-size:11px;color:var(--mut);margin-top:3px}
+  .pill{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;border-radius:999px;padding:1px 7px;border:1px solid var(--line);color:var(--mut);background:var(--card2)}
+  .pill.ok{color:var(--ok);border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.08)}
+  .pill.bad{color:var(--bad);border-color:rgba(248,113,113,.35);background:rgba(248,113,113,.08)}
+  .pill.warn{color:var(--warn);border-color:rgba(251,191,36,.35);background:rgba(251,191,36,.08)}
+  .pill.off{color:var(--mut)}
+  .mesh-empty{padding:12px;color:var(--mut);font-size:13px}
+  .mesh-note{padding:10px 12px;font-size:12px;color:var(--mut);border-top:1px solid rgba(34,48,64,.6)}
+  .mesh-split{display:grid;gap:10px}
+  @media(min-width:900px){.mesh-split{grid-template-columns:1fr 1fr}}
+  .mesh-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line)}
+  .mesh-status{font-size:12px;color:var(--mut);padding:0 2px;min-height:18px}
+
   /* ---- sheet ---- */
   #sheet{
     position:fixed;left:0;right:0;bottom:0;z-index:20;
@@ -261,6 +306,7 @@
     <button id="tab-graph" class="on" role="tab" aria-selected="true">Graph</button>
     <button id="tab-list" role="tab" aria-selected="false">List</button>
     <button id="tab-seq" role="tab" aria-selected="false">Sequence</button>
+    <button id="tab-mesh" role="tab" aria-selected="false">Mesh</button>
   </div>
   <button id="fit" class="icon-btn" title="fit the whole graph">fit</button>
 </div>
@@ -299,6 +345,96 @@
       <span><i class="bad"></i>failed</span>
       <span><i class="idle"></i>no subscriber</span>
       <span>· time runs top to bottom</span>
+    </div>
+  </div>
+  <div id="view-mesh" class="view" hidden>
+    <div class="mesh-wrap">
+      <div id="mesh-status" class="mesh-status"></div>
+
+      <div class="mesh-card" id="mesh-identity-card">
+        <div class="head">
+          <div>
+            <div class="name">Node identity</div>
+            <div class="desc">This node in the mesh network</div>
+          </div>
+          <button id="mesh-refresh" class="m-btn small" type="button">refresh</button>
+        </div>
+        <div id="mesh-identity" class="mesh-meta">
+          <div class="mesh-empty">Loading mesh identity…</div>
+        </div>
+      </div>
+
+      <div class="mesh-split">
+        <div class="mesh-card">
+          <div class="head">
+            <div>
+              <div class="name">Peers</div>
+              <div class="desc">Known mesh peers and trust</div>
+            </div>
+          </div>
+          <form id="mesh-add-peer" class="mesh-form">
+            <label>Name<input id="mesh-peer-name" type="text" placeholder="peer-name" required></label>
+            <label>Base URL<input id="mesh-peer-url" type="url" placeholder="https://peer.example" required></label>
+            <label>Namespace<input id="mesh-peer-ns" type="text" placeholder="optional"></label>
+            <label>Public key<input id="mesh-peer-key" type="text" placeholder="optional"></label>
+            <div class="mesh-actions"><button class="m-btn primary" type="submit">add peer</button></div>
+          </form>
+          <div id="mesh-peers"><div class="mesh-empty">No peers loaded.</div></div>
+        </div>
+
+        <div class="mesh-card">
+          <div class="head">
+            <div>
+              <div class="name">Subscriptions</div>
+              <div class="desc">Observe or apply remote namespaces</div>
+            </div>
+          </div>
+          <div id="mesh-subscriptions"><div class="mesh-empty">No subscriptions loaded.</div></div>
+        </div>
+      </div>
+
+      <div class="mesh-card">
+        <div class="head">
+          <div>
+            <div class="name">Revisions &amp; conflicts</div>
+            <div class="desc">Heads, sync state, and conflict resolution</div>
+          </div>
+          <div class="mesh-actions">
+            <button id="mesh-sync" class="m-btn small" type="button">sync now</button>
+          </div>
+        </div>
+        <div class="mesh-toolbar">
+          <label style="display:flex;gap:6px;align-items:center;font-size:12px;color:var(--mut);flex-wrap:wrap">Namespace
+            <select id="mesh-ns-select" class="mesh-inline-select" style="width:auto;min-width:160px;max-width:100%"></select>
+          </label>
+          <label style="display:flex;gap:6px;align-items:center;font-size:12px;color:var(--mut);flex-wrap:wrap">Mesh token
+            <input id="mesh-token" class="mesh-inline-select" type="password" autocomplete="off" placeholder="optional" style="width:auto;min-width:140px;max-width:100%">
+          </label>
+          <button id="mesh-propose" class="m-btn small" type="button">propose</button>
+          <button id="mesh-load-revisions" class="m-btn small" type="button">load revisions</button>
+        </div>
+        <div id="mesh-heads"></div>
+        <div id="mesh-conflicts"></div>
+        <div id="mesh-revisions"></div>
+        <div id="mesh-sync-states"></div>
+      </div>
+
+      <div class="mesh-card">
+        <div class="head">
+          <div>
+            <div class="name">Local registry</div>
+            <div class="desc">Quick-add local registry entries</div>
+          </div>
+          <button id="mesh-registry-refresh" class="m-btn small" type="button">reload</button>
+        </div>
+        <form id="mesh-registry-add" class="mesh-form">
+          <label>Name<input id="mesh-reg-name" type="text" placeholder="service name" required></label>
+          <label>URL<input id="mesh-reg-url" type="url" placeholder="https://..." required></label>
+          <label>Namespace<input id="mesh-reg-ns" type="text" placeholder="optional"></label>
+          <div class="mesh-actions"><button class="m-btn primary" type="submit">add to registry</button></div>
+        </form>
+        <div id="mesh-registry"><div class="mesh-empty">No registry entries loaded.</div></div>
+      </div>
     </div>
   </div>
 </main>
@@ -1342,19 +1478,580 @@ window.addEventListener("resize", () => {
   fit();
 });
 
-// ---------------------------------------------------------------- views
+// ---------------------------------------------------------------- mesh
 
-// Tres visoes: grafo (padrao), lista e sequencia. `CURRENT` existe porque a sequencia precisa
-// saber que esta' na tela para se atualizar no mesmo tick de 10 s do `/status`.
-const VIEWS = ["graph", "list", "seq"];
+const MESH = {
+  enabled: null,
+  inflight: false,
+  last: 0,
+  status: null,
+  identity: null,
+  peers: [],
+  subscriptions: [],
+  revisions: [],
+  registry: [],
+  selectedNs: "",
+};
+
+function meshMsg(text, kind){
+  const el = $("mesh-status");
+  if(!el) return;
+  el.textContent = text || "";
+  el.style.color = kind === "bad" ? "var(--bad)" : kind === "ok" ? "var(--ok)" : "var(--mut)";
+}
+
+function meshDisabled(message){
+  MESH.enabled = false;
+  meshMsg("", "");
+  $("mesh-identity").innerHTML = '<div class="mesh-empty">' + esc(message || "Mesh not enabled.") + '</div>';
+  $("mesh-peers").innerHTML = '<div class="mesh-empty">Mesh not enabled.</div>';
+  $("mesh-subscriptions").innerHTML = '<div class="mesh-empty">Mesh not enabled.</div>';
+  $("mesh-heads").innerHTML = "";
+  $("mesh-conflicts").innerHTML = "";
+  $("mesh-revisions").innerHTML = "";
+  $("mesh-sync-states").innerHTML = "";
+  $("mesh-registry").innerHTML = '<div class="mesh-empty">Mesh not enabled.</div>';
+  const sel = $("mesh-ns-select");
+  if(sel) sel.innerHTML = '<option value="">(mesh disabled)</option>';
+}
+
+function asArr(v){
+  if(Array.isArray(v)) return v;
+  if(v == null) return [];
+  if(typeof v === "object"){
+    // tolerate wrapped responses like {peers:[...]} / {items:[...]}
+    for(const k of ["items", "data", "peers", "subscriptions", "heads", "conflicts", "revisions", "entries", "registry"]){
+      if(Array.isArray(v[k])) return v[k];
+    }
+  }
+  return [];
+}
+
+function pickObj(v){
+  return (v && typeof v === "object" && !Array.isArray(v)) ? v : null;
+}
+
+function meshToken(){
+  try{ return (localStorage.getItem("hub.meshToken") || "").trim(); }catch(_){ return ""; }
+}
+
+function meshLoadToken(){
+  const el = $("mesh-token");
+  if(!el) return;
+  el.value = meshToken();
+}
+
+function meshSaveToken(){
+  const el = $("mesh-token");
+  if(!el) return;
+  try{ localStorage.setItem("hub.meshToken", (el.value || "").trim()); }catch(_){}
+}
+
+async function meshApi(path, opts){
+  const o = Object.assign({headers:{}}, opts || {});
+  o.headers = Object.assign({"Accept":"application/json"}, o.headers || {});
+  const method = String(o.method || "GET").toUpperCase();
+  const tok = meshToken();
+  if(tok && !["GET", "HEAD", "OPTIONS"].includes(method)){
+    o.headers["X-Mesh-Token"] = tok;
+  }
+  if(o.body && typeof o.body !== "string" && !(o.body instanceof FormData)){
+    o.headers["Content-Type"] = "application/json";
+    o.body = JSON.stringify(o.body);
+  }
+  try{
+    const r = await fetch(path, o);
+    const ct = (r.headers.get("content-type") || "").toLowerCase();
+    let data = null;
+    if(ct.includes("application/json")){
+      data = await r.json().catch(() => null);
+    }else{
+      const text = await r.text().catch(() => "");
+      if(text){
+        try{ data = JSON.parse(text); }
+        catch(_){ data = text; }
+      }
+    }
+    return {ok:r.ok, status:r.status, data, error: r.ok ? null : (data && data.error) || (typeof data === "string" ? data : ("HTTP " + r.status))};
+  }catch(e){
+    return {ok:false, status:0, data:null, error:e.message || String(e)};
+  }
+}
+
+function meshNeedEnabled(res){
+  if(res.status === 404){
+    meshDisabled("Mesh not enabled on this hub.");
+    return false;
+  }
+  return true;
+}
+
+function meshText(v, fallback){
+  if(v == null || v === "") return fallback == null ? "—" : fallback;
+  if(typeof v === "string" || typeof v === "number" || typeof v === "boolean") return String(v);
+  try{ return JSON.stringify(v); }catch(_){ return String(v); }
+}
+
+function meshShortKey(v){
+  const s = String(v || "");
+  if(s.length <= 18) return s;
+  return s.slice(0, 10) + "…" + s.slice(-6);
+}
+
+function renderMeshIdentity(){
+  const el = $("mesh-identity");
+  const d = pickObj(MESH.identity) || {};
+  if(MESH.enabled === false){
+    el.innerHTML = '<div class="mesh-empty">Mesh not enabled.</div>';
+    return;
+  }
+  const rows = [
+    ["name", meshText(d.name)],
+    ["node id", meshText(d.node_id)],
+    ["namespace", meshText(d.namespace)],
+    ["app version", meshText(d.app_version)],
+    ["schema version", meshText(d.schema_version)],
+    ["public key", d.public_key ? '<span class="mono" title="' + esc(d.public_key) + '">' + esc(meshShortKey(d.public_key)) + '</span>' : "—"],
+  ];
+  el.innerHTML = rows.map(([k,v]) =>
+    '<div><div class="k">' + esc(k) + '</div><div class="v' + (k === "public key" ? " mono" : "") + '">' + (k === "public key" ? v : esc(v)) + '</div></div>'
+  ).join("");
+}
+
+function meshPill(text, kind){
+  return '<span class="pill ' + esc(kind || "off") + '">' + esc(text) + '</span>';
+}
+
+function trustKind(trust){
+  const t = String(trust || "").toLowerCase();
+  if(t === "trusted" || t === "allow" || t === "allowed") return "ok";
+  if(t === "blocked" || t === "deny" || t === "denied") return "bad";
+  if(t === "pending" || t === "unknown") return "warn";
+  return "off";
+}
+
+function renderMeshPeers(){
+  const el = $("mesh-peers");
+  const peers = MESH.peers;
+  if(!peers.length){
+    el.innerHTML = '<div class="mesh-empty">No peers known.</div>';
+    return;
+  }
+  el.innerHTML = peers.map((p) => {
+    const obj = pickObj(p) || {};
+    const id = meshText(obj.node_id || obj.id || obj.name, "");
+    const name = meshText(obj.name || obj.node_id || "peer");
+    const url = meshText(obj.base_url || obj.url || "", "");
+    const ns = meshText(obj.namespace || "", "");
+    const trust = meshText(obj.trust || obj.status || "unknown");
+    const pk = obj.public_key ? String(obj.public_key) : "";
+    const last = obj.last_seen_at || obj.last_sync_at || obj.updated_at || "";
+    const meta = [url, ns ? "ns " + ns : "", pk ? "key " + meshShortKey(pk) : ""].filter(Boolean).join(" · ");
+    const sub = [last ? "last seen " + rel(last) : "", obj.last_error ? "error: " + obj.last_error : ""].filter(Boolean).join(" · ");
+    return '<div class="mesh-row">' +
+      '<span class="dot ' + (trustKind(trust) === "ok" ? "ok" : trustKind(trust) === "bad" ? "bad" : trustKind(trust) === "warn" ? "warn" : "off") + '"></span>' +
+      '<div class="who">' +
+        '<div class="name">' + esc(name) + ' ' + meshPill(trust, trustKind(trust)) + '</div>' +
+        (meta ? '<div class="meta-line" title="' + esc(meta) + '">' + esc(meta) + '</div>' : '') +
+        (sub ? '<div class="subline" title="' + esc(sub) + '">' + esc(sub) + '</div>' : '') +
+      '</div>' +
+      '<div class="mesh-actions">' +
+        '<button class="m-btn small" data-mesh-peer-action="trust" data-peer-id="' + esc(id) + '">trust</button>' +
+        '<button class="m-btn small danger" data-mesh-peer-action="block" data-peer-id="' + esc(id) + '">block</button>' +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+
+function renderMeshSubscriptions(){
+  const el = $("mesh-subscriptions");
+  const subs = MESH.subscriptions;
+  if(!subs.length){
+    el.innerHTML = '<div class="mesh-empty">No subscriptions.</div>';
+    return;
+  }
+  el.innerHTML = subs.map((s) => {
+    const obj = pickObj(s) || {};
+    const ns = meshText(obj.namespace || obj.name || "", "");
+    const mode = String(obj.mode || "observe").toLowerCase();
+    const source = meshText(obj.source || obj.peer || obj.peer_name || "", "");
+    const line = [source ? "source " + source : "", obj.status ? "status " + obj.status : ""].filter(Boolean).join(" · ");
+    return '<div class="mesh-row">' +
+      '<span class="dot ' + (mode === "apply" ? "ok" : "warn") + '"></span>' +
+      '<div class="who">' +
+        '<div class="name">' + esc(ns || "(namespace)") + ' ' + meshPill(mode, mode === "apply" ? "ok" : "warn") + '</div>' +
+        (line ? '<div class="subline">' + esc(line) + '</div>' : '') +
+      '</div>' +
+      '<div class="mesh-actions">' +
+        '<select class="mesh-inline-select" data-mesh-sub-ns="' + esc(ns) + '" style="width:auto;min-width:110px">' +
+          '<option value="observe"' + (mode === "observe" ? " selected" : "") + '>observe</option>' +
+          '<option value="apply"' + (mode === "apply" ? " selected" : "") + '>apply</option>' +
+        '</select>' +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+
+function renderMeshNamespaceSelect(){
+  const sel = $("mesh-ns-select");
+  const names = new Set();
+  for(const s of MESH.subscriptions){
+    const obj = pickObj(s) || {};
+    if(obj.namespace) names.add(String(obj.namespace));
+  }
+  for(const h of asArr((MESH.status || {}).heads)){
+    const obj = pickObj(h) || {};
+    if(obj.namespace) names.add(String(obj.namespace));
+  }
+  for(const c of asArr((MESH.status || {}).conflicts)){
+    const obj = pickObj(c) || {};
+    if(obj.namespace) names.add(String(obj.namespace));
+  }
+  for(const r of MESH.revisions){
+    const obj = pickObj(r) || {};
+    if(obj.namespace) names.add(String(obj.namespace));
+  }
+  if(MESH.selectedNs) names.add(MESH.selectedNs);
+  const list = [...names].filter(Boolean).sort();
+  if(!list.length){
+    sel.innerHTML = '<option value="">(no namespace)</option>';
+    MESH.selectedNs = "";
+    return;
+  }
+  if(!MESH.selectedNs || list.indexOf(MESH.selectedNs) < 0) MESH.selectedNs = list[0];
+  sel.innerHTML = list.map((ns) => '<option value="' + esc(ns) + '"' + (ns === MESH.selectedNs ? " selected" : "") + '>' + esc(ns) + '</option>').join("");
+}
+
+function renderMeshHeads(){
+  const el = $("mesh-heads");
+  const heads = asArr((MESH.status || {}).heads);
+  if(!heads.length){
+    el.innerHTML = '<div class="mesh-empty">No heads reported.</div>';
+    return;
+  }
+  el.innerHTML = '<div class="mesh-note" style="border-top:0;padding-top:0"><strong style="color:var(--txt)">Heads</strong></div>' +
+    heads.map((h) => {
+      const obj = pickObj(h) || {};
+      const ns = meshText(obj.namespace, "(namespace)");
+      const rev = meshText(obj.revision_id || obj.revision || obj.id, "—");
+      const status = meshText(obj.status || "unknown");
+      const when = obj.created_at ? rel(obj.created_at) : "";
+      const k = /conflict|fail|reject/i.test(status) ? "bad" : /pending|propos/i.test(status) ? "warn" : "ok";
+      return '<div class="mesh-row">' +
+        '<span class="dot ' + k + '"></span>' +
+        '<div class="who">' +
+          '<div class="name">' + esc(ns) + ' ' + meshPill(status, k) + '</div>' +
+          '<div class="meta-line" title="' + esc(rev) + '">revision ' + esc(rev) + (when ? " · " + esc(when) : "") + '</div>' +
+        '</div>' +
+      '</div>';
+    }).join("");
+}
+
+function renderMeshConflicts(){
+  const el = $("mesh-conflicts");
+  const conflicts = asArr((MESH.status || {}).conflicts);
+  if(!conflicts.length){
+    el.innerHTML = '<div class="mesh-empty">No conflicts.</div>';
+    return;
+  }
+  el.innerHTML = '<div class="mesh-note"><strong style="color:var(--txt)">Conflicts</strong></div>' +
+    conflicts.map((c) => {
+      const obj = pickObj(c) || {};
+      const ns = meshText(obj.namespace, "(namespace)");
+      const rev = meshText(obj.revision_id || obj.revision || obj.id, "");
+      const detail = meshText(obj.reason || obj.detail || obj.status || "conflict");
+      return '<div class="mesh-row">' +
+        '<span class="dot bad"></span>' +
+        '<div class="who">' +
+          '<div class="name">' + esc(ns) + ' ' + meshPill("conflict", "bad") + '</div>' +
+          '<div class="meta-line" title="' + esc(rev) + '">' + (rev ? 'revision ' + esc(rev) + ' · ' : '') + esc(detail) + '</div>' +
+        '</div>' +
+        '<div class="mesh-actions">' +
+          (rev ? '<button class="m-btn small" data-mesh-resolve="accept" data-ns="' + esc(ns) + '" data-rev="' + esc(rev) + '">accept</button>' : '') +
+          (rev ? '<button class="m-btn small danger" data-mesh-resolve="reject" data-ns="' + esc(ns) + '" data-rev="' + esc(rev) + '">reject</button>' : '') +
+        '</div>' +
+      '</div>';
+    }).join("");
+}
+
+function renderMeshSyncStates(){
+  const el = $("mesh-sync-states");
+  const states = asArr((MESH.status || {}).sync_states);
+  if(!states.length){ el.innerHTML = ""; return; }
+  el.innerHTML = '<div class="mesh-note"><strong style="color:var(--txt)">Sync states</strong></div>' +
+    states.map((s) => {
+      const obj = pickObj(s) || {};
+      const ns = meshText(obj.namespace, "(namespace)");
+      const peer = meshText(obj.peer || obj.peer_name || obj.node_id || "", "");
+      const state = meshText(obj.state || obj.status || "unknown");
+      const when = obj.updated_at || obj.last_sync_at || "";
+      const line = [peer ? "peer " + peer : "", state, when ? rel(when) : ""].filter(Boolean).join(" · ");
+      return '<div class="mesh-row"><div class="who"><div class="name">' + esc(ns) + '</div>' +
+        '<div class="subline" title="' + esc(line) + '">' + esc(line) + '</div></div></div>';
+    }).join("");
+}
+
+function renderMeshRevisions(){
+  const el = $("mesh-revisions");
+  const revs = MESH.revisions;
+  if(!MESH.selectedNs){
+    el.innerHTML = '<div class="mesh-empty">Select a namespace to load revisions.</div>';
+    return;
+  }
+  if(!revs.length){
+    el.innerHTML = '<div class="mesh-empty">No revisions loaded for ' + esc(MESH.selectedNs) + '.</div>';
+    return;
+  }
+  el.innerHTML = '<div class="mesh-note"><strong style="color:var(--txt)">Revisions (' + esc(MESH.selectedNs) + ')</strong></div>' +
+    revs.map((r) => {
+      const obj = pickObj(r) || {};
+      const rev = meshText(obj.revision_id || obj.revision || obj.id, "—");
+      const status = meshText(obj.status || "unknown");
+      const when = obj.created_at ? rel(obj.created_at) : (obj.updated_at ? rel(obj.updated_at) : "");
+      const author = meshText(obj.author || obj.node_id || "", "");
+      const k = /conflict|fail|reject/i.test(status) ? "bad" : /pending|propos/i.test(status) ? "warn" : "ok";
+      const detail = [author ? "by " + author : "", when].filter(Boolean).join(" · ");
+      return '<div class="mesh-row">' +
+        '<span class="dot ' + k + '"></span>' +
+        '<div class="who">' +
+          '<div class="name"><span class="sh-mono" style="font-size:12px">' + esc(rev) + '</span> ' + meshPill(status, k) + '</div>' +
+          (detail ? '<div class="subline">' + esc(detail) + '</div>' : '') +
+        '</div>' +
+        '<div class="mesh-actions">' +
+          '<button class="m-btn small" data-mesh-resolve="accept" data-ns="' + esc(MESH.selectedNs) + '" data-rev="' + esc(rev) + '">accept</button>' +
+          '<button class="m-btn small danger" data-mesh-resolve="reject" data-ns="' + esc(MESH.selectedNs) + '" data-rev="' + esc(rev) + '">reject</button>' +
+        '</div>' +
+      '</div>';
+    }).join("");
+}
+
+function renderMeshRegistry(){
+  const el = $("mesh-registry");
+  const items = MESH.registry;
+  if(!items.length){
+    el.innerHTML = '<div class="mesh-empty">No local registry entries.</div>';
+    return;
+  }
+  el.innerHTML = items.map((it) => {
+    const obj = pickObj(it) || {};
+    const name = meshText(obj.name || obj.id || "entry");
+    const url = meshText(obj.url || obj.base_url || "", "");
+    const ns = meshText(obj.namespace || "", "");
+    const meta = [url, ns ? "ns " + ns : ""].filter(Boolean).join(" · ");
+    return '<div class="mesh-row">' +
+      '<div class="who">' +
+        '<div class="name">' + esc(name) + '</div>' +
+        (meta ? '<div class="meta-line" title="' + esc(meta) + '">' + esc(meta) + '</div>' : '') +
+      '</div>' +
+    '</div>';
+  }).join("");
+}
+
+function renderMeshAll(){
+  renderMeshIdentity();
+  renderMeshPeers();
+  renderMeshSubscriptions();
+  renderMeshNamespaceSelect();
+  renderMeshHeads();
+  renderMeshConflicts();
+  renderMeshSyncStates();
+  renderMeshRevisions();
+  renderMeshRegistry();
+}
+
+async function loadMesh(force){
+  if(MESH.inflight) return;
+  if(!force && Date.now() - MESH.last < 1500) return;
+  MESH.inflight = true;
+  MESH.last = Date.now();
+  meshMsg("Loading mesh…", "");
+  try{
+    const idRes = await meshApi("mesh/identity", {cache:"no-store"});
+    if(!meshNeedEnabled(idRes)){
+      return;
+    }
+    if(!idRes.ok){
+      meshMsg("Mesh unavailable: " + (idRes.error || "unknown error"), "bad");
+      MESH.enabled = false;
+      renderMeshAll();
+      return;
+    }
+    MESH.enabled = true;
+    MESH.identity = pickObj(idRes.data) || {};
+
+    const [statusRes, peersRes, subsRes, regRes] = await Promise.all([
+      meshApi("mesh/status", {cache:"no-store"}),
+      meshApi("mesh/peers", {cache:"no-store"}),
+      meshApi("mesh/subscriptions", {cache:"no-store"}),
+      meshApi("mesh/registry/local", {cache:"no-store"}),
+    ]);
+
+    if(statusRes.ok){
+      MESH.status = pickObj(statusRes.data) || {};
+      // status may carry peers/subscriptions; prefer dedicated endpoints when present
+      if(!peersRes.ok && Array.isArray(MESH.status.peers)) MESH.peers = MESH.status.peers;
+      if(!subsRes.ok && Array.isArray(MESH.status.subscriptions)) MESH.subscriptions = MESH.status.subscriptions;
+    }else if(statusRes.status === 404){
+      meshDisabled("Mesh not enabled on this hub.");
+      return;
+    }else{
+      MESH.status = MESH.status || null;
+    }
+
+    if(peersRes.ok) MESH.peers = asArr(peersRes.data.peers || peersRes.data);
+    else if(peersRes.status !== 404 && !MESH.status) MESH.peers = [];
+
+    if(subsRes.ok) MESH.subscriptions = asArr(subsRes.data.subscriptions || subsRes.data);
+    else if(subsRes.status !== 404 && !MESH.status) MESH.subscriptions = [];
+
+    if(regRes.ok) MESH.registry = asArr(regRes.data.registry || regRes.data.entries || regRes.data);
+    else if(regRes.status === 404) MESH.registry = [];
+
+    // preserve selected namespace, then render
+    const prevNs = MESH.selectedNs;
+    renderMeshAll();
+    if(prevNs){
+      MESH.selectedNs = prevNs;
+      renderMeshNamespaceSelect();
+    }
+    meshMsg("Mesh loaded " + new Date().toLocaleTimeString() + ".", "ok");
+  }finally{
+    MESH.inflight = false;
+  }
+}
+
+async function meshRefreshAfterAction(msg){
+  if(msg) meshMsg(msg, "ok");
+  await loadMesh(true);
+}
+
+async function meshAddPeer(ev){
+  ev.preventDefault();
+  if(MESH.enabled === false) return;
+  const body = {
+    name: $("mesh-peer-name").value.trim(),
+    base_url: $("mesh-peer-url").value.trim(),
+  };
+  const ns = $("mesh-peer-ns").value.trim();
+  const pk = $("mesh-peer-key").value.trim();
+  if(ns) body.namespace = ns;
+  if(pk) body.public_key = pk;
+  meshMsg("Adding peer…", "");
+  const res = await meshApi("mesh/peers", {method:"POST", body});
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Add peer failed: " + (res.error || res.status), "bad"); return; }
+  $("mesh-add-peer").reset();
+  await meshRefreshAfterAction("Peer added.");
+}
+
+async function meshPeerAction(peerId, action){
+  if(!peerId) return;
+  meshMsg((action === "block" ? "Blocking" : "Trusting") + " peer…", "");
+  const res = await meshApi("mesh/peers/" + encodeURIComponent(peerId), {
+    method:"PATCH",
+    body:{trust: action === "block" ? "blocked" : "trusted"},
+  });
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Peer update failed: " + (res.error || res.status), "bad"); return; }
+  await meshRefreshAfterAction("Peer updated.");
+}
+
+async function meshSetSubscription(ns, mode){
+  if(!ns) return;
+  meshMsg("Updating subscription…", "");
+  const res = await meshApi("mesh/subscriptions/" + encodeURIComponent(ns), {
+    method:"PUT",
+    body:{mode},
+  });
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Subscription update failed: " + (res.error || res.status), "bad"); return; }
+  await meshRefreshAfterAction("Subscription set to " + mode + ".");
+}
+
+async function meshSyncNow(){
+  meshMsg("Syncing…", "");
+  const res = await meshApi("mesh/sync", {method:"POST", body:{}});
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Sync failed: " + (res.error || res.status), "bad"); return; }
+  await meshRefreshAfterAction("Sync requested.");
+}
+
+async function meshPropose(){
+  const ns = MESH.selectedNs || $("mesh-ns-select").value;
+  if(!ns){ meshMsg("Select a namespace to propose.", "bad"); return; }
+  meshMsg("Proposing revision for " + ns + "…", "");
+  const res = await meshApi("mesh/namespaces/" + encodeURIComponent(ns) + "/propose", {method:"POST", body:{}});
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Propose failed: " + (res.error || res.status), "bad"); return; }
+  await meshRefreshAfterAction("Proposal submitted for " + ns + ".");
+}
+
+async function meshLoadRevisions(){
+  const ns = MESH.selectedNs || $("mesh-ns-select").value;
+  if(!ns){ meshMsg("Select a namespace to load revisions.", "bad"); return; }
+  MESH.selectedNs = ns;
+  meshMsg("Loading revisions for " + ns + "…", "");
+  const res = await meshApi("mesh/namespaces/" + encodeURIComponent(ns) + "/revisions", {cache:"no-store"});
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Load revisions failed: " + (res.error || res.status), "bad"); return; }
+  MESH.revisions = asArr(res.data.revisions || res.data);
+  renderMeshRevisions();
+  meshMsg("Loaded " + MESH.revisions.length + " revision(s) for " + ns + ".", "ok");
+}
+
+async function meshResolve(ns, revisionId, action){
+  if(!ns || !revisionId) return;
+  meshMsg("Resolving " + revisionId + " (" + action + ")…", "");
+  const res = await meshApi("mesh/namespaces/" + encodeURIComponent(ns) + "/resolve", {
+    method:"POST",
+    body:{revision_id: revisionId, action},
+  });
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Resolve failed: " + (res.error || res.status), "bad"); return; }
+  await meshRefreshAfterAction("Conflict/revision " + action + "ed.");
+  if(MESH.selectedNs) await meshLoadRevisions();
+}
+
+async function meshLoadRegistry(){
+  const res = await meshApi("mesh/registry/local", {cache:"no-store"});
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Registry load failed: " + (res.error || res.status), "bad"); return; }
+  MESH.registry = asArr(res.data.registry || res.data.entries || res.data);
+  renderMeshRegistry();
+  meshMsg("Registry loaded.", "ok");
+}
+
+async function meshAddRegistry(ev){
+  ev.preventDefault();
+  const body = {
+    name: $("mesh-reg-name").value.trim(),
+    url: $("mesh-reg-url").value.trim(),
+  };
+  const ns = $("mesh-reg-ns").value.trim();
+  if(ns) body.namespace = ns;
+  meshMsg("Adding registry entry…", "");
+  const res = await meshApi("mesh/registry/local", {method:"POST", body});
+  if(!meshNeedEnabled(res)) return;
+  if(!res.ok){ meshMsg("Registry add failed: " + (res.error || res.status), "bad"); return; }
+  $("mesh-registry-add").reset();
+  await meshRefreshAfterAction("Registry entry added.");
+}
+
+// Quatro visoes: grafo (padrao), lista, sequencia e mesh. `CURRENT` existe porque sequencia/mesh
+// precisam saber que estao na tela para se atualizar no tick de 10 s do `/status`.
+const VIEWS = ["graph", "list", "seq", "mesh"];
 
 function showView(name){
   if(VIEWS.indexOf(name) < 0) name = "graph";
   CURRENT = name;
   for(const v of VIEWS){
-    $("view-" + v).hidden = v !== name;
-    $("tab-" + v).classList.toggle("on", v === name);
-    $("tab-" + v).setAttribute("aria-selected", String(v === name));
+    const view = $("view-" + v);
+    if(view) view.hidden = v !== name;
+    const tab = $("tab-" + v);
+    if(tab){
+      tab.classList.toggle("on", v === name);
+      tab.setAttribute("aria-selected", String(v === name));
+    }
   }
   $("fit").style.visibility = name === "graph" ? "visible" : "hidden";
   try{ localStorage.setItem("hub.view", name); }catch(_){}
@@ -1365,10 +2062,12 @@ function showView(name){
     syncSeqTopics();
     loadFlow();
   }
+  if(name === "mesh") loadMesh();
 }
 $("tab-graph").addEventListener("click", () => showView("graph"));
 $("tab-list").addEventListener("click", () => showView("list"));
 $("tab-seq").addEventListener("click", () => showView("seq"));
+$("tab-mesh").addEventListener("click", () => showView("mesh"));
 
 $("trace-anchor").addEventListener("change", (ev) => selectAnchor(ev.target.value));
 
@@ -1390,6 +2089,44 @@ $("trace-chips").addEventListener("click", (ev) => {
   selectAnchor(key);
 });
 
+// ---- mesh wiring
+meshLoadToken();
+$("mesh-token").addEventListener("input", meshSaveToken);
+$("mesh-refresh").addEventListener("click", () => loadMesh(true));
+$("mesh-add-peer").addEventListener("submit", meshAddPeer);
+$("mesh-sync").addEventListener("click", meshSyncNow);
+$("mesh-propose").addEventListener("click", meshPropose);
+$("mesh-load-revisions").addEventListener("click", meshLoadRevisions);
+$("mesh-registry-refresh").addEventListener("click", meshLoadRegistry);
+$("mesh-registry-add").addEventListener("submit", meshAddRegistry);
+$("mesh-ns-select").addEventListener("change", (ev) => {
+  MESH.selectedNs = ev.target.value || "";
+});
+
+$("mesh-peers").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-mesh-peer-action]");
+  if(!btn) return;
+  meshPeerAction(btn.getAttribute("data-peer-id"), btn.getAttribute("data-mesh-peer-action"));
+});
+
+$("mesh-subscriptions").addEventListener("change", (ev) => {
+  const sel = ev.target.closest("[data-mesh-sub-ns]");
+  if(!sel) return;
+  meshSetSubscription(sel.getAttribute("data-mesh-sub-ns"), sel.value);
+});
+
+$("mesh-conflicts").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-mesh-resolve]");
+  if(!btn) return;
+  meshResolve(btn.getAttribute("data-ns"), btn.getAttribute("data-rev"), btn.getAttribute("data-mesh-resolve"));
+});
+
+$("mesh-revisions").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-mesh-resolve]");
+  if(!btn) return;
+  meshResolve(btn.getAttribute("data-ns"), btn.getAttribute("data-rev"), btn.getAttribute("data-mesh-resolve"));
+});
+
 let startView = "graph";
 try{ startView = localStorage.getItem("hub.view") || "graph"; }catch(_){}
 showView(VIEWS.indexOf(startView) >= 0 ? startView : "graph");
@@ -1405,6 +2142,8 @@ async function load(){
     // A sequencia vive de outra rota: o tick do `/status` tambem a atualiza, senao ela so' mudaria
     // ao trocar de aba.
     if(CURRENT === "seq") loadFlow();
+    // Mesh panel also refreshes on the same 10s poll when visible.
+    if(CURRENT === "mesh") loadMesh();
   }catch(e){
     $("banner").style.display = "block";
     $("banner").textContent = "hub unreachable: " + e.message;
