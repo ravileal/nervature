@@ -446,6 +446,69 @@ pub async fn claim_next_run(pool: &SqlitePool) -> Result<Option<Run>> {
 }
 
 /// Closes a run as `succeeded`/`failed`/`interrupted`. `None` in `error` clears a stale message.
+pub async fn set_run_waiting(pool: &SqlitePool, run_id: i64) -> Result<()> {
+    let now = crate::db::now();
+    sqlx::query("UPDATE pipeline_runs SET status = 'waiting', finished_at = NULL WHERE id = ?")
+        .bind(run_id)
+        .execute(pool)
+        .await
+        .with_context(|| format!("marcando run {run_id} como waiting"))?;
+    let _ = now;
+    Ok(())
+}
+
+pub async fn set_run_running(pool: &SqlitePool, run_id: i64) -> Result<()> {
+    sqlx::query("UPDATE pipeline_runs SET status = 'running', finished_at = NULL, error = NULL WHERE id = ?")
+        .bind(run_id)
+        .execute(pool)
+        .await
+        .with_context(|| format!("marcando run {run_id} como running"))?;
+    Ok(())
+}
+
+/// Approves the current waiting step of a run. Returns true if a step was approved.
+pub async fn approve_waiting_step(pool: &SqlitePool, run_id: i64) -> Result<bool> {
+    let now = crate::db::now();
+    let res = sqlx::query(
+        "UPDATE pipeline_steps SET status = 'succeeded', finished_at = ?, output = COALESCE(output, 'approved')          WHERE run_id = ? AND status = 'waiting'",
+    )
+    .bind(&now)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    .with_context(|| format!("aprovando step do run {run_id}"))?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    set_run_running(pool, run_id).await?;
+    Ok(true)
+}
+
+/// Rejects the current waiting step of a run. Returns true if a step was rejected.
+pub async fn reject_waiting_step(pool: &SqlitePool, run_id: i64, reason: &str) -> Result<bool> {
+    let now = crate::db::now();
+    let res = sqlx::query(
+        "UPDATE pipeline_steps SET status = 'failed', finished_at = ?, error = ?          WHERE run_id = ? AND status = 'waiting'",
+    )
+    .bind(&now)
+    .bind(reason)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    .with_context(|| format!("rejeitando step do run {run_id}"))?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE pipeline_runs SET status = 'failed', error = ?, finished_at = ? WHERE id = ?")
+        .bind(reason)
+        .bind(&now)
+        .bind(run_id)
+        .execute(pool)
+        .await
+        .with_context(|| format!("falhando run {run_id} por rejeição"))?;
+    Ok(true)
+}
+
 pub async fn finish_run(
     pool: &SqlitePool,
     run_id: i64,

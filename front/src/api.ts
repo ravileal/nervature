@@ -371,3 +371,17 @@ export function fetchPipelineRuns(slug: string, limite: number): Promise<Pipelin
 export function fetchPipelineRun(id: number | string): Promise<PipelineRunDetail> {
   return getJson<PipelineRunDetail>(pipelineRunUrl(id));
 }
+
+async function postJson<T>(path: string): Promise<T> {
+  const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+export function approvePipelineRun(id: number | string): Promise<unknown> {
+  return postJson(`pipeline-runs/${encodeURIComponent(String(id))}/approve`);
+}
+
+export function rejectPipelineRun(id: number | string): Promise<unknown> {
+  return postJson(`pipeline-runs/${encodeURIComponent(String(id))}/reject`);
+}

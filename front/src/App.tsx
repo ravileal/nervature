@@ -2,7 +2,7 @@ import FooterNote from '@ravileal/ui/components/FooterNote';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { Flow, Pipeline, PipelineRun, PipelineRunDetail, Status, Trace } from './api';
-import { anchorLabel, errorMessage, fetchFlow, fetchPipelines, fetchPipelineRun, fetchPipelineRuns, fetchStatus, fetchTrace } from './api';
+import { anchorLabel, approvePipelineRun, errorMessage, fetchFlow, fetchPipelines, fetchPipelineRun, fetchPipelineRuns, fetchStatus, fetchTrace, rejectPipelineRun } from './api';
 import DetailSheet from './components/DetailSheet';
 import type { DetailNode } from './components/DetailSheet';
 import GraphView from './components/GraphView';
@@ -309,6 +309,8 @@ export default function App() {
             onSelectPipeline={setSelectedPipeline}
             onSelectRun={(id) => void loadPipelineRun(id)}
             onCloseDetail={() => setSelectedRun(null)}
+            onApproveRun={(id) => { void approvePipelineRun(id).then(() => { void loadPipelineRun(id); if (selectedPipeline) void loadPipelineRuns(selectedPipeline); }); }}
+            onRejectRun={(id) => { void rejectPipelineRun(id).then(() => { void loadPipelineRun(id); if (selectedPipeline) void loadPipelineRuns(selectedPipeline); }); }}
           />
         ) : null}
         <Schedules activities={status?.activities ?? []} />

@@ -67,6 +67,9 @@ pub struct StageConfig {
     /// (linear default), preserving the original sequential behavior.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// When true the stage pauses for manual approval instead of executing a command.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -496,8 +496,31 @@ async fn execute_run(
                     let stage = stages[idx].clone();
                     let step2 = step.clone();
                     join.spawn(async move {
-                        let evidence = attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx).await
-                            .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()) });
+                        let evidence = if stage.manual {
+                            // Manual gate: park until approved or rejected.
+                            let _ = db::pipelines::set_run_waiting(&pool, run.id).await;
+                            let _ = sqlx::query(
+                                "UPDATE pipeline_steps SET status = 'waiting', output = 'awaiting approval' WHERE id = ?"
+                            ).bind(step2.id).execute(&pool).await;
+                            loop {
+                                tokio::time::sleep(Duration::from_millis(1000)).await;
+                                let row: Option<(String, Option<String>)> = sqlx::query_as(
+                                    "SELECT status, error FROM pipeline_steps WHERE id = ?"
+                                ).bind(step2.id).fetch_optional(&pool).await.unwrap_or(None);
+                                match row.as_ref().map(|(s, _)| s.as_str()) {
+                                    Some("succeeded") => break Evidence { code: None, output: "approved".to_string(), error: None },
+                                    Some("failed") => {
+                                        let err = row.and_then(|(_, e)| e).unwrap_or_else(|| "rejected".to_string());
+                                        break Evidence { code: None, output: String::new(), error: Some(err) };
+                                    }
+                                    Some("waiting") => continue,
+                                    _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()) },
+                                }
+                            }
+                        } else {
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx).await
+                                .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()) })
+                        };
                         (idx, step2, evidence)
                     });
                 }

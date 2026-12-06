@@ -25,6 +25,8 @@ export interface PipelinesViewProps {
   onSelectPipeline?: (slug: string) => void;
   onSelectRun?: (id: number | string) => void;
   onCloseDetail?: () => void;
+  onApproveRun?: (id: number | string) => void;
+  onRejectRun?: (id: number | string) => void;
 }
 
 function runTone(status: string): Tone {
@@ -75,7 +77,7 @@ const MODE_TABS = [
 
 export default function PipelinesView(props: PipelinesViewProps) {
   const { pipelines, runs, selectedRun, error, loading, selectedPipeline } = props;
-  const { onSelectPipeline, onSelectRun, onCloseDetail } = props;
+  const { onSelectPipeline, onSelectRun, onCloseDetail, onApproveRun, onRejectRun } = props;
   const pipelineList = Array.isArray(pipelines) ? pipelines : [];
   const runList = Array.isArray(runs) ? runs : [];
   const [mode, setMode] = useState<'list' | 'diagram'>('list');
@@ -204,6 +206,13 @@ export default function PipelinesView(props: PipelinesViewProps) {
 
       {selectedRun ? (
         <Section title={`Run #${selectedRun.run.id}`} contentClassName="hub-flush">
+          {selectedRun.run.status === 'waiting' ? (
+            <div style={{ padding: '10px 20px', display: 'flex', gap: 8, alignItems: 'center' }}>
+              <ToneText tone="warning" size="md">Aguardando aprovação</ToneText>
+              <button type="button" className="hub-run-detail" onClick={() => onApproveRun?.(selectedRun.run.id)}>approve</button>
+              <button type="button" className="hub-run-close" onClick={() => onRejectRun?.(selectedRun.run.id)}>reject</button>
+            </div>
+          ) : null}
           {Array.isArray(selectedRun.steps) && selectedRun.steps.length ? (
             selectedRun.steps.map((step) => (
               <div key={step.id} className="hub-step-row" style={{ padding: '10px 20px' }}>

@@ -29,7 +29,41 @@ pub fn router() -> Router<AppState> {
         .route("/pipelines/{slug}", get(show))
         .route("/pipelines/{slug}/runs", get(list_runs))
         .route("/pipeline-runs/{id}", get(run_detail))
+        .route("/pipeline-runs/{id}/approve", post(approve))
+        .route("/pipeline-runs/{id}/reject", post(reject))
         .route("/pipelines/{slug}/run", post(run))
+}
+
+async fn approve(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> (StatusCode, Json<Value>) {
+    match db::pipelines::approve_waiting_step(&state.pool, id).await {
+        Ok(true) => {
+            if let Some(worker) = &state.pipeline_worker {
+                worker.notify();
+            }
+            (StatusCode::OK, Json(json!({"ok": true, "run_id": id, "action": "approved"})))
+        }
+        Ok(false) => not_found("no_waiting_step"),
+        Err(err) => internal(&err),
+    }
+}
+
+async fn reject(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> (StatusCode, Json<Value>) {
+    match db::pipelines::reject_waiting_step(&state.pool, id, "rejected").await {
+        Ok(true) => {
+            if let Some(worker) = &state.pipeline_worker {
+                worker.notify();
+            }
+            (StatusCode::OK, Json(json!({"ok": true, "run_id": id, "action": "rejected"})))
+        }
+        Ok(false) => not_found("no_waiting_step"),
+        Err(err) => internal(&err),
+    }
 }
 
 fn bad_request(code: &str) -> (StatusCode, Json<Value>) {

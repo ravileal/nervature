@@ -1398,3 +1398,45 @@ async fn depends_on_runs_independent_stages_in_parallel_and_waits_for_deps() {
     // parallelism: b started before a ended (or a started before b ended)
     assert!(pos("b_start") < pos("a_end") || pos("a_start") < pos("b_end"));
 }
+
+#[tokio::test]
+async fn manual_stage_waits_for_approval_then_continues() {
+    let pool = pool_test("manual-gate").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out.txt");
+    let done = script(dir.path(), "done.sh", &format!("echo done > '{}'", out.display()));
+    seed(
+        &pool,
+        json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "gated",
+                "name": "Gated",
+                "stages": [
+                    {"name": "gate", "command": "true", "manual": true},
+                    {"name": "deploy", "command": done}
+                ]
+            }]
+        }),
+    )
+    .await;
+
+    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 2);
+    let run_id = worker.request("gated", "manual", json!({})).await.expect("request");
+    wait_for!("run to wait", {
+        let (st, _, _, _) = status(&pool, run_id).await;
+        st == "waiting"
+    });
+    let (waiting_status, _, _, _) = status(&pool, run_id).await;
+    assert_eq!(waiting_status, "waiting");
+    assert!(!out.exists(), "deploy must not run before approval");
+
+    let approved = event_hub::db::pipelines::approve_waiting_step(&pool, run_id).await.expect("approve");
+    assert!(approved);
+
+    wait_for!("run to finish", status(&pool, run_id).await.2.is_some());
+    let (final_status, _, _, err) = status(&pool, run_id).await;
+    assert_eq!(final_status, "succeeded", "err={err:?}");
+    assert_eq!(std::fs::read_to_string(&out).expect("out").trim(), "done");
+    worker.shutdown().await;
+}
