@@ -205,3 +205,163 @@ export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Pipelines (M2b). Shapes mirror `src/api_pipelines.rs` / `src/db/pipelines.rs`; `stages` may
+// arrive either as an array or as a JSON-encoded string, so it is normalised on the way in.
+// ---------------------------------------------------------------------------------------------
+
+export interface PipelineStageOutput {
+  kind: string;
+  topic: string;
+}
+
+export interface PipelineStage {
+  name: string;
+  command: string;
+  timeout_ms: number | null;
+  docker: boolean;
+  env: string[];
+  outputs: PipelineStageOutput[];
+  max_attempts: number | null;
+  backoff_ms: number | null;
+}
+
+/** Alias kept for callers that prefer the Rust name. */
+export type StageConfig = PipelineStage;
+
+export interface Pipeline {
+  slug: string;
+  name: string;
+  description: string | null;
+  stages: PipelineStage[];
+  enabled: boolean;
+}
+
+export interface PipelineAttempt {
+  id: number;
+  step_id: number;
+  attempt: number;
+  exit_code: number | null;
+  output: unknown;
+  error: string | null;
+  ms: number | null;
+  created_at: string;
+}
+
+export interface PipelineStep {
+  id: number;
+  idx: number;
+  name: string;
+  command: string;
+  status: string;
+  attempt_count: number;
+  exit_code: number | null;
+  output: unknown;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  timeout_ms: number | null;
+  docker: boolean;
+  env: string[];
+  outputs: PipelineStageOutput[];
+  max_attempts: number;
+  backoff_ms: number;
+  attempts: PipelineAttempt[];
+}
+
+export interface PipelineRun {
+  id: number;
+  pipeline_slug: string;
+  trigger: string;
+  trigger_key: string;
+  status: string;
+  input: unknown;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface PipelineRunDetail {
+  run: PipelineRun;
+  steps: PipelineStep[];
+}
+
+function normalizeStageOutput(raw: unknown): PipelineStageOutput {
+  const obj = (raw ?? {}) as { kind?: unknown; topic?: unknown };
+  return {
+    kind: typeof obj.kind === 'string' ? obj.kind : '',
+    topic: typeof obj.topic === 'string' ? obj.topic : '',
+  };
+}
+
+export function normalizeStage(raw: unknown): PipelineStage {
+  const obj = (raw ?? {}) as Record<string, unknown>;
+  return {
+    name: typeof obj.name === 'string' ? obj.name : '',
+    command: typeof obj.command === 'string' ? obj.command : '',
+    timeout_ms: typeof obj.timeout_ms === 'number' ? obj.timeout_ms : null,
+    docker: obj.docker === true,
+    env: Array.isArray(obj.env) ? obj.env.filter((v): v is string => typeof v === 'string') : [],
+    outputs: Array.isArray(obj.outputs) ? obj.outputs.map(normalizeStageOutput) : [],
+    max_attempts: typeof obj.max_attempts === 'number' ? obj.max_attempts : null,
+    backoff_ms: typeof obj.backoff_ms === 'number' ? obj.backoff_ms : null,
+  };
+}
+
+export function normalizeStages(value: unknown): PipelineStage[] {
+  let raw: unknown = value;
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  return raw.map(normalizeStage);
+}
+
+export function normalizePipeline(raw: unknown): Pipeline {
+  const obj = (raw ?? {}) as Record<string, unknown>;
+  return {
+    slug: typeof obj.slug === 'string' ? obj.slug : '',
+    name: typeof obj.name === 'string' ? obj.name : '',
+    description: typeof obj.description === 'string' ? obj.description : null,
+    stages: normalizeStages(obj.stages),
+    enabled: obj.enabled === true || obj.enabled === 1,
+  };
+}
+
+export function pipelinesUrl(): string {
+  return 'pipelines';
+}
+
+export function pipelineUrl(slug: string): string {
+  return `pipelines/${encodeURIComponent(slug)}`;
+}
+
+export function pipelineRunsUrl(slug: string, limite: number): string {
+  return `pipelines/${encodeURIComponent(slug)}/runs?limite=${limite}`;
+}
+
+export function pipelineRunUrl(id: number | string): string {
+  return `pipeline-runs/${encodeURIComponent(String(id))}`;
+}
+
+export function fetchPipelines(): Promise<Pipeline[]> {
+  return getJson<unknown>(pipelinesUrl()).then((raw) => {
+    if (!Array.isArray(raw)) return [];
+    return raw.map(normalizePipeline);
+  });
+}
+
+export function fetchPipelineRuns(slug: string, limite: number): Promise<PipelineRun[]> {
+  return getJson<PipelineRun[]>(pipelineRunsUrl(slug, limite));
+}
+
+export function fetchPipelineRun(id: number | string): Promise<PipelineRunDetail> {
+  return getJson<PipelineRunDetail>(pipelineRunUrl(id));
+}
