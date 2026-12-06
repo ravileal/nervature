@@ -201,6 +201,8 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
   const dragRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const pinchRef = useRef<{ dist: number; scale: number; tx: number; ty: number; cx: number; cy: number } | null>(null);
   const [transform, setTransform] = useState<Transform>({ tx: 0, ty: 0, scale: 1 });
+  const transformRef = useRef(transform);
+  transformRef.current = transform;
   const [dragging, setDragging] = useState(false);
 
   const steps = useMemo(() => (Array.isArray(stepsProp) ? stepsProp : unwrapSteps(run)), [stepsProp, run]);
@@ -253,6 +255,49 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
+  // Touch pinch fallback for mobile browsers where pointer pinch is inconsistent.
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    let pinch: { dist: number; scale: number; tx: number; ty: number; cx: number; cy: number } | null = null;
+    const getDist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY) || 1;
+    const getMid = (t: TouchList) => {
+      const r = el.getBoundingClientRect();
+      return { x: (t[0].clientX + t[1].clientX) / 2 - r.left, y: (t[0].clientY + t[1].clientY) / 2 - r.top };
+    };
+    const onStart = (e: TouchEvent) => {
+      if (e.touches.length >= 2) {
+        e.preventDefault();
+        const m = getMid(e.touches);
+        const d = getDist(e.touches);
+        const cur = transformRef.current;
+        pinch = { dist: d, scale: cur.scale, tx: cur.tx, ty: cur.ty, cx: m.x, cy: m.y };
+      }
+    };
+    const onMove = (e: TouchEvent) => {
+      if (e.touches.length >= 2 && pinch) {
+        e.preventDefault();
+        const m = getMid(e.touches);
+        const nextScale = clamp(pinch.scale * (getDist(e.touches) / pinch.dist), MIN_SCALE, MAX_SCALE);
+        const ratio = nextScale / pinch.scale;
+        setTransform({ scale: nextScale, tx: m.x - (pinch.cx - pinch.tx) * ratio, ty: m.y - (pinch.cy - pinch.ty) * ratio });
+      }
+    };
+    const onEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) pinch = null;
+    };
+    el.addEventListener('touchstart', onStart, { passive: false });
+    el.addEventListener('touchmove', onMove, { passive: false });
+    el.addEventListener('touchend', onEnd, { passive: false });
+    el.addEventListener('touchcancel', onEnd, { passive: false });
+    return () => {
+      el.removeEventListener('touchstart', onStart);
+      el.removeEventListener('touchmove', onMove);
+      el.removeEventListener('touchend', onEnd);
+      el.removeEventListener('touchcancel', onEnd);
+    };
   }, []);
 
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
