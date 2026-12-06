@@ -12,7 +12,9 @@
         "env": [],
         "outputs": [],
         "max_attempts": null,
-        "backoff_ms": null
+        "backoff_ms": null,
+        "description": "capture stage",
+        "depends_on": []
       }
     ],
     "enabled": false
@@ -30,7 +32,9 @@
         "env": ["DEPLOY_SERVICE"],
         "outputs": [{"kind": "event", "topic": "deployments"}],
         "max_attempts": 3,
-        "backoff_ms": 1000
+        "backoff_ms": 1000,
+        "description": "deploy stage",
+        "depends_on": []
       }
     ],
     "enabled": true

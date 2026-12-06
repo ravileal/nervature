@@ -225,6 +225,8 @@ export interface PipelineStage {
   outputs: PipelineStageOutput[];
   max_attempts: number | null;
   backoff_ms: number | null;
+  description?: string | null;
+  depends_on?: string[];
 }
 
 /** Alias kept for callers that prefer the Rust name. */
@@ -308,6 +310,10 @@ export function normalizeStage(raw: unknown): PipelineStage {
     outputs: Array.isArray(obj.outputs) ? obj.outputs.map(normalizeStageOutput) : [],
     max_attempts: typeof obj.max_attempts === 'number' ? obj.max_attempts : null,
     backoff_ms: typeof obj.backoff_ms === 'number' ? obj.backoff_ms : null,
+    description: typeof obj.description === 'string' ? obj.description : null,
+    depends_on: Array.isArray(obj.depends_on)
+      ? obj.depends_on.filter((v): v is string => typeof v === 'string')
+      : undefined,
   };
 }
 
