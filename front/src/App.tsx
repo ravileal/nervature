@@ -133,8 +133,8 @@ export default function App() {
     }
   }, []);
 
-  const loadPipelines = useCallback(async () => {
-    setPipelinesLoading(true);
+  const loadPipelines = useCallback(async (opts?: { background?: boolean }) => {
+    if (!opts?.background) setPipelinesLoading(true);
     try {
       const next = await fetchPipelines();
       setPipelines(next);
@@ -145,7 +145,7 @@ export default function App() {
     } catch (error) {
       setPipelineError(errorMessage(error));
     } finally {
-      setPipelinesLoading(false);
+      if (!opts?.background) setPipelinesLoading(false);
     }
   }, [selectedPipeline]);
 
@@ -186,8 +186,8 @@ export default function App() {
   // Latest state, read from the 10 s tick without re-creating the interval.
   const flowTick = useCallback(() => loadFlow(per, topic), [loadFlow, per, topic]);
   const traceTick = useCallback(() => (anchorKey ? loadTrace(anchorKey) : undefined), [loadTrace, anchorKey]);
-  const pipelineTick = useCallback(() => {
-    void loadPipelines();
+  const pipelineTick = useCallback((opts?: { background?: boolean }) => {
+    void loadPipelines(opts);
     if (selectedPipeline) void loadPipelineRuns(selectedPipeline, { autoSelectLatest: true });
   }, [loadPipelines, loadPipelineRuns, selectedPipeline]);
   const viewRef = useRef(view);
@@ -213,7 +213,7 @@ export default function App() {
         // The sequence and the trace ride the same tick as the page refresh;
         // otherwise they would only move on a tab change or an anchor click.
         if (viewRef.current === 'seq') void flowTickRef.current();
-        if (viewRef.current === 'pipelines') void pipelineTickRef.current();
+        if (viewRef.current === 'pipelines') void pipelineTickRef.current({ background: true });
         if (anchorRef.current) void traceTickRef.current();
       } catch (error) {
         if (!alive) return;
