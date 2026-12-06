@@ -268,11 +268,14 @@ CREATE TABLE subscribers_new (
     timeout_ms INTEGER,
     output_kind TEXT,
     output_topic TEXT,
-    outputs TEXT
+    outputs TEXT,
+    docker INTEGER NOT NULL DEFAULT 0,
+    env TEXT NOT NULL DEFAULT '[]'
 );
 INSERT INTO subscribers_new
-    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs)
-    SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs
+    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs, docker, env)
+    SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs,
+           COALESCE(docker, 0), COALESCE(env, '[]')
     FROM subscribers;
 DROP TABLE subscribers;
 ALTER TABLE subscribers_new RENAME TO subscribers;
@@ -367,6 +370,10 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         add_column(pool, "activity_pauses", "reason", "TEXT").await?;
     }
     sqlx::raw_sql(INDICE_CORRELACAO).execute(pool).await?;
+    // Ensure docker/env exist BEFORE make_url_optional rebuilds `subscribers`, so the rebuild
+    // (which now carries those columns) can copy their values instead of dropping them.
+    add_column(pool, "subscribers", "docker", "INTEGER NOT NULL DEFAULT 0").await?;
+    add_column(pool, "subscribers", "env", "TEXT NOT NULL DEFAULT '[]'").await?;
     make_url_optional(pool).await?;
     rename_legacy_columns(pool).await?;
     // Subscribers that declare `docker: true` get the socket and the stack dir in the executor.
