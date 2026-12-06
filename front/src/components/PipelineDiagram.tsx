@@ -277,10 +277,15 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
       }
     };
     const onMove = (e: TouchEvent) => {
-      if (e.touches.length >= 2 && pinch) {
+      if (e.touches.length >= 2) {
         e.preventDefault();
         const m = getMid(e.touches);
-        const nextScale = clamp(pinch.scale * (getDist(e.touches) / pinch.dist), MIN_SCALE, MAX_SCALE);
+        const d = getDist(e.touches);
+        if (!pinch) {
+          const cur = transformRef.current;
+          pinch = { dist: d, scale: cur.scale, tx: cur.tx, ty: cur.ty, cx: m.x, cy: m.y };
+        }
+        const nextScale = clamp(pinch.scale * (d / pinch.dist), MIN_SCALE, MAX_SCALE);
         const ratio = nextScale / pinch.scale;
         setTransform({ scale: nextScale, tx: m.x - (pinch.cx - pinch.tx) * ratio, ty: m.y - (pinch.cy - pinch.ty) * ratio });
       }
@@ -329,11 +334,19 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
     if (!pointersRef.current.has(event.pointerId)) return;
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const pts = [...pointersRef.current.values()];
-    if (pts.length >= 2 && pinchRef.current) {
+    if (pts.length >= 2) {
       const [a, b] = pts;
       const dx = a.x - b.x;
       const dy = a.y - b.y;
       const dist = Math.hypot(dx, dy) || 1;
+      if (!pinchRef.current) {
+        const el = containerRef.current;
+        const rect = el?.getBoundingClientRect();
+        const cx = rect ? (a.x + b.x) / 2 - rect.left : (a.x + b.x) / 2;
+        const cy = rect ? (a.y + b.y) / 2 - rect.top : (a.y + b.y) / 2;
+        const cur = transformRef.current;
+        pinchRef.current = { dist, scale: cur.scale, tx: cur.tx, ty: cur.ty, cx, cy };
+      }
       const pinch = pinchRef.current;
       const nextScale = clamp(pinch.scale * (dist / pinch.dist), MIN_SCALE, MAX_SCALE);
       const ratio = nextScale / pinch.scale;
