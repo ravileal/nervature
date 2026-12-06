@@ -275,6 +275,7 @@ async fn create_subscriber(
                     "output_kind": subscriber.output_kind,
                     "output_topic": subscriber.output_topic,
                     "outputs": sinks,
+                    "env": crate::models::normalize_env(&req.env),
                 })),
             )
         }
@@ -566,7 +567,7 @@ async fn run_command(State(state): State<AppState>, body: Bytes) -> Response {
             serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string()),
         ),
     ];
-    env.extend(command::env_do_executor(&ctx.config));
+    env.extend(command::env_do_executor(&ctx.config, &[]));
 
     let run = command::execute(
         &ctx.executor,

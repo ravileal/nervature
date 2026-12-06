@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS subscribers (
     output_kind TEXT,
     output_topic TEXT,
     outputs TEXT,
-    docker INTEGER NOT NULL DEFAULT 0
+    docker INTEGER NOT NULL DEFAULT 0,
+    env TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -372,6 +373,8 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     // Added after `make_url_optional` (which rebuilds the table on old databases) so the column
     // is not dropped by that rebuild.
     add_column(pool, "subscribers", "docker", "INTEGER NOT NULL DEFAULT 0").await?;
+    // Per-subscriber env (M2d): JSON array of hub env var names.
+    add_column(pool, "subscribers", "env", "TEXT NOT NULL DEFAULT '[]'").await?;
     Ok(())
 }
 

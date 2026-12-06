@@ -113,7 +113,7 @@ pub async fn deliver(
     // Só quem declarou um output paga a segunda leitura do log (stdout puro) no caminho Docker.
     let wants_stdout = !subscriber.sinks().is_empty();
     let mut env = montar_env(event, attempt_number);
-    env.extend(env_do_executor(&ctx.config));
+    env.extend(env_do_executor(&ctx.config, &subscriber.env));
 
     let capture = Capture {
         stdout: wants_stdout,
@@ -142,11 +142,18 @@ pub async fn deliver(
     }
 }
 
-/// Repassa ao executor as variáveis pedidas em `--executor-env` (mesmo contrato de
-/// `docker run -e NOME`). Ausente no ambiente do hub não entra na execução; fica o aviso.
-pub fn env_do_executor(config: &ExecutorConfig) -> Vec<(String, String)> {
+/// Repassa ao executor as variáveis pedidas em `--executor-env` (global) e no `env` do
+/// subscriber (M2d). Ausente no ambiente do hub não entra na execução; fica o aviso.
+pub fn env_do_executor(config: &ExecutorConfig, subscriber_env: &[String]) -> Vec<(String, String)> {
+    let mut names: Vec<String> = config.env.clone();
+    for name in subscriber_env {
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.clone());
+        }
+    }
+    let names = crate::models::normalize_env(&names);
     let (extras, ausentes) =
-        coletar_env_executor(&config.env, |name| std::env::var(name).ok());
+        coletar_env_executor(&names, |name| std::env::var(name).ok());
     for name in ausentes {
         tracing::warn!(
             "executor-env: {name} missing in environment of hub; not repassada to executor"

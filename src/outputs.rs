@@ -243,6 +243,7 @@ mod tests {
             output_topic: output_topic.map(str::to_string),
         
             docker: None,
+            env: Vec::new(),
 }
     }
 

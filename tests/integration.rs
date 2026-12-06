@@ -80,6 +80,7 @@ fn new_subscriber(name: &str, url: &str) -> NewSubscriberRequest {
         outputs: None,
     
         docker: None,
+        env: Vec::new(),
 }
 }
 

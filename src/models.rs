@@ -24,6 +24,28 @@ pub fn merge_clearable<T: Clone>(incoming: &Option<Option<T>>, stored: Option<T>
     }
 }
 
+/// Normalizes a list of environment-variable names: trims, drops empties, dedupes (order preserved).
+pub fn normalize_env(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Parses the `env` column (JSON array of strings) into a normalized `Vec<String>`.
+/// Tolerant: invalid/missing becomes empty.
+pub fn parse_env_column(raw: &str) -> Vec<String> {
+    let parsed: Vec<String> = serde_json::from_str(raw).unwrap_or_default();
+    normalize_env(&parsed)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Topic {
     pub id: i64,
@@ -55,6 +77,8 @@ pub struct Subscriber {
     pub outputs: Option<String>,
     /// Executor container gets the Docker socket (rw) and the stack dir (ro at `/stack`).
     pub docker: i64,
+    /// Names of hub environment variables forwarded into the command container (JSON array).
+    pub env: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -157,6 +181,9 @@ pub struct NewSubscriberRequest {
     /// Gives the executor container the Docker socket (rw) and the stack dir (ro at `/stack`).
     #[serde(default)]
     pub docker: Option<bool>,
+    /// Names of hub environment variables forwarded into this subscriber's command container.
+    #[serde(default)]
+    pub env: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -177,6 +204,8 @@ pub struct SubscriberSummary {
     pub outputs: Vec<crate::outputs::OutputSink>,
     /// Whether the executor container gets the Docker socket and the stack dir.
     pub docker: bool,
+    /// Names of hub environment variables forwarded into this subscriber's command container.
+    pub env: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

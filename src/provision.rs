@@ -94,6 +94,7 @@ fn para_request(cfg: &SubscriberConfig) -> Result<NewSubscriberRequest> {
         output_topic: None,
         outputs: Some(sinks),
         docker: Some(cfg.docker),
+        env: crate::models::normalize_env(&cfg.env),
     })
 }
 
@@ -136,6 +137,7 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || atual.max_attempts != req.max_attempts.unwrap_or(5)
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
         || atual.docker != req.docker.unwrap_or(false)
+        || crate::models::normalize_env(&atual.env) != crate::models::normalize_env(&req.env)
 }
 
 /// Builds the create/PATCH-shaped request of one activity of the file.
@@ -618,6 +620,7 @@ mod tests {
             output_topic: None,
             outputs: Vec::new(),
             docker,
+            env: Vec::new(),
         }
     }
 
@@ -635,6 +638,7 @@ mod tests {
             output_topic: None,
             outputs: Some(Vec::new()),
             docker: Some(docker),
+            env: Vec::new(),
         }
     }
 

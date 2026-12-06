@@ -119,6 +119,9 @@ pub struct SubscriberConfig {
     /// Gives the executor container the Docker socket (rw) and the stack dir (ro at `/stack`).
     #[serde(default)]
     pub docker: bool,
+    /// Names of hub environment variables forwarded into this subscriber's command container.
+    #[serde(default)]
+    pub env: Vec<String>,
 }
 
 fn default_kind() -> String {
