@@ -113,6 +113,7 @@ pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
         default_topic: manifest.default_topic.clone(),
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
+        pipelines: Vec::new(),
     };
 
     // EventsConfig::validate() skips reference checks when topics is empty.
@@ -127,7 +128,14 @@ pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
             }
         }
         for activity in &config.activities {
-            faltando.insert(activity.topic.clone());
+            if let Some(topic) = activity
+                .topic
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                faltando.insert(topic.to_string());
+            }
         }
         if let Some(default) = config
             .default_topic
@@ -494,6 +502,8 @@ mod tests {
                     output_kind: None,
                     output_topic: None,
                     outputs: None,
+                    docker: false,
+                    env: Vec::new(),
                 }],
             },
         );

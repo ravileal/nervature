@@ -29,6 +29,23 @@ pub struct SyncSummary {
     pub results: Vec<PeerNamespaceResult>,
 }
 
+pub const FANOUT_PEER_LIMIT: usize = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FanoutPeerResult {
+    pub peer_node_id: String,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FanoutSummary {
+    pub attempted: usize,
+    pub sent: usize,
+    pub failed: usize,
+    pub results: Vec<FanoutPeerResult>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncAction {
     InSync,
@@ -64,6 +81,39 @@ pub fn namespaces_to_sync(local_namespace: &str, subscriptions: &[db::mesh::Subs
         if !out.iter().any(|n| n == ns) {
             out.push(ns.to_string());
         }
+    }
+    out
+}
+
+/// Pure helper: select trusted peers eligible for push fanout.
+/// Keeps deterministic input order, skips peers without a usable base_url,
+/// skips `exclude_peer` (node_id), dedupes by node_id, and limits to `limit`.
+pub fn select_fanout_peers<'a>(
+    peers: &'a [db::mesh::PeerRow],
+    exclude_peer: Option<&str>,
+    limit: usize,
+) -> Vec<&'a db::mesh::PeerRow> {
+    let exclude = exclude_peer.map(str::trim).filter(|s| !s.is_empty());
+    let mut out: Vec<&'a db::mesh::PeerRow> = Vec::new();
+    for peer in peers {
+        if out.len() >= limit {
+            break;
+        }
+        if peer.trust != "trusted" {
+            continue;
+        }
+        if peer_base_url(&peer.base_url).is_none() {
+            continue;
+        }
+        if let Some(ex) = exclude {
+            if peer.node_id == ex {
+                continue;
+            }
+        }
+        if out.iter().any(|p| p.node_id == peer.node_id) {
+            continue;
+        }
+        out.push(peer);
     }
     out
 }
@@ -280,6 +330,7 @@ fn manifest_to_events_config(manifest: &mesh::ConfigManifest) -> crate::routes::
         default_topic: manifest.default_topic.clone(),
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
+        pipelines: Vec::new(),
     }
 }
 
@@ -503,6 +554,87 @@ async fn push_missing(
         }
     }
     Ok((pushed, last_issue))
+}
+
+/// Push a single revision to trusted peers (best-effort, fire-and-forget friendly).
+/// Selects up to `FANOUT_PEER_LIMIT` trusted peers with a base_url, skips
+/// `exclude_peer` (node_id), posts the revision, and marks sync_state ok on success.
+pub async fn fanout_revision(
+    pool: &SqlitePool,
+    http: &reqwest::Client,
+    mesh: &crate::mesh::MeshConfig,
+    revision: &db::mesh::RevisionRow,
+    exclude_peer: Option<&str>,
+) -> FanoutSummary {
+    let peers = match db::mesh::list_peers(pool).await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(
+                error = %e,
+                revision_id = %revision.revision_id,
+                namespace = %revision.namespace,
+                "mesh fanout: failed to list peers"
+            );
+            return FanoutSummary {
+                attempted: 0,
+                sent: 0,
+                failed: 0,
+                results: Vec::new(),
+            };
+        }
+    };
+
+    let targets = select_fanout_peers(&peers, exclude_peer, FANOUT_PEER_LIMIT);
+    let mut summary = FanoutSummary {
+        attempted: targets.len(),
+        sent: 0,
+        failed: 0,
+        results: Vec::with_capacity(targets.len()),
+    };
+    let body = revision_to_ingest_body(revision);
+
+    for peer in targets {
+        let Some(base) = peer_base_url(&peer.base_url) else {
+            continue;
+        };
+        match post_revision_to_peer(http, &base, &revision.namespace, &mesh.token, &body).await {
+            Ok(_resp) => {
+                summary.sent += 1;
+                let _ = db::mesh::upsert_sync_state(
+                    pool,
+                    &peer.node_id,
+                    &revision.namespace,
+                    &revision.revision_id,
+                    "ok",
+                    Some("fanout"),
+                )
+                .await;
+                summary.results.push(FanoutPeerResult {
+                    peer_node_id: peer.node_id.clone(),
+                    status: "sent".to_string(),
+                    detail: None,
+                });
+            }
+            Err(e) => {
+                summary.failed += 1;
+                let msg = e.to_string();
+                warn!(
+                    peer = %peer.node_id,
+                    namespace = %revision.namespace,
+                    revision_id = %revision.revision_id,
+                    error = %msg,
+                    "mesh fanout: push failed"
+                );
+                summary.results.push(FanoutPeerResult {
+                    peer_node_id: peer.node_id.clone(),
+                    status: "failed".to_string(),
+                    detail: Some(msg),
+                });
+            }
+        }
+    }
+
+    summary
 }
 
 fn classify_issue_status(issue: &Option<String>) -> Option<&'static str> {
@@ -958,6 +1090,66 @@ mod tests {
         unregister_local_entry(&path, "n1", 123).expect("unregister");
         let entries = read_local_registry(&path);
         assert!(entries.is_empty());
+    }
+
+    fn peer_row(node_id: &str, trust: &str, base_url: &str) -> db::mesh::PeerRow {
+        db::mesh::PeerRow {
+            node_id: node_id.to_string(),
+            name: format!("peer-{node_id}"),
+            namespace: "lab".to_string(),
+            base_url: base_url.to_string(),
+            public_key: String::new(),
+            app_version: String::new(),
+            schema_version: 0,
+            trust: trust.to_string(),
+            last_seen_at: None,
+            last_error: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn select_fanout_peers_limits_to_five_trusted_with_base_url() {
+        let peers: Vec<db::mesh::PeerRow> = (1..=8)
+            .map(|i| peer_row(&format!("p{i}"), "trusted", &format!("http://127.0.0.1:900{i}")))
+            .collect();
+
+        let selected = select_fanout_peers(&peers, None, FANOUT_PEER_LIMIT);
+
+        let ids: Vec<String> = selected.iter().map(|p| p.node_id.clone()).collect();
+        assert_eq!(ids, vec!["p1", "p2", "p3", "p4", "p5"]);
+        assert_eq!(selected.len(), 5);
+    }
+
+    #[test]
+    fn select_fanout_peers_skips_excluded_untrusted_missing_url_and_dedupes() {
+        let peers = vec![
+            peer_row("p1", "trusted", "http://127.0.0.1:9001"),
+            peer_row("p2", "pending", "http://127.0.0.1:9002"),
+            peer_row("p3", "trusted", ""), // missing base_url
+            peer_row("p4", "trusted", "http://127.0.0.1:9004"),
+            peer_row("p1", "trusted", "http://127.0.0.1:9001"), // duplicate node_id
+            peer_row("p5", "blocked", "http://127.0.0.1:9005"),
+            peer_row("p6", "trusted", "http://127.0.0.1:9006"),
+        ];
+
+        let selected = select_fanout_peers(&peers, Some("p4"), FANOUT_PEER_LIMIT);
+        let ids: Vec<String> = selected.iter().map(|p| p.node_id.clone()).collect();
+        assert_eq!(ids, vec!["p1", "p6"]);
+    }
+
+    #[test]
+    fn select_fanout_peers_respects_custom_limit() {
+        let peers = vec![
+            peer_row("p1", "trusted", "http://127.0.0.1:9001"),
+            peer_row("p2", "trusted", "http://127.0.0.1:9002"),
+            peer_row("p3", "trusted", "http://127.0.0.1:9003"),
+        ];
+
+        let selected = select_fanout_peers(&peers, None, 2);
+        let ids: Vec<String> = selected.iter().map(|p| p.node_id.clone()).collect();
+        assert_eq!(ids, vec!["p1", "p2"]);
     }
 
     #[tokio::test]

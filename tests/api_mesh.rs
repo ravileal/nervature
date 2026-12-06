@@ -24,6 +24,7 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         started: chrono::Utc::now(),
         stream: event_hub::stream::StreamHub::new(),
         executor: None,
+        pipeline_worker: None,
         mesh: mesh_cfg,
     }
 }

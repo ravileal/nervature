@@ -264,6 +264,7 @@ fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
         default_topic: manifest.default_topic.clone(),
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
+        pipelines: Vec::new(),
     }
 }
 
@@ -716,6 +717,25 @@ async fn propose(
         Err(e) => return internal(&e),
     };
 
+    {
+        let pool = state.pool.clone();
+        let http = state.http.clone();
+        let mesh_cfg = state.mesh.clone();
+        let rev = row.clone();
+        tokio::spawn(async move {
+            let summary =
+                crate::mesh_sync::fanout_revision(&pool, &http, &mesh_cfg, &rev, None).await;
+            info!(
+                namespace = %rev.namespace,
+                revision_id = %rev.revision_id,
+                attempted = summary.attempted,
+                sent = summary.sent,
+                failed = summary.failed,
+                "mesh fanout after propose"
+            );
+        });
+    }
+
     let body = serde_json::to_value(revision_view(row)).unwrap_or_else(|_| json!({}));
     (StatusCode::CREATED, Json(body))
 }
@@ -831,6 +851,25 @@ async fn resolve_conflict(
             );
         }
     };
+
+    {
+        let pool = state.pool.clone();
+        let http = state.http.clone();
+        let mesh_cfg = state.mesh.clone();
+        let rev = row.clone();
+        tokio::spawn(async move {
+            let summary =
+                crate::mesh_sync::fanout_revision(&pool, &http, &mesh_cfg, &rev, None).await;
+            info!(
+                namespace = %rev.namespace,
+                revision_id = %rev.revision_id,
+                attempted = summary.attempted,
+                sent = summary.sent,
+                failed = summary.failed,
+                "mesh fanout after resolve accept"
+            );
+        });
+    }
 
     info!(namespace = %namespace, revision_id = %revision_id, applied = applied, "mesh conflict resolution accepted");
     (
@@ -979,6 +1018,30 @@ async fn ingest_revision(
                             );
                         }
                     }
+
+                    let pool = state.pool.clone();
+                    let http = state.http.clone();
+                    let mesh_cfg = state.mesh.clone();
+                    let rev = row.clone();
+                    let exclude = Some(req.author_node_id.clone());
+                    tokio::spawn(async move {
+                        let summary = crate::mesh_sync::fanout_revision(
+                            &pool,
+                            &http,
+                            &mesh_cfg,
+                            &rev,
+                            exclude.as_deref(),
+                        )
+                        .await;
+                        info!(
+                            namespace = %rev.namespace,
+                            revision_id = %rev.revision_id,
+                            attempted = summary.attempted,
+                            sent = summary.sent,
+                            failed = summary.failed,
+                            "mesh fanout after ingest"
+                        );
+                    });
                 } else if matches!(classification, RevisionClassification::Conflict) {
                     warn!(
                         namespace = %namespace_path,
@@ -986,6 +1049,33 @@ async fn ingest_revision(
                         prev_hash = %req.prev_hash,
                         "mesh revision stored as conflict (not applied)"
                     );
+
+                    if let Ok(Some(row)) =
+                        db::mesh::get_revision(&state.pool, &req.revision_id).await
+                    {
+                        let pool = state.pool.clone();
+                        let http = state.http.clone();
+                        let mesh_cfg = state.mesh.clone();
+                        let exclude = Some(req.author_node_id.clone());
+                        tokio::spawn(async move {
+                            let summary = crate::mesh_sync::fanout_revision(
+                                &pool,
+                                &http,
+                                &mesh_cfg,
+                                &row,
+                                exclude.as_deref(),
+                            )
+                            .await;
+                            info!(
+                                namespace = %row.namespace,
+                                revision_id = %row.revision_id,
+                                attempted = summary.attempted,
+                                sent = summary.sent,
+                                failed = summary.failed,
+                                "mesh fanout after ingest conflict"
+                            );
+                        });
+                    }
                 }
             }
             Err(e) => return internal(&e),
