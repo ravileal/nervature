@@ -89,7 +89,7 @@ export default function PipelinesView(props: PipelinesViewProps) {
           { label: 'Docker', value: selectedStageObj.docker ? 'sim' : 'não', icon: '◈' },
           { label: 'Tentativas', value: selectedStageObj.max_attempts != null ? String(selectedStageObj.max_attempts) : 'padrão', icon: '↻' },
           { label: 'Backoff', value: selectedStageObj.backoff_ms != null ? `${selectedStageObj.backoff_ms} ms` : 'padrão', icon: '↔' },
-          { label: 'Depende de', value: selectedStageObj.depends_on?.length ? selectedStageObj.depends_on.join(', ') : 'sequencial', icon: '↳' },
+          { label: 'Depende de', value: selectedStageObj.depends_on?.length ? selectedStageObj.depends_on.join(', ') : 'nenhuma (ordem sequencial)', icon: '↳' },
           { label: 'Env', value: selectedStageObj.env?.length ? selectedStageObj.env.join(', ') : '—', icon: '◌' },
         ],
       }
