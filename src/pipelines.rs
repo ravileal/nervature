@@ -7,16 +7,17 @@
 //! unique index in `claim_next_run`). A lost notification costs two seconds of polling, never a
 //! stuck run.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::{error, info, warn};
 
 use crate::cache::SubscriberCache;
@@ -392,12 +393,40 @@ struct Evidence {
     error: Option<String>,
 }
 
-/// Runs one claimable run to completion. Stage failures stop the sequence and fail the run.
+fn effective_deps(stages: &[StageConfig], idx: usize) -> Vec<String> {
+    let stage = &stages[idx];
+    if !stage.depends_on.is_empty() {
+        return stage.depends_on.clone();
+    }
+    if idx > 0 {
+        return vec![stages[idx - 1].name.clone()];
+    }
+    Vec::new()
+}
+
+fn validate_deps(stages: &[StageConfig]) -> Result<()> {
+    let names: BTreeSet<String> = stages.iter().map(|s| s.name.clone()).collect();
+    for (idx, stage) in stages.iter().enumerate() {
+        for dep in effective_deps(stages, idx) {
+            if !names.contains(&dep) {
+                bail!("stage '{}' depends on unknown stage '{}'", stage.name, dep);
+            }
+            if dep == stage.name {
+                bail!("stage '{}' depends on itself", stage.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs one claimable run to completion. Stages run when their dependencies have succeeded;
+/// independent ready stages run in parallel. A stage failure stops scheduling new stages and
+/// fails the run (in-flight stages are awaited to completion).
 async fn execute_run(
     pool: &SqlitePool,
-    ctx: &DeliveryContext,
+    ctx: &Arc<DeliveryContext>,
     fila: &FilaAviso,
-    cache: &SubscriberCache,
+    cache: &Arc<SubscriberCache>,
     run: db::pipelines::Run,
 ) -> Result<()> {
     let requested = json!({
@@ -418,38 +447,123 @@ async fn execute_run(
 
     let stages = db::pipelines::stages_for_pipeline(pool, run.pipeline_id).await?;
     let mut failure: Option<String> = None;
-    for (idx, stage) in stages.iter().enumerate() {
-        let step = db::pipelines::start_step(pool, run.id, idx).await?;
-        let evidence = attempt_stage(pool, ctx, fila, cache, &run, &step, stage, idx).await?;
-        match evidence.error.as_deref() {
-            None => {
-                db::pipelines::finish_step(
-                    pool,
-                    step.id,
-                    "succeeded",
-                    evidence.code,
-                    Some(&evidence.output),
-                    None,
-                )
-                .await?;
-            }
-            Some(reason) => {
-                db::pipelines::finish_step(
-                    pool,
-                    step.id,
-                    "failed",
-                    evidence.code,
-                    Some(&evidence.output),
-                    Some(reason),
-                )
-                .await?;
-                failure = Some(format!("stage '{}': {}", stage.name, reason));
-                break;
-            }
-        }
-    }
     if stages.is_empty() {
         failure = Some("pipeline has no stages".to_string());
+    } else if let Err(err) = validate_deps(&stages) {
+        failure = Some(err.to_string());
+    } else {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SState { Pending, Running, Succeeded, Failed, Skipped }
+        let mut state: Vec<SState> = vec![SState::Pending; stages.len()];
+        let name_to_idx: BTreeMap<String, usize> = stages.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
+        let mut join: JoinSet<(usize, db::pipelines::Step, Evidence)> = JoinSet::new();
+        let mut blocked = false;
+
+        loop {
+            // schedule ready stages
+            if !blocked {
+                let mut ready: Vec<usize> = Vec::new();
+                for idx in 0..stages.len() {
+                    if state[idx] != SState::Pending { continue; }
+                    let deps = effective_deps(&stages, idx);
+                    let mut ok = true;
+                    let mut dep_failed = false;
+                    for dep in &deps {
+                        if let Some(&di) = name_to_idx.get(dep) {
+                            match state[di] {
+                                SState::Succeeded => {}
+                                SState::Failed | SState::Skipped => { dep_failed = true; ok = false; }
+                                SState::Pending | SState::Running => { ok = false; }
+                            }
+                        } else {
+                            dep_failed = true; ok = false;
+                        }
+                    }
+                    if dep_failed {
+                        state[idx] = SState::Skipped;
+                    } else if ok {
+                        ready.push(idx);
+                    }
+                }
+                for idx in ready {
+                    let step = db::pipelines::start_step(pool, run.id, idx).await?;
+                    state[idx] = SState::Running;
+                    let pool = pool.clone();
+                    let ctx = ctx.clone();
+                    let fila = fila.clone();
+                    let cache = cache.clone();
+                    let run = run.clone();
+                    let stage = stages[idx].clone();
+                    let step2 = step.clone();
+                    join.spawn(async move {
+                        let evidence = attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx).await
+                            .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()) });
+                        (idx, step2, evidence)
+                    });
+                }
+            } else {
+                // blocked: mark remaining pending as skipped
+                for idx in 0..stages.len() {
+                    if state[idx] == SState::Pending { state[idx] = SState::Skipped; }
+                }
+            }
+
+            if join.is_empty() {
+                break;
+            }
+            let Some(res) = join.join_next().await else { break; };
+            match res {
+                Ok((idx, step, evidence)) => {
+                    let stage = &stages[idx];
+                    match evidence.error.as_deref() {
+                        None => {
+                            db::pipelines::finish_step(
+                                pool,
+                                step.id,
+                                "succeeded",
+                                evidence.code,
+                                Some(&evidence.output),
+                                None,
+                            )
+                            .await?;
+                            state[idx] = SState::Succeeded;
+                        }
+                        Some(reason) => {
+                            db::pipelines::finish_step(
+                                pool,
+                                step.id,
+                                "failed",
+                                evidence.code,
+                                Some(&evidence.output),
+                                Some(reason),
+                            )
+                            .await?;
+                            state[idx] = SState::Failed;
+                            if failure.is_none() {
+                                failure = Some(format!("stage '{}': {}", stage.name, reason));
+                            }
+                            blocked = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if failure.is_none() {
+                        failure = Some(format!("stage task join failed: {err}"));
+                    }
+                    blocked = true;
+                }
+            }
+        }
+
+        // any stage left pending/skipped with no failure means unmet deps (cycle); mark as failure
+        if failure.is_none() {
+            let stuck: Vec<String> = stages.iter().enumerate()
+                .filter(|(i, _)| state[*i] == SState::Pending || state[*i] == SState::Skipped)
+                .map(|(_, s)| s.name.clone()).collect();
+            if !stuck.is_empty() {
+                failure = Some(format!("stages not executed (unmet dependencies): {}", stuck.join(", ")));
+            }
+        }
     }
 
     let status = if failure.is_some() {

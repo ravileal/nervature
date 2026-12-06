@@ -225,6 +225,12 @@ pub fn normalize_stages(stages: &[StageConfig]) -> Vec<StageConfig> {
                 .map(|name| name.trim().to_string())
                 .filter(|name| !name.is_empty())
                 .collect();
+            stage.depends_on = stage
+                .depends_on
+                .iter()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
             stage.outputs = crate::outputs::validate(&stage.outputs)
                 .unwrap_or_else(|_| stage.outputs.clone())
                 .into_iter()

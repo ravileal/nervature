@@ -1332,3 +1332,69 @@ async fn stage_sees_event_hub_event_id_equal_to_the_run_id() {
     );
     worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn depends_on_runs_independent_stages_in_parallel_and_waits_for_deps() {
+    let pool = pool_test("dag").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("log.txt");
+    let a = script(
+        dir.path(),
+        "a.sh",
+        &format!(
+            "printf 'a_start\\n' >> '{}' && sleep 0.2 && printf 'a_end\\n' >> '{}'",
+            log.display(), log.display()
+        ),
+    );
+    let b = script(
+        dir.path(),
+        "b.sh",
+        &format!(
+            "printf 'b_start\\n' >> '{}' && sleep 0.2 && printf 'b_end\\n' >> '{}'",
+            log.display(), log.display()
+        ),
+    );
+    let c = script(
+        dir.path(),
+        "c.sh",
+        &format!("printf 'c\\n' >> '{}'", log.display()),
+    );
+    seed(
+        &pool,
+        json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "dag",
+                "name": "Dag",
+                "stages": [
+                    {"name": "a", "command": a, "depends_on": []},
+                    {"name": "b", "command": b, "depends_on": []},
+                    {"name": "c", "command": c, "depends_on": ["a", "b"]}
+                ]
+            }]
+        }),
+    )
+    .await;
+
+    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 2);
+    let run_id = worker.request("dag", "manual", json!({})).await.expect("request");
+    wait_for!("dag run to finish", status(&pool, run_id).await.2.is_some());
+    let (run_status, _started, _finished, err) = status(&pool, run_id).await;
+    assert_eq!(run_status, "succeeded", "err={err:?}");
+    worker.shutdown().await;
+
+    let text = std::fs::read_to_string(&log).expect("log");
+    let lines: Vec<&str> = text.lines().collect();
+    // both a and b started
+    assert!(lines.contains(&"a_start"));
+    assert!(lines.contains(&"b_start"));
+    assert!(lines.contains(&"a_end"));
+    assert!(lines.contains(&"b_end"));
+    assert!(lines.contains(&"c"));
+    // c must come after both a_end and b_end
+    let pos = |needle: &str| lines.iter().position(|l| *l == needle).unwrap();
+    assert!(pos("c") > pos("a_end"));
+    assert!(pos("c") > pos("b_end"));
+    // parallelism: b started before a ended (or a started before b ended)
+    assert!(pos("b_start") < pos("a_end") || pos("a_start") < pos("b_end"));
+}

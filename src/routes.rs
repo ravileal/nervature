@@ -63,6 +63,10 @@ pub struct StageConfig {
     pub max_attempts: Option<u32>,
     #[serde(default)]
     pub backoff_ms: Option<u64>,
+    /// Stages that must succeed before this one starts. Empty means "after the previous stage"
+    /// (linear default), preserving the original sequential behavior.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
