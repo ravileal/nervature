@@ -81,6 +81,15 @@ describe('PipelineDiagram', () => {
     expect(html).toContain('reset');
   });
 
+  it('renders edges with arrow markers and no fill', () => {
+    const html = renderToStaticMarkup(<PipelineDiagram pipeline={pipelineFromRun()} run={runDetail as unknown as PipelineRun} />);
+    expect(html).toContain('hub-diagram-arrow');
+    // arrow marker is referenced by edges
+    expect(html).toContain('url(#hub-diagram-arrow');
+    // edges must not be filled (default SVG fill would hide the line shape)
+    expect(html).toContain('fill="none"');
+  });
+
   it('marks selected stage node', () => {
     const html = renderToStaticMarkup(<PipelineDiagram pipeline={pipelineFromRun()} run={runDetail as unknown as PipelineRun} selectedStage="deploy" />);
     expect(html).toContain('is-selected');

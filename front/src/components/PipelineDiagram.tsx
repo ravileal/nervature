@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react';
 
 import { Section } from '@ravileal/ui/components/Card';
@@ -166,7 +166,8 @@ function edgePath(from: NodePos, to: NodePos): string {
   const x1 = from.x + from.w / 2;
   const y1 = from.y + from.h;
   const x2 = to.x + to.w / 2;
-  const y2 = to.y;
+  // inset end so the arrow marker is not hidden behind the target node
+  const y2 = to.y - 8;
   const dy = Math.max(28, (y2 - y1) * 0.45);
   return `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
 }
@@ -219,6 +220,10 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
     const ty = (ch - layout.height * scale) / 2;
     setTransform({ tx, ty, scale });
   }, [layout.width, layout.height]);
+
+  useLayoutEffect(() => {
+    fit();
+  }, [fit]);
 
   const reset = useCallback(() => {
     setTransform({ tx: 0, ty: 0, scale: 1 });

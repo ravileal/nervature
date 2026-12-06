@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react';
 
 import { Section } from '@ravileal/ui/components/Card';
@@ -164,7 +164,8 @@ function buildGraph(topics: Topic[]): { nodes: GraphNode[]; edges: Edge[]; width
 function edgePath(from: GraphNode, to: GraphNode): string {
   const x1 = from.x + from.w;
   const y1 = from.y + from.h / 2;
-  const x2 = to.x;
+  // inset end so the arrow marker is not hidden behind the target node
+  const x2 = to.x - 8;
   const y2 = to.y + to.h / 2;
   const dx = Math.max(40, (x2 - x1) * 0.45);
   return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
@@ -240,6 +241,10 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
     const ty = (ch - graph.height * scale) / 2;
     setTransform({ tx, ty, scale });
   }, [graph.width, graph.height]);
+
+  useLayoutEffect(() => {
+    fit();
+  }, [fit]);
 
   const reset = useCallback(() => {
     setTransform({ tx: 0, ty: 0, scale: 1 });
@@ -375,6 +380,7 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
                     key={edge.id}
                     d={edgePath(from, to)}
                     className={`hub-graph-edge${active ? ' is-active' : ''}`}
+                    fill="none"
                     markerEnd={active ? 'url(#hub-graph-arrow-active)' : 'url(#hub-graph-arrow)'}
                     style={{ stroke: active ? 'var(--ui-accent, #58a6ff)' : toneColor(edge.tone) }}
                     data-testid="graph-edge"

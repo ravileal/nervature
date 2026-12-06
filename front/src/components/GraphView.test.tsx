@@ -70,6 +70,12 @@ describe('GraphView', () => {
     expect(count(html, 'data-testid="graph-edge"')).toBe(3);
   });
 
+  it('renders edges with arrow markers and no fill', () => {
+    const html = renderToStaticMarkup(<GraphView topics={topics} />);
+    expect(html).toContain('url(#hub-graph-arrow');
+    expect(html).toContain('fill="none"');
+  });
+
   it('shows topic/subscriber counts and event counts', () => {
     const html = renderToStaticMarkup(<GraphView topics={topics} />);
     expect(html).toContain('2 topics');
