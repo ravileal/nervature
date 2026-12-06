@@ -1,28 +1,430 @@
-import { Card } from '@ravileal/ui/components/Card';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react';
+
+import { Section } from '@ravileal/ui/components/Card';
 import EmptyState from '@ravileal/ui/components/EmptyState';
 
-import type { Topic } from '../api';
+import type { Topic, Subscriber } from '../api';
+import { fmtDur, rel, stateOf } from '../format';
+import type { DetailNode } from './DetailSheet';
 
 interface GraphViewProps {
   topics: Topic[];
+  onSelectNode?: (node: DetailNode) => void;
 }
 
-/**
- * Placeholder for the pan/zoom graph — the ONE file the next step rewrites.
- *
- * It is deliberately a full component rather than a hidden tab: the switcher
- * keeps its three segments, the payload is passed in, and the next agent only
- * replaces the body of this file (canvas, particles, node detail sheet).
- */
-export default function GraphView({ topics }: GraphViewProps) {
-  const subscribers = topics.reduce((total, topic) => total + (topic.subscribers?.length ?? 0), 0);
+type NodeKind = 'topic' | 'subscriber';
+
+interface GraphNode {
+  id: string;
+  kind: NodeKind;
+  title: string;
+  subtitle: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  tone: 'ok' | 'warn' | 'bad' | 'off' | 'unk';
+  badge: string;
+  meta: string;
+  topic: Topic;
+  subscriber?: Subscriber;
+}
+
+interface Edge {
+  id: string;
+  from: string;
+  to: string;
+  tone: 'ok' | 'warn' | 'bad' | 'off' | 'unk';
+}
+
+type Transform = { tx: number; ty: number; scale: number };
+
+const TOPIC_W = 240;
+const TOPIC_H = 78;
+const SUB_W = 240;
+const SUB_H = 72;
+const COL_GAP = 140;
+const ROW_GAP = 16;
+const GROUP_GAP = 28;
+const PAD = 36;
+const MIN_SCALE = 0.25;
+const MAX_SCALE = 2.5;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function toneColor(tone: GraphNode['tone']): string {
+  if (tone === 'ok') return 'var(--ui-success, #3fb950)';
+  if (tone === 'bad') return 'var(--ui-danger, #f85149)';
+  if (tone === 'warn') return 'var(--ui-warning, #d29922)';
+  if (tone === 'off') return 'var(--ui-muted, #8b949e)';
+  return 'var(--ui-muted, #8b949e)';
+}
+
+function toneFill(tone: GraphNode['tone']): string {
+  if (tone === 'ok') return 'color-mix(in srgb, var(--ui-success, #3fb950) 12%, transparent)';
+  if (tone === 'bad') return 'color-mix(in srgb, var(--ui-danger, #f85149) 12%, transparent)';
+  if (tone === 'warn') return 'color-mix(in srgb, var(--ui-warning, #d29922) 14%, transparent)';
+  if (tone === 'off') return 'color-mix(in srgb, var(--ui-muted, #8b949e) 8%, transparent)';
+  return 'color-mix(in srgb, var(--ui-muted, #8b949e) 10%, transparent)';
+}
+
+function topicTone(topic: Topic): GraphNode['tone'] {
+  const subs = Array.isArray(topic.subscribers) ? topic.subscribers : [];
+  if (subs.length === 0) return 'unk';
+  const states = subs.map((s) => stateOf(s).k);
+  if (states.some((s) => s === 'bad')) return 'bad';
+  if (states.some((s) => s === 'warn')) return 'warn';
+  if (states.every((s) => s === 'off')) return 'off';
+  if (states.some((s) => s === 'ok')) return 'ok';
+  return 'unk';
+}
+
+function topicBadge(topic: Topic): string {
+  const subs = Array.isArray(topic.subscribers) ? topic.subscribers : [];
+  const counts = { ok: 0, warn: 0, bad: 0, off: 0, unk: 0 };
+  subs.forEach((s) => {
+    counts[stateOf(s).k] += 1;
+  });
+  const parts: string[] = [];
+  if (counts.ok) parts.push(`${counts.ok} ok`);
+  if (counts.warn) parts.push(`${counts.warn} queued`);
+  if (counts.bad) parts.push(`${counts.bad} fail`);
+  if (counts.off) parts.push(`${counts.off} off`);
+  if (counts.unk) parts.push(`${counts.unk} unk`);
+  return parts.length ? parts.join(' · ') : 'no subscribers';
+}
+
+function subscriberMeta(sub: Subscriber): string {
+  const state = stateOf(sub);
+  const bits: string[] = [state.label];
+  if (sub.probe && typeof sub.probe.ms === 'number') bits.push(fmtDur(sub.probe.ms));
+  if (sub.last?.updated_at) bits.push(rel(sub.last.updated_at));
+  return bits.filter(Boolean).join(' · ');
+}
+
+function buildGraph(topics: Topic[]): { nodes: GraphNode[]; edges: Edge[]; width: number; height: number } {
+  const nodes: GraphNode[] = [];
+  const edges: Edge[] = [];
+  let cursorY = PAD;
+
+  topics.forEach((topic) => {
+    const subs = Array.isArray(topic.subscribers) ? topic.subscribers : [];
+    const blockH = Math.max(TOPIC_H, subs.length * SUB_H + Math.max(0, subs.length - 1) * ROW_GAP);
+    const topicY = cursorY + (blockH - TOPIC_H) / 2;
+    const topicId = `topic:${topic.id}`;
+
+    nodes.push({
+      id: topicId,
+      kind: 'topic',
+      title: topic.name,
+      subtitle: `${topic.events} event${topic.events === 1 ? '' : 's'} · ${subs.length} sub${subs.length === 1 ? '' : 's'}`,
+      x: PAD,
+      y: topicY,
+      w: TOPIC_W,
+      h: TOPIC_H,
+      tone: topicTone(topic),
+      badge: topicBadge(topic),
+      meta: topic.last_event_at ? `last ${rel(topic.last_event_at)}` : 'no events yet',
+      topic,
+    });
+
+    subs.forEach((sub, index) => {
+      const subY = cursorY + index * (SUB_H + ROW_GAP);
+      const subId = `sub:${topic.id}:${sub.id}`;
+      const state = stateOf(sub);
+      nodes.push({
+        id: subId,
+        kind: 'subscriber',
+        title: sub.name,
+        subtitle: sub.kind + (sub.target ? ` → ${sub.target}` : ''),
+        x: PAD + TOPIC_W + COL_GAP,
+        y: subY,
+        w: SUB_W,
+        h: SUB_H,
+        tone: state.k,
+        badge: state.label,
+        meta: subscriberMeta(sub),
+        topic,
+        subscriber: sub,
+      });
+      edges.push({ id: `${topicId}->${subId}`, from: topicId, to: subId, tone: state.k });
+    });
+
+    cursorY += blockH + GROUP_GAP;
+  });
+
+  const width = PAD * 2 + TOPIC_W + COL_GAP + SUB_W;
+  const height = Math.max(PAD * 2 + TOPIC_H, cursorY - GROUP_GAP + PAD);
+  return { nodes, edges, width, height };
+}
+
+function edgePath(from: GraphNode, to: GraphNode): string {
+  const x1 = from.x + from.w;
+  const y1 = from.y + from.h / 2;
+  const x2 = to.x;
+  const y2 = to.y + to.h / 2;
+  const dx = Math.max(40, (x2 - x1) * 0.45);
+  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+}
+
+function nodeDetail(node: GraphNode): DetailNode {
+  if (node.kind === 'topic') {
+    const topic = node.topic;
+    const subs = Array.isArray(topic.subscribers) ? topic.subscribers : [];
+    return {
+      title: topic.name,
+      kind: 'topic',
+      rows: [
+        { label: 'events', value: String(topic.events) },
+        { label: 'subscribers', value: String(subs.length) },
+        { label: 'last event', value: topic.last_event_at ? `${topic.last_event_at} (${rel(topic.last_event_at)})` : 'never' },
+        { label: 'status', value: node.badge },
+      ],
+      note: topic.description ?? undefined,
+    };
+  }
+
+  const sub = node.subscriber!;
+  const state = stateOf(sub);
+  const rows = [
+    { label: 'kind', value: sub.kind },
+    { label: 'target', value: sub.target ?? '—' },
+    { label: 'active', value: sub.active ? 'yes' : 'no' },
+    { label: 'state', value: state.label },
+    { label: 'last delivery', value: sub.last?.status ?? 'never' },
+    { label: 'last update', value: sub.last?.updated_at ? `${sub.last.updated_at} (${rel(sub.last.updated_at)})` : '—' },
+  ];
+  if (sub.probe) {
+    rows.push({ label: 'probe', value: sub.probe.online ? 'online' : 'offline' });
+    rows.push({ label: 'probe ms', value: sub.probe.ms != null ? fmtDur(sub.probe.ms) : '—' });
+    if (sub.probe.detail) rows.push({ label: 'probe detail', value: sub.probe.detail });
+  }
+  if (sub.last?.error) rows.push({ label: 'last error', value: sub.last.error });
+  return {
+    title: sub.name,
+    kind: sub.kind,
+    rows,
+    note: sub.last?.error ?? undefined,
+  };
+}
+
+function truncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, Math.max(0, max - 1))}…`;
+}
+
+export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+  const [transform, setTransform] = useState<Transform>({ tx: 0, ty: 0, scale: 1 });
+  const [dragging, setDragging] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  const graph = useMemo(() => buildGraph(Array.isArray(topics) ? topics : []), [topics]);
+  const nodeById = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
+
+  const fit = useCallback(() => {
+    const el = containerRef.current;
+    if (!el) {
+      setTransform({ tx: 0, ty: 0, scale: 1 });
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const cw = Math.max(1, rect.width - 16);
+    const ch = Math.max(1, rect.height - 16);
+    const scale = clamp(Math.min(cw / Math.max(1, graph.width), ch / Math.max(1, graph.height), 1), MIN_SCALE, MAX_SCALE);
+    const tx = (cw - graph.width * scale) / 2;
+    const ty = (ch - graph.height * scale) / 2;
+    setTransform({ tx, ty, scale });
+  }, [graph.width, graph.height]);
+
+  const reset = useCallback(() => {
+    setTransform({ tx: 0, ty: 0, scale: 1 });
+  }, []);
+
+  const onWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const el = containerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const px = event.clientX - rect.left;
+    const py = event.clientY - rect.top;
+    setTransform((prev) => {
+      const factor = event.deltaY < 0 ? 1.1 : 0.9;
+      const nextScale = clamp(prev.scale * factor, MIN_SCALE, MAX_SCALE);
+      const ratio = nextScale / prev.scale;
+      return {
+        scale: nextScale,
+        tx: px - (px - prev.tx) * ratio,
+        ty: py - (py - prev.ty) * ratio,
+      };
+    });
+  }, []);
+
+  const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('[data-graph-node="true"]')) return;
+    dragRef.current = { x: event.clientX, y: event.clientY, tx: transform.tx, ty: transform.ty };
+    setDragging(true);
+    (event.currentTarget as HTMLDivElement).setPointerCapture?.(event.pointerId);
+  }, [transform.tx, transform.ty]);
+
+  const onPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    setTransform((prev) => ({
+      ...prev,
+      tx: drag.tx + (event.clientX - drag.x),
+      ty: drag.ty + (event.clientY - drag.y),
+    }));
+  }, []);
+
+  const endDrag = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    dragRef.current = null;
+    setDragging(false);
+    if ((event.currentTarget as HTMLDivElement).hasPointerCapture?.(event.pointerId)) {
+      (event.currentTarget as HTMLDivElement).releasePointerCapture(event.pointerId);
+    }
+  }, []);
+
+  const onNodeClick = useCallback((node: GraphNode) => {
+    setSelectedId(node.id);
+    onSelectNode?.(nodeDetail(node));
+  }, [onSelectNode]);
+
+  const onNodeKeyDown = useCallback((event: React.KeyboardEvent<SVGGElement>, node: GraphNode) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      onNodeClick(node);
+    }
+  }, [onNodeClick]);
+
+  const stats = useMemo(() => {
+    const subs = graph.nodes.filter((n) => n.kind === 'subscriber').length;
+    return { topics: topics.length, subscribers: subs };
+  }, [graph.nodes, topics.length]);
+
+  if (!topics.length) {
+    return (
+      <Section title="Topology" contentClassName="hub-flush">
+        <EmptyState title="no topics yet" description="topics and their subscribers will appear here once the hub receives events." />
+      </Section>
+    );
+  }
 
   return (
-    <Card padding="none">
-      <EmptyState
-        title="the graph builds in the next step"
-        description={`${topics.length} topics and ${subscribers} connection points are already in /status — pan/zoom, particles and the node sheet land in the next change.`}
-      />
-    </Card>
+    <Section title="Topology" contentClassName="hub-flush">
+      <div className="hub-graph">
+        <div className="hub-graph-toolbar">
+          <div className="hub-graph-toolbar-left">
+            <span className="hub-graph-note">{`${stats.topics} topic${stats.topics === 1 ? '' : 's'} · ${stats.subscribers} subscriber${stats.subscribers === 1 ? '' : 's'}`}</span>
+            <span className="hub-graph-legend" aria-label="legend">
+              <span className="hub-graph-legend-item"><i className="hub-graph-dot" data-tone="ok" />ok</span>
+              <span className="hub-graph-legend-item"><i className="hub-graph-dot" data-tone="warn" />queued</span>
+              <span className="hub-graph-legend-item"><i className="hub-graph-dot" data-tone="bad" />failed/offline</span>
+              <span className="hub-graph-legend-item"><i className="hub-graph-dot" data-tone="off" />disabled</span>
+            </span>
+          </div>
+          <div className="hub-graph-toolbar-right">
+            <button type="button" className="hub-graph-btn" onClick={fit} aria-label="Fit graph">fit</button>
+            <button type="button" className="hub-graph-btn" onClick={reset} aria-label="Reset graph zoom">reset</button>
+            <span className="hub-graph-zoom" aria-label="zoom">{`${Math.round(transform.scale * 100)}%`}</span>
+          </div>
+        </div>
+
+        <div
+          ref={containerRef}
+          className={`hub-graph-viewport${dragging ? ' is-dragging' : ''}`}
+          onWheel={onWheel}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={endDrag}
+          onPointerLeave={endDrag}
+          data-testid="graph-viewport"
+        >
+          <svg
+            className="hub-graph-svg"
+            width={Math.max(graph.width, 320)}
+            height={Math.max(graph.height, 180)}
+            viewBox={`0 0 ${Math.max(graph.width, 320)} ${Math.max(graph.height, 180)}`}
+            style={{ transform: `translate(${transform.tx}px, ${transform.ty}px) scale(${transform.scale})`, transformOrigin: '0 0' }}
+            role="img"
+            aria-label="Topics and subscribers graph"
+          >
+            <defs>
+              <marker id="hub-graph-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ui-border-strong, #6e7681)" />
+              </marker>
+              <marker id="hub-graph-arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ui-accent, #58a6ff)" />
+              </marker>
+            </defs>
+
+            <g className="hub-graph-edges">
+              {graph.edges.map((edge) => {
+                const from = nodeById.get(edge.from);
+                const to = nodeById.get(edge.to);
+                if (!from || !to) return null;
+                const active = selectedId === edge.from || selectedId === edge.to;
+                return (
+                  <path
+                    key={edge.id}
+                    d={edgePath(from, to)}
+                    className={`hub-graph-edge${active ? ' is-active' : ''}`}
+                    markerEnd={active ? 'url(#hub-graph-arrow-active)' : 'url(#hub-graph-arrow)'}
+                    style={{ stroke: active ? 'var(--ui-accent, #58a6ff)' : toneColor(edge.tone) }}
+                    data-testid="graph-edge"
+                  />
+                );
+              })}
+            </g>
+
+            <g className="hub-graph-nodes">
+              {graph.nodes.map((node) => {
+                const selected = selectedId === node.id;
+                const color = toneColor(node.tone);
+                const fill = toneFill(node.tone);
+                return (
+                  <g
+                    key={node.id}
+                    data-graph-node="true"
+                    data-node-kind={node.kind}
+                    data-node-id={node.id}
+                    className={`hub-graph-node tone-${node.tone}${selected ? ' is-selected' : ''}`}
+                    transform={`translate(${node.x}, ${node.y})`}
+                    onClick={() => onNodeClick(node)}
+                    onKeyDown={(event) => onNodeKeyDown(event, node)}
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`${node.kind} ${node.title}`}
+                    aria-pressed={selected}
+                  >
+                    <rect
+                      x={0}
+                      y={0}
+                      width={node.w}
+                      height={node.h}
+                      rx={12}
+                      ry={12}
+                      fill={fill}
+                      stroke={selected ? 'var(--ui-accent, #58a6ff)' : color}
+                      strokeWidth={selected ? 2 : 1.25}
+                    />
+                    <text x={14} y={22} className="hub-graph-node-kind">{node.kind}</text>
+                    <text x={14} y={42} className="hub-graph-node-title">{truncate(node.title, 24)}</text>
+                    <text x={14} y={60} className="hub-graph-node-meta">{truncate(node.meta, 34)}</text>
+                    <title>{`${node.title}\n${node.subtitle}\n${node.badge}`}</title>
+                  </g>
+                );
+              })}
+            </g>
+          </svg>
+        </div>
+      </div>
+    </Section>
   );
 }

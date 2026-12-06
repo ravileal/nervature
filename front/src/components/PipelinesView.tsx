@@ -18,9 +18,12 @@ export interface PipelinesViewProps {
   pipelines?: Pipeline[] | null;
   runs?: PipelineRun[] | null;
   selectedRun?: PipelineRunDetail | null;
+  /** When false, the run detail drawer is closed but `selectedRun` is still used by the diagram. */
+  detailOpen?: boolean;
   error?: string | null;
   loading?: boolean;
   selectedPipeline?: string | null;
+  initialMode?: 'list' | 'diagram';
   onSelectPipeline?: (slug: string) => void;
   onSelectRun?: (id: number | string) => void;
   onCloseDetail?: () => void;
@@ -47,13 +50,14 @@ const MODE_TABS = [
 ];
 
 export default function PipelinesView(props: PipelinesViewProps) {
-  const { pipelines, runs, selectedRun, error, loading, selectedPipeline } = props;
+  const { pipelines, runs, selectedRun, detailOpen = false, error, loading, selectedPipeline } = props;
+  const { initialMode = 'list' } = props;
   const { onSelectPipeline, onSelectRun, onCloseDetail, onApproveRun, onRejectRun } = props;
   const { onTriggerPipeline, triggerBusySlug = null, triggerError = null } = props;
   const { runActionBusy = null, runActionError = null } = props;
   const pipelineList = Array.isArray(pipelines) ? pipelines : [];
   const runList = Array.isArray(runs) ? runs : [];
-  const [mode, setMode] = useState<'list' | 'diagram'>('list');
+  const [mode, setMode] = useState<'list' | 'diagram'>(initialMode);
 
   const [internalSelected, setInternalSelected] = useState<string | null>(pipelineList[0]?.slug ?? null);
 
@@ -194,7 +198,7 @@ export default function PipelinesView(props: PipelinesViewProps) {
       </Section>
 
       <RunDetailDrawer
-        run={selectedRun ?? null}
+        run={detailOpen ? (selectedRun ?? null) : null}
         onClose={onCloseDetail ?? (() => undefined)}
         onApprove={onApproveRun}
         onReject={onRejectRun}

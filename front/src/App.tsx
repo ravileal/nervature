@@ -83,6 +83,7 @@ export default function App() {
   const [pipelines, setPipelines] = useState<Pipeline[] | null>(null);
   const [pipelineRuns, setPipelineRuns] = useState<PipelineRun[] | null>(null);
   const [selectedRun, setSelectedRun] = useState<PipelineRunDetail | null>(null);
+  const [runDetailOpen, setRunDetailOpen] = useState(false);
   const [pipelineError, setPipelineError] = useState<string | null>(null);
   const [selectedPipeline, setSelectedPipeline] = useState<string | null>(null);
   const [pipelinesLoading, setPipelinesLoading] = useState(false);
@@ -302,6 +303,7 @@ export default function App() {
     setSelectedPipeline(slug);
     setPipelineRuns(null);
     setSelectedRun(null);
+    setRunDetailOpen(false);
     setTriggerError(null);
     setRunActionError(null);
   };
@@ -356,6 +358,7 @@ export default function App() {
 
   const onSelectRun = (id: number | string) => {
     setRunActionError(null);
+    setRunDetailOpen(true);
     void loadPipelineRun(id);
   };
 
@@ -370,7 +373,7 @@ export default function App() {
         view={view}
         onView={onView}
       >
-        {view === 'graph' ? <GraphView topics={topics} /> : null}
+        {view === 'graph' ? <GraphView topics={topics} onSelectNode={setSelected} /> : null}
         {view === 'list' ? <ListView topics={topics} /> : null}
         {view === 'seq' ? (
           <SequenceView
@@ -388,12 +391,13 @@ export default function App() {
             pipelines={pipelines}
             runs={pipelineRuns}
             selectedRun={selectedRun}
+            detailOpen={runDetailOpen}
             error={pipelineError}
             loading={pipelinesLoading}
             selectedPipeline={selectedPipeline}
             onSelectPipeline={onSelectPipeline}
             onSelectRun={onSelectRun}
-            onCloseDetail={() => { setSelectedRun(null); setRunActionError(null); }}
+            onCloseDetail={() => { setRunDetailOpen(false); setRunActionError(null); }}
             onApproveRun={(id) => { void onApproveRun(id); }}
             onRejectRun={(id) => { void onRejectRun(id); }}
             onTriggerPipeline={(slug) => { void onTriggerPipeline(slug); }}

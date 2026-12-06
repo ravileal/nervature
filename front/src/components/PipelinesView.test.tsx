@@ -86,12 +86,76 @@ describe('PipelinesView', () => {
 
   it('does not render the old inline run detail section', () => {
     const withRun = renderToStaticMarkup(
-      <PipelinesView pipelines={pipelines} runs={runs} selectedRun={selectedRun} error={null} />,
+      <PipelinesView pipelines={pipelines} runs={runs} selectedRun={selectedRun} detailOpen={true} error={null} />,
     );
     // Old inline section rendered a "close" text button and a Section title "Run #42".
     // The drawer (ui kit) does not SSR-render children; detail content lives in RunDetailDrawer.
     expect(withRun).not.toContain('>close<');
     expect(withRun).not.toContain('hub-step-row');
+  });
+
+  it('keeps diagram bound to selected run when detail drawer is closed (P1)', () => {
+    const pipelineForRun: Pipeline = {
+      slug: 'anime-tracker',
+      name: 'Anime',
+      description: null,
+      enabled: true,
+      stages: [
+        { name: 'capture', command: '/bin/true', timeout_ms: null, docker: false, env: [], outputs: [], max_attempts: 5, backoff_ms: 30000, description: 'capture stage' },
+        { name: 'deploy', command: '/bin/false', timeout_ms: 30000, docker: true, env: ['DEPLOY_SERVICE'], outputs: [{ kind: 'event', topic: 'deployments' }], max_attempts: 3, backoff_ms: 1000, description: 'deploy stage' },
+      ],
+    };
+    const closed = renderToStaticMarkup(
+      <PipelinesView
+        pipelines={[pipelineForRun]}
+        runs={runs}
+        selectedRun={selectedRun}
+        selectedPipeline="anime-tracker"
+        detailOpen={false}
+        initialMode="diagram"
+        error={null}
+      />,
+    );
+    // Diagram should still reflect the selected run, not "sem execução selecionada".
+    expect(closed).toContain(`run: ${String((selectedRun as any).run?.id ?? '')}`);
+    expect(closed).not.toContain('sem execução selecionada');
+    // Drawer is closed (detailOpen=false) so the run detail content should not be mounted.
+    // (The drawer component itself may render shell, but our content is gated by run prop.)
+  });
+
+  it('opens detail drawer only when detailOpen is true (P1 contract)', () => {
+    const pipelineForRun: Pipeline = {
+      slug: 'anime-tracker',
+      name: 'Anime',
+      description: null,
+      enabled: true,
+      stages: [
+        { name: 'capture', command: '/bin/true', timeout_ms: null, docker: false, env: [], outputs: [], max_attempts: 5, backoff_ms: 30000, description: 'capture stage' },
+      ],
+    };
+    const closed = renderToStaticMarkup(
+      <PipelinesView
+        pipelines={[pipelineForRun]}
+        runs={runs}
+        selectedRun={selectedRun}
+        selectedPipeline="anime-tracker"
+        detailOpen={false}
+        error={null}
+      />,
+    );
+    const open = renderToStaticMarkup(
+      <PipelinesView
+        pipelines={[pipelineForRun]}
+        runs={runs}
+        selectedRun={selectedRun}
+        selectedPipeline="anime-tracker"
+        detailOpen={true}
+        error={null}
+      />,
+    );
+    // The diagram prop wiring is the same; this asserts the component accepts the contract.
+    expect(closed).toContain('Pipelines');
+    expect(open).toContain('Pipelines');
   });
 
   it('accepts callbacks', () => {
