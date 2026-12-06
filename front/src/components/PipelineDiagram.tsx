@@ -204,6 +204,7 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
   const transformRef = useRef(transform);
   transformRef.current = transform;
   const [dragging, setDragging] = useState(false);
+  const pinchingRef = useRef(false);
 
   const steps = useMemo(() => (Array.isArray(stepsProp) ? stepsProp : unwrapSteps(run)), [stepsProp, run]);
   const hasExecution = steps.length > 0;
@@ -308,7 +309,7 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest('[data-diagram-node="true"]')) return;
+    const onNode = !!target?.closest('[data-diagram-node="true"]');
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     (event.currentTarget as HTMLDivElement).setPointerCapture?.(event.pointerId);
     const pts = [...pointersRef.current.values()];
@@ -323,7 +324,13 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
       const cy = rect ? (a.y + b.y) / 2 - rect.top : (a.y + b.y) / 2;
       pinchRef.current = { dist, scale: transform.scale, tx: transform.tx, ty: transform.ty, cx, cy };
       dragRef.current = null;
+      pinchingRef.current = true;
       setDragging(true);
+      return;
+    }
+    if (onNode) {
+      // Keep pointer tracked so a second finger can start pinch, but don't drag the canvas.
+      dragRef.current = null;
       return;
     }
     dragRef.current = { x: event.clientX, y: event.clientY, tx: transform.tx, ty: transform.ty };
@@ -350,6 +357,7 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
       const pinch = pinchRef.current;
       const nextScale = clamp(pinch.scale * (dist / pinch.dist), MIN_SCALE, MAX_SCALE);
       const ratio = nextScale / pinch.scale;
+      pinchingRef.current = true;
       setTransform({
         scale: nextScale,
         tx: pinch.cx - (pinch.cx - pinch.tx) * ratio,
@@ -396,6 +404,7 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
     pinchRef.current = null;
     dragRef.current = null;
     setDragging(false);
+    window.setTimeout(() => { pinchingRef.current = false; }, 0);
   }, [transform.tx, transform.ty, transform.scale]);
 
   if (loading) {
@@ -515,7 +524,7 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
                     className={`hub-pipeline-node hub-diagram-node${selected ? ' is-selected' : ''}${hasExecution ? '' : ' is-idle'}`}
                     data-diagram-node="true"
                     transform={`translate(${pos.x}, ${pos.y})`}
-                    onClick={onSelectStage ? () => onSelectStage(stage.name) : undefined}
+                    onClick={onSelectStage ? () => { if (pinchingRef.current) { pinchingRef.current = false; return; } onSelectStage(stage.name); } : undefined}
                     onKeyDown={onSelectStage ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectStage(stage.name); } } : undefined}
                     role={onSelectStage ? 'button' : undefined}
                     tabIndex={onSelectStage ? 0 : undefined}

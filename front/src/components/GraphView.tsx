@@ -226,6 +226,7 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
   const transformRef = useRef(transform);
   transformRef.current = transform;
   const [dragging, setDragging] = useState(false);
+  const pinchingRef = useRef(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const graph = useMemo(() => buildGraph(Array.isArray(topics) ? topics : []), [topics]);
@@ -328,7 +329,7 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
-    if (target?.closest('[data-graph-node="true"]')) return;
+    const onNode = !!target?.closest('[data-graph-node="true"]');
     pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
     (event.currentTarget as HTMLDivElement).setPointerCapture?.(event.pointerId);
     const pts = [...pointersRef.current.values()];
@@ -343,7 +344,13 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
       const cy = rect ? (a.y + b.y) / 2 - rect.top : (a.y + b.y) / 2;
       pinchRef.current = { dist, scale: transform.scale, tx: transform.tx, ty: transform.ty, cx, cy };
       dragRef.current = null;
+      pinchingRef.current = true;
       setDragging(true);
+      return;
+    }
+    if (onNode) {
+      // Keep pointer tracked so a second finger can start pinch, but don't drag the canvas.
+      dragRef.current = null;
       return;
     }
     dragRef.current = { x: event.clientX, y: event.clientY, tx: transform.tx, ty: transform.ty };
@@ -370,6 +377,7 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
       const pinch = pinchRef.current;
       const nextScale = clamp(pinch.scale * (dist / pinch.dist), MIN_SCALE, MAX_SCALE);
       const ratio = nextScale / pinch.scale;
+      pinchingRef.current = true;
       setTransform({
         scale: nextScale,
         tx: pinch.cx - (pinch.cx - pinch.tx) * ratio,
@@ -415,9 +423,11 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
     pinchRef.current = null;
     dragRef.current = null;
     setDragging(false);
+    window.setTimeout(() => { pinchingRef.current = false; }, 0);
   }, [transform.tx, transform.ty, transform.scale]);
 
   const onNodeClick = useCallback((node: GraphNode) => {
+    if (pinchingRef.current) { pinchingRef.current = false; return; }
     setSelectedId(node.id);
     onSelectNode?.(nodeDetail(node));
   }, [onSelectNode]);
