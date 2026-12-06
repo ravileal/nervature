@@ -205,6 +205,20 @@ pub async fn stages_for_pipeline(pool: &SqlitePool, pipeline_id: i64) -> Result<
         .unwrap_or_default())
 }
 
+pub async fn environments_for_pipeline(
+    pool: &SqlitePool,
+    pipeline_id: i64,
+) -> Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>> {
+    let raw: Option<String> = sqlx::query_scalar("SELECT environments FROM pipelines WHERE id = ?")
+        .bind(pipeline_id)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| format!("lendo environments do pipeline {pipeline_id}"))?;
+    Ok(raw
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Pipelines (boot reconcile)
 // ---------------------------------------------------------------------------------------------
@@ -303,14 +317,16 @@ pub async fn pipeline_enabled(pool: &SqlitePool, slug: &str) -> Result<bool> {
 pub async fn upsert_pipeline(pool: &SqlitePool, cfg: &PipelineConfig) -> Result<i64> {
     let stages =
         serde_json::to_string(&normalize_stages(&cfg.stages)).context("serializando os stages")?;
+    let environments = serde_json::to_string(&cfg.environments).context("serializando environments")?;
     let now = crate::db::now();
     sqlx::query(
-        "INSERT INTO pipelines (slug, name, description, stages, enabled, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)
+        "INSERT INTO pipelines (slug, name, description, stages, environments, enabled, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)
          ON CONFLICT(slug) DO UPDATE SET
              name = excluded.name,
              description = excluded.description,
              stages = excluded.stages,
+             environments = excluded.environments,
              enabled = 1,
              updated_at = excluded.updated_at",
     )
@@ -318,6 +334,7 @@ pub async fn upsert_pipeline(pool: &SqlitePool, cfg: &PipelineConfig) -> Result<
     .bind(&cfg.name)
     .bind(cfg.description.as_deref())
     .bind(&stages)
+    .bind(&environments)
     .bind(&now)
     .execute(pool)
     .await

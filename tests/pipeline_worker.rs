@@ -1440,3 +1440,32 @@ async fn manual_stage_waits_for_approval_then_continues() {
     assert_eq!(std::fs::read_to_string(&out).expect("out").trim(), "done");
     worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn environment_selected_in_run_input_is_injected_into_stage_env() {
+    let pool = pool_test("env-select").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("out.txt");
+    let cmd = script(dir.path(), "env.sh", &format!("printf '%s' \"${{FOO:-none}}\" > '{}'", out.display()));
+    seed(
+        &pool,
+        json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "envs",
+                "name": "Envs",
+                "environments": {"prod": {"FOO": "bar"}, "staging": {"FOO": "baz"}},
+                "stages": [{"name": "s1", "command": cmd}]
+            }]
+        }),
+    )
+    .await;
+
+    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 2);
+    let run_id = worker.request("envs", "manual", json!({"environment":"prod"})).await.expect("request");
+    wait_for!("run to finish", status(&pool, run_id).await.2.is_some());
+    let (run_status, _, _, err) = status(&pool, run_id).await;
+    assert_eq!(run_status, "succeeded", "err={err:?}");
+    assert_eq!(std::fs::read_to_string(&out).expect("out"), "bar");
+    worker.shutdown().await;
+}

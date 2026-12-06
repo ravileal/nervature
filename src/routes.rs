@@ -43,6 +43,9 @@ pub struct PipelineConfig {
     pub description: Option<String>,
     #[serde(default)]
     pub stages: Vec<StageConfig>,
+    /// Named environment variable sets. A run can select one via input.environment.
+    #[serde(default)]
+    pub environments: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// One stage of a pipeline. `command` follows the same regex as `POST /run`; `outputs` reuse the

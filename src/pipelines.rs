@@ -446,6 +446,17 @@ async fn execute_run(
     .await;
 
     let stages = db::pipelines::stages_for_pipeline(pool, run.pipeline_id).await?;
+    let all_envs = db::pipelines::environments_for_pipeline(pool, run.pipeline_id).await.unwrap_or_default();
+    let selected_env_name: Option<String> = run
+        .input
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .and_then(|v| v.get("environment").and_then(|e| e.as_str()).map(str::to_string));
+    let env_overrides: std::collections::BTreeMap<String, String> = selected_env_name
+        .as_deref()
+        .and_then(|n| all_envs.get(n))
+        .cloned()
+        .unwrap_or_default();
     let mut failure: Option<String> = None;
     if stages.is_empty() {
         failure = Some("pipeline has no stages".to_string());
@@ -495,6 +506,8 @@ async fn execute_run(
                     let run = run.clone();
                     let stage = stages[idx].clone();
                     let step2 = step.clone();
+                    let env_overrides = env_overrides.clone();
+                    let selected_env_name = selected_env_name.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -518,7 +531,7 @@ async fn execute_run(
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref()).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()) })
                         };
                         (idx, step2, evidence)
@@ -624,6 +637,8 @@ async fn attempt_stage(
     step: &db::pipelines::Step,
     stage: &StageConfig,
     idx: usize,
+    env_overrides: &std::collections::BTreeMap<String, String>,
+    environment_name: Option<&str>,
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -643,7 +658,7 @@ async fn attempt_stage(
     let mut evidence = Evidence::default();
 
     for attempt in 1..=max_attempts {
-        let env = stage_env(run, stage, idx, attempt);
+        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name);
         let started = Instant::now();
         let result = command::execute_with_access(
             &ctx.executor,
@@ -714,6 +729,8 @@ fn stage_env(
     stage: &StageConfig,
     idx: usize,
     attempt: i64,
+    env_overrides: &std::collections::BTreeMap<String, String>,
+    environment_name: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         ("EVENT_HUB_PIPELINE".to_string(), run.pipeline_slug.clone()),
@@ -729,6 +746,12 @@ fn stage_env(
             run.input.clone().unwrap_or_else(|| "{}".to_string()),
         ),
     ];
+    if let Some(name) = environment_name {
+        env.push(("EVENT_HUB_ENVIRONMENT".to_string(), name.to_string()));
+    }
+    for (k, v) in env_overrides {
+        env.push((k.clone(), v.clone()));
+    }
     for name in &stage.env {
         match std::env::var(name) {
             Ok(value) => env.push((name.clone(), value)),
