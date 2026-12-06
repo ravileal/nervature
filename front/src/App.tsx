@@ -2,7 +2,7 @@ import FooterNote from '@ravileal/ui/components/FooterNote';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { Flow, Pipeline, PipelineRun, PipelineRunDetail, Status, Trace } from './api';
-import { anchorLabel, approvePipelineRun, errorMessage, fetchFlow, fetchPipelines, fetchPipelineRun, fetchPipelineRuns, fetchStatus, fetchTrace, rejectPipelineRun } from './api';
+import { anchorLabel, approvePipelineRun, errorMessage, fetchFlow, fetchPipelines, fetchPipelineRun, fetchPipelineRuns, fetchStatus, fetchTrace, rejectPipelineRun, triggerPipeline, triggeredRunId } from './api';
 import DetailSheet from './components/DetailSheet';
 import type { DetailNode } from './components/DetailSheet';
 import GraphView from './components/GraphView';
@@ -86,11 +86,17 @@ export default function App() {
   const [pipelineError, setPipelineError] = useState<string | null>(null);
   const [selectedPipeline, setSelectedPipeline] = useState<string | null>(null);
   const [pipelinesLoading, setPipelinesLoading] = useState(false);
+  const [triggerBusySlug, setTriggerBusySlug] = useState<string | null>(null);
+  const [triggerError, setTriggerError] = useState<string | null>(null);
+  const [runActionBusy, setRunActionBusy] = useState<'approve' | 'reject' | null>(null);
+  const [runActionError, setRunActionError] = useState<string | null>(null);
 
   const flowInflight = useRef(false);
   const flowLast = useRef(0);
   const traceInflight = useRef(false);
   const traceLast = useRef(0);
+  const selectedRunRef = useRef<PipelineRunDetail | null>(null);
+  selectedRunRef.current = selectedRun;
 
   /** `/flow` is only fetched while the Sequence view is on screen, as before. */
   const loadFlow = useCallback(async (nextPer: number, nextTopic: string, force = false) => {
@@ -142,33 +148,46 @@ export default function App() {
     }
   }, [selectedPipeline]);
 
-  const loadPipelineRuns = useCallback(async (slug: string) => {
-    if (!slug) return;
-    try {
-      const next = await fetchPipelineRuns(slug, 50);
-      setPipelineRuns(next);
-      setPipelineError(null);
-    } catch (error) {
-      setPipelineError(errorMessage(error));
-    }
-  }, []);
-
   const loadPipelineRun = useCallback(async (id: number | string) => {
     try {
       const next = await fetchPipelineRun(id);
       setSelectedRun(next);
       setPipelineError(null);
+      setRunActionError(null);
     } catch (error) {
       setPipelineError(errorMessage(error));
     }
   }, []);
+
+  const loadPipelineRuns = useCallback(async (slug: string, opts?: { autoSelectLatest?: boolean; selectRunId?: number | string }) => {
+    if (!slug) return;
+    try {
+      const next = await fetchPipelineRuns(slug, 50);
+      setPipelineRuns(next);
+      setPipelineError(null);
+      if (opts?.selectRunId != null) {
+        void loadPipelineRun(opts.selectRunId);
+        return;
+      }
+      if (opts?.autoSelectLatest && !selectedRunRef.current && next.length) {
+        const latest = [...next].sort((a, b) => {
+          const ta = Date.parse(a.created_at || a.started_at || '') || 0;
+          const tb = Date.parse(b.created_at || b.started_at || '') || 0;
+          return tb - ta || Number(b.id) - Number(a.id);
+        })[0];
+        if (latest) void loadPipelineRun(latest.id);
+      }
+    } catch (error) {
+      setPipelineError(errorMessage(error));
+    }
+  }, [loadPipelineRun]);
 
   // Latest state, read from the 10 s tick without re-creating the interval.
   const flowTick = useCallback(() => loadFlow(per, topic), [loadFlow, per, topic]);
   const traceTick = useCallback(() => (anchorKey ? loadTrace(anchorKey) : undefined), [loadTrace, anchorKey]);
   const pipelineTick = useCallback(() => {
     void loadPipelines();
-    if (selectedPipeline) void loadPipelineRuns(selectedPipeline);
+    if (selectedPipeline) void loadPipelineRuns(selectedPipeline, { autoSelectLatest: true });
   }, [loadPipelines, loadPipelineRuns, selectedPipeline]);
   const viewRef = useRef(view);
   const anchorRef = useRef(anchorKey);
@@ -243,7 +262,11 @@ export default function App() {
 
   // Selecting a pipeline loads its runs right away.
   useEffect(() => {
-    if (selectedPipeline) void loadPipelineRuns(selectedPipeline);
+    if (selectedPipeline) {
+      setSelectedRun(null);
+      setRunActionError(null);
+      void loadPipelineRuns(selectedPipeline, { autoSelectLatest: true });
+    }
   }, [selectedPipeline, loadPipelineRuns]);
 
   // With no stored anchor, the newest one the proxy extracted becomes the pick.
@@ -272,6 +295,68 @@ export default function App() {
     setTopic(next);
     writeKey(LS_TOPIC, next);
     void loadFlow(per, next, true);
+  };
+
+  const onSelectPipeline = (slug: string) => {
+    if (slug === selectedPipeline) return;
+    setSelectedPipeline(slug);
+    setPipelineRuns(null);
+    setSelectedRun(null);
+    setTriggerError(null);
+    setRunActionError(null);
+  };
+
+  const onTriggerPipeline = async (slug: string) => {
+    setTriggerBusySlug(slug);
+    setTriggerError(null);
+    try {
+      const res = await triggerPipeline(slug);
+      const runId = triggeredRunId(res);
+      setPipelineError(null);
+      await loadPipelines();
+      if (runId != null) {
+        await loadPipelineRuns(slug, { selectRunId: runId });
+      } else {
+        await loadPipelineRuns(slug, { autoSelectLatest: true });
+      }
+    } catch (error) {
+      setTriggerError(errorMessage(error));
+    } finally {
+      setTriggerBusySlug(null);
+    }
+  };
+
+  const onApproveRun = async (id: number | string) => {
+    setRunActionBusy('approve');
+    setRunActionError(null);
+    try {
+      await approvePipelineRun(id);
+      await loadPipelineRun(id);
+      if (selectedPipeline) await loadPipelineRuns(selectedPipeline);
+    } catch (error) {
+      setRunActionError(errorMessage(error));
+    } finally {
+      setRunActionBusy(null);
+    }
+  };
+
+  const onRejectRun = async (id: number | string) => {
+    setRunActionBusy('reject');
+    setRunActionError(null);
+    try {
+      await rejectPipelineRun(id);
+      await loadPipelineRun(id);
+      if (selectedPipeline) await loadPipelineRuns(selectedPipeline);
+    } catch (error) {
+      setRunActionError(errorMessage(error));
+    } finally {
+      setRunActionBusy(null);
+    }
+  };
+
+  const onSelectRun = (id: number | string) => {
+    setRunActionError(null);
+    void loadPipelineRun(id);
   };
 
   const topics = status?.topics ?? [];
@@ -306,11 +391,16 @@ export default function App() {
             error={pipelineError}
             loading={pipelinesLoading}
             selectedPipeline={selectedPipeline}
-            onSelectPipeline={setSelectedPipeline}
-            onSelectRun={(id) => void loadPipelineRun(id)}
-            onCloseDetail={() => setSelectedRun(null)}
-            onApproveRun={(id) => { void approvePipelineRun(id).then(() => { void loadPipelineRun(id); if (selectedPipeline) void loadPipelineRuns(selectedPipeline); }); }}
-            onRejectRun={(id) => { void rejectPipelineRun(id).then(() => { void loadPipelineRun(id); if (selectedPipeline) void loadPipelineRuns(selectedPipeline); }); }}
+            onSelectPipeline={onSelectPipeline}
+            onSelectRun={onSelectRun}
+            onCloseDetail={() => { setSelectedRun(null); setRunActionError(null); }}
+            onApproveRun={(id) => { void onApproveRun(id); }}
+            onRejectRun={(id) => { void onRejectRun(id); }}
+            onTriggerPipeline={(slug) => { void onTriggerPipeline(slug); }}
+            triggerBusySlug={triggerBusySlug}
+            triggerError={triggerError}
+            runActionBusy={runActionBusy}
+            runActionError={runActionError}
           />
         ) : null}
         <Schedules activities={status?.activities ?? []} />
