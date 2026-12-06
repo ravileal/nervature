@@ -13,34 +13,16 @@ import { rel } from '../format';
 import DetailSheet from './DetailSheet';
 import type { DetailNode } from './DetailSheet';
 
-interface Callbacks {
-  onSelectPipeline?: (slug: string) => void;
-  onPipelineChange?: (slug: string) => void;
-  onPipelineSelect?: (slug: string) => void;
-  onChangePipeline?: (slug: string) => void;
-  onPipeline?: (slug: string) => void;
-  onSelectRun?: (id: number | string) => void;
-  onSelect?: (id: number | string) => void;
-  onRunSelect?: (id: number | string) => void;
-  onOpenRun?: (id: number | string) => void;
-  onOpen?: (id: number | string) => void;
-  onDetail?: (id: number | string) => void;
-  onRunDetail?: (id: number | string) => void;
-  onRunOpen?: (id: number | string) => void;
-  onClose?: () => void;
-  onCloseDetail?: () => void;
-  onCloseRun?: () => void;
-  onDismiss?: () => void;
-}
-
-export interface PipelinesViewProps extends Callbacks {
+export interface PipelinesViewProps {
   pipelines?: Pipeline[] | null;
   runs?: PipelineRun[] | null;
   selectedRun?: PipelineRunDetail | null;
   error?: string | null;
   loading?: boolean;
   selectedPipeline?: string | null;
-  [key: string]: unknown;
+  onSelectPipeline?: (slug: string) => void;
+  onSelectRun?: (id: number | string) => void;
+  onCloseDetail?: () => void;
 }
 
 function runTone(status: string): Tone {
@@ -80,12 +62,13 @@ function toDetailNode(detail: PipelineRunDetail): DetailNode {
       { label: 'finished', value: run.finished_at ?? '—' },
       { label: 'error', value: run.error ?? '—' },
     ],
-    note: detail.steps.map((step) => `${step.name} (${step.status})`).join(' · '),
+    note: (Array.isArray(detail.steps) ? detail.steps : []).map((step) => `${step.name} (${step.status})`).join(' · '),
   };
 }
 
 export default function PipelinesView(props: PipelinesViewProps) {
   const { pipelines, runs, selectedRun, error, loading, selectedPipeline } = props;
+  const { onSelectPipeline, onSelectRun, onCloseDetail } = props;
   const pipelineList = Array.isArray(pipelines) ? pipelines : [];
   const runList = Array.isArray(runs) ? runs : [];
 
@@ -96,33 +79,15 @@ export default function PipelinesView(props: PipelinesViewProps) {
 
   const notifyPipeline = (slug: string) => {
     setInternalSelected(slug);
-    for (const [key, value] of Object.entries(props)) {
-      if (typeof value !== 'function') continue;
-      if (/pipeline/i.test(key) || key === 'onSelect' || key === 'onChange' || key === 'onSelectItem') {
-        if (!/run|detail|open/i.test(key)) {
-          try { (value as (v: string) => void)(slug); } catch { /* ignore */ }
-        }
-      }
-    }
+    onSelectPipeline?.(slug);
   };
 
   const notifyRun = (id: number | string) => {
-    for (const [key, value] of Object.entries(props)) {
-      if (typeof value !== 'function') continue;
-      if (/pipeline/i.test(key)) continue;
-      if (/run|detail|open/i.test(key) || key === 'onSelect' || key === 'onOpen' || key === 'onDetail' || key === 'onSelectItem') {
-        try { (value as (v: number | string) => void)(id); } catch { /* ignore */ }
-      }
-    }
+    onSelectRun?.(id);
   };
 
   const notifyClose = () => {
-    for (const [key, value] of Object.entries(props)) {
-      if (typeof value !== 'function') continue;
-      if (/close|dismiss/i.test(key) || key === 'onCancel' || key === 'onHide') {
-        try { (value as () => void)(); } catch { /* ignore */ }
-      }
-    }
+    onCloseDetail?.();
   };
 
   return (
@@ -158,7 +123,7 @@ export default function PipelinesView(props: PipelinesViewProps) {
                 <ToneText tone={pipeline.enabled ? 'success' : 'neutral'} size="md">
                   {pipeline.enabled ? 'enabled' : 'disabled'}
                 </ToneText>
-                <div className="hub-sub">{`${pipeline.stages.length} stages`}</div>
+                <div className="hub-sub">{`${Array.isArray(pipeline.stages) ? pipeline.stages.length : 0} stages`}</div>
               </div>
             </ListRow>
           ))
@@ -217,7 +182,7 @@ export default function PipelinesView(props: PipelinesViewProps) {
 
       {selectedRun ? (
         <Section title={`Run #${selectedRun.run.id}`} contentClassName="hub-flush">
-          {selectedRun.steps.length ? (
+          {Array.isArray(selectedRun.steps) && selectedRun.steps.length ? (
             selectedRun.steps.map((step) => (
               <div key={step.id} className="hub-step-row" style={{ padding: '10px 20px' }}>
                 <div className="hub-name">
@@ -231,7 +196,7 @@ export default function PipelinesView(props: PipelinesViewProps) {
                 <div className="hub-sub">
                   {`started ${step.started_at ? rel(step.started_at) : '—'} · finished ${step.finished_at ? rel(step.finished_at) : '—'}`}
                 </div>
-                {step.attempts.length ? (
+                {Array.isArray(step.attempts) && step.attempts.length ? (
                   <div className="hub-attempts">
                     {step.attempts.map((attempt) => (
                       <div key={attempt.id} className="hub-attempt-row" style={{ padding: '6px 0' }}>

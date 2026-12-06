@@ -75,7 +75,7 @@ describe('PipelinesView', () => {
         error={null}
         onSelectPipeline={noop}
         onSelectRun={noop}
-        onClose={noop}
+        onCloseDetail={noop}
       />,
     );
     expect(html2.length).toBeGreaterThan(0);

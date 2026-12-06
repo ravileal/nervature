@@ -1,12 +1,13 @@
 import FooterNote from '@ravileal/ui/components/FooterNote';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import type { Flow, Status, Trace } from './api';
-import { anchorLabel, errorMessage, fetchFlow, fetchStatus, fetchTrace } from './api';
+import type { Flow, Pipeline, PipelineRun, PipelineRunDetail, Status, Trace } from './api';
+import { anchorLabel, errorMessage, fetchFlow, fetchPipelines, fetchPipelineRun, fetchPipelineRuns, fetchStatus, fetchTrace } from './api';
 import DetailSheet from './components/DetailSheet';
 import type { DetailNode } from './components/DetailSheet';
 import GraphView from './components/GraphView';
 import ListView from './components/ListView';
+import PipelinesView from './components/PipelinesView';
 import Schedules from './components/Schedules';
 import SequenceView from './components/SequenceView';
 import Shell from './components/Shell';
@@ -79,6 +80,13 @@ export default function App() {
   // step only has to call `setSelected`.
   const [selected, setSelected] = useState<DetailNode | null>(null);
 
+  const [pipelines, setPipelines] = useState<Pipeline[] | null>(null);
+  const [pipelineRuns, setPipelineRuns] = useState<PipelineRun[] | null>(null);
+  const [selectedRun, setSelectedRun] = useState<PipelineRunDetail | null>(null);
+  const [pipelineError, setPipelineError] = useState<string | null>(null);
+  const [selectedPipeline, setSelectedPipeline] = useState<string | null>(null);
+  const [pipelinesLoading, setPipelinesLoading] = useState(false);
+
   const flowInflight = useRef(false);
   const flowLast = useRef(0);
   const traceInflight = useRef(false);
@@ -118,17 +126,60 @@ export default function App() {
     }
   }, []);
 
+  const loadPipelines = useCallback(async () => {
+    setPipelinesLoading(true);
+    try {
+      const next = await fetchPipelines();
+      setPipelines(next);
+      setPipelineError(null);
+      if (selectedPipeline == null && next.length) {
+        setSelectedPipeline(next[0].slug);
+      }
+    } catch (error) {
+      setPipelineError(errorMessage(error));
+    } finally {
+      setPipelinesLoading(false);
+    }
+  }, [selectedPipeline]);
+
+  const loadPipelineRuns = useCallback(async (slug: string) => {
+    if (!slug) return;
+    try {
+      const next = await fetchPipelineRuns(slug, 50);
+      setPipelineRuns(next);
+      setPipelineError(null);
+    } catch (error) {
+      setPipelineError(errorMessage(error));
+    }
+  }, []);
+
+  const loadPipelineRun = useCallback(async (id: number | string) => {
+    try {
+      const next = await fetchPipelineRun(id);
+      setSelectedRun(next);
+      setPipelineError(null);
+    } catch (error) {
+      setPipelineError(errorMessage(error));
+    }
+  }, []);
+
   // Latest state, read from the 10 s tick without re-creating the interval.
   const flowTick = useCallback(() => loadFlow(per, topic), [loadFlow, per, topic]);
   const traceTick = useCallback(() => (anchorKey ? loadTrace(anchorKey) : undefined), [loadTrace, anchorKey]);
+  const pipelineTick = useCallback(() => {
+    void loadPipelines();
+    if (selectedPipeline) void loadPipelineRuns(selectedPipeline);
+  }, [loadPipelines, loadPipelineRuns, selectedPipeline]);
   const viewRef = useRef(view);
   const anchorRef = useRef(anchorKey);
   const flowTickRef = useRef(flowTick);
   const traceTickRef = useRef(traceTick);
+  const pipelineTickRef = useRef(pipelineTick);
   viewRef.current = view;
   anchorRef.current = anchorKey;
   flowTickRef.current = flowTick;
   traceTickRef.current = traceTick;
+  pipelineTickRef.current = pipelineTick;
 
   useEffect(() => {
     let alive = true;
@@ -142,6 +193,7 @@ export default function App() {
         // The sequence and the trace ride the same tick as the page refresh;
         // otherwise they would only move on a tab change or an anchor click.
         if (viewRef.current === 'seq') void flowTickRef.current();
+        if (viewRef.current === 'pipelines') void pipelineTickRef.current();
         if (anchorRef.current) void traceTickRef.current();
       } catch (error) {
         if (!alive) return;
@@ -176,12 +228,23 @@ export default function App() {
     if (view === 'seq') void flowTick();
   }, [view, flowTick]);
 
+  // Entering the Pipelines tab loads the list (and the selected pipeline's runs)
+  // right away instead of waiting for the next 10 s tick.
+  useEffect(() => {
+    if (view === 'pipelines') void pipelineTick();
+  }, [view, pipelineTick]);
+
   // A chosen anchor is written and loaded immediately (a user pick beats the guard).
   useEffect(() => {
     if (!anchorKey) return;
     writeKey(LS_ANCHOR, anchorKey);
     void loadTrace(anchorKey, true);
   }, [anchorKey, loadTrace]);
+
+  // Selecting a pipeline loads its runs right away.
+  useEffect(() => {
+    if (selectedPipeline) void loadPipelineRuns(selectedPipeline);
+  }, [selectedPipeline, loadPipelineRuns]);
 
   // With no stored anchor, the newest one the proxy extracted becomes the pick.
   useEffect(() => {
@@ -233,6 +296,19 @@ export default function App() {
             error={flowError}
             onPer={onPer}
             onTopic={onTopic}
+          />
+        ) : null}
+        {view === 'pipelines' ? (
+          <PipelinesView
+            pipelines={pipelines}
+            runs={pipelineRuns}
+            selectedRun={selectedRun}
+            error={pipelineError}
+            loading={pipelinesLoading}
+            selectedPipeline={selectedPipeline}
+            onSelectPipeline={setSelectedPipeline}
+            onSelectRun={(id) => void loadPipelineRun(id)}
+            onCloseDetail={() => setSelectedRun(null)}
           />
         ) : null}
         <Schedules activities={status?.activities ?? []} />
