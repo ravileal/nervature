@@ -2,6 +2,7 @@ import { Badge } from '@ravileal/ui/components/Badge';
 import { Section } from '@ravileal/ui/components/Card';
 import EmptyState from '@ravileal/ui/components/EmptyState';
 import { ListRow } from '@ravileal/ui/components/ListScreen';
+import { SegmentedControl } from '@ravileal/ui/components/SegmentedControl';
 import StatusDot from '@ravileal/ui/components/StatusDot';
 import ToneText from '@ravileal/ui/components/ToneText';
 import type { Tone } from '@ravileal/ui';
@@ -12,6 +13,7 @@ import type { Pipeline, PipelineRun, PipelineRunDetail } from '../api';
 import { rel } from '../format';
 import DetailSheet from './DetailSheet';
 import type { DetailNode } from './DetailSheet';
+import PipelineDiagram from './PipelineDiagram';
 
 export interface PipelinesViewProps {
   pipelines?: Pipeline[] | null;
@@ -66,16 +68,23 @@ function toDetailNode(detail: PipelineRunDetail): DetailNode {
   };
 }
 
+const MODE_TABS = [
+  { value: 'list', label: 'Lista' },
+  { value: 'diagram', label: 'Diagrama' },
+];
+
 export default function PipelinesView(props: PipelinesViewProps) {
   const { pipelines, runs, selectedRun, error, loading, selectedPipeline } = props;
   const { onSelectPipeline, onSelectRun, onCloseDetail } = props;
   const pipelineList = Array.isArray(pipelines) ? pipelines : [];
   const runList = Array.isArray(runs) ? runs : [];
+  const [mode, setMode] = useState<'list' | 'diagram'>('list');
 
   const [internalSelected, setInternalSelected] = useState<string | null>(pipelineList[0]?.slug ?? null);
 
   const currentPipeline =
     selectedPipeline != null ? selectedPipeline : internalSelected;
+  const selectedPipelineObj = pipelineList.find((p) => p.slug === currentPipeline) ?? pipelineList[0] ?? null;
 
   const notifyPipeline = (slug: string) => {
     setInternalSelected(slug);
@@ -93,6 +102,15 @@ export default function PipelinesView(props: PipelinesViewProps) {
   return (
     <>
       <Section title="Pipelines" contentClassName="hub-flush">
+        <div style={{ padding: '8px 20px' }}>
+          <SegmentedControl
+            items={MODE_TABS}
+            value={mode}
+            onChange={(next) => setMode(next as 'list' | 'diagram')}
+            ariaLabel="pipeline view mode"
+            size="sm"
+          />
+        </div>
         {loading ? (
           <div className="hub-empty-row">loading pipelines…</div>
         ) : pipelineList.length ? (
@@ -133,6 +151,10 @@ export default function PipelinesView(props: PipelinesViewProps) {
           <EmptyState title="no pipelines declared" description="declare a pipeline in config and it shows up here" />
         )}
       </Section>
+
+      {mode === 'diagram' ? (
+        <PipelineDiagram pipeline={selectedPipelineObj} run={selectedRun} error={error} loading={loading} />
+      ) : null}
 
       <Section title="Runs" contentClassName="hub-flush">
         {loading ? (

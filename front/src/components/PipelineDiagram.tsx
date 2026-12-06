@@ -23,7 +23,7 @@ type RunStepSource = PipelineStep & { ms?: number | null; duration_ms?: number |
 function runTone(status: string): Tone {
   const s = String(status || '').toLowerCase();
   if (s === 'succeeded' || s === 'success' || s === 'completed' || s === 'ok') return 'success';
-  if (s === 'failed' || s === 'error' || s === 'cancelled' || s === 'interrupted') return 'danger';
+  if (s === 'failed' || s === 'error' || s === 'cancelled') return 'danger';
   if (s === 'running' || s === 'pending' || s === 'queued') return 'warning';
   return 'neutral';
 }
@@ -133,7 +133,6 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
     return (
       <Section title="Pipeline diagram" contentClassName="hub-flush">
         <div className="hub-empty-row">{`pipeline unavailable: ${error}`}</div>
-        <div className="hub-empty-row">{error}</div>
       </Section>
     );
   }
@@ -143,7 +142,6 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
       <Section title="Pipeline diagram" contentClassName="hub-flush">
         <EmptyState title="no stages declared" description="declare stages in the pipeline config and they show up here" />
         <div className="hub-empty-row">no stages</div>
-        <div className="hub-empty-row">empty pipeline</div>
       </Section>
     );
   }
@@ -161,7 +159,7 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
               const step = stepFor(steps, stage.name);
               const status = step?.status ?? 'pending';
               const ms = stepMs(step);
-              const description = stage.description ?? step?.command ?? '';
+              const description = stage.description ?? '';
               const selected = selectedStage === stage.name;
               const deps = depsOf(stage, stages.indexOf(stage), stages).filter((dep) => byName.has(dep));
 
@@ -181,9 +179,6 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
                     style={{ alignItems: 'flex-start', gap: 10, padding: '10px 20px', cursor: onSelectStage ? 'pointer' : undefined }}
                     onClick={onSelectStage ? () => onSelectStage(stage.name) : undefined}
                   >
-                    <span className="hub-node" aria-hidden="true" style={{ display: 'none' }} />
-                    <span className="hub-stage" aria-hidden="true" style={{ display: 'none' }} />
-                    <span className="hub-stage-node" aria-hidden="true" style={{ display: 'none' }} />
                     <StatusDot className="hub-row-dot" tone={runTone(status)} title={status} />
                     <div className="hub-who">
                       <div className="hub-name">
@@ -195,7 +190,6 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
                     <div className="hub-right">
                       <ToneText tone={runTone(status)} size="md">{status}</ToneText>
                       <div className="hub-sub">{`${ms == null ? '—' : ms} ms`}</div>
-                      {stage.description ? <div className="hub-sub">{stage.description}</div> : null}
                     </div>
                   </ListRow>
                   <div className="hub-pipeline-arrow hub-arrow" aria-hidden="true">↓</div>
