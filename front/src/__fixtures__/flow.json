@@ -1,0 +1,59 @@
+{
+  "per_topic": 3,
+  "events_total": 3,
+  "events": [
+    {
+      "id": 101,
+      "topic": "media.episode",
+      "received_em": "2026-11-07T19:59:30Z",
+      "source": { "kind": "activity", "name": "health" },
+      "cause": null,
+      "deliveries": [
+        {
+          "id": 900,
+          "subscriber": "plex-refresh",
+          "kind": "webhook",
+          "status": "delivered",
+          "attempts": 1,
+          "ms": 120,
+          "exit_code": null
+        },
+        {
+          "id": 901,
+          "subscriber": "transcode",
+          "kind": "command",
+          "status": "temporary_failure",
+          "attempts": 2,
+          "ms": 2310,
+          "exit_code": 1
+        }
+      ]
+    },
+    {
+      "id": 102,
+      "topic": "media.episode",
+      "received_em": "2026-11-07T19:58:00Z",
+      "source": { "kind": "command", "name": "transcode" },
+      "cause": { "event_id": 101, "subscriber": "transcode" },
+      "deliveries": [
+        {
+          "id": 902,
+          "subscriber": "plex-refresh",
+          "kind": "webhook",
+          "status": "pending",
+          "attempts": 0,
+          "ms": null,
+          "exit_code": null
+        }
+      ]
+    },
+    {
+      "id": 103,
+      "topic": "sample.tick",
+      "received_em": "2026-11-07T19:57:00Z",
+      "source": { "kind": "http", "name": null },
+      "cause": null,
+      "deliveries": []
+    }
+  ]
+}

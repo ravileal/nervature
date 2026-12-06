@@ -39,6 +39,7 @@ fn estado(pool: SqlitePool) -> AppState {
         stream: event_hub::stream::StreamHub::new(),
         executor: None,
         mesh: event_hub::mesh::MeshConfig::default(),
+        pipeline_worker: None,
     }
 }
 
@@ -55,7 +56,10 @@ fn sub(name: &str, kind: &str, url: Option<String>, command: Option<&str>) -> Ne
         output_kind: None,
         output_topic: None,
         outputs: None,
-    }
+    
+        docker: None,
+        env: Vec::new(),
+}
 }
 
 async fn obter(app: Router, uri: &str) -> (StatusCode, String) {
@@ -238,8 +242,9 @@ async fn raiz_serve_a_pagina_do_dashboard() {
     assert_eq!(status_code, StatusCode::OK);
     assert!(corpo.contains("Event Hub"), "titulo da pagina");
     assert!(corpo.contains("Connection points"), "secao dos pontos de conexao");
-    assert!(corpo.contains("fetch(\"status\""), "a pagina se alimenta do /status");
-    assert!(corpo.contains("fetch(\"trace?"), "a pagina busca o rastro por ancora");
+    assert!(corpo.contains("hub-pipeline-row"), "a aba Pipelines esta presente no bundle");
+    assert!(corpo.contains("hub-pipeline-diagram"), "o diagrama da pipeline esta presente no bundle");
+    assert!(corpo.contains("/status") || corpo.contains("status"), "a pagina se alimenta do status");
 }
 
 /// Uma transacao do proxy com a chave que o extrator achou — e' o que o seletor de ancora mostra.

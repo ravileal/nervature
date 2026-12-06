@@ -60,6 +60,7 @@ fn new_activity(name: &str, topic: &str, schedule: ActivitySchedule) -> NewActiv
         description: None,
         action: None,
         topic: Some(topic.to_string()),
+        pipeline: None,
         payload: Some(Some(json!({"scope": "all"}))),
         headers: Some(Some(json!({"x-source": "scheduler"}))),
         schedule: Some(schedule),
@@ -103,7 +104,10 @@ fn webhook_subscriber(url: &str) -> NewSubscriberRequest {
         output_kind: None,
         output_topic: None,
         outputs: None,
-    }
+    
+        docker: None,
+        env: Vec::new(),
+}
 }
 
 /// A one-endpoint HTTP server that answers `200 OK` and keeps the raw requests it saw.
@@ -191,6 +195,7 @@ fn spawn_dispatcher(pool: &SqlitePool, fila: FilaAviso) {
             timeout_ms: 5_000,
             env: Vec::new(),
             scripts: String::new(),
+            stack_dir: String::new(),
             run_timeout_max_ms: 60_000,
         },
         stream: event_hub::stream::StreamHub::new(),

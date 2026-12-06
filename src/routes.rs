@@ -23,6 +23,56 @@ pub struct EventsConfig {
     /// means "no scheduling declared", which is exactly today's behaviour.
     #[serde(default)]
     pub activities: Vec<ActivityConfig>,
+    /// Declarative pipelines (section `pipelines`): upserted by `slug` in the boot.
+    ///
+    /// `#[serde(default)]` keeps every file written before this section existed valid — absent
+    /// means "this file does not manage pipelines", so nothing is disabled.
+    #[serde(default)]
+    pub pipelines: Vec<PipelineConfig>,
+}
+
+/// One pipeline of the `pipelines` section: an ordered list of stages run as commands.
+///
+/// The stages are sequential in M2a. `slug` is the identity the reconcile matches on, so it must
+/// follow the same format as an activity slug.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PipelineConfig {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub stages: Vec<StageConfig>,
+    /// Named environment variable sets. A run can select one via input.environment.
+    #[serde(default)]
+    pub environments: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// One stage of a pipeline. `command` follows the same regex as `POST /run`; `outputs` reuse the
+/// subscriber sink shape and rules.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StageConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub docker: bool,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub outputs: Vec<crate::outputs::OutputSink>,
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
+    #[serde(default)]
+    pub backoff_ms: Option<u64>,
+    /// Stages that must succeed before this one starts. Empty means "after the previous stage"
+    /// (linear default), preserving the original sequential behavior.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// When true the stage pauses for manual approval instead of executing a command.
+    #[serde(default)]
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -76,6 +126,12 @@ pub struct SubscriberConfig {
     /// Declarar junto do par legado acima é ambíguo e recusa o boot.
     #[serde(default)]
     pub outputs: Option<Vec<crate::outputs::OutputSink>>,
+    /// Gives the executor container the Docker socket (rw) and the stack dir (ro at `/stack`).
+    #[serde(default)]
+    pub docker: bool,
+    /// Names of hub environment variables forwarded into this subscriber's command container.
+    #[serde(default)]
+    pub env: Vec<String>,
 }
 
 fn default_kind() -> String {
@@ -96,13 +152,18 @@ pub struct ActivityConfig {
     /// `^[a-z0-9][a-z0-9-]{0,63}$`. Identidade estável: the reconcile casa por aqui.
     pub slug: String,
     pub name: String,
-    pub topic: String,
+    /// Required for `publish_event`; optional (and normally absent) for `run_pipeline`.
+    #[serde(default)]
+    pub topic: Option<String>,
     pub schedule: ActivitySchedule,
     #[serde(default)]
     pub description: Option<String>,
-    /// `publish_event` when absent (the only action the scheduler implements today).
+    /// `publish_event` (the default) or `run_pipeline`.
     #[serde(default)]
     pub action: Option<String>,
+    /// Pipeline slug for `run_pipeline`; ignored otherwise.
+    #[serde(default)]
+    pub pipeline: Option<String>,
     #[serde(default)]
     pub payload: Option<Value>,
     #[serde(default)]
@@ -125,6 +186,31 @@ pub enum ErrorRotas {
     ProdutorDesconhecido(String),
     ProdutorAmbiguo,
     SemTopicoPadrao,
+}
+
+/// `^[a-z0-9][a-z0-9._-]*$`, 1..=64 chars. Same rule as `POST /run`: the name becomes `argv[1]`
+/// of the runner and never goes through a shell. Single source for the config and the route.
+pub fn comando_valido(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes[1..]
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
+}
+
+/// `^[a-z0-9][a-z0-9-]{0,63}$`: the stable identity format of activities, reused by pipelines.
+pub fn slug_valido(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
 /// Outcome of the resolution: the topics, the origem and the payload already mapeado.
@@ -189,45 +275,157 @@ impl EventsConfig {
     /// O producer and fire-and-forget: publicar in topic not_found returns 404 and the event
     /// if perde. Melhor not subir of the that subir cego (foi like this that the event `Rename` if
     /// perdia before of the topic `file.renamed` existir).
+    ///
+    /// The `pipelines` section is always validated, even without `topics`: a pipeline-only file is
+    /// a valid config, but a stage that points at a missing output topic or carries an invalid
+    /// command is still refused at boot.
     pub fn validate(&self) -> Result<(), String> {
-        if self.topics.is_empty() {
-            return Ok(());
-        }
-        let mut faltando: BTreeSet<&str> = BTreeSet::new();
-        for producer in self.producers.values() {
-            for topics in producer.routes.values() {
-                for topic in topics {
+        if !self.topics.is_empty() {
+            let mut faltando: BTreeSet<&str> = BTreeSet::new();
+            for producer in self.producers.values() {
+                for topics in producer.routes.values() {
+                    for topic in topics {
+                        if !self.topics.contains_key(topic) {
+                            faltando.insert(topic);
+                        }
+                    }
+                }
+            }
+            // Atividade apontando para topico que nao existe agenda um slot que morre em
+            // `topic_not_found` a cada tick — sem erro no boot e sem event entregue. Melhor recusar.
+            for activity in &self.activities {
+                // Only `publish_event` needs a topic; `run_pipeline` publishes nothing.
+                if activity.action.as_deref().unwrap_or("publish_event") != "run_pipeline" {
+                    let topic = activity.topic.as_deref().unwrap_or_default();
                     if !self.topics.contains_key(topic) {
                         faltando.insert(topic);
                     }
                 }
             }
+            if let Some(default) = self
+                .default_topic
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !self.topics.contains_key(default) {
+                    faltando.insert(default);
+                }
+            }
+            if !faltando.is_empty() {
+                return Err(format!(
+                    "topics citados in the routes but ausentes of secao `topics`: {}",
+                    faltando.into_iter().collect::<Vec<_>>().join(", ")
+                ));
+            }
         }
-        // Atividade apontando para topico que nao existe agenda um slot que morre em
-        // `topic_not_found` a cada tick — sem erro no boot e sem event entregue. Melhor recusar.
         for activity in &self.activities {
-            if !self.topics.contains_key(&activity.topic) {
-                faltando.insert(&activity.topic);
+            match activity.action.as_deref().unwrap_or("publish_event") {
+                "publish_event" => {
+                    if activity.topic.as_deref().unwrap_or_default().trim().is_empty() {
+                        return Err(format!(
+                            "activity '{}': topic is required for publish_event",
+                            activity.slug
+                        ));
+                    }
+                }
+                "run_pipeline" => {
+                    let Some(pipeline) = activity
+                        .pipeline
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|slug| !slug.is_empty())
+                    else {
+                        return Err(format!(
+                            "activity '{}': pipeline is required for run_pipeline",
+                            activity.slug
+                        ));
+                    };
+                    if !self.pipelines.iter().any(|p| p.slug == pipeline) {
+                        return Err(format!(
+                            "activity '{}': pipeline '{}' is not declared in `pipelines`",
+                            activity.slug, pipeline
+                        ));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "activity '{}': unsupported action '{other}'",
+                        activity.slug
+                    ))
+                }
             }
         }
-        if let Some(default) = self
-            .default_topic
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !self.topics.contains_key(default) {
-                faltando.insert(default);
+        self.validate_pipelines()
+    }
+
+    /// At least one declarative section owns the boot reconcile. An empty file keeps the old
+    /// behaviour (no provisioning at all).
+    pub fn has_declarative_section(&self) -> bool {
+        !self.topics.is_empty() || !self.activities.is_empty() || !self.pipelines.is_empty()
+    }
+
+    fn validate_pipelines(&self) -> Result<(), String> {
+        let mut slugs: BTreeSet<&str> = BTreeSet::new();
+        for pipeline in &self.pipelines {
+            if !slug_valido(&pipeline.slug) {
+                return Err(format!(
+                    "pipeline '{}': slug invalid (use ^[a-z0-9][a-z0-9-]{{0,63}}$)",
+                    pipeline.slug
+                ));
+            }
+            // The slug is the identity of the row: a duplicate in the file would make the second
+            // boot fight the first (and the upsert would silently keep only the last one).
+            if !slugs.insert(pipeline.slug.as_str()) {
+                return Err(format!(
+                    "pipeline '{}': declared twice in the section `pipelines`",
+                    pipeline.slug
+                ));
+            }
+            if pipeline.stages.is_empty() {
+                return Err(format!(
+                    "pipeline '{}': at least one stage is required",
+                    pipeline.slug
+                ));
+            }
+
+            let mut stages: BTreeSet<&str> = BTreeSet::new();
+            for stage in &pipeline.stages {
+                let name = stage.name.trim();
+                if name.is_empty() {
+                    return Err(format!(
+                        "pipeline '{}': stage name is required",
+                        pipeline.slug
+                    ));
+                }
+                if !stages.insert(name) {
+                    return Err(format!(
+                        "pipeline '{}': stage '{}' declared twice",
+                        pipeline.slug, name
+                    ));
+                }
+                if !comando_valido(&stage.command) {
+                    return Err(format!(
+                        "pipeline '{}' stage '{}': command invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
+                        pipeline.slug, name
+                    ));
+                }
+                // Same rules as `outputs.rs` (kind, topic format, duplicates)...
+                let sinks = crate::outputs::validate(&stage.outputs)
+                    .map_err(|e| format!("pipeline '{}' stage '{}': {e}", pipeline.slug, name))?;
+                // ...and every output topic must be declared, event or stream: otherwise the
+                // stdout of a stage would land in a topic nobody provisioned (silent loss).
+                for sink in &sinks {
+                    if !self.topics.contains_key(&sink.topic) {
+                        return Err(format!(
+                            "pipeline '{}' stage '{}': output topic '{}' does not exist in the `topics` section",
+                            pipeline.slug, name, sink.topic
+                        ));
+                    }
+                }
             }
         }
-        if faltando.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "topics citados in the routes but ausentes of secao `topics`: {}",
-                faltando.into_iter().collect::<Vec<_>>().join(", ")
-            ))
-        }
+        Ok(())
     }
 
     fn escolher_producer(&self, origem: Option<&str>) -> Result<(String, &Producer), ErrorRotas> {
@@ -360,7 +558,7 @@ mod tests {
         c.activities.push(ActivityConfig {
             slug: "tick".to_string(),
             name: "Tick".to_string(),
-            topic: "nao.declarado".to_string(),
+            topic: Some("nao.declarado".to_string()),
             schedule: crate::models::ActivitySchedule {
                 kind: "interval".to_string(),
                 interval_minutes: Some(1),
@@ -372,6 +570,7 @@ mod tests {
             },
             description: None,
             action: None,
+            pipeline: None,
             payload: None,
             headers: None,
             tags: None,

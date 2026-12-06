@@ -9,6 +9,7 @@ pub mod migration;
 pub mod proxied;
 pub mod topics;
 pub mod activities;
+pub mod pipelines;
 pub mod flow;
 pub mod mesh;
 
@@ -19,6 +20,13 @@ pub use migration::*;
 pub use proxied::*;
 pub use topics::*;
 pub use activities::*;
+// Explicit list: `finish_run` and `list_runs` already belong to `activities` at this root.
+// The pipeline versions stay at `db::pipelines::finish_run` / `db::pipelines::list_runs`.
+pub use pipelines::{
+    add_step_attempt, claim_next_run, create_run, disable_pipeline, finish_step, get_run_detail,
+    list_pipelines, normalize_stages, recover_running, start_step, upsert_pipeline,
+    DEFAULT_BACKOFF_MS, DEFAULT_MAX_ATTEMPTS, Pipeline, Run, RunDetail, Step, StepAttempt,
+};
 pub use flow::*;
 
 pub fn now() -> String {

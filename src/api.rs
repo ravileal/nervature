@@ -25,7 +25,7 @@ use crate::destinations::command;
 use crate::destinations::{DeliveryContext, Executor};
 use crate::ingest::{self, ErrorIngest};
 use crate::models::{NewSubscriberRequest, NewTipoRequest};
-use crate::routes::EventsConfig;
+use crate::routes::{comando_valido, EventsConfig};
 use crate::service::{self, ErrorIngestao};
 
 #[derive(Clone)]
@@ -51,6 +51,9 @@ pub struct AppState {
     pub executor: Option<Arc<DeliveryContext>>,
     /// Mesh config (opt-in). No behavior change when disabled.
     pub mesh: crate::mesh::MeshConfig,
+    /// Shared coordinator used by the activity scheduler and the manual `/pipelines/.../run` API.
+    /// `None` in tests that do not trigger pipelines; the binary always fills it.
+    pub pipeline_worker: Option<Arc<crate::pipelines::PipelineWorker>>,
 }
 
 impl AppState {
@@ -86,7 +89,8 @@ pub fn router(state: AppState) -> Router {
         .route("/stream/{topic}", post(publish_stream))
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
-        .merge(crate::api_activities::router());
+        .merge(crate::api_activities::router())
+        .merge(crate::api_pipelines::router());
 
     let app = if state.mesh.enabled() {
         app.merge(crate::api_mesh::router())
@@ -104,7 +108,7 @@ fn error_internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
     )
 }
 
-fn json_status<T: Serialize>(status: StatusCode, value: &T) -> (StatusCode, Json<Value>) {
+pub(crate) fn json_status<T: Serialize>(status: StatusCode, value: &T) -> (StatusCode, Json<Value>) {
     match serde_json::to_value(value) {
         Ok(value) => (status, Json(value)),
         Err(e) => {
@@ -280,6 +284,7 @@ async fn create_subscriber(
                     "output_kind": subscriber.output_kind,
                     "output_topic": subscriber.output_topic,
                     "outputs": sinks,
+                    "env": crate::models::normalize_env(&req.env),
                 })),
             )
         }
@@ -465,15 +470,8 @@ struct RunValidado {
 }
 
 /// `^[a-z0-9][a-z0-9._-]*$`, 1..=64 chars. O nome vira `argv[1]` do runner, nunca passa por shell.
-fn comando_valido(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
-        && bytes[1..].iter().all(|b| {
-            matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_')
-        })
-}
-
+///
+/// The implementation lives in `routes` so the config validation and this route share one rule.
 fn validar_run(
     req: RunRequest,
     timeout_default_ms: u64,
@@ -578,7 +576,7 @@ async fn run_command(State(state): State<AppState>, body: Bytes) -> Response {
             serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string()),
         ),
     ];
-    env.extend(command::env_do_executor(&ctx.config));
+    env.extend(command::env_do_executor(&ctx.config, &[]));
 
     let run = command::execute(
         &ctx.executor,

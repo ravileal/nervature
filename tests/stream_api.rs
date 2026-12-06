@@ -49,6 +49,7 @@ fn estado(pool: SqlitePool, stream: StreamHub) -> AppState {
         stream,
         executor: None,
         mesh: event_hub::mesh::MeshConfig::default(),
+        pipeline_worker: None,
     }
 }
 
@@ -240,7 +241,10 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
             output_kind: Some("stream".to_string()),
             output_topic: Some("anime.progress".to_string()),
             outputs: None,
-        },
+        
+            docker: None,
+        env: Vec::new(),
+},
     )
     .await
     .expect("criando subscriber");
@@ -258,6 +262,7 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
             timeout_ms: 10_000,
             env: Vec::new(),
             scripts: String::new(),
+            stack_dir: String::new(),
             run_timeout_max_ms: 60_000,
         },
         stream: stream.clone(),

@@ -1,0 +1,48 @@
+{
+  "kind": "tvdb",
+  "valor": "371310",
+  "chaves_relacionadas": ["0123456789abcdef0123456789abcdef01234567"],
+  "relacionadas": [
+    {
+      "kind": "torrent",
+      "valor": "0123456789abcdef0123456789abcdef01234567"
+    }
+  ],
+  "linha_do_tempo": [
+    {
+      "quando": "2026-11-07T19:58:00Z",
+      "fonte": "proxy",
+      "o_que": "GET /api/v3/series/371310",
+      "quem": "seerr",
+      "para": "sonarr",
+      "detalhe": "HTTP 200",
+      "ms": 120,
+      "ids": [["tvdb", "371310"]]
+    },
+    {
+      "quando": "2026-11-07T19:58:00.500Z",
+      "fonte": "hub",
+      "o_que": "Command: SeriesAdd",
+      "quem": "sonarr",
+      "para": "media.episode",
+      "detalhe": "delivered to plex-refresh",
+      "ms": null,
+      "ids": []
+    },
+    {
+      "quando": "2026-11-07T19:58:01Z",
+      "fonte": "entrega",
+      "o_que": "plex-refresh",
+      "quem": "media.episode",
+      "para": "plex-refresh",
+      "detalhe": "HTTP 200",
+      "ms": 340,
+      "ids": []
+    }
+  ],
+  "do_proxy": 1,
+  "do_hub": 1,
+  "do_entregas": 1,
+  "correlacionado": true,
+  "avisos": ["um elo sem duração: evento do hub tem carimbo, não duração"]
+}

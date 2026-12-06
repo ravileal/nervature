@@ -1,0 +1,873 @@
+//! Coordinator of declarative pipelines: claim queued runs, execute their stages sequentially,
+//! record every attempt and publish the declared outputs.
+//!
+//! The worker owns no storage of its own: `db::pipelines` is the state machine, the shared
+//! `DeliveryContext` is the executor, and `FilaAviso` is only a latency hint. At most `max_runs`
+//! runs are in flight in this process (semaphore) and at most one per pipeline (the partial
+//! unique index in `claim_next_run`). A lost notification costs two seconds of polling, never a
+//! stuck run.
+
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::FutureExt;
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
+use tracing::{error, info, warn};
+
+use crate::cache::SubscriberCache;
+use crate::db;
+use crate::destinations::command::{self, Capture};
+use crate::destinations::DeliveryContext;
+use crate::fila::FilaAviso;
+use crate::outputs::{self, OutputSink};
+use crate::routes::StageConfig;
+use crate::service;
+use crate::stream;
+
+/// Fallback polling interval: the normal path is the in-memory notification.
+pub const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
+
+/// Conservative default: each in-flight run can hold a SQLite connection and a container.
+pub const MAX_RUNS_PADRAO: usize = 2;
+
+/// The worker handle. Dropping it asks the background loop to stop; `shutdown()` also waits.
+pub struct PipelineWorker {
+    pool: SqlitePool,
+    fila: FilaAviso,
+    ctx: Arc<DeliveryContext>,
+    max_runs: usize,
+    shutdown: watch::Sender<bool>,
+    /// Behind a mutex so the shared `Arc<PipelineWorker>` held by the API and the scheduler can
+    /// still await the loop once at shutdown.
+    task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Detached run tasks. Tracked so `shutdown()` can drain runs that are still in flight.
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl PipelineWorker {
+    /// Starts the loop with its own shutdown channel. Use `spawn_with_shutdown` to tie it to the
+    /// process-wide `encerrar` signal.
+    pub fn spawn(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+    ) -> Self {
+        Self::new(pool, ctx, fila, max_runs, None)
+    }
+
+    /// Same as `spawn`, but the external `watch` also stops the loop (the binary's shutdown).
+    pub fn spawn_with_shutdown(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        encerrar: watch::Receiver<bool>,
+    ) -> Self {
+        Self::new(pool, ctx, fila, max_runs, Some(encerrar))
+    }
+
+    fn new(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        encerrar: Option<watch::Receiver<bool>>,
+    ) -> Self {
+        let max_runs = max_runs.max(1);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+
+        // The process shutdown is a one-way bridge into the loop's own channel, so the loop only
+        // ever has to select on one `watch`. An already-closed receiver stops it before boot.
+        if let Some(mut encerrar) = encerrar {
+            if *encerrar.borrow() {
+                let _ = shutdown.send(true);
+            } else {
+                let tx = shutdown.clone();
+                tokio::spawn(async move {
+                    let _ = encerrar.changed().await;
+                    let _ = tx.send(true);
+                });
+            }
+        }
+
+        let loop_pool = pool.clone();
+        let loop_ctx = ctx.clone();
+        let loop_fila = fila.clone();
+        let cache = Arc::new(SubscriberCache::new());
+        let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn(run_loop(
+            loop_pool,
+            loop_ctx,
+            loop_fila,
+            cache.clone(),
+            max_runs,
+            shutdown_rx,
+            tasks.clone(),
+        ));
+        info!(max_runs, "pipeline worker: awaiting queued runs");
+
+        Self {
+            pool,
+            fila,
+            ctx,
+            max_runs,
+            shutdown,
+            task: Arc::new(Mutex::new(Some(task))),
+            tasks,
+        }
+    }
+
+    /// Wakes the loop immediately after a run enters the queue. Safe to call many times.
+    pub fn notify(&self) {
+        self.fila.acordar();
+    }
+
+    /// Number of runs this worker is allowed to have in flight. Exposed for diagnostics.
+    pub fn max_runs(&self) -> usize {
+        self.max_runs
+    }
+
+    /// Number of run tasks still in flight. Finished handles are pruned on read.
+    pub fn active_runs(&self) -> usize {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|err| err.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.len()
+    }
+
+    /// The shared executor context, the same instance the background loop uses.
+    pub fn context(&self) -> &Arc<DeliveryContext> {
+        &self.ctx
+    }
+
+    /// Stops the loop, then drains every in-flight run. The shared pool/executor are untouched.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown.send(true);
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+        // The loop has stopped, so no new run task can be spawned after this point.
+        loop {
+            let task = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .pop();
+            match task {
+                Some(task) => {
+                    let _ = task.await;
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Boot recovery: runs and steps left `running` become `interrupted`; queued runs stay queued.
+    /// Returns the number of interrupted runs. Called by the binary after migrations and before
+    /// the worker starts, so no half-executed run is resumed on its own.
+    pub async fn recover_on_boot(pool: &SqlitePool) -> usize {
+        db::pipelines::recover_running(pool).await
+    }
+
+    /// Enqueues a run for an enabled pipeline and wakes the worker. Returns the run id; a replay
+    /// of the same trigger key returns the existing id without rewriting its input or status.
+    ///
+    /// `trigger_key` is taken from `input.trigger_key` when present. Otherwise `activity` builds
+    /// `activity:<slug>:<input.scheduled_for>` (the activity slot idempotency), and any other
+    /// trigger — including `manual` — gets a fresh `manual:<uuid>` / `<trigger>:<uuid>` key.
+    pub async fn request(&self, pipeline_slug: &str, trigger: &str, input: Value) -> Result<i64> {
+        let pipeline_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM pipelines WHERE slug = ? AND enabled = 1")
+                .bind(pipeline_slug)
+                .fetch_optional(&self.pool)
+                .await
+                .with_context(|| format!("resolvendo o pipeline {pipeline_slug}"))?;
+        let pipeline_id =
+            pipeline_id.ok_or_else(|| anyhow!("pipeline_not_enabled: {pipeline_slug}"))?;
+
+        let trigger_key = trigger_key_for(pipeline_slug, trigger, &input);
+        let input_text = if input.is_null() {
+            None
+        } else {
+            Some(input.to_string())
+        };
+        let run = db::pipelines::create_run(
+            &self.pool,
+            pipeline_id,
+            trigger,
+            &trigger_key,
+            input_text.as_deref(),
+        )
+        .await?;
+        self.notify();
+        Ok(run.id)
+    }
+}
+
+impl Drop for PipelineWorker {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+/// Stable identity of a trigger, exported so the scheduler and the manual API can predict it.
+pub fn trigger_key_for(pipeline_slug: &str, trigger: &str, input: &Value) -> String {
+    if let Some(key) = input
+        .get("trigger_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        return key.to_string();
+    }
+
+    match trigger.trim() {
+        "activity" => {
+            let slot = input
+                .get("scheduled_for")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|slot| !slot.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(command::novo_id_run);
+            format!("activity:{pipeline_slug}:{slot}")
+        }
+        "" => format!("manual:{}", command::novo_id_run()),
+        other => format!("{other}:{}", command::novo_id_run()),
+    }
+}
+
+/// Single coordinator loop. The permit is acquired BEFORE the claim: claiming a run and then
+/// waiting for a slot would leave it `running` while doing nothing.
+async fn run_loop(
+    pool: SqlitePool,
+    ctx: Arc<DeliveryContext>,
+    fila: FilaAviso,
+    cache: Arc<SubscriberCache>,
+    max_runs: usize,
+    mut shutdown: watch::Receiver<bool>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+) {
+    let semaphore = Arc::new(Semaphore::new(max_runs));
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tasks
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|task| !task.is_finished());
+        // Read the generation BEFORE claiming: a notify that arrives mid-work must not be lost.
+        let vista = fila.geracao();
+
+        let permit = tokio::select! {
+            permit = semaphore.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+            _ = shutdown.changed() => break,
+        };
+
+        match db::pipelines::claim_next_run(&pool).await {
+            Ok(Some(run)) => {
+                let run_id = run.id;
+                let run_pool = pool.clone();
+                let run_ctx = ctx.clone();
+                let run_fila = fila.clone();
+                let run_cache = cache.clone();
+                let run_tasks = tasks.clone();
+                let handle = tokio::spawn(async move {
+                    // `supervise_run` catches both Err and panic. Without it a panic would skip
+                    // cleanup and wedge the pipeline behind its still-`running` run.
+                    supervise_run(
+                        &run_pool,
+                        run_id,
+                        execute_run(&run_pool, &run_ctx, &run_fila, &run_cache, run),
+                    )
+                    .await;
+                    drop(permit); // frees the slot for the next queued run
+                });
+                run_tasks
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(handle);
+                continue; // there may be more claimable runs
+            }
+            Ok(None) => drop(permit),
+            Err(err) => {
+                error!(error = %err, "pipeline worker: claim failed");
+                drop(permit);
+            }
+        }
+
+        tokio::select! {
+            _ = fila.esperar(vista, POLL_INTERVAL) => {}
+            _ = shutdown.changed() => break,
+        }
+    }
+    info!("pipeline worker: stopped");
+}
+
+/// Supervises one claimed run. Both an `Err` and a panic close the run and any step still open:
+/// otherwise the partial unique index would block every later run of the same pipeline until a
+/// restart. `catch_unwind` is applied to the future as a whole, so a panic anywhere in the stage
+/// loop is caught before the task ends.
+pub async fn supervise_run<F>(pool: &SqlitePool, run_id: i64, future: F)
+where
+    F: Future<Output = Result<()>>,
+{
+    let outcome = AssertUnwindSafe(future).catch_unwind().await;
+    let reason = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => {
+            error!(run_id, error = %err, "pipeline run: coordination failed");
+            Some(format!("worker error: {err}"))
+        }
+        Err(panic) => {
+            let message = panic_message(panic.as_ref());
+            error!(run_id, panic = %message, "pipeline run: worker panicked");
+            Some(format!("panic in pipeline worker: {message}"))
+        }
+    };
+    if let Some(reason) = reason {
+        close_failed_run(pool, run_id, &reason).await;
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Closes the run and every step left `running`. The `WHERE status = 'running'` guards keep a run
+/// or step already closed by `execute_run` untouched.
+async fn close_failed_run(pool: &SqlitePool, run_id: i64, reason: &str) {
+    let now = db::now();
+    if let Err(err) = sqlx::query(
+        "UPDATE pipeline_steps SET status = 'interrupted', error = ?, finished_at = ? \
+         WHERE run_id = ? AND status = 'running'",
+    )
+    .bind(reason)
+    .bind(&now)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    {
+        warn!(run_id, error = %err, "failed to close a step after worker failure");
+    }
+    if let Err(err) = sqlx::query(
+        "UPDATE pipeline_runs SET status = 'failed', error = ?, finished_at = ? \
+         WHERE id = ? AND status = 'running'",
+    )
+    .bind(reason)
+    .bind(&now)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    {
+        warn!(run_id, error = %err, "failed to close the run after worker failure");
+    }
+}
+
+/// Evidence of the last execution of a stage. `error` is `None` only when the stage succeeded.
+#[derive(Debug, Default)]
+struct Evidence {
+    code: Option<i64>,
+    output: String,
+    error: Option<String>,
+}
+
+fn effective_deps(stages: &[StageConfig], idx: usize) -> Vec<String> {
+    let stage = &stages[idx];
+    if !stage.depends_on.is_empty() {
+        return stage.depends_on.clone();
+    }
+    if idx > 0 {
+        return vec![stages[idx - 1].name.clone()];
+    }
+    Vec::new()
+}
+
+fn validate_deps(stages: &[StageConfig]) -> Result<()> {
+    let names: BTreeSet<String> = stages.iter().map(|s| s.name.clone()).collect();
+    for (idx, stage) in stages.iter().enumerate() {
+        for dep in effective_deps(stages, idx) {
+            if !names.contains(&dep) {
+                bail!("stage '{}' depends on unknown stage '{}'", stage.name, dep);
+            }
+            if dep == stage.name {
+                bail!("stage '{}' depends on itself", stage.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs one claimable run to completion. Stages run when their dependencies have succeeded;
+/// independent ready stages run in parallel. A stage failure stops scheduling new stages and
+/// fails the run (in-flight stages are awaited to completion).
+async fn execute_run(
+    pool: &SqlitePool,
+    ctx: &Arc<DeliveryContext>,
+    fila: &FilaAviso,
+    cache: &Arc<SubscriberCache>,
+    run: db::pipelines::Run,
+) -> Result<()> {
+    let requested = json!({
+        "run_id": run.id,
+        "pipeline": run.pipeline_slug,
+        "trigger": run.trigger,
+        "input": run.input.as_deref().and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or(Value::Null),
+    });
+    emit_run_event(
+        pool,
+        cache,
+        "pipeline.requested",
+        &format!("pipeline:{}:requested", run.id),
+        requested,
+    )
+    .await;
+
+    let stages = db::pipelines::stages_for_pipeline(pool, run.pipeline_id).await?;
+    let all_envs = db::pipelines::environments_for_pipeline(pool, run.pipeline_id).await.unwrap_or_default();
+    let selected_env_name: Option<String> = run
+        .input
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+        .and_then(|v| v.get("environment").and_then(|e| e.as_str()).map(str::to_string));
+    let env_overrides: std::collections::BTreeMap<String, String> = selected_env_name
+        .as_deref()
+        .and_then(|n| all_envs.get(n))
+        .cloned()
+        .unwrap_or_default();
+    let mut failure: Option<String> = None;
+    if stages.is_empty() {
+        failure = Some("pipeline has no stages".to_string());
+    } else if let Err(err) = validate_deps(&stages) {
+        failure = Some(err.to_string());
+    } else {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SState { Pending, Running, Succeeded, Failed, Skipped }
+        let mut state: Vec<SState> = vec![SState::Pending; stages.len()];
+        let name_to_idx: BTreeMap<String, usize> = stages.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
+        let mut join: JoinSet<(usize, db::pipelines::Step, Evidence)> = JoinSet::new();
+        let mut blocked = false;
+
+        loop {
+            // schedule ready stages
+            if !blocked {
+                let mut ready: Vec<usize> = Vec::new();
+                for idx in 0..stages.len() {
+                    if state[idx] != SState::Pending { continue; }
+                    let deps = effective_deps(&stages, idx);
+                    let mut ok = true;
+                    let mut dep_failed = false;
+                    for dep in &deps {
+                        if let Some(&di) = name_to_idx.get(dep) {
+                            match state[di] {
+                                SState::Succeeded => {}
+                                SState::Failed | SState::Skipped => { dep_failed = true; ok = false; }
+                                SState::Pending | SState::Running => { ok = false; }
+                            }
+                        } else {
+                            dep_failed = true; ok = false;
+                        }
+                    }
+                    if dep_failed {
+                        state[idx] = SState::Skipped;
+                    } else if ok {
+                        ready.push(idx);
+                    }
+                }
+                for idx in ready {
+                    let step = db::pipelines::start_step(pool, run.id, idx).await?;
+                    state[idx] = SState::Running;
+                    let pool = pool.clone();
+                    let ctx = ctx.clone();
+                    let fila = fila.clone();
+                    let cache = cache.clone();
+                    let run = run.clone();
+                    let stage = stages[idx].clone();
+                    let step2 = step.clone();
+                    let env_overrides = env_overrides.clone();
+                    let selected_env_name = selected_env_name.clone();
+                    join.spawn(async move {
+                        let evidence = if stage.manual {
+                            // Manual gate: park until approved or rejected.
+                            let _ = db::pipelines::set_run_waiting(&pool, run.id).await;
+                            let _ = sqlx::query(
+                                "UPDATE pipeline_steps SET status = 'waiting', output = 'awaiting approval' WHERE id = ?"
+                            ).bind(step2.id).execute(&pool).await;
+                            loop {
+                                tokio::time::sleep(Duration::from_millis(1000)).await;
+                                let row: Option<(String, Option<String>)> = sqlx::query_as(
+                                    "SELECT status, error FROM pipeline_steps WHERE id = ?"
+                                ).bind(step2.id).fetch_optional(&pool).await.unwrap_or(None);
+                                match row.as_ref().map(|(s, _)| s.as_str()) {
+                                    Some("succeeded") => break Evidence { code: None, output: "approved".to_string(), error: None },
+                                    Some("failed") => {
+                                        let err = row.and_then(|(_, e)| e).unwrap_or_else(|| "rejected".to_string());
+                                        break Evidence { code: None, output: String::new(), error: Some(err) };
+                                    }
+                                    Some("waiting") => continue,
+                                    _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()) },
+                                }
+                            }
+                        } else {
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref()).await
+                                .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()) })
+                        };
+                        (idx, step2, evidence)
+                    });
+                }
+            } else {
+                // blocked: mark remaining pending as skipped
+                for idx in 0..stages.len() {
+                    if state[idx] == SState::Pending { state[idx] = SState::Skipped; }
+                }
+            }
+
+            if join.is_empty() {
+                break;
+            }
+            let Some(res) = join.join_next().await else { break; };
+            match res {
+                Ok((idx, step, evidence)) => {
+                    let stage = &stages[idx];
+                    match evidence.error.as_deref() {
+                        None => {
+                            db::pipelines::finish_step(
+                                pool,
+                                step.id,
+                                "succeeded",
+                                evidence.code,
+                                Some(&evidence.output),
+                                None,
+                            )
+                            .await?;
+                            state[idx] = SState::Succeeded;
+                        }
+                        Some(reason) => {
+                            db::pipelines::finish_step(
+                                pool,
+                                step.id,
+                                "failed",
+                                evidence.code,
+                                Some(&evidence.output),
+                                Some(reason),
+                            )
+                            .await?;
+                            state[idx] = SState::Failed;
+                            if failure.is_none() {
+                                failure = Some(format!("stage '{}': {}", stage.name, reason));
+                            }
+                            blocked = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if failure.is_none() {
+                        failure = Some(format!("stage task join failed: {err}"));
+                    }
+                    blocked = true;
+                }
+            }
+        }
+
+        // any stage left pending/skipped with no failure means unmet deps (cycle); mark as failure
+        if failure.is_none() {
+            let stuck: Vec<String> = stages.iter().enumerate()
+                .filter(|(i, _)| state[*i] == SState::Pending || state[*i] == SState::Skipped)
+                .map(|(_, s)| s.name.clone()).collect();
+            if !stuck.is_empty() {
+                failure = Some(format!("stages not executed (unmet dependencies): {}", stuck.join(", ")));
+            }
+        }
+    }
+
+    let status = if failure.is_some() {
+        "failed"
+    } else {
+        "succeeded"
+    };
+    db::pipelines::finish_run(pool, run.id, status, failure.as_deref()).await?;
+    emit_run_event(
+        pool,
+        cache,
+        "pipeline.run.finished",
+        &format!("pipeline:{}:finished", run.id),
+        json!({
+            "run_id": run.id,
+            "pipeline": run.pipeline_slug,
+            "status": status,
+            "error": failure,
+        }),
+    )
+    .await;
+    Ok(())
+}
+
+/// Executes one stage with retry. Each attempt is persisted before any backoff or output work, so
+/// a crash never leaves an execution without its evidence row. Invalid stdout is an output error
+/// only: it is logged and never turns a successful stage into a failure.
+#[allow(clippy::too_many_arguments)]
+async fn attempt_stage(
+    pool: &SqlitePool,
+    ctx: &DeliveryContext,
+    fila: &FilaAviso,
+    cache: &SubscriberCache,
+    run: &db::pipelines::Run,
+    step: &db::pipelines::Step,
+    stage: &StageConfig,
+    idx: usize,
+    env_overrides: &std::collections::BTreeMap<String, String>,
+    environment_name: Option<&str>,
+) -> Result<Evidence> {
+    let max_attempts = stage
+        .max_attempts
+        .unwrap_or(db::pipelines::DEFAULT_MAX_ATTEMPTS as u32)
+        .max(1) as i64;
+    let backoff = Duration::from_millis(
+        stage
+            .backoff_ms
+            .unwrap_or(db::pipelines::DEFAULT_BACKOFF_MS as u64),
+    );
+    let timeout = Duration::from_millis(stage.timeout_ms.unwrap_or(ctx.config.timeout_ms).max(1));
+    let capture = Capture {
+        stdout: !stage.outputs.is_empty(),
+        stderr: false,
+        combined: true,
+    };
+    let mut evidence = Evidence::default();
+
+    for attempt in 1..=max_attempts {
+        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name);
+        let started = Instant::now();
+        let result = command::execute_with_access(
+            &ctx.executor,
+            &ctx.config,
+            &stage.command,
+            &env,
+            timeout,
+            capture,
+            stage.docker,
+        )
+        .await;
+        let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+
+        let error = if let Some(transport) = result.error.as_deref() {
+            Some(transport.to_string())
+        } else if result.timed_out || result.code != Some(0) {
+            Some(result.detail.clone())
+        } else {
+            None
+        };
+        evidence = Evidence {
+            code: result.code.map(i64::from),
+            output: result.detail.clone(),
+            error: error.clone(),
+        };
+        db::pipelines::add_step_attempt(
+            pool,
+            step.id,
+            attempt,
+            evidence.code,
+            Some(&evidence.output),
+            error.as_deref(),
+            ms,
+        )
+        .await?;
+
+        if error.is_none() {
+            if !stage.outputs.is_empty() {
+                if let Err(err) = publish_stage_outputs(
+                    ctx,
+                    pool,
+                    cache,
+                    fila,
+                    run.id,
+                    idx,
+                    &stage.name,
+                    &stage.outputs,
+                    &result.stdout,
+                )
+                .await
+                {
+                    warn!(run_id = run.id, stage = %stage.name, error = %err, "stage output not published");
+                }
+            }
+            return Ok(evidence);
+        }
+        if attempt < max_attempts && !backoff.is_zero() {
+            tokio::time::sleep(backoff).await;
+        }
+    }
+    Ok(evidence)
+}
+
+/// The contract every stage sees. Named variables come from the hub process environment: M2a
+/// accepts names only; values remain global (documented limitation of the design).
+fn stage_env(
+    run: &db::pipelines::Run,
+    stage: &StageConfig,
+    idx: usize,
+    attempt: i64,
+    env_overrides: &std::collections::BTreeMap<String, String>,
+    environment_name: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("EVENT_HUB_PIPELINE".to_string(), run.pipeline_slug.clone()),
+        ("EVENT_HUB_RUN_ID".to_string(), run.id.to_string()),
+        // The M1 command scripts (pipeline-capture.sh, deploy.sh) already require this name.
+        // Keeping both aliases on the same value lets them run unchanged inside a pipeline stage.
+        ("EVENT_HUB_EVENT_ID".to_string(), run.id.to_string()),
+        ("EVENT_HUB_STAGE".to_string(), stage.name.clone()),
+        ("EVENT_HUB_STAGE_INDEX".to_string(), idx.to_string()),
+        ("EVENT_HUB_ATTEMPT".to_string(), attempt.to_string()),
+        (
+            "EVENT_HUB_EVENT".to_string(),
+            run.input.clone().unwrap_or_else(|| "{}".to_string()),
+        ),
+    ];
+    if let Some(name) = environment_name {
+        env.push(("EVENT_HUB_ENVIRONMENT".to_string(), name.to_string()));
+    }
+    for (k, v) in env_overrides {
+        env.push((k.clone(), v.clone()));
+    }
+    for name in &stage.env {
+        match std::env::var(name) {
+            Ok(value) => env.push((name.clone(), value)),
+            Err(_) => warn!(
+                run_id = run.id,
+                stage = %stage.name,
+                name = %name,
+                "pipeline stage env missing in the hub process"
+            ),
+        }
+    }
+    env
+}
+
+/// Sends the parsed stdout to every declared sink.
+///
+/// `event` sinks go through `service::ingest_event` with key
+/// `pipeline:<run_id>:<stage_idx>:<topic>:<index>`, so replaying the same stage output never
+/// duplicates a message. `stream` sinks are fire-and-forget batches on the shared `StreamHub`.
+/// Output failures never change the stage status; the caller logs and moves on.
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_stage_outputs(
+    ctx: &DeliveryContext,
+    pool: &SqlitePool,
+    cache: &SubscriberCache,
+    fila: &FilaAviso,
+    run_id: i64,
+    stage_idx: usize,
+    stage_name: &str,
+    sinks: &[OutputSink],
+    stdout: &str,
+) -> Result<usize> {
+    if sinks.is_empty() {
+        return Ok(0);
+    }
+    let messages = stream::messages_from_stdout(stdout).map_err(anyhow::Error::msg)?;
+    if messages.is_empty() {
+        return Ok(0);
+    }
+
+    let mut created = 0usize;
+    for sink in sinks.iter().filter(|sink| sink.kind == outputs::EVENT) {
+        for (index, message) in messages.iter().enumerate() {
+            let key = format!("pipeline:{run_id}:{stage_idx}:{}:{index}", sink.topic);
+            let body = serde_json::to_vec(message).context("serializando o stdout do stage")?;
+            let headers = json!({
+                "origin": "pipeline",
+                "pipeline_run_id": run_id,
+                "stage": stage_name,
+            })
+            .to_string();
+            match service::ingest_event(
+                pool,
+                cache,
+                None,
+                &sink.topic,
+                &body,
+                Some(&headers),
+                Some(&key),
+                "",
+            )
+            .await
+            {
+                Ok(accepted) => {
+                    if !accepted.duplicado {
+                        created += 1;
+                    }
+                }
+                Err(err) => warn!(
+                    run_id,
+                    stage = %stage_name,
+                    topic = %sink.topic,
+                    error = ?err,
+                    "pipeline output: failed to publish event"
+                ),
+            }
+        }
+    }
+
+    for sink in sinks.iter().filter(|sink| sink.kind == outputs::STREAM) {
+        let out = ctx.stream.publish_batch(&sink.topic, messages.clone());
+        info!(
+            run_id,
+            stage = %stage_name,
+            topic = %sink.topic,
+            published = messages.len(),
+            receivers = out.receivers,
+            dropped = out.dropped,
+            "pipeline output: stdout publicado no stream"
+        );
+    }
+
+    if created > 0 {
+        fila.acordar();
+    }
+    Ok(created)
+}
+
+/// Observability events are durable but have no subscribers: a missing topic is logged, never
+/// allowed to fail a run. Their keys never collide with stage output keys.
+async fn emit_run_event(
+    pool: &SqlitePool,
+    cache: &SubscriberCache,
+    topic: &str,
+    key: &str,
+    payload: Value,
+) {
+    let body = match serde_json::to_vec(&payload) {
+        Ok(body) => body,
+        Err(err) => {
+            warn!(error = %err, "serializando evento observável do pipeline");
+            return;
+        }
+    };
+    match service::ingest_event(pool, cache, None, topic, &body, None, Some(key), "").await {
+        Ok(_) => info!(key, topic, "pipeline: observability event published"),
+        Err(err) => warn!(topic, error = ?err, "pipeline: observability event not published"),
+    }
+}

@@ -30,6 +30,7 @@ fn app_state(pool: SqlitePool) -> AppState {
         stream: event_hub::stream::StreamHub::new(),
         executor: None,
         mesh: event_hub::mesh::MeshConfig::default(),
+        pipeline_worker: None,
     }
 }
 
@@ -78,7 +79,10 @@ fn new_subscriber(name: &str, url: &str) -> NewSubscriberRequest {
         output_kind: None,
         output_topic: None,
         outputs: None,
-    }
+    
+        docker: None,
+        env: Vec::new(),
+}
 }
 
 async fn semear_topic_com_event(pool: &SqlitePool, topic: &str) -> i64 {

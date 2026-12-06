@@ -60,9 +60,34 @@ pub async fn execute(
     timeout: Duration,
     capture: Capture,
 ) -> ExecRun {
+    execute_with_access(executor, config, command, env, timeout, capture, false).await
+}
+
+/// Same lifecycle as `execute`, plus the `docker_access` flag that decides whether the container
+/// gets the Docker socket and the stack directory. The sync `POST /run` never sets it; pipeline
+/// stages take the value from their stored `docker` setting. `deliver()` keeps its historical
+/// per-subscriber flag and its own semantics — this entry point only exposes the shared executor.
+pub async fn execute_with_access(
+    executor: &Executor,
+    config: &ExecutorConfig,
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    capture: Capture,
+    docker_access: bool,
+) -> ExecRun {
     match executor {
         Executor::Docker(docker) => {
-            docker_run(docker, config, command, env, timeout, capture).await
+            docker_run(
+                docker,
+                config,
+                command,
+                env,
+                timeout,
+                capture,
+                docker_access,
+            )
+            .await
         }
         Executor::Local => local_run(command, env, timeout, capture).await,
         Executor::Unavailable(motivo) => ExecRun {
@@ -88,14 +113,23 @@ pub async fn deliver(
     // Só quem declarou um output paga a segunda leitura do log (stdout puro) no caminho Docker.
     let wants_stdout = !subscriber.sinks().is_empty();
     let mut env = montar_env(event, attempt_number);
-    env.extend(env_do_executor(&ctx.config));
+    env.extend(env_do_executor(&ctx.config, &subscriber.env));
 
     let capture = Capture {
         stdout: wants_stdout,
         stderr: false,
         combined: true,
     };
-    let run = execute(&ctx.executor, &ctx.config, &command, &env, timeout, capture).await;
+    let run = execute_with_access(
+        &ctx.executor,
+        &ctx.config,
+        &command,
+        &env,
+        timeout,
+        capture,
+        subscriber.docker,
+    )
+    .await;
 
     Outcome {
         ok: run.error.is_none() && !run.timed_out && run.code == Some(0),
@@ -108,11 +142,18 @@ pub async fn deliver(
     }
 }
 
-/// Repassa ao executor as variáveis pedidas em `--executor-env` (mesmo contrato de
-/// `docker run -e NOME`). Ausente no ambiente do hub não entra na execução; fica o aviso.
-pub fn env_do_executor(config: &ExecutorConfig) -> Vec<(String, String)> {
+/// Repassa ao executor as variáveis pedidas em `--executor-env` (global) e no `env` do
+/// subscriber (M2d). Ausente no ambiente do hub não entra na execução; fica o aviso.
+pub fn env_do_executor(config: &ExecutorConfig, subscriber_env: &[String]) -> Vec<(String, String)> {
+    let mut names: Vec<String> = config.env.clone();
+    for name in subscriber_env {
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.clone());
+        }
+    }
+    let names = crate::models::normalize_env(&names);
     let (extras, ausentes) =
-        coletar_env_executor(&config.env, |name| std::env::var(name).ok());
+        coletar_env_executor(&names, |name| std::env::var(name).ok());
     for name in ausentes {
         tracing::warn!(
             "executor-env: {name} missing in environment of hub; not repassada to executor"
@@ -201,6 +242,49 @@ fn scripts_mount(dir: &str) -> Option<Mount> {
     })
 }
 
+/// Where the Docker socket appears inside the executor container.
+const EXECUTOR_DOCKER_SOCKET_TARGET: &str = "/var/run/docker.sock";
+
+/// Where the compose stack directory appears inside the executor container.
+const EXECUTOR_STACK_TARGET: &str = "/stack";
+
+/// Mounts of the disposable container: `/scripts` (read-only) is always there when configured.
+///
+/// A subscriber that declares `docker: true` additionally gets the Docker socket (read-write,
+/// with source `config.socket`) and, when `stack_dir` is configured, the stack directory
+/// read-only at `/stack`. Any other subscriber keeps exactly the historical single `/scripts`
+/// mount.
+fn executor_mounts(config: &ExecutorConfig, docker: bool) -> Option<Vec<Mount>> {
+    let mut mounts: Vec<Mount> = scripts_mount(&config.scripts).into_iter().collect();
+
+    if docker {
+        mounts.push(Mount {
+            typ: Some(MountTypeEnum::BIND),
+            source: Some(config.socket.clone()),
+            target: Some(EXECUTOR_DOCKER_SOCKET_TARGET.to_string()),
+            read_only: Some(false),
+            ..Default::default()
+        });
+
+        let stack = config.stack_dir.trim();
+        if !stack.is_empty() {
+            mounts.push(Mount {
+                typ: Some(MountTypeEnum::BIND),
+                source: Some(stack.to_string()),
+                target: Some(EXECUTOR_STACK_TARGET.to_string()),
+                read_only: Some(true),
+                ..Default::default()
+            });
+        }
+    }
+
+    if mounts.is_empty() {
+        None
+    } else {
+        Some(mounts)
+    }
+}
+
 async fn docker_run(
     docker: &Docker,
     config: &ExecutorConfig,
@@ -208,6 +292,7 @@ async fn docker_run(
     env: &[(String, String)],
     timeout: Duration,
     capture: Capture,
+    docker_access: bool,
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -218,7 +303,7 @@ async fn docker_run(
         } else {
             Some(config.network.clone())
         },
-        mounts: scripts_mount(&config.scripts).map(|mount| vec![mount]),
+        mounts: executor_mounts(config, docker_access),
         ..Default::default()
     };
     let body = Config {
@@ -527,8 +612,21 @@ fn failure(motivo: &str) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{coletar_env_executor, scripts_mount};
+    use super::{coletar_env_executor, executor_mounts, scripts_mount, ExecutorConfig};
     use bollard::models::MountTypeEnum;
+
+    fn executor_config(scripts: &str, stack_dir: &str, socket: &str) -> ExecutorConfig {
+        ExecutorConfig {
+            socket: socket.to_string(),
+            image: "hub-executor:local".to_string(),
+            network: String::new(),
+            timeout_ms: 60000,
+            env: Vec::new(),
+            scripts: scripts.to_string(),
+            stack_dir: stack_dir.to_string(),
+            run_timeout_max_ms: 60000,
+        }
+    }
 
     #[test]
     fn executor_env_repassa_presentes_e_lista_ausentes() {
@@ -564,5 +662,59 @@ mod tests {
     fn empty_scripts_dir_mounts_nothing() {
         assert!(scripts_mount("").is_none());
         assert!(scripts_mount("   ").is_none());
+    }
+
+    #[test]
+    fn executor_mounts_without_docker_keeps_only_scripts() {
+        let config = executor_config("/srv/commands", "/srv/stack", "/var/run/docker.sock");
+        let mounts = executor_mounts(&config, false).expect("scripts mount");
+
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].source.as_deref(), Some("/srv/commands"));
+        assert_eq!(mounts[0].target.as_deref(), Some("/scripts"));
+        assert_eq!(mounts[0].typ, Some(MountTypeEnum::BIND));
+        assert_eq!(mounts[0].read_only, Some(true));
+    }
+
+    #[test]
+    fn executor_mounts_without_docker_and_empty_scripts_mounts_nothing() {
+        let config = executor_config("", "/srv/stack", "/var/run/docker.sock");
+        assert!(executor_mounts(&config, false).is_none());
+    }
+
+    #[test]
+    fn executor_mounts_with_docker_adds_socket_rw_and_stack_ro() {
+        let config = executor_config("/srv/commands", "/srv/stack", "/run/host-docker.sock");
+        let mounts = executor_mounts(&config, true).expect("mounts");
+
+        assert_eq!(mounts.len(), 3);
+
+        assert_eq!(mounts[0].source.as_deref(), Some("/srv/commands"));
+        assert_eq!(mounts[0].target.as_deref(), Some("/scripts"));
+        assert_eq!(mounts[0].read_only, Some(true));
+
+        assert_eq!(mounts[1].source.as_deref(), Some("/run/host-docker.sock"));
+        assert_eq!(mounts[1].target.as_deref(), Some("/var/run/docker.sock"));
+        assert_eq!(mounts[1].typ, Some(MountTypeEnum::BIND));
+        assert_eq!(mounts[1].read_only, Some(false));
+
+        assert_eq!(mounts[2].source.as_deref(), Some("/srv/stack"));
+        assert_eq!(mounts[2].target.as_deref(), Some("/stack"));
+        assert_eq!(mounts[2].typ, Some(MountTypeEnum::BIND));
+        assert_eq!(mounts[2].read_only, Some(true));
+    }
+
+    #[test]
+    fn executor_mounts_with_docker_and_empty_stack_adds_only_socket() {
+        let config = executor_config("/srv/commands", "", "/var/run/docker.sock");
+        let mounts = executor_mounts(&config, true).expect("mounts");
+
+        assert_eq!(mounts.len(), 2);
+        assert_eq!(mounts[0].target.as_deref(), Some("/scripts"));
+        assert_eq!(mounts[1].target.as_deref(), Some("/var/run/docker.sock"));
+        assert_eq!(mounts[1].read_only, Some(false));
+        assert!(mounts
+            .iter()
+            .all(|mount| mount.target.as_deref() != Some("/stack")));
     }
 }

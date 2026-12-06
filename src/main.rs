@@ -13,7 +13,7 @@ use event_hub::api::{self, AppState};
 use event_hub::cache::SubscriberCache;
 use event_hub::destinations::{ExecutorConfig, DeliveryContext, Executor};
 use event_hub::routes::EventsConfig;
-use event_hub::{backup, db, dispatcher, cleanup, provision, retention, proxy, proxy_server, scheduler};
+use event_hub::{backup, db, dispatcher, cleanup, pipelines, provision, retention, proxy, proxy_server, scheduler};
 #[derive(Debug, Parser)]
 #[command(name = "event-hub", version, about = "Hub of events by webhook")]
 struct Args {
@@ -71,6 +71,11 @@ struct Args {
     /// resolves the mount source on the daemon side, not inside this process.
     #[arg(long, default_value = "")]
     executor_scripts: String,
+
+    /// HOST directory of the compose stack, mounted read-only at /stack for subscribers that
+    /// declare `docker: true` (empty = no mount).
+    #[arg(long, default_value = "")]
+    executor_stack_dir: String,
 
     /// Name of variavel of environment of the hub repassada to the container of the executor
     /// (repetivel; same contrato of `docker run -e NOME`)
@@ -210,32 +215,39 @@ async fn main() -> Result<()> {
         let config = EventsConfig::load(PathBuf::from(&args.routes).as_path())?;
         // Recusa subir if the file citar topic that not exists in the secao `topics`.
         config.validate().map_err(anyhow::Error::msg)?;
-        if !config.topics.is_empty() {
+        if config.has_declarative_section() {
             let summary =
                 provision::aplicar(&pool, &config, args.config_dry_run, args.config_prune)
                     .await?;
             let declared: usize = config.topics.values().map(|t| t.subscribers.len()).sum();
             if !summary.mudou() {
                 info!(
-                    "topologia of file confere with o banco ({} topic(s), {} subscriber(s) declared)",
+                    "topologia of file confere with o banco ({} topic(s), {} subscriber(s), {} pipeline(s) declared)",
                     config.topics.len(),
-                    declared
+                    declared,
+                    config.pipelines.len()
                 );
             } else if args.config_dry_run {
                 warn!(
-                    "[dry_run] a topologia divergiria: {} topic(s) and {} subscriber(s) a create, {} a update, {} a aposentar — NADA was escrito",
+                    "[dry_run] a topologia divergiria: {} topic(s) and {} subscriber(s) a create, {} a update, {} a aposentar, {} pipeline(s) a create, {} a update, {} a desabilitar — NADA was escrito",
                     summary.topics_criados,
                     summary.subscribers_criados,
                     summary.subscribers_atualizados,
-                    summary.subscribers_pruned
+                    summary.subscribers_pruned,
+                    summary.pipelines_created,
+                    summary.pipelines_updated,
+                    summary.pipelines_disabled
                 );
             } else {
                 info!(
-                    "topologia aplicada of file: {} topic(s) and {} subscriber(s) created(s), {} updated(s), {} retired(s)",
+                    "topologia aplicada of file: {} topic(s) and {} subscriber(s) created(s), {} updated(s), {} retired(s), {} pipeline(s) created(s), {} updated(s), {} disabled(s)",
                     summary.topics_criados,
                     summary.subscribers_criados,
                     summary.subscribers_atualizados,
-                    summary.subscribers_pruned
+                    summary.subscribers_pruned,
+                    summary.pipelines_created,
+                    summary.pipelines_updated,
+                    summary.pipelines_disabled
                 );
             }
         }
@@ -256,6 +268,15 @@ async fn main() -> Result<()> {
         );
     } else {
         info!("boot: no stuck delivery in 'delivering'");
+    }
+
+    // Pipeline runs left `running` by a crash are closed before the worker starts: they are NOT
+    // resumed. Queued runs stay in the queue and are drained normally once the loop is up.
+    let pipeline_recovered = pipelines::PipelineWorker::recover_on_boot(&pool).await;
+    if pipeline_recovered > 0 {
+        warn!("boot: {pipeline_recovered} pipeline run(s) stuck in 'running' interrupted");
+    } else {
+        info!("boot: no pipeline run stuck in 'running'");
     }
 
     let cache = Arc::new(SubscriberCache::new());
@@ -343,6 +364,7 @@ async fn main() -> Result<()> {
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
             scripts: executor_scripts.clone(),
+            stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,
         },
         stream: stream.clone(),
@@ -357,10 +379,11 @@ async fn main() -> Result<()> {
 
     let pool_dispatcher = pool.clone();
     let cache_dispatcher = cache.clone();
-    // O scheduler desliga pelo MESMO canal do dispatcher. O clone tem que sair daqui, antes de o
-    // `encerrar_rx` ser movido para a task do dispatcher.
+    // O scheduler e o worker desligam pelo MESMO canal do dispatcher. Os clones tem que sair
+    // daqui, antes de o `encerrar_rx` ser movido para a task do dispatcher.
     let encerrar_rx_scheduler = encerrar_rx.clone();
     let encerrar_rx_mesh = encerrar_rx.clone();
+    let encerrar_rx_pipelines = encerrar_rx.clone();
     let mut dispatcher_task = tokio::spawn(async move {
         dispatcher::run(
             pool_dispatcher,
@@ -374,10 +397,31 @@ async fn main() -> Result<()> {
         .await;
     });
 
+    // O coordenador de pipelines usa o MESMO pool, executor/contexto e StreamHub — nenhum segundo
+    // cliente Docker, nenhum segundo pool. Task 4 expõe `request` ao scheduler e à API.
+    let pipeline_worker = Arc::new(pipelines::PipelineWorker::spawn_with_shutdown(
+        pool.clone(),
+        ctx_run.clone(),
+        fila.clone(),
+        pipelines::MAX_RUNS_PADRAO,
+        encerrar_rx_pipelines,
+    ));
+    pipeline_worker.notify();
+    // One shared instance for the scheduler (activity triggers) and one for the HTTP API (manual
+    // triggers). No second pool, no second executor, no second Docker client.
+    let pipeline_worker_scheduler = pipeline_worker.clone();
+    let pipeline_worker_api = pipeline_worker.clone();
+
     // Agendador das atividades: um tick por `scheduler::TICK`, no ar enquanto o processo viver.
+    // Ele dispara `run_pipeline` pelo MESMO worker que atende a API manual.
     let pool_scheduler = pool.clone();
     let mut scheduler_task = tokio::spawn(async move {
-        scheduler::run(pool_scheduler, encerrar_rx_scheduler).await;
+        scheduler::run(
+            pool_scheduler,
+            Some(pipeline_worker_scheduler),
+            encerrar_rx_scheduler,
+        )
+        .await;
     });
     info!(tick_secs = scheduler::TICK.as_secs(), "scheduler: enabled");
 
@@ -416,6 +460,7 @@ async fn main() -> Result<()> {
         stream,
         executor: Some(ctx_run),
         mesh: mesh_config.clone(),
+        pipeline_worker: Some(pipeline_worker_api),
     };
 
     let app = api::router(estado);
@@ -536,6 +581,12 @@ async fn main() -> Result<()> {
 
     info!("servidor http encerrado; aguardando deliveries in voo (until 15s)");
     let _ = encerrar_tx.send(true);
+
+    // O worker observa o mesmo sinal; aqui só aguardamos a saída antes de encerrar o processo.
+    match tokio::time::timeout(Duration::from_secs(5), pipeline_worker.shutdown()).await {
+        Ok(_) => info!("pipeline worker encerrado"),
+        Err(_) => warn!("timeout aguardando pipeline worker"),
+    }
 
     match tokio::time::timeout(Duration::from_secs(15), &mut dispatcher_task).await {
         Ok(_) => info!("dispatcher encerrado without deliveries in voo"),

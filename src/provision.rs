@@ -24,7 +24,7 @@ use crate::models::{
     Activity, ActivityFilter, ActivityPause, NewActivityRequest, NewSubscriberRequest,
     SubscriberSummary,
 };
-use crate::routes::{ActivityConfig, EventsConfig, SubscriberConfig};
+use crate::routes::{ActivityConfig, EventsConfig, PipelineConfig, SubscriberConfig};
 use crate::schedule;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -40,6 +40,12 @@ pub struct Summary {
     pub activities_updated: u64,
     /// Activities paused because `prune` and the file no longer declares them.
     pub activities_pruned: u64,
+    /// Pipelines created from the `pipelines` section.
+    pub pipelines_created: u64,
+    /// Pipelines whose stored row diverged from the file and were rewritten (or re-enabled).
+    pub pipelines_updated: u64,
+    /// Pipelines disabled because the file no longer declares them (never deleted).
+    pub pipelines_disabled: u64,
 }
 
 impl Summary {
@@ -51,6 +57,9 @@ impl Summary {
             + self.activities_created
             + self.activities_updated
             + self.activities_pruned
+            + self.pipelines_created
+            + self.pipelines_updated
+            + self.pipelines_disabled
             > 0
     }
 }
@@ -84,6 +93,8 @@ fn para_request(cfg: &SubscriberConfig) -> Result<NewSubscriberRequest> {
         output_kind: None,
         output_topic: None,
         outputs: Some(sinks),
+        docker: Some(cfg.docker),
+        env: crate::models::normalize_env(&cfg.env),
     })
 }
 
@@ -125,6 +136,8 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || !crate::outputs::same(&atual.outputs, req.outputs.as_deref().unwrap_or(&[]))
         || atual.max_attempts != req.max_attempts.unwrap_or(5)
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
+        || atual.docker != req.docker.unwrap_or(false)
+        || crate::models::normalize_env(&atual.env) != crate::models::normalize_env(&req.env)
 }
 
 /// Builds the create/PATCH-shaped request of one activity of the file.
@@ -132,8 +145,15 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
 /// Absent optional fields stay `None`, which is exactly "do not touch" for `update_activity` and
 /// "take the default" for `create_activity`. The clearable fields are `Option<Option<T>>`: a value
 /// declared in the file becomes `Some(Some(value))`; the file has no way to express `null`, so it
-/// can never clear a column.
+/// can never clear a column. The one exception is a `run_pipeline` activity without `topic`: an
+/// explicit empty string tells `update_activity` to clear the stale M1 topic rather than "keep".
 fn para_request_atividade(cfg: &ActivityConfig) -> NewActivityRequest {
+    // A config that declares a topic for `run_pipeline` keeps it; only an absent topic becomes the
+    // explicit clear. Validation rejects the symmetric case (topic-less `publish_event`).
+    let topic = match (cfg.action.as_deref(), cfg.topic.as_deref()) {
+        (Some("run_pipeline"), None) => Some(String::new()),
+        _ => cfg.topic.clone(),
+    };
     NewActivityRequest {
         slug: Some(cfg.slug.clone()),
         name: Some(cfg.name.clone()),
@@ -143,7 +163,8 @@ fn para_request_atividade(cfg: &ActivityConfig) -> NewActivityRequest {
                 .clone()
                 .unwrap_or_else(|| String::from("publish_event")),
         ),
-        topic: Some(cfg.topic.clone()),
+        topic,
+        pipeline: cfg.pipeline.clone(),
         payload: cfg.payload.clone().map(Some),
         headers: cfg.headers.clone().map(Some),
         schedule: Some(cfg.schedule.clone()),
@@ -189,12 +210,19 @@ fn pauses_key(pauses: &[ActivityPause]) -> Vec<(String, String, Option<String>)>
 /// second boot rewrites nothing. Fields the file does declare are compared with the same
 /// normalization the database applies on write (defaults, tags, pauses).
 fn divergiu_atividade(atual: &Activity, cfg: &ActivityConfig) -> bool {
-    if atual.name != cfg.name || atual.topic != cfg.topic || atual.schedule != cfg.schedule {
+    let topic = cfg.topic.as_deref().unwrap_or_default();
+    if atual.name != cfg.name || atual.topic != topic || atual.schedule != cfg.schedule {
         return true;
     }
     let action = cfg.action.as_deref().unwrap_or("publish_event");
     if atual.action != action {
         return true;
+    }
+    if action == "run_pipeline" {
+        let pipeline = cfg.pipeline.as_deref().unwrap_or_default();
+        if atual.pipeline.as_deref().unwrap_or_default() != pipeline {
+            return true;
+        }
     }
     if let Some(description) = cfg.description.as_deref() {
         if atual.description.as_deref() != Some(description) {
@@ -243,6 +271,19 @@ fn divergiu_atividade(atual: &Activity, cfg: &ActivityConfig) -> bool {
         }
     }
     false
+}
+
+/// Does the stored pipeline differ from what the file declares?
+///
+/// `enabled` is part of the comparison on purpose: a disabled pipeline that the file declares
+/// again must be rewritten (re-enabled), and that shows up as one update, not a create.
+fn divergiu_pipeline(atual: &db::pipelines::Pipeline, cfg: &PipelineConfig) -> bool {
+    atual.name != cfg.name
+        || atual.description != cfg.description
+        // The upsert stores normalized stages; comparing against the raw file would report a
+        // change on every boot when a name, env name or output topic carries padding.
+        || atual.stages != db::pipelines::normalize_stages(&cfg.stages)
+        || atual.enabled != 1
 }
 
 /// Gives a freshly created activity its first slot.
@@ -393,6 +434,22 @@ pub async fn aplicar(
         // A schedule the engine cannot honour would be born broken; refuse it with the slug.
         schedule::validate(&cfg.schedule)
             .map_err(|err| anyhow::anyhow!("activity {}: {}", cfg.slug, err.code()))?;
+        let action = cfg.action.as_deref().unwrap_or("publish_event");
+        if action == "run_pipeline" {
+            if cfg
+                .pipeline
+                .as_deref()
+                .map(str::trim)
+                .filter(|slug| !slug.is_empty())
+                .is_none()
+            {
+                anyhow::bail!("activity {}: pipeline required for run_pipeline", cfg.slug);
+            }
+        } else if action != "publish_event" {
+            anyhow::bail!("activity {}: unsupported action '{action}'", cfg.slug);
+        } else if cfg.topic.as_deref().unwrap_or_default().trim().is_empty() {
+            anyhow::bail!("activity {}: topic required for publish_event", cfg.slug);
+        }
         // The slug is the identity of the row; two entries with the same one would make the
         // second boot fight the first (and the create would die on the UNIQUE index).
         if !vistos.insert(cfg.slug.as_str()) {
@@ -407,7 +464,9 @@ pub async fn aplicar(
                 if dry_run {
                     info!(
                         "[dry_run] criaria a activity {} ({} {})",
-                        cfg.slug, cfg.schedule.kind, cfg.topic
+                        cfg.slug,
+                        cfg.schedule.kind,
+                        cfg.topic.as_deref().unwrap_or("-")
                     );
                     summary.activities_created += 1;
                     continue;
@@ -476,5 +535,118 @@ pub async fn aplicar(
         }
     }
 
+    // 6) pipelines (§M2a): upsert by slug, then disable the ones that left the file. A missing
+    // pipeline keeps its row and every run: only the `enabled` flag moves, so the FK from
+    // `pipeline_runs` never breaks. `prune` is not required — that is the documented contract —
+    // but an absent/empty section still means "this file does not manage pipelines", and nothing
+    // is disabled (same guard as `activities`).
+    let pipelines = db::pipelines::list_pipelines(pool).await?;
+    let mut slugs: BTreeSet<&str> = BTreeSet::new();
+    for cfg in &config.pipelines {
+        if !slugs.insert(cfg.slug.as_str()) {
+            anyhow::bail!(
+                "pipeline {}: declared twice in the section `pipelines`",
+                cfg.slug
+            );
+        }
+        match pipelines.iter().find(|atual| atual.slug == cfg.slug) {
+            None => {
+                if dry_run {
+                    info!("[dry_run] criaria o pipeline {}", cfg.slug);
+                } else {
+                    db::pipelines::upsert_pipeline(pool, cfg)
+                        .await
+                        .with_context(|| format!("criando o pipeline {}", cfg.slug))?;
+                    info!("pipeline {}: created", cfg.slug);
+                }
+                summary.pipelines_created += 1;
+            }
+            Some(atual) => {
+                if !divergiu_pipeline(atual, cfg) {
+                    continue;
+                }
+                if dry_run {
+                    info!("[dry_run] atualizaria o pipeline {}", cfg.slug);
+                } else {
+                    db::pipelines::upsert_pipeline(pool, cfg)
+                        .await
+                        .with_context(|| format!("atualizando o pipeline {}", cfg.slug))?;
+                    info!("pipeline {}: updated (divergia of file)", cfg.slug);
+                }
+                summary.pipelines_updated += 1;
+            }
+        }
+    }
+
+    if !config.pipelines.is_empty() {
+        let declarados: BTreeSet<&str> = config
+            .pipelines
+            .iter()
+            .map(|cfg| cfg.slug.as_str())
+            .collect();
+        for atual in &pipelines {
+            if declarados.contains(atual.slug.as_str()) || atual.enabled == 0 {
+                continue;
+            }
+            if dry_run {
+                info!("[dry_run] desabilitaria o pipeline {}", atual.slug);
+            } else {
+                db::pipelines::disable_pipeline(pool, atual.id).await?;
+                warn!("pipeline {}: disabled (not esta in file)", atual.slug);
+            }
+            summary.pipelines_disabled += 1;
+        }
+    }
+
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(docker: bool) -> SubscriberSummary {
+        SubscriberSummary {
+            id: 1,
+            name: "exec".to_string(),
+            url: None,
+            active: 1,
+            max_attempts: 5,
+            backoff_ms: 30000,
+            kind: "command".to_string(),
+            command: Some("true".to_string()),
+            timeout_ms: None,
+            output_kind: None,
+            output_topic: None,
+            outputs: Vec::new(),
+            docker,
+            env: Vec::new(),
+        }
+    }
+
+    fn request(docker: bool) -> NewSubscriberRequest {
+        NewSubscriberRequest {
+            name: "exec".to_string(),
+            url: None,
+            secret: None,
+            max_attempts: None,
+            backoff_ms: None,
+            kind: "command".to_string(),
+            command: Some("true".to_string()),
+            timeout_ms: None,
+            output_kind: None,
+            output_topic: None,
+            outputs: Some(Vec::new()),
+            docker: Some(docker),
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn docker_divergente_entre_file_e_banco_e_divergencia() {
+        assert!(!divergiu(&summary(false), &request(false)));
+        assert!(!divergiu(&summary(true), &request(true)));
+        assert!(divergiu(&summary(false), &request(true)));
+        assert!(divergiu(&summary(true), &request(false)));
+    }
 }

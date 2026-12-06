@@ -236,6 +236,8 @@ async fn process(
                     a.output_kind.as_deref(),
                     a.output_topic.as_deref(),
                 ),
+                docker: a.docker != 0,
+                env: crate::models::parse_env_column(&a.env),
             },
             None => {
                 db::marcar_failure(

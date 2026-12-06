@@ -33,14 +33,15 @@ use crate::schedule;
 use crate::service::{self, ErrorIngestao};
 
 /// Longest slug the contract allows (`^[a-z0-9][a-z0-9-]{0,63}$`).
+#[cfg(test)]
 const SLUG_MAX: usize = 64;
 
 /// Page size defaults/bounds of the two listings (§2.5).
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
-/// The only action type the engine implements today.
 const ACTION_PUBLISH_EVENT: &str = "publish_event";
+const ACTION_RUN_PIPELINE: &str = "run_pipeline";
 
 /// Statuses the contract knows about.
 const STATUSES: [&str; 3] = ["active", "paused", "finished"];
@@ -127,17 +128,7 @@ impl From<anyhow::Error> for Failure {
 /// `^[a-z0-9][a-z0-9-]{0,63}$`, checked on the explicit slug only (a derived one is built by
 /// `db::slugify`, which can only produce valid characters).
 fn valid_slug(slug: &str) -> bool {
-    let bytes = slug.as_bytes();
-    if bytes.is_empty() || bytes.len() > SLUG_MAX {
-        return false;
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    crate::routes::slug_valido(slug)
 }
 
 /// `headers` accepts `null` or an object whose values are strings (§2.3).
@@ -161,6 +152,10 @@ fn scratch_activity(req: &NewActivityRequest, current: Option<&Activity>) -> Act
             description: merge_clearable(&req.description, current.description.clone()),
             action: req.action.clone().unwrap_or_else(|| current.action.clone()),
             topic: req.topic.clone().unwrap_or_else(|| current.topic.clone()),
+            pipeline: req
+                .pipeline
+                .clone()
+                .or_else(|| current.pipeline.clone()),
             payload: match req.payload.as_ref() {
                 None => current.payload.clone(),
                 // A cleared payload is the empty object (`payload` is `NOT NULL DEFAULT '{}'`).
@@ -193,6 +188,7 @@ fn scratch_activity(req: &NewActivityRequest, current: Option<&Activity>) -> Act
                 .clone()
                 .unwrap_or_else(|| ACTION_PUBLISH_EVENT.to_string()),
             topic: req.topic.clone().unwrap_or_default(),
+            pipeline: req.pipeline.clone(),
             payload: req
                 .payload
                 .clone()
@@ -223,7 +219,7 @@ async fn validate_write(
     current: Option<&Activity>,
 ) -> Result<(), Failure> {
     if let Some(action) = req.action.as_deref() {
-        if action != ACTION_PUBLISH_EVENT {
+        if action != ACTION_PUBLISH_EVENT && action != ACTION_RUN_PIPELINE {
             return Err(Failure::Code(StatusCode::BAD_REQUEST, "unsupported_action"));
         }
     }
@@ -245,12 +241,24 @@ async fn validate_write(
         return Err(Failure::Code(StatusCode::BAD_REQUEST, e.code()));
     }
 
-    if let Some(topic) = req
-        .topic
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
+    // `topic` is mandatory only for `publish_event`; `run_pipeline` needs an enabled pipeline
+    // instead. Both are checked on the POST-PATCH view so a PATCH that switches action cannot
+    // leave a half-configured row behind.
+    if candidate.action == ACTION_RUN_PIPELINE {
+        let pipeline = candidate
+            .pipeline
+            .as_deref()
+            .map(str::trim)
+            .filter(|slug| !slug.is_empty())
+            .ok_or(Failure::Code(StatusCode::BAD_REQUEST, "missing_field_pipeline"))?;
+        if !db::pipelines::pipeline_enabled(&state.pool, pipeline).await? {
+            return Err(Failure::Code(StatusCode::NOT_FOUND, "pipeline_not_found"));
+        }
+    } else {
+        if candidate.topic.trim().is_empty() {
+            return Err(Failure::Code(StatusCode::BAD_REQUEST, "missing_field_topic"));
+        }
+        let topic = candidate.topic.trim();
         if !db::topic_exists(&state.pool, topic).await? {
             return Err(Failure::Code(StatusCode::NOT_FOUND, "topic_not_found"));
         }
@@ -321,11 +329,12 @@ async fn create(State(state): State<AppState>, Json(req): Json<NewActivityReques
     {
         return api_error(StatusCode::BAD_REQUEST, "missing_field_name");
     }
-    if !req
-        .topic
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|topic| !topic.is_empty())
+    if req.action.as_deref() != Some(ACTION_RUN_PIPELINE)
+        && !req
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|topic| !topic.is_empty())
     {
         return api_error(StatusCode::BAD_REQUEST, "missing_field_topic");
     }
@@ -604,6 +613,11 @@ async fn run_now(State(state): State<AppState>, Path(id_or_slug): Path<String>) 
         }
     };
 
+    // A manual fire of a `run_pipeline` activity follows the same dispatch as a scheduler slot.
+    if activity.action == ACTION_RUN_PIPELINE {
+        return run_pipeline_now(&state, &activity, run_id, &scheduled_for, &started_at).await;
+    }
+
     let body = serde_json::to_vec(&activity.payload).unwrap_or_else(|_| b"{}".to_vec());
     let headers = headers_text(activity.headers.as_ref());
     let idempotency = format!("activity:{}:{}", activity.slug, scheduled_for);
@@ -678,6 +692,66 @@ async fn run_now(State(state): State<AppState>, Path(id_or_slug): Path<String>) 
             // Unreachable: the manual run publishes without a secret and without a signature.
             close_failed_run(&state, run_id, "invalid_signature", &finished_at).await;
             api_error(StatusCode::UNAUTHORIZED, "invalid_signature")
+        }
+    }
+}
+
+/// Manual fire of a `run_pipeline` activity: the activity slot is recorded exactly as before, but
+/// its effect is a pipeline request instead of a published event.
+async fn run_pipeline_now(
+    state: &AppState,
+    activity: &Activity,
+    run_id: i64,
+    scheduled_for: &str,
+    started_at: &str,
+) -> ApiResponse {
+    let Some(worker) = state.pipeline_worker.as_deref() else {
+        close_failed_run(state, run_id, "pipeline_worker_unavailable", &db::now()).await;
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "pipeline_worker_unavailable");
+    };
+
+    let finished_at = db::now();
+    match crate::scheduler::request_pipeline_run(worker, activity, scheduled_for).await {
+        Ok(pipeline_run_id) => {
+            if let Err(e) = db::finish_run(
+                &state.pool,
+                run_id,
+                "published",
+                None,
+                Some(&format!("pipeline_run:{pipeline_run_id}")),
+                &finished_at,
+            )
+            .await
+            {
+                error!("activity api: {e}");
+                return api_internal(&e);
+            }
+            if let Err(e) = db::bump_run(&state.pool, activity.id, &finished_at).await {
+                error!("activity api: {e}");
+                return api_internal(&e);
+            }
+            if let Err(e) = reschedule(&state.pool, activity.id).await {
+                warn!("activity api: next_run recalculation after manual run failed: {e}");
+            }
+
+            let run = ActivityRun {
+                id: run_id,
+                activity_id: activity.id,
+                scheduled_for: scheduled_for.to_string(),
+                started_at: started_at.to_string(),
+                finished_at: Some(finished_at),
+                event_id: None,
+                status: "published".to_string(),
+                detail: Some(format!("pipeline_run:{pipeline_run_id}")),
+            };
+            api_json(
+                StatusCode::ACCEPTED,
+                json!({ "run": run, "pipeline_run_id": pipeline_run_id }),
+            )
+        }
+        Err(detail) => {
+            close_failed_run(state, run_id, &detail, &finished_at).await;
+            api_json(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": detail }))
         }
     }
 }

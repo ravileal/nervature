@@ -1,0 +1,42 @@
+[
+  {
+    "slug": "zeta-pipeline",
+    "name": "Zeta",
+    "description": "second",
+    "stages": [
+      {
+        "name": "capture",
+        "command": "/bin/true",
+        "timeout_ms": null,
+        "docker": false,
+        "env": [],
+        "outputs": [],
+        "max_attempts": null,
+        "backoff_ms": null,
+        "description": "capture stage",
+        "depends_on": []
+      }
+    ],
+    "enabled": false
+  },
+  {
+    "slug": "alpha-pipeline",
+    "name": "Alpha",
+    "description": null,
+    "stages": [
+      {
+        "name": "deploy",
+        "command": "/bin/deploy",
+        "timeout_ms": 30000,
+        "docker": true,
+        "env": ["DEPLOY_SERVICE"],
+        "outputs": [{"kind": "event", "topic": "deployments"}],
+        "max_attempts": 3,
+        "backoff_ms": 1000,
+        "description": "deploy stage",
+        "depends_on": []
+      }
+    ],
+    "enabled": true
+  }
+]

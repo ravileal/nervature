@@ -59,6 +59,9 @@ pub struct ExecutorConfig {
     /// HOST directory mounted read-only at `EXECUTOR_SCRIPTS_TARGET`. Empty = no mount: the
     /// container dispatches only what its image carries.
     pub scripts: String,
+    /// HOST directory of the compose stack, mounted read-only at `/stack` for subscribers that
+    /// declare `docker: true`. Empty = no mount.
+    pub stack_dir: String,
     /// Teto do `timeout_ms` de uma execução síncrona (`POST /run`). Um pedido acima disto é
     /// limitado, não recusado; o default de um run sem `timeout_ms` é o menor entre este teto e
     /// `timeout_ms`.

@@ -17,11 +17,13 @@ pub async fn create_subscriber(
         .outputs
         .as_deref()
         .and_then(crate::outputs::to_json);
+    let env = serde_json::to_string(&crate::models::normalize_env(&req.env))
+        .unwrap_or_else(|_| "[]".to_string());
 
     let subscriber = sqlx::query_as::<_, Subscriber>(
         "INSERT INTO subscribers \
-             (topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs) \
-         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+             (topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs, docker, env) \
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     )
     .bind(topic_id)
     .bind(&req.name)
@@ -36,6 +38,8 @@ pub async fn create_subscriber(
     .bind(&req.output_kind)
     .bind(&req.output_topic)
     .bind(outputs)
+    .bind(req.docker.unwrap_or(false))
+    .bind(env)
     .fetch_one(pool)
     .await
     .context("inserindo subscriber")?;
@@ -71,11 +75,13 @@ pub async fn update_subscriber(
         .outputs
         .as_deref()
         .and_then(crate::outputs::to_json);
+    let env = serde_json::to_string(&crate::models::normalize_env(&req.env))
+        .unwrap_or_else(|_| "[]".to_string());
     let subscriber = sqlx::query_as::<_, Subscriber>(
         "UPDATE subscribers \
             SET name = ?, url = ?, max_attempts = ?, backoff_ms = ?, \
                 kind = ?, command = ?, timeout_ms = ?, \
-                output_kind = ?, output_topic = ?, outputs = ? \
+                output_kind = ?, output_topic = ?, outputs = ?, docker = ?, env = ? \
           WHERE id = ? RETURNING *",
     )
     .bind(&req.name)
@@ -88,6 +94,8 @@ pub async fn update_subscriber(
     .bind(&req.output_kind)
     .bind(&req.output_topic)
     .bind(outputs)
+    .bind(req.docker.unwrap_or(false))
+    .bind(env)
     .bind(id)
     .fetch_one(pool)
     .await

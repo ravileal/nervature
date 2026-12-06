@@ -50,6 +50,7 @@ fn estado(pool: SqlitePool, stream: StreamHub) -> AppState {
         stream,
         executor: None,
         mesh: event_hub::mesh::MeshConfig::default(),
+        pipeline_worker: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn ctx(stream: &StreamHub) -> Arc<DeliveryContext> {
             timeout_ms: 10_000,
             env: Vec::new(),
             scripts: String::new(),
+            stack_dir: String::new(),
             run_timeout_max_ms: 60_000,
         },
         stream: stream.clone(),

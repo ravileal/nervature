@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS subscribers (
     timeout_ms INTEGER,
     output_kind TEXT,
     output_topic TEXT,
-    outputs TEXT
+    outputs TEXT,
+    docker INTEGER NOT NULL DEFAULT 0,
+    env TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -97,6 +99,8 @@ CREATE TABLE IF NOT EXISTS activities (
     description TEXT,
     action TEXT NOT NULL DEFAULT 'publish_event',
     topic TEXT NOT NULL,
+    -- Only `run_pipeline` may leave `topic` empty; the slug of the pipeline it triggers.
+    pipeline TEXT,
     payload TEXT NOT NULL DEFAULT '{}',
     headers TEXT,
     schedule_kind TEXT NOT NULL,
@@ -205,6 +209,70 @@ CREATE TABLE IF NOT EXISTS mesh_sync_state (
     detail TEXT,
     PRIMARY KEY(peer_node_id, namespace)
 );
+
+-- M2a pipelines: the declarative definition (`pipelines`, upserted by slug) and the durable
+-- execution history. Status vocabulary:
+--   run:  queued | running | succeeded | failed | interrupted
+--   step: pending | running | succeeded | failed | interrupted
+-- A pipeline that leaves the file is disabled (`enabled = 0`), never deleted, so the FK from the
+-- runs survives. `trigger_key` is the idempotency key of the trigger (`activity:<slug>:<slot>` or
+-- `manual:<uuid>`).
+CREATE TABLE IF NOT EXISTS pipelines (
+    id INTEGER PRIMARY KEY,
+    slug TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    stages TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+    id INTEGER PRIMARY KEY,
+    pipeline_id INTEGER NOT NULL REFERENCES pipelines(id),
+    trigger TEXT NOT NULL,
+    trigger_key TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL,
+    input TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipeline ON pipeline_runs(pipeline_id, created_at);
+-- At most one `running` run per pipeline: the worker takes the slot, and a second claim fails at
+-- the database instead of on a read-then-write race.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_runs_one_running
+    ON pipeline_runs(pipeline_id) WHERE status = 'running';
+CREATE TABLE IF NOT EXISTS pipeline_steps (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES pipeline_runs(id),
+    idx INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    command TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    exit_code INTEGER,
+    output TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    UNIQUE (run_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_steps_run ON pipeline_steps(run_id, idx);
+CREATE TABLE IF NOT EXISTS pipeline_step_attempts (
+    id INTEGER PRIMARY KEY,
+    step_id INTEGER NOT NULL REFERENCES pipeline_steps(id),
+    attempt INTEGER NOT NULL,
+    exit_code INTEGER,
+    output TEXT,
+    error TEXT,
+    ms INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_step_attempts_step
+    ON pipeline_step_attempts(step_id, attempt);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.
@@ -256,11 +324,14 @@ CREATE TABLE subscribers_new (
     timeout_ms INTEGER,
     output_kind TEXT,
     output_topic TEXT,
-    outputs TEXT
+    outputs TEXT,
+    docker INTEGER NOT NULL DEFAULT 0,
+    env TEXT NOT NULL DEFAULT '[]'
 );
 INSERT INTO subscribers_new
-    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs)
-    SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs
+    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs, docker, env)
+    SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs,
+           COALESCE(docker, 0), COALESCE(env, '[]')
     FROM subscribers;
 DROP TABLE subscribers;
 ALTER TABLE subscribers_new RENAME TO subscribers;
@@ -303,6 +374,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     // Outputs declarativos: JSON array `[{"kind":"event"|"stream","topic":"..."}]`. O par acima
     // fica como compatibilidade de leitura para linhas escritas antes desta coluna existir.
     add_column(pool, "subscribers", "outputs", "TEXT").await?;
+    add_column(pool, "pipelines", "environments", "TEXT NOT NULL DEFAULT '{}'").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;
     // E13 etapa 2: o payload das transacoes interceptadas.
@@ -330,6 +402,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         for (column, definicao) in [
             ("description", "TEXT"),
             ("action", "TEXT NOT NULL DEFAULT 'publish_event'"),
+            ("pipeline", "TEXT"),
             ("payload", "TEXT NOT NULL DEFAULT '{}'"),
             ("headers", "TEXT"),
             ("interval_minutes", "INTEGER"),
@@ -354,8 +427,18 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         add_column(pool, "activity_pauses", "reason", "TEXT").await?;
     }
     sqlx::raw_sql(INDICE_CORRELACAO).execute(pool).await?;
+    // Ensure docker/env exist BEFORE make_url_optional rebuilds `subscribers`, so the rebuild
+    // (which now carries those columns) can copy their values instead of dropping them.
+    add_column(pool, "subscribers", "docker", "INTEGER NOT NULL DEFAULT 0").await?;
+    add_column(pool, "subscribers", "env", "TEXT NOT NULL DEFAULT '[]'").await?;
     make_url_optional(pool).await?;
     rename_legacy_columns(pool).await?;
+    // Subscribers that declare `docker: true` get the socket and the stack dir in the executor.
+    // Added after `make_url_optional` (which rebuilds the table on old databases) so the column
+    // is not dropped by that rebuild.
+    add_column(pool, "subscribers", "docker", "INTEGER NOT NULL DEFAULT 0").await?;
+    // Per-subscriber env (M2d): JSON array of hub env var names.
+    add_column(pool, "subscribers", "env", "TEXT NOT NULL DEFAULT '[]'").await?;
     Ok(())
 }
 

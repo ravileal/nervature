@@ -1,5 +1,6 @@
 pub mod api;
 pub mod api_activities;
+pub mod api_pipelines;
 pub mod dashboard;
 pub mod signature;
 pub mod backup;
@@ -11,6 +12,7 @@ pub mod ingest;
 pub mod cleanup;
 pub mod models;
 pub mod outputs;
+pub mod pipelines;
 pub mod provision;
 pub mod extract;
 pub mod fila;

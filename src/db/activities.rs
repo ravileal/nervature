@@ -176,6 +176,7 @@ struct ActivityRow {
     description: Option<String>,
     action: String,
     topic: String,
+    pipeline: Option<String>,
     payload: String,
     headers: Option<String>,
     schedule_kind: String,
@@ -197,7 +198,7 @@ struct ActivityRow {
 }
 
 const ACTIVITY_COLUMNS: &str = "a.id, a.slug, a.name, a.description, a.action, a.topic, \
-     a.payload, a.headers, a.schedule_kind, a.interval_minutes, a.interval_seconds, \
+     a.pipeline, a.payload, a.headers, a.schedule_kind, a.interval_minutes, a.interval_seconds, \
      a.at_time, a.weekday, a.day_of_month, a.once_at, a.starts_at, a.ends_at, a.max_runs, a.runs_count, a.status, \
      a.next_run_at, a.last_run_at, a.created_at, a.updated_at";
 
@@ -257,6 +258,7 @@ fn activity_from(
         description: row.description,
         action: row.action,
         topic: row.topic,
+        pipeline: row.pipeline,
         starts_at: row.starts_at,
         ends_at: row.ends_at,
         max_runs: row.max_runs,
@@ -543,12 +545,28 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .ok_or_else(|| anyhow!("missing_field: name"))?;
+    let action = req.action.as_deref().unwrap_or("publish_event");
+    // `topic` is optional only for `run_pipeline`; the column stays NOT NULL, so a topic-less
+    // activity is stored as an empty string rather than forcing a table rebuild.
     let topic = req
         .topic
         .as_deref()
         .map(str::trim)
         .filter(|topic| !topic.is_empty())
-        .ok_or_else(|| anyhow!("missing_field: topic"))?;
+        .map(str::to_string)
+        .unwrap_or_default();
+    if action != "run_pipeline" && topic.is_empty() {
+        return Err(anyhow!("missing_field: topic"));
+    }
+    let pipeline = req
+        .pipeline
+        .as_deref()
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+        .map(str::to_string);
+    if action == "run_pipeline" && pipeline.is_none() {
+        return Err(anyhow!("missing_field: pipeline"));
+    }
     let schedule = req
         .schedule
         .as_ref()
@@ -564,7 +582,6 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
         None => unique_slug(pool, &slugify(name)).await?,
     };
 
-    let action = req.action.as_deref().unwrap_or("publish_event");
     // On create, `null` (clear) and an absent key both mean "take the default".
     let payload = req
         .payload
@@ -580,11 +597,11 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
 
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO activities \
-             (slug, name, description, action, topic, payload, headers, schedule_kind, \
+             (slug, name, description, action, topic, pipeline, payload, headers, schedule_kind, \
               interval_minutes, interval_seconds, at_time, weekday, day_of_month, once_at, \
               starts_at, ends_at, max_runs, runs_count, status, next_run_at, last_run_at, \
               created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', NULL, NULL, ?, ?) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', NULL, NULL, ?, ?) \
          RETURNING id",
     )
     .bind(&slug)
@@ -592,6 +609,7 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
     .bind(req.description.clone().flatten())
     .bind(action)
     .bind(topic)
+    .bind(pipeline)
     .bind(&payload)
     .bind(headers_text(req.headers.as_ref().and_then(|value| value.as_ref())))
     .bind(&schedule.kind)
@@ -621,8 +639,9 @@ pub async fn create_activity(pool: &SqlitePool, req: &NewActivityRequest) -> Res
 }
 
 /// Applies a partial update: an absent field keeps the stored value, `null` in a clearable field
-/// clears the column, and `tags`/`pauses` present replace the whole set. Status, counters and next
-/// fire time are the scheduler's business and are never touched here.
+/// clears the column, and `tags`/`pauses` present replace the whole set. An explicit empty `topic`
+/// also clears the column, but only on a `run_pipeline` activity. Status, counters and next fire
+/// time are the scheduler's business and are never touched here.
 pub async fn update_activity(
     pool: &SqlitePool,
     id: i64,
@@ -645,7 +664,28 @@ pub async fn update_activity(
     let name = req.name.clone().unwrap_or_else(|| current.name.clone());
     let description = merge_clearable(&req.description, current.description.clone());
     let action = req.action.clone().unwrap_or_else(|| current.action.clone());
-    let topic = req.topic.clone().unwrap_or_else(|| current.topic.clone());
+    // An absent topic still means "keep the stored value". An explicit empty topic is a clear,
+    // but only `run_pipeline` may hold an empty topic (a stale M1 topic has to be erasable); for
+    // `publish_event` the empty value falls through to the stored topic and the guard below still
+    // rejects a genuinely topic-less activity.
+    let topic = match req.topic.as_deref().map(str::trim) {
+        Some("") if action == "run_pipeline" => String::new(),
+        Some(topic) if !topic.is_empty() => topic.to_string(),
+        _ => current.topic.clone(),
+    };
+    if action != "run_pipeline" && topic.is_empty() {
+        return Err(anyhow!("missing_field: topic"));
+    }
+    let pipeline = req
+        .pipeline
+        .as_deref()
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+        .map(str::to_string)
+        .or_else(|| current.pipeline.clone());
+    if action == "run_pipeline" && pipeline.is_none() {
+        return Err(anyhow!("missing_field: pipeline"));
+    }
     // `payload` is `NOT NULL DEFAULT '{}'`: a cleared payload is the empty object, not NULL.
     let payload = match req.payload.as_ref() {
         None => json_text(&current.payload),
@@ -670,7 +710,7 @@ pub async fn update_activity(
 
     let updated = sqlx::query(
         "UPDATE activities SET slug = ?, name = ?, description = ?, action = ?, topic = ?, \
-             payload = ?, headers = ?, schedule_kind = ?, interval_minutes = ?, \
+             pipeline = ?, payload = ?, headers = ?, schedule_kind = ?, interval_minutes = ?, \
              interval_seconds = ?, at_time = ?, weekday = ?, day_of_month = ?, once_at = ?, \
              starts_at = ?, ends_at = ?, \
              max_runs = ?, updated_at = ? \
@@ -681,6 +721,7 @@ pub async fn update_activity(
     .bind(&description)
     .bind(&action)
     .bind(&topic)
+    .bind(pipeline)
     .bind(&payload)
     .bind(&headers)
     .bind(&schedule.kind)

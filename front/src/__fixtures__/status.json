@@ -1,0 +1,102 @@
+{
+  "hub": {
+    "ok": true,
+    "version": "1.1.0",
+    "started_at": "2026-11-07T18:00:00Z",
+    "uptime_s": 7200,
+    "checked_at": "2026-11-07T20:00:00Z"
+  },
+  "stats": {
+    "events_total": 42,
+    "attempts_total": 12,
+    "proxied_total": 7,
+    "deliveries": {
+      "delivered": 9,
+      "pending": 1,
+      "delivering": 0,
+      "temporary_failure": 1,
+      "permanent_failure": 1
+    },
+    "last_event_at": "2026-11-07T19:59:30Z"
+  },
+  "topics": [
+    {
+      "id": 1,
+      "name": "media.episode",
+      "description": "one file, one event",
+      "events": 30,
+      "last_event_at": "2026-11-07T19:59:30Z",
+      "subscribers": [
+        {
+          "id": 1,
+          "name": "plex-refresh",
+          "kind": "webhook",
+          "target": "http://plex:32400/library/refresh",
+          "active": true,
+          "probe": { "online": true, "ms": 41, "detail": "HTTP 200" },
+          "last": {
+            "status": "delivered",
+            "updated_at": "2026-11-07T19:59:31Z",
+            "error": null
+          }
+        },
+        {
+          "id": 2,
+          "name": "transcode",
+          "kind": "command",
+          "target": "handbrake --scan",
+          "active": false,
+          "probe": null,
+          "last": {
+            "status": "permanent_failure",
+            "updated_at": "2026-11-07T19:00:00Z",
+            "error": "exit 1"
+          }
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "name": "sample.tick",
+      "description": null,
+      "events": 12,
+      "last_event_at": null,
+      "subscribers": []
+    }
+  ],
+  "activities": [
+    {
+      "slug": "health",
+      "name": "Health probe",
+      "status": "active",
+      "next_run_at": "2026-11-07T20:05:00Z",
+      "last_run_at": "2026-11-07T19:55:00Z",
+      "runs_count": 3,
+      "max_runs": 5,
+      "last_run": {
+        "status": "published",
+        "started_at": "2026-11-07T19:55:00Z",
+        "detail": "1 event"
+      }
+    },
+    {
+      "slug": "import",
+      "name": "Import sweep",
+      "status": "paused",
+      "next_run_at": null,
+      "last_run_at": null,
+      "runs_count": 0,
+      "max_runs": null,
+      "last_run": null
+    }
+  ],
+  "anchors": [
+    { "kind": "tvdb", "value": "371310", "requests": 12, "last_seen": "2026-11-07T19:58:00Z" },
+    {
+      "kind": "torrent",
+      "value": "0123456789abcdef0123456789abcdef01234567",
+      "requests": 3,
+      "last_seen": "2026-11-07T19:40:00Z"
+    }
+  ]
+}

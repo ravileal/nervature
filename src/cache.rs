@@ -25,6 +25,10 @@ pub struct CachedSubscriber {
     pub output_topic: Option<String>,
     /// Sinks resolvidos: `outputs` da linha + par legado normalizado. Vazio = nada é publicado.
     pub outputs: Vec<crate::outputs::OutputSink>,
+    /// Whether the executor container gets the Docker socket and the stack dir.
+    pub docker: bool,
+    /// Names of hub environment variables forwarded into this subscriber's command container.
+    pub env: Vec<String>,
 }
 
 impl CachedSubscriber {
@@ -93,6 +97,8 @@ impl SubscriberCache {
                     subscriber.output_kind.as_deref(),
                     subscriber.output_topic.as_deref(),
                 ),
+                docker: subscriber.docker != 0,
+                env: crate::models::parse_env_column(&subscriber.env),
             };
 
             by_topic.entry(topic_name).or_default().push(cached.clone());

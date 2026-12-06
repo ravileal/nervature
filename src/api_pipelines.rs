@@ -1,0 +1,373 @@
+//! HTTP surface of the pipeline engine.
+//!
+//! Task 4 owns the write trigger (`POST /pipelines/{slug}/run`); Task 5 will add the read-only
+//! handlers to this same router (`GET /pipelines`, `/pipelines/{slug}`, `/pipelines/{slug}/runs`,
+//! `/pipeline-runs/{id}`), so the route tree lives here rather than in `api.rs`.
+//!
+//! A manual request goes through `PipelineWorker::request` unchanged: trigger `manual` with no
+//! caller-supplied key means a fresh `manual:<uuid>` id, and replaying a request never reuses a
+//! run. Nothing is executed inline in the handler.
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tracing::error;
+
+use crate::api::{self, AppState};
+use crate::db;
+
+/// All pipeline routes. The read handlers live next to the write trigger so `api.rs` keeps a
+/// single merge point and the route tree stays in one file.
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/pipelines", get(list))
+        .route("/pipelines/{slug}", get(show))
+        .route("/pipelines/{slug}/runs", get(list_runs))
+        .route("/pipeline-runs/{id}", get(run_detail))
+        .route("/pipeline-runs/{id}/approve", post(approve))
+        .route("/pipeline-runs/{id}/reject", post(reject))
+        .route("/pipelines/{slug}/run", post(run))
+}
+
+async fn approve(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> (StatusCode, Json<Value>) {
+    match db::pipelines::approve_waiting_step(&state.pool, id).await {
+        Ok(true) => {
+            if let Some(worker) = &state.pipeline_worker {
+                worker.notify();
+            }
+            (StatusCode::OK, Json(json!({"ok": true, "run_id": id, "action": "approved"})))
+        }
+        Ok(false) => not_found("no_waiting_step"),
+        Err(err) => internal(&err),
+    }
+}
+
+async fn reject(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> (StatusCode, Json<Value>) {
+    match db::pipelines::reject_waiting_step(&state.pool, id, "rejected").await {
+        Ok(true) => {
+            if let Some(worker) = &state.pipeline_worker {
+                worker.notify();
+            }
+            (StatusCode::OK, Json(json!({"ok": true, "run_id": id, "action": "rejected"})))
+        }
+        Ok(false) => not_found("no_waiting_step"),
+        Err(err) => internal(&err),
+    }
+}
+
+fn bad_request(code: &str) -> (StatusCode, Json<Value>) {
+    api::json_status(StatusCode::BAD_REQUEST, &json!({ "error": code }))
+}
+
+fn not_found(code: &str) -> (StatusCode, Json<Value>) {
+    api::json_status(StatusCode::NOT_FOUND, &json!({ "error": code }))
+}
+
+fn internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
+    error!("pipeline api: {error}");
+    api::json_status(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &json!({ "error": error.to_string() }),
+    )
+}
+
+/// Read handlers never leak a SQL message: callers get a stable code, the log keeps the detail.
+fn read_internal(code: &str, error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
+    error!("pipeline api: {code}: {error}");
+    api::json_status(StatusCode::INTERNAL_SERVER_ERROR, &json!({ "error": code }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only views. `StageConfig`/`OutputSink` already derive `Serialize`, so stages are rendered
+// from the normalized config the worker reads, not from a second shape defined here.
+// ---------------------------------------------------------------------------------------------
+
+fn json_value(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+}
+
+fn stored_json(text: Option<&str>) -> Value {
+    text.map(json_value).unwrap_or(Value::Null)
+}
+
+fn pipeline_json(pipeline: &db::pipelines::Pipeline) -> Value {
+    json!({
+        "slug": pipeline.slug,
+        "name": pipeline.name,
+        "description": pipeline.description,
+        "stages": pipeline.stages,
+        "enabled": pipeline.enabled != 0,
+    })
+}
+
+/// A run summary always omits `steps` and the internal `pipeline_id`: M2b reads the summary from
+/// `/runs` and the full tree only from `/pipeline-runs/{id}`.
+fn run_json(run: &db::pipelines::Run) -> Value {
+    json!({
+        "id": run.id,
+        "pipeline_slug": run.pipeline_slug,
+        "trigger": run.trigger,
+        "trigger_key": run.trigger_key,
+        "status": run.status,
+        "input": stored_json(run.input.as_deref()),
+        "error": run.error,
+        "created_at": run.created_at,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+    })
+}
+
+fn attempt_json(attempt: &db::pipelines::StepAttempt) -> Value {
+    json!({
+        "id": attempt.id,
+        "step_id": attempt.step_id,
+        "attempt": attempt.attempt,
+        "exit_code": attempt.exit_code,
+        "output": stored_json(attempt.output.as_deref()),
+        "error": attempt.error,
+        "ms": attempt.ms,
+        "created_at": attempt.created_at,
+    })
+}
+
+fn step_json(step: &db::pipelines::Step) -> Value {
+    json!({
+        "id": step.id,
+        "idx": step.idx,
+        "name": step.name,
+        "command": step.command,
+        "status": step.status,
+        "attempt_count": step.attempts,
+        "exit_code": step.exit_code,
+        "output": stored_json(step.output.as_deref()),
+        "error": step.error,
+        "created_at": step.created_at,
+        "started_at": step.started_at,
+        "finished_at": step.finished_at,
+        "timeout_ms": step.timeout_ms,
+        "docker": step.docker,
+        "env": step.env,
+        "outputs": step.outputs,
+        "max_attempts": step.max_attempts,
+        "backoff_ms": step.backoff_ms,
+        "attempts": step.attempts_rows.iter().map(attempt_json).collect::<Vec<_>>(),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET handlers.
+// ---------------------------------------------------------------------------------------------
+
+/// `GET /pipelines` → all rows in reconcile order, including disabled ones.
+async fn list(State(state): State<AppState>) -> impl IntoResponse {
+    match db::pipelines::list_pipelines(&state.pool).await {
+        Ok(pipelines) => api::json_status(
+            StatusCode::OK,
+            &pipelines.iter().map(pipeline_json).collect::<Vec<_>>(),
+        ),
+        Err(err) => read_internal("pipeline_db_error", &err),
+    }
+}
+
+/// `GET /pipelines/{slug}` → one pipeline or 404. Disabled is readable (it is still in the list).
+async fn show(State(state): State<AppState>, Path(slug): Path<String>) -> impl IntoResponse {
+    match db::pipelines::get_pipeline(&state.pool, &slug).await {
+        Ok(Some(pipeline)) => api::json_status(StatusCode::OK, &pipeline_json(&pipeline)),
+        Ok(None) => not_found("pipeline_not_found"),
+        Err(err) => read_internal("pipeline_db_error", &err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RunsQuery {
+    /// Kept as text so junk can be rejected with the repo's `{"error":"snake_code"}` shape
+    /// instead of axum's plain-text query rejection.
+    limite: Option<String>,
+}
+
+fn parse_limit(raw: Option<String>) -> Result<i64, (StatusCode, Json<Value>)> {
+    match raw {
+        None => Ok(50),
+        Some(text) => text
+            .parse::<i64>()
+            .map(|limit| limit.clamp(1, 1000))
+            .map_err(|_| bad_request("invalid_limit")),
+    }
+}
+
+/// `GET /pipelines/{slug}/runs?limite=50` → summaries, newest first. An unknown slug is 404;
+/// a known pipeline with no runs returns `[]`.
+async fn list_runs(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<RunsQuery>,
+) -> impl IntoResponse {
+    let limit = match parse_limit(query.limite) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    match db::pipelines::get_pipeline(&state.pool, &slug).await {
+        Ok(None) => return not_found("pipeline_not_found"),
+        Ok(Some(_)) => {}
+        Err(err) => return read_internal("pipeline_db_error", &err),
+    }
+    match db::pipelines::list_runs(&state.pool, &slug, limit).await {
+        Ok(runs) => api::json_status(
+            StatusCode::OK,
+            &runs.iter().map(run_json).collect::<Vec<_>>(),
+        ),
+        Err(err) => read_internal("pipeline_db_error", &err),
+    }
+}
+
+/// `GET /pipeline-runs/{id}` → run + steps ordered by `idx` + their attempts ordered by number.
+async fn run_detail(State(state): State<AppState>, Path(id): Path<String>) -> impl IntoResponse {
+    let id = match id.parse::<i64>() {
+        Ok(id) => id,
+        Err(_) => return bad_request("invalid_run_id"),
+    };
+    match db::pipelines::get_run_detail(&state.pool, id).await {
+        Ok(Some(detail)) => api::json_status(
+            StatusCode::OK,
+            &json!({
+                "run": run_json(&detail.run),
+                "steps": detail.steps.iter().map(step_json).collect::<Vec<_>>(),
+            }),
+        ),
+        Ok(None) => not_found("pipeline_run_not_found"),
+        Err(err) => read_internal("pipeline_db_error", &err),
+    }
+}
+
+/// Empty body means no input (`NULL` in `pipeline_runs.input`); any JSON other than an object is a
+/// client error — the stage expects a JSON event in `EVENT_HUB_EVENT`, not a bare scalar.
+fn parse_input(body: &Bytes) -> Result<Value, (StatusCode, Json<Value>)> {
+    if body.is_empty() {
+        return Ok(Value::Null);
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(map)) => Ok(Value::Object(map)),
+        Ok(_) => Err(bad_request("invalid_input")),
+        Err(err) => {
+            error!("pipeline api: invalid input JSON: {err}");
+            Err(bad_request("invalid_input"))
+        }
+    }
+}
+
+fn expand_matrix(input: &Value) -> Option<Vec<Value>> {
+    let matrix = input.get("matrix")?.as_object()?;
+    if matrix.is_empty() {
+        return None;
+    }
+    let mut keys: Vec<String> = matrix.keys().cloned().collect();
+    keys.sort();
+    let mut combos: Vec<serde_json::Map<String, Value>> = vec![serde_json::Map::new()];
+    for key in &keys {
+        let values = matrix.get(key).and_then(|v| v.as_array())?;
+        if values.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut next = Vec::new();
+        for combo in &combos {
+            for value in values {
+                let mut c = combo.clone();
+                c.insert(key.clone(), value.clone());
+                next.push(c);
+            }
+        }
+        combos = next;
+    }
+    let base = input.as_object().cloned().unwrap_or_default();
+    Some(
+        combos
+            .into_iter()
+            .enumerate()
+            .map(|(i, params)| {
+                let mut obj = base.clone();
+                obj.insert("params".to_string(), Value::Object(params));
+                obj.insert("matrix_index".to_string(), json!(i));
+                Value::Object(obj)
+            })
+            .collect(),
+    )
+}
+
+/// `POST /pipelines/{slug}/run` → 202 `{"run_id": N}`; 404 for an absent or disabled pipeline.
+/// When `input.matrix` is an object of key -> array, enqueues one run per cartesian combination.
+async fn run(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    body: Bytes,
+) -> impl IntoResponse {
+    let enabled = match db::pipelines::pipeline_enabled(&state.pool, &slug).await {
+        Ok(enabled) => enabled,
+        Err(err) => return internal(&err),
+    };
+    if !enabled {
+        return not_found("pipeline_not_found");
+    }
+
+    let input = match parse_input(&body) {
+        Ok(input) => input,
+        Err(response) => return response,
+    };
+
+    let Some(worker) = state.pipeline_worker.as_deref() else {
+        return api::json_status(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "pipeline_worker_unavailable" }),
+        );
+    };
+
+    if let Some(expanded) = expand_matrix(&input) {
+        let mut run_ids = Vec::new();
+        for item in expanded {
+            match worker.request(&slug, "manual", item).await {
+                Ok(run_id) => run_ids.push(run_id),
+                Err(err) => return internal(&err),
+            }
+        }
+        return api::json_status(StatusCode::ACCEPTED, &json!({"run_ids": run_ids, "count": run_ids.len()}));
+    }
+
+    match worker.request(&slug, "manual", input).await {
+        Ok(run_id) => api::json_status(StatusCode::ACCEPTED, &json!({ "run_id": run_id })),
+        Err(err) => internal(&err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn expand_matrix_cartesian_product() {
+        let input = json!({"matrix": {"os": ["linux","mac"], "arch": ["amd64","arm64"]}, "environment":"prod"});
+        let out = expand_matrix(&input).expect("some");
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0]["params"]["os"], "linux");
+        assert_eq!(out[0]["params"]["arch"], "amd64");
+        assert_eq!(out[0]["environment"], "prod");
+        assert_eq!(out[0]["matrix_index"], 0);
+        assert_eq!(out[3]["params"]["os"], "mac");
+        assert_eq!(out[3]["params"]["arch"], "arm64");
+    }
+
+    #[test]
+    fn expand_matrix_none_when_absent() {
+        assert!(expand_matrix(&json!({"foo":1})).is_none());
+    }
+}
