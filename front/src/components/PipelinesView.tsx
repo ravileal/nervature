@@ -77,7 +77,14 @@ export default function PipelinesView(props: PipelinesViewProps) {
     onSelectRun?.(id);
   };
 
-  const selectedStageObj = (selectedPipelineObj?.stages ?? []).find((s) => s.name === selectedStage) ?? null;
+  const stages = selectedPipelineObj?.stages ?? [];
+  const selectedStageObj = stages.find((s) => s.name === selectedStage) ?? null;
+  const selectedStageIndex = selectedStageObj ? stages.findIndex((s) => s.name === selectedStageObj.name) : -1;
+  const effectiveDeps = selectedStageObj
+    ? (selectedStageObj.depends_on && selectedStageObj.depends_on.length > 0
+        ? selectedStageObj.depends_on
+        : (selectedStageIndex > 0 ? [stages[selectedStageIndex - 1].name] : []))
+    : [];
   const stageDetail: DetailNode | null = selectedStageObj
     ? {
         title: selectedStageObj.name,
@@ -89,7 +96,7 @@ export default function PipelinesView(props: PipelinesViewProps) {
           { label: 'Docker', value: selectedStageObj.docker ? 'sim' : 'não', icon: '◈' },
           { label: 'Tentativas', value: selectedStageObj.max_attempts != null ? String(selectedStageObj.max_attempts) : 'padrão', icon: '↻' },
           { label: 'Backoff', value: selectedStageObj.backoff_ms != null ? `${selectedStageObj.backoff_ms} ms` : 'padrão', icon: '↔' },
-          { label: 'Depende de', value: selectedStageObj.depends_on?.length ? selectedStageObj.depends_on.join(', ') : '—', icon: '↳' },
+          { label: 'Depende de', value: effectiveDeps.length ? effectiveDeps.join(', ') : '—', icon: '↳' },
           { label: 'Env', value: selectedStageObj.env?.length ? selectedStageObj.env.join(', ') : '—', icon: '◌' },
         ],
       }
