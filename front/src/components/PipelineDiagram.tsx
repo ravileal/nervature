@@ -197,7 +197,9 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
   const { pipeline, run, steps: stepsProp, error, loading, selectedStage, onSelectStage } = props;
   const stages = Array.isArray(pipeline?.stages) ? pipeline!.stages : [];
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const dragRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+  const pinchRef = useRef<{ dist: number; scale: number; tx: number; ty: number; cx: number; cy: number } | null>(null);
   const [transform, setTransform] = useState<Transform>({ tx: 0, ty: 0, scale: 1 });
   const [dragging, setDragging] = useState(false);
 
@@ -253,12 +255,46 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
     if (event.button !== 0) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest('[data-diagram-node="true"]')) return;
+    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    (event.currentTarget as HTMLDivElement).setPointerCapture?.(event.pointerId);
+    const pts = [...pointersRef.current.values()];
+    if (pts.length >= 2) {
+      const [a, b] = pts;
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const el = containerRef.current;
+      const rect = el?.getBoundingClientRect();
+      const cx = rect ? (a.x + b.x) / 2 - rect.left : (a.x + b.x) / 2;
+      const cy = rect ? (a.y + b.y) / 2 - rect.top : (a.y + b.y) / 2;
+      pinchRef.current = { dist, scale: transform.scale, tx: transform.tx, ty: transform.ty, cx, cy };
+      dragRef.current = null;
+      setDragging(true);
+      return;
+    }
     dragRef.current = { x: event.clientX, y: event.clientY, tx: transform.tx, ty: transform.ty };
     setDragging(true);
-    (event.currentTarget as HTMLDivElement).setPointerCapture?.(event.pointerId);
-  }, [transform.tx, transform.ty]);
+  }, [transform.tx, transform.ty, transform.scale]);
 
   const onPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!pointersRef.current.has(event.pointerId)) return;
+    pointersRef.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    const pts = [...pointersRef.current.values()];
+    if (pts.length >= 2 && pinchRef.current) {
+      const [a, b] = pts;
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const pinch = pinchRef.current;
+      const nextScale = clamp(pinch.scale * (dist / pinch.dist), MIN_SCALE, MAX_SCALE);
+      const ratio = nextScale / pinch.scale;
+      setTransform({
+        scale: nextScale,
+        tx: pinch.cx - (pinch.cx - pinch.tx) * ratio,
+        ty: pinch.cy - (pinch.cy - pinch.ty) * ratio,
+      });
+      return;
+    }
     const drag = dragRef.current;
     if (!drag) return;
     setTransform((prev) => ({
@@ -269,12 +305,36 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
   }, []);
 
   const endDrag = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
-    dragRef.current = null;
-    setDragging(false);
+    pointersRef.current.delete(event.pointerId);
     if ((event.currentTarget as HTMLDivElement).hasPointerCapture?.(event.pointerId)) {
       (event.currentTarget as HTMLDivElement).releasePointerCapture(event.pointerId);
     }
-  }, []);
+    const pts = [...pointersRef.current.values()];
+    if (pts.length >= 2) {
+      // still pinching with remaining pointers
+      const [a, b] = pts;
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const el = containerRef.current;
+      const rect = el?.getBoundingClientRect();
+      const cx = rect ? (a.x + b.x) / 2 - rect.left : (a.x + b.x) / 2;
+      const cy = rect ? (a.y + b.y) / 2 - rect.top : (a.y + b.y) / 2;
+      pinchRef.current = { dist, scale: transform.scale, tx: transform.tx, ty: transform.ty, cx, cy };
+      dragRef.current = null;
+      return;
+    }
+    if (pts.length === 1) {
+      const [p] = pts;
+      pinchRef.current = null;
+      dragRef.current = { x: p.x, y: p.y, tx: transform.tx, ty: transform.ty };
+      setDragging(true);
+      return;
+    }
+    pinchRef.current = null;
+    dragRef.current = null;
+    setDragging(false);
+  }, [transform.tx, transform.ty, transform.scale]);
 
   if (loading) {
     return (
@@ -333,6 +393,7 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
           onPointerMove={onPointerMove}
           onPointerUp={endDrag}
           onPointerLeave={endDrag}
+          onPointerCancel={endDrag}
         >
           <svg
             className="hub-diagram-svg"

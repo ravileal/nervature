@@ -29,7 +29,7 @@ export default function DetailSheet({ node, onClose }: DetailSheetProps) {
     <Drawer
       open={node !== null}
       onClose={onClose}
-      placement="bottom"
+      placement="right"
       title={node?.title ?? 'Node'}
       badge={
         <Badge variant="outline" tone="neutral">

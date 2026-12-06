@@ -232,7 +232,7 @@ export default function RunDetailDrawer(props: RunDetailDrawerProps) {
     <Drawer
       open={run !== null}
       onClose={onClose}
-      placement="bottom"
+      placement="right"
       title={r ? `Run #${r.id}` : 'Run'}
       badge={
         <Badge variant="outline" tone={r ? runTone(r.status) : 'neutral'}>
