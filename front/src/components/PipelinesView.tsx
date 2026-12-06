@@ -9,7 +9,7 @@ import type { Tone } from '@ravileal/ui';
 
 import { useState } from 'react';
 
-import type { Pipeline, PipelineRun, PipelineRunDetail, PipelineStage } from '../api';
+import type { Pipeline, PipelineRun, PipelineRunDetail } from '../api';
 import { rel } from '../format';
 import PipelineDiagram from './PipelineDiagram';
 import RunDetailDrawer from './RunDetailDrawer';

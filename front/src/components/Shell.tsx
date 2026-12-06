@@ -16,6 +16,7 @@ const TABS = [
   { value: 'list', label: 'List' },
   { value: 'seq', label: 'Sequence' },
   { value: 'pipelines', label: 'Pipelines' },
+  { value: 'mesh', label: 'Mesh' },
 ];
 
 /** `Date.parse` that answers `null` instead of NaN, so the stamp can show "loading…". */

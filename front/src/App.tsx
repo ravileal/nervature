@@ -7,6 +7,7 @@ import DetailSheet from './components/DetailSheet';
 import type { DetailNode } from './components/DetailSheet';
 import GraphView from './components/GraphView';
 import ListView from './components/ListView';
+import MeshView from './components/MeshView';
 import PipelinesView from './components/PipelinesView';
 import Schedules from './components/Schedules';
 import SequenceView from './components/SequenceView';
@@ -386,6 +387,7 @@ export default function App() {
             onTopic={onTopic}
           />
         ) : null}
+        {view === 'mesh' ? <MeshView /> : null}
         {view === 'pipelines' ? (
           <PipelinesView
             pipelines={pipelines}

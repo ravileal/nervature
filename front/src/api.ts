@@ -402,3 +402,296 @@ export function triggeredRunId(response: TriggerPipelineResponse | null | undefi
   if (typeof candidate === 'number' || typeof candidate === 'string') return candidate;
   return null;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Mesh. Shapes mirror `src/api_mesh.rs` (+ `src/db/mesh.rs` rows and `src/mesh_sync.rs`
+// summaries) field by field; nothing is guessed. Mutating calls (`POST`/`PATCH`/`PUT`)
+// send `X-Mesh-Token` from localStorage `hub.meshToken` when set, like the vanilla panel.
+// ---------------------------------------------------------------------------------------------
+
+export const MESH_TOKEN_KEY = 'hub.meshToken';
+
+export function meshToken(): string {
+  try {
+    return (localStorage.getItem(MESH_TOKEN_KEY) ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/** HTTP failure from a mesh call: `message` is the server `{error}` when it sent one. */
+export class MeshApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'MeshApiError';
+    this.status = status;
+  }
+}
+
+/** `IdentityPublic` (`GET /mesh/identity`, also `node` inside `/mesh/status`). */
+export interface MeshIdentity {
+  node_id: string;
+  name: string;
+  namespace: string;
+  public_key: string;
+  app_version: string;
+  schema_version: number;
+  mesh_schema_version: number;
+}
+
+/** `PeerView` (`GET|POST /mesh/peers`, `PATCH /mesh/peers/{node_id}`). */
+export interface MeshPeer {
+  node_id: string;
+  name: string;
+  namespace: string;
+  base_url: string;
+  public_key: string;
+  app_version: string;
+  schema_version: number;
+  trust: string;
+  last_seen_at: string | null;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** `SubscriptionRow` (`GET /mesh/subscriptions`, `PUT .../{namespace}` answers one row). */
+export interface MeshSubscription {
+  namespace: string;
+  mode: string;
+  created_at: string;
+  updated_at: string;
+}
+
+/** `SyncStateRow` (`sync_states` inside `/mesh/status`). */
+export interface MeshSyncState {
+  peer_node_id: string;
+  namespace: string;
+  last_seen_revision_id: string;
+  last_sync_at: string | null;
+  status: string;
+  detail: string | null;
+}
+
+/** `HeadView` (`heads` inside `/mesh/status`). */
+export interface MeshHead {
+  namespace: string;
+  revision_id: string;
+}
+
+/** `RevisionView` (propose/revisions/head/conflicts); `manifest` is the redacted body. */
+export interface MeshRevision {
+  revision_id: string;
+  namespace: string;
+  author_node_id: string;
+  prev_hash: string;
+  body_hash: string;
+  manifest: unknown;
+  schema_version: number;
+  app_version: string;
+  signature: string;
+  status: string;
+  created_at: string;
+}
+
+/** `GET /mesh/status`. */
+export interface MeshStatus {
+  node: MeshIdentity | null;
+  peers: MeshPeer[];
+  subscriptions: MeshSubscription[];
+  sync_states: MeshSyncState[];
+  heads: MeshHead[];
+  conflicts: MeshRevision[];
+  schema_supported: number;
+}
+
+/** `PeerNamespaceResult` inside the `POST /mesh/sync` summary. */
+export interface MeshSyncResult {
+  peer_node_id: string;
+  peer_name: string;
+  namespace: string;
+  status: string;
+  pulled: number;
+  pushed: number;
+  detail: string | null;
+}
+
+/** `SyncSummary` (`POST /mesh/sync`). */
+export interface MeshSyncSummary {
+  ok: boolean;
+  peers_considered: number;
+  namespaces_considered: number;
+  results: MeshSyncResult[];
+}
+
+/** Body of `POST /mesh/namespaces/{ns}/resolve`. */
+export interface MeshResolveResult {
+  namespace: string;
+  revision_id: string;
+  action: string;
+  applied: boolean;
+  revision: MeshRevision;
+}
+
+/** `LocalRegistryEntry` (`GET|POST /mesh/registry/local`). */
+export interface MeshRegistryEntry {
+  node_id: string;
+  name: string;
+  namespace: string;
+  base_url: string;
+  pid: number;
+  started_at: string;
+  port: number;
+}
+
+export interface AddMeshPeerInput {
+  name: string;
+  base_url: string;
+  namespace?: string;
+  public_key?: string;
+}
+
+/** `PatchPeerRequest`: every field optional on the server. */
+export interface PatchMeshPeerInput {
+  name?: string;
+  base_url?: string;
+  trust?: string;
+}
+
+export type MeshSubscriptionMode = 'observe' | 'apply';
+export type MeshResolveAction = 'accept' | 'reject';
+
+export interface AddMeshRegistryEntryInput {
+  name: string;
+  base_url: string;
+  namespace?: string;
+}
+
+/** Plain value to serialise as JSON as `body`; mesh calls never send raw/FormData bodies. */
+export type MeshFetchInit = Omit<RequestInit, 'body'> & { body?: unknown };
+
+export async function meshFetch<T>(path: string, init?: MeshFetchInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  const token = meshToken();
+  if (token && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    headers['X-Mesh-Token'] = token;
+  }
+  const { body, ...rest } = init ?? {};
+  const next: RequestInit = { ...rest, headers, cache: init?.cache ?? 'no-store' };
+  if (body != null) {
+    headers['Content-Type'] = 'application/json';
+    next.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, next);
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    const serverError =
+      data != null && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : `HTTP ${response.status}`;
+    throw new MeshApiError(response.status, serverError);
+  }
+  return data as T;
+}
+
+function meshBody(input: Record<string, string | undefined>): Record<string, string> {
+  const body: Record<string, string> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (value != null && value.trim() !== '') body[key] = value.trim();
+  }
+  return body;
+}
+
+export function fetchMeshIdentity(): Promise<MeshIdentity> {
+  return meshFetch<MeshIdentity>('mesh/identity');
+}
+
+export function fetchMeshStatus(): Promise<MeshStatus> {
+  return meshFetch<MeshStatus>('mesh/status');
+}
+
+export function fetchMeshPeers(): Promise<MeshPeer[]> {
+  return meshFetch<MeshPeer[]>('mesh/peers');
+}
+
+export function addMeshPeer(input: AddMeshPeerInput): Promise<MeshPeer> {
+  return meshFetch<MeshPeer>('mesh/peers', {
+    method: 'POST',
+    body: meshBody({
+      name: input.name,
+      base_url: input.base_url,
+      namespace: input.namespace,
+      public_key: input.public_key,
+    }),
+  });
+}
+
+export function patchMeshPeer(nodeId: string, patch: PatchMeshPeerInput): Promise<MeshPeer> {
+  return meshFetch<MeshPeer>(`mesh/peers/${encodeURIComponent(nodeId)}`, {
+    method: 'PATCH',
+    body: patch,
+  });
+}
+
+export function fetchMeshSubscriptions(): Promise<MeshSubscription[]> {
+  return meshFetch<MeshSubscription[]>('mesh/subscriptions');
+}
+
+export function setMeshSubscription(namespace: string, mode: MeshSubscriptionMode): Promise<MeshSubscription> {
+  return meshFetch<MeshSubscription>(`mesh/subscriptions/${encodeURIComponent(namespace)}`, {
+    method: 'PUT',
+    body: { mode },
+  });
+}
+
+export function proposeMeshRevision(namespace: string): Promise<MeshRevision> {
+  return meshFetch<MeshRevision>(`mesh/namespaces/${encodeURIComponent(namespace)}/propose`, {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export function fetchMeshRevisions(namespace: string): Promise<MeshRevision[]> {
+  return meshFetch<MeshRevision[]>(`mesh/namespaces/${encodeURIComponent(namespace)}/revisions`);
+}
+
+export function triggerMeshSync(): Promise<MeshSyncSummary> {
+  return meshFetch<MeshSyncSummary>('mesh/sync', {
+    method: 'POST',
+    body: {},
+  });
+}
+
+export function resolveMeshConflict(
+  namespace: string,
+  revisionId: string,
+  action: MeshResolveAction,
+): Promise<MeshResolveResult> {
+  return meshFetch<MeshResolveResult>(`mesh/namespaces/${encodeURIComponent(namespace)}/resolve`, {
+    method: 'POST',
+    body: { revision_id: revisionId, action },
+  });
+}
+
+export function fetchMeshRegistry(): Promise<MeshRegistryEntry[]> {
+  return meshFetch<MeshRegistryEntry[]>('mesh/registry/local');
+}
+
+export function addMeshRegistryEntry(input: AddMeshRegistryEntryInput): Promise<MeshRegistryEntry> {
+  return meshFetch<MeshRegistryEntry>('mesh/registry/local', {
+    method: 'POST',
+    body: meshBody({
+      name: input.name,
+      base_url: input.base_url,
+      namespace: input.namespace,
+    }),
+  });
+}
