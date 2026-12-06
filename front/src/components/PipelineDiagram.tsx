@@ -206,17 +206,17 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
   const [dragging, setDragging] = useState(false);
   const pinchingRef = useRef(false);
   const [size, setSize] = useState({ w: 0, h: 0 });
+  const sizeRef = useRef({ w: 0, h: 0 });
 
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const update = () => {
       const r = el.getBoundingClientRect();
-      setSize((prev) => {
-        const w = Math.max(1, Math.round(r.width));
-        const h = Math.max(1, Math.round(r.height));
-        return prev.w === w && prev.h === h ? prev : { w, h };
-      });
+      const w = Math.max(1, Math.round(r.width));
+      const h = Math.max(1, Math.round(r.height));
+      sizeRef.current = { w, h };
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
     };
     update();
     const ro = new ResizeObserver(update);
@@ -237,6 +237,10 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
       return;
     }
     const rect = el.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    sizeRef.current = { w, h };
+    setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
     const cw = Math.max(1, rect.width - 16);
     const ch = Math.max(1, rect.height - 16);
     const scale = clamp(Math.min(cw / Math.max(1, layout.width), ch / Math.max(1, layout.height), 1), MIN_SCALE, MAX_SCALE);
@@ -487,7 +491,7 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
             className="hub-diagram-svg"
             width="100%"
             height="100%"
-            viewBox={`${-transform.tx / transform.scale} ${-transform.ty / transform.scale} ${(size.w || Math.max(layout.width, 320)) / transform.scale} ${(size.h || Math.max(layout.height, 180)) / transform.scale}`}
+            viewBox={`${-transform.tx / transform.scale} ${-transform.ty / transform.scale} ${((size.w || sizeRef.current.w) || Math.max(layout.width, 320)) / transform.scale} ${((size.h || sizeRef.current.h) || Math.max(layout.height, 180)) / transform.scale}`}
             role="img"
             aria-label="Pipeline diagram"
           >
