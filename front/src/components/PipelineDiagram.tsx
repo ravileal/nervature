@@ -205,6 +205,24 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
   transformRef.current = transform;
   const [dragging, setDragging] = useState(false);
   const pinchingRef = useRef(false);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      const r = el.getBoundingClientRect();
+      setSize((prev) => {
+        const w = Math.max(1, Math.round(r.width));
+        const h = Math.max(1, Math.round(r.height));
+        return prev.w === w && prev.h === h ? prev : { w, h };
+      });
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const steps = useMemo(() => (Array.isArray(stepsProp) ? stepsProp : unwrapSteps(run)), [stepsProp, run]);
   const hasExecution = steps.length > 0;
@@ -467,10 +485,9 @@ export default function PipelineDiagram(props: PipelineDiagramProps) {
         >
           <svg
             className="hub-diagram-svg"
-            width={Math.max(layout.width, 320)}
-            height={Math.max(layout.height, 180)}
-            viewBox={`0 0 ${Math.max(layout.width, 320)} ${Math.max(layout.height, 180)}`}
-            style={{ transform: `translate(${transform.tx}px, ${transform.ty}px) scale(${transform.scale})`, transformOrigin: '0 0' }}
+            width="100%"
+            height="100%"
+            viewBox={`${-transform.tx / transform.scale} ${-transform.ty / transform.scale} ${(size.w || Math.max(layout.width, 320)) / transform.scale} ${(size.h || Math.max(layout.height, 180)) / transform.scale}`}
             role="img"
             aria-label="Pipeline diagram"
           >

@@ -228,6 +228,24 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
   const [dragging, setDragging] = useState(false);
   const pinchingRef = useRef(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [size, setSize] = useState({ w: 0, h: 0 });
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      const r = el.getBoundingClientRect();
+      setSize((prev) => {
+        const w = Math.max(1, Math.round(r.width));
+        const h = Math.max(1, Math.round(r.height));
+        return prev.w === w && prev.h === h ? prev : { w, h };
+      });
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const graph = useMemo(() => buildGraph(Array.isArray(topics) ? topics : []), [topics]);
   const nodeById = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
@@ -484,10 +502,9 @@ export default function GraphView({ topics, onSelectNode }: GraphViewProps) {
         >
           <svg
             className="hub-graph-svg"
-            width={Math.max(graph.width, 320)}
-            height={Math.max(graph.height, 180)}
-            viewBox={`0 0 ${Math.max(graph.width, 320)} ${Math.max(graph.height, 180)}`}
-            style={{ transform: `translate(${transform.tx}px, ${transform.ty}px) scale(${transform.scale})`, transformOrigin: '0 0' }}
+            width="100%"
+            height="100%"
+            viewBox={`${-transform.tx / transform.scale} ${-transform.ty / transform.scale} ${(size.w || Math.max(graph.width, 320)) / transform.scale} ${(size.h || Math.max(graph.height, 180)) / transform.scale}`}
             role="img"
             aria-label="Topics and subscribers graph"
           >
