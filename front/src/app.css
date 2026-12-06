@@ -709,10 +709,17 @@ body {
   filter: brightness(1.15);
 }
 
+.hub-diagram-node,
+.hub-diagram-node * {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.hub-diagram-node:focus,
 .hub-diagram-node:focus-visible {
   outline: none;
 }
 
+.hub-diagram-node:focus .hub-diagram-node-rect,
 .hub-diagram-node:focus-visible .hub-diagram-node-rect {
   stroke: var(--ui-accent, #58a6ff);
   stroke-width: 2.5;
@@ -934,10 +941,17 @@ body {
   filter: brightness(1.15);
 }
 
+.hub-graph-node,
+.hub-graph-node * {
+  -webkit-tap-highlight-color: transparent;
+}
+
+.hub-graph-node:focus,
 .hub-graph-node:focus-visible {
   outline: none;
 }
 
+.hub-graph-node:focus rect,
 .hub-graph-node:focus-visible rect {
   stroke: var(--ui-accent, #58a6ff) !important;
   stroke-width: 2.5;
