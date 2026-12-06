@@ -101,7 +101,8 @@ function stepMs(step: PipelineStep | undefined): number | null {
 }
 
 function depsOf(stage: PipelineStage, index: number, stages: PipelineStage[]): string[] {
-  if (Array.isArray(stage.depends_on)) return stage.depends_on;
+  // Match engine semantics: non-empty depends_on is authoritative; empty/absent means sequential default.
+  if (Array.isArray(stage.depends_on) && stage.depends_on.length > 0) return stage.depends_on;
   if (index > 0 && stages[index - 1]) return [stages[index - 1].name];
   return [];
 }

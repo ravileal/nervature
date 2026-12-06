@@ -90,6 +90,22 @@ describe('PipelineDiagram', () => {
     expect(html).toContain('fill="none"');
   });
 
+  it('draws sequential edge when depends_on is an empty array (engine default)', () => {
+    const p: Pipeline = {
+      slug: 'seq',
+      name: 'Seq',
+      description: null,
+      enabled: true,
+      stages: [
+        { name: 'capture', command: 'x', timeout_ms: null, docker: false, env: [], outputs: [], max_attempts: null, backoff_ms: null, description: null, depends_on: [] as any },
+        { name: 'deploy', command: 'x', timeout_ms: null, docker: false, env: [], outputs: [], max_attempts: null, backoff_ms: null, description: null, depends_on: [] as any },
+      ],
+    };
+    const html = renderToStaticMarkup(<PipelineDiagram pipeline={p} />);
+    // count actual edge paths (class "hub-diagram-edge" or "hub-diagram-edge is-active"), not the "hub-diagram-edges" group
+    expect(count(html, 'class="hub-diagram-edge"')).toBe(1);
+  });
+
   it('marks selected stage node', () => {
     const html = renderToStaticMarkup(<PipelineDiagram pipeline={pipelineFromRun()} run={runDetail as unknown as PipelineRun} selectedStage="deploy" />);
     expect(html).toContain('is-selected');
