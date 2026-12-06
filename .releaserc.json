@@ -2,11 +2,16 @@
   "branches": ["main"],
   "tagFormat": "v${version}",
   "plugins": [
-    "@semantic-release/commit-analyzer",
-    "@semantic-release/release-notes-generator",
+    [
+      "@semantic-release/commit-analyzer",
+      {
+        "preset": "conventionalcommits"
+      }
+    ],
     [
       "@semantic-release/exec",
       {
+        "generateNotesCmd": "./scripts/generate-release-notes.sh \"${lastRelease.gitTag}\" \"${nextRelease.version}\"",
         "successCmd": "echo \"published=true\" >> $GITHUB_OUTPUT && echo \"version=${nextRelease.version}\" >> $GITHUB_OUTPUT"
       }
     ],
