@@ -49,7 +49,7 @@ const ROW_GAP = 16;
 const GROUP_GAP = 28;
 const PAD = 36;
 const MIN_SCALE = 0.25;
-const MAX_SCALE = 2.5;
+const MAX_SCALE = 6;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));

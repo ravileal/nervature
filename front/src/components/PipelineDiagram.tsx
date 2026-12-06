@@ -29,7 +29,7 @@ const GAP_X = 48;
 const GAP_Y = 88;
 const PAD = 32;
 const MIN_SCALE = 0.35;
-const MAX_SCALE = 2.5;
+const MAX_SCALE = 6;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
