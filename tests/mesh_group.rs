@@ -307,6 +307,7 @@ async fn group_event_partial_when_one_owner_unreachable() {
         state: event_hub::mesh_group::GroupRuntime::Idle,
         responsibilities: event_hub::mesh_group::Responsibilities { topics: vec!["movies.scan".into()], activities: vec![], pipelines: vec![] },
         pending: vec![],
+        preferred_leader_id: None,
     });
 
     let client = reqwest::Client::new();
@@ -424,6 +425,7 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         state: event_hub::mesh_group::GroupRuntime::Idle,
         responsibilities: event_hub::mesh_group::Responsibilities::default(),
         pending: vec![],
+        preferred_leader_id: None,
     });
     // tell member about leader
     member_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
@@ -437,6 +439,7 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         state: event_hub::mesh_group::GroupRuntime::Leader,
         responsibilities: event_hub::mesh_group::Responsibilities::default(),
         pending: vec![],
+        preferred_leader_id: None,
     });
     leader_gate.begin_settle(std::time::Instant::now() - Duration::from_secs(20));
     leader_gate.settle(std::time::Instant::now());
@@ -447,6 +450,7 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         group_id: "g1".into(), priority: 10, epoch,
         state: event_hub::mesh_group::GroupRuntime::Leader,
         responsibilities: event_hub::mesh_group::Responsibilities::default(), pending: vec![],
+        preferred_leader_id: None,
     });
 
     // craft a revision for the MEMBER's namespace (foreign to leader)
@@ -578,16 +582,19 @@ async fn leader_kill_elects_next_with_epoch_bump_and_rejects_stale_epoch_wake() 
             node_id: a_id.clone(), name: "a".into(), namespace: "a".into(), public_url: "http://127.0.0.1:1".into(),
             group_id: "g1".into(), priority: 10, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Leader,
             responsibilities: Default::default(), pending: vec![],
+            preferred_leader_id: None,
         });
         gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
             node_id: b_id.clone(), name: "b".into(), namespace: "b".into(), public_url: b_url.clone(),
             group_id: "g1".into(), priority: 20, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
             responsibilities: Default::default(), pending: vec![],
+            preferred_leader_id: None,
         });
         gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
             node_id: c_id.clone(), name: "c".into(), namespace: "c".into(), public_url: c_url.clone(),
             group_id: "g1".into(), priority: 30, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
             responsibilities: Default::default(), pending: vec![],
+            preferred_leader_id: None,
         });
     }
 
@@ -596,13 +603,14 @@ async fn leader_kill_elects_next_with_epoch_bump_and_rejects_stale_epoch_wake() 
     // Easier: create gates where A is absent and epoch was 5 persisted.
     let b_gate2 = Arc::new(GroupGate::new(
         b_state.mesh.group.clone(), b_id.clone(), "b".into(),
-        PersistedGroupState { node_id: b_id.clone(), group_id: "g1".into(), role: "member".into(), leader_node_id: Some(a_id.clone()), epoch: 5, state: "idle".into(), idle_deadline: None, updated_at: Utc::now().to_rfc3339() },
+        PersistedGroupState { node_id: b_id.clone(), group_id: "g1".into(), role: "member".into(), leader_node_id: Some(a_id.clone()), preferred_leader_id: None, epoch: 5, state: "idle".into(), idle_deadline: None, updated_at: Utc::now().to_rfc3339() },
     ));
     b_gate2.set_self("b".into(), b_url.clone());
     b_gate2.apply_heartbeat(event_hub::mesh_group::Heartbeat {
         node_id: c_id.clone(), name: "c".into(), namespace: "c".into(), public_url: c_url.clone(),
         group_id: "g1".into(), priority: 30, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
         responsibilities: Default::default(), pending: vec![],
+        preferred_leader_id: None,
     });
     // settle window elapsed: force by calling settle after begin_settle in past-like way.
     b_gate2.begin_settle(std::time::Instant::now() - Duration::from_secs(20));
@@ -649,12 +657,14 @@ async fn group_event_during_pending_without_ack_returns_rules_pending() {
         group_id: "g1".into(), priority: 100, epoch: 0, state: event_hub::mesh_group::GroupRuntime::Idle,
         responsibilities: event_hub::mesh_group::Responsibilities { topics: vec!["movies.scan".into()], activities: vec![], pipelines: vec![] },
         pending: vec![],
+        preferred_leader_id: None,
     });
     // make leader the leader
     leader_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
         node_id: leader_id.clone(), name: "leader".into(), namespace: "leader".into(), public_url: leader_url.clone(),
         group_id: "g1".into(), priority: 10, epoch: 1, state: event_hub::mesh_group::GroupRuntime::Leader,
         responsibilities: Default::default(), pending: vec![],
+        preferred_leader_id: None,
     });
     leader_gate.begin_settle(std::time::Instant::now() - Duration::from_secs(20));
     leader_gate.settle(std::time::Instant::now());
@@ -663,6 +673,7 @@ async fn group_event_during_pending_without_ack_returns_rules_pending() {
         node_id: leader_id.clone(), name: "leader".into(), namespace: "leader".into(), public_url: leader_url.clone(),
         group_id: "g1".into(), priority: 10, epoch, state: event_hub::mesh_group::GroupRuntime::Leader,
         responsibilities: Default::default(), pending: vec![],
+        preferred_leader_id: None,
     });
 
     // create a pending key for the member's owner node

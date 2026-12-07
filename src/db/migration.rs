@@ -411,6 +411,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     // fica como compatibilidade de leitura para linhas escritas antes desta coluna existir.
     add_column(pool, "subscribers", "outputs", "TEXT").await?;
     add_column(pool, "pipelines", "environments", "TEXT NOT NULL DEFAULT '{}'").await?;
+    add_column(pool, "mesh_group_state", "preferred_leader_id", "TEXT").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;
     // E13 etapa 2: o payload das transacoes interceptadas.

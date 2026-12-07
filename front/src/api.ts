@@ -492,6 +492,7 @@ export interface MeshGroupDiscovery {
   group_id: string;
   leader: MeshGroupLeader | null;
   epoch: number;
+  preferred_leader_id?: string | null;
   members: MeshGroupMember[];
   self_node_id: string;
   state: string;
@@ -815,4 +816,8 @@ export function putMeshRelease(body: { version: string; image?: string; sha256?:
 
 export function fetchMeshRollout(): Promise<MeshRollout> {
   return meshFetch<MeshRollout>('mesh/rollout');
+}
+
+export function promoteMeshGroupNode(nodeId: string): Promise<unknown> {
+  return meshFetch<unknown>(`mesh/group/promote/${encodeURIComponent(nodeId)}`, { method: 'POST', body: {} });
 }

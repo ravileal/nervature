@@ -172,6 +172,10 @@ pub fn router() -> Router<AppState> {
             "/mesh/group/sleep-node/{node_id}",
             post(post_group_sleep_node),
         )
+        .route(
+            "/mesh/group/promote/{node_id}",
+            post(post_group_promote),
+        )
         .route("/group/events/{topic}", post(post_group_event))
         .route("/group/pipelines/{slug}/run", post(post_group_pipeline_run))
         .route(
@@ -452,6 +456,7 @@ fn group_discovery_json(
         "group_id": group_id,
         "leader": leader,
         "epoch": gate.epoch(),
+        "preferred_leader_id": gate.preferred_leader_id(),
         "members": gate.directory(),
         "self_node_id": gate.node_id(),
         "state": gate.state().as_str(),
@@ -518,6 +523,36 @@ async fn post_group_heartbeat(
     (StatusCode::OK, Json(body))
 }
 
+async fn post_group_promote(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    if !state.mesh.group.enabled() {
+        return group_not_enabled();
+    }
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    match gate.promote(&node_id) {
+        Ok(snap) => {
+            persist_gate_snapshot(&state, &gate).await;
+            (StatusCode::OK, Json(json!({
+                "status": "promoted",
+                "target_node_id": node_id,
+                "leader_node_id": snap.leader_node_id,
+                "epoch": snap.epoch,
+                "preferred_leader_id": snap.preferred_leader_id,
+            })))
+        }
+        Err(e) => gate_error_response(&e),
+    }
+}
+
 fn gate_error_response(err: &crate::mesh_group::GateError) -> (StatusCode, Json<Value>) {
     use crate::mesh_group::GateError;
     match err {
@@ -532,6 +567,14 @@ fn gate_error_response(err: &crate::mesh_group::GateError) -> (StatusCode, Json<
         GateError::LeaderCannotSleep => (
             StatusCode::CONFLICT,
             Json(json!({ "error": "leader_cannot_sleep" })),
+        ),
+        GateError::NotLeader { state } => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "not_leader", "state": state })),
+        ),
+        GateError::UnknownMember { node_id } => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "member_not_found", "node_id": node_id })),
         ),
     }
 }

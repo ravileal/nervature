@@ -134,6 +134,8 @@ pub struct Heartbeat {
     pub responsibilities: Responsibilities,
     #[serde(default)]
     pub pending: Vec<PendingKey>,
+    #[serde(default)]
+    pub preferred_leader_id: Option<String>,
 }
 
 /// Single-row persisted snapshot (`mesh_group_state`). Informational at
@@ -145,6 +147,8 @@ pub struct PersistedGroupState {
     pub group_id: String,
     pub role: String,
     pub leader_node_id: Option<String>,
+    #[serde(default)]
+    pub preferred_leader_id: Option<String>,
     pub epoch: u64,
     pub state: String,
     pub idle_deadline: Option<String>,
@@ -214,6 +218,10 @@ pub enum GateError {
     RunningWork { running: u64 },
     /// The leader is permanently active and never sleeps.
     LeaderCannotSleep,
+    /// Only the current leader may perform this action.
+    NotLeader { state: String },
+    /// Target node is not a known live group member.
+    UnknownMember { node_id: String },
 }
 
 impl std::fmt::Display for GateError {
@@ -222,6 +230,8 @@ impl std::fmt::Display for GateError {
             Self::StaleEpoch { current } => write!(f, "stale_epoch (current={current})"),
             Self::RunningWork { running } => write!(f, "running_work ({running} in flight)"),
             Self::LeaderCannotSleep => write!(f, "leader_cannot_sleep"),
+            Self::NotLeader { state } => write!(f, "not_leader (state={state})"),
+            Self::UnknownMember { node_id } => write!(f, "unknown_member ({node_id})"),
         }
     }
 }
@@ -261,6 +271,8 @@ struct GroupInner {
     runtime: GroupRuntime,
     epoch: u64,
     leader_node_id: Option<String>,
+    /// Explicit handover target. Wins election while alive; cleared on fallback.
+    preferred_leader_id: Option<String>,
     members: BTreeMap<String, MemberEntry>,
     pending: BTreeMap<(String, String), PendingKey>,
     wakes: BTreeMap<String, WakeRecord>,
@@ -331,7 +343,16 @@ impl GroupInner {
 
     /// Recompute leadership from the live set (self + unexpired members).
     fn reevaluate(&mut self, cfg: &MeshGroupConfig) {
-        let winner = elect_leader(&self.candidates(cfg));
+        let candidates = self.candidates(cfg);
+        let winner = if let Some(pref) = self.preferred_leader_id.as_ref() {
+            if candidates.iter().any(|c| &c.node_id == pref) {
+                Some(pref.clone())
+            } else {
+                elect_leader(&candidates)
+            }
+        } else {
+            elect_leader(&candidates)
+        };
         match winner {
             Some(id) if id == self.node_id => {
                 if self.runtime != GroupRuntime::Leader {
@@ -415,6 +436,11 @@ impl GroupGate {
         } else {
             None
         };
+        let preferred_leader_id = if !persisted.node_id.is_empty() && persisted.node_id == node_id {
+            persisted.preferred_leader_id.clone()
+        } else {
+            None
+        };
         Self {
             cfg,
             inner: Mutex::new(GroupInner {
@@ -425,6 +451,7 @@ impl GroupGate {
                 runtime,
                 epoch: persisted.epoch,
                 leader_node_id,
+                preferred_leader_id,
                 members: BTreeMap::new(),
                 pending: BTreeMap::new(),
                 wakes: BTreeMap::new(),
@@ -723,6 +750,12 @@ impl GroupGate {
             responsibilities: hb.responsibilities.clone(),
             last_seen_at: crate::mesh::now_rfc3339(),
         };
+        if let Some(pref) = hb.preferred_leader_id.clone().filter(|s| !s.trim().is_empty()) {
+            let from_leader = hb.state == GroupRuntime::Leader || Some(&hb.node_id) == g.leader_node_id.as_ref();
+            if from_leader {
+                g.preferred_leader_id = Some(pref);
+            }
+        }
         g.members.insert(
             hb.node_id.clone(),
             MemberEntry {
@@ -893,6 +926,38 @@ impl GroupGate {
         }
     }
 
+    /// Transfer leadership to `target_node_id` (blue/green cutover helper).
+    /// The target must be this node or a known live group member. Re-evaluates
+    /// election with the preferred leader set; the preferred node wins while it
+    /// is alive, otherwise normal priority election applies.
+    pub fn promote(&self, target_node_id: &str) -> Result<PersistedGroupState, GateError> {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        if g.runtime != GroupRuntime::Leader {
+            return Err(GateError::NotLeader { state: g.runtime.as_str().into() });
+        }
+        let target = target_node_id.trim();
+        if target.is_empty() {
+            return Err(GateError::UnknownMember { node_id: target.to_string() });
+        }
+        let known = target == g.node_id || g.members.contains_key(target);
+        if !known {
+            return Err(GateError::UnknownMember { node_id: target.to_string() });
+        }
+        g.preferred_leader_id = Some(target.to_string());
+        g.reevaluate(&self.cfg);
+        // If we stepped down, ensure we land in Idle (not ActiveTemp stale).
+        if g.runtime != GroupRuntime::Leader && g.runtime != GroupRuntime::ActiveTemp {
+            g.runtime = GroupRuntime::Idle;
+            g.idle_deadline = None;
+        }
+        drop(g);
+        Ok(self.snapshot())
+    }
+
+    pub fn preferred_leader_id(&self) -> Option<String> {
+        self.inner.lock().expect("group gate mutex poisoned").preferred_leader_id.clone()
+    }
+
     pub fn try_sleep(&self) -> bool {
         self.try_sleep_at(Instant::now())
     }
@@ -926,6 +991,7 @@ impl GroupGate {
                 "member".into()
             },
             leader_node_id: g.leader_node_id.clone(),
+            preferred_leader_id: g.preferred_leader_id.clone(),
             epoch: g.epoch,
             state: g.runtime.as_str().into(),
             idle_deadline: g.idle_deadline.map(|d| {
@@ -1195,6 +1261,7 @@ pub async fn run_group_background(ctx: GroupBackgroundContext) {
                         state: GroupRuntime::Electing,
                         responsibilities: Responsibilities::default(),
                         pending: vec![],
+                        preferred_leader_id: None,
                     });
                 }
             }
@@ -1257,6 +1324,7 @@ pub async fn run_group_background(ctx: GroupBackgroundContext) {
             state: ctx.gate.state(),
             responsibilities: resp,
             pending: ctx.gate.pending(),
+            preferred_leader_id: ctx.gate.preferred_leader_id(),
         };
         // Fill identity fields from the gate's own directory entry.
         if let Some(me) = ctx
@@ -1337,6 +1405,7 @@ mod tests {
             state,
             responsibilities: Responsibilities::default(),
             pending: vec![],
+            preferred_leader_id: None,
         }
     }
 
@@ -1866,6 +1935,7 @@ mod tests {
             group_id: "host-1".into(),
             role: "leader".into(),
             leader_node_id: Some("self".into()),
+            preferred_leader_id: None,
             epoch: 7,
             state: "leader".into(),
             idle_deadline: None,

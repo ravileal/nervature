@@ -497,6 +497,7 @@ struct GroupStateRow {
     group_id: String,
     role: String,
     leader_node_id: Option<String>,
+    preferred_leader_id: Option<String>,
     epoch: i64,
     state: String,
     idle_deadline: Option<String>,
@@ -508,7 +509,7 @@ pub async fn load_group_state(
     pool: &SqlitePool,
 ) -> Result<Option<crate::mesh_group::PersistedGroupState>> {
     let row = sqlx::query_as::<_, GroupStateRow>(
-        "SELECT node_id, group_id, role, leader_node_id, epoch, state, idle_deadline, updated_at
+        "SELECT node_id, group_id, role, leader_node_id, preferred_leader_id, epoch, state, idle_deadline, updated_at
          FROM mesh_group_state LIMIT 1",
     )
     .fetch_optional(pool)
@@ -519,6 +520,7 @@ pub async fn load_group_state(
         group_id: r.group_id,
         role: r.role,
         leader_node_id: r.leader_node_id,
+        preferred_leader_id: r.preferred_leader_id,
         epoch: u64::try_from(r.epoch).unwrap_or(0),
         state: r.state,
         idle_deadline: r.idle_deadline,
@@ -534,12 +536,13 @@ pub async fn save_group_state(
     let epoch = i64::try_from(state.epoch).unwrap_or(i64::MAX);
     sqlx::query(
         "INSERT INTO mesh_group_state (
-            node_id, group_id, role, leader_node_id, epoch, state, idle_deadline, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            node_id, group_id, role, leader_node_id, preferred_leader_id, epoch, state, idle_deadline, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(node_id) DO UPDATE SET
             group_id = excluded.group_id,
             role = excluded.role,
             leader_node_id = excluded.leader_node_id,
+            preferred_leader_id = excluded.preferred_leader_id,
             epoch = excluded.epoch,
             state = excluded.state,
             idle_deadline = excluded.idle_deadline,
@@ -549,6 +552,7 @@ pub async fn save_group_state(
     .bind(&state.group_id)
     .bind(&state.role)
     .bind(&state.leader_node_id)
+    .bind(&state.preferred_leader_id)
     .bind(epoch)
     .bind(&state.state)
     .bind(&state.idle_deadline)

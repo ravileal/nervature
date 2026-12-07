@@ -553,6 +553,7 @@ async fn gated_tick_holds_slots_while_idle_fires_after_wake_and_sleeps_after_tim
             state: GroupRuntime::Leader,
             responsibilities: Default::default(),
             pending: vec![],
+            preferred_leader_id: None,
         },
         t0,
     );

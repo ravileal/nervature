@@ -1754,6 +1754,7 @@ fn idle_gate(node_id: &str, priority: i64) -> Arc<event_hub::mesh_group::GroupGa
             state: event_hub::mesh_group::GroupRuntime::Leader,
             responsibilities: Default::default(),
             pending: vec![],
+            preferred_leader_id: None,
         },
         now,
     );
@@ -1918,6 +1919,7 @@ async fn group_wake_node_via_leader_wakes_member_gate() {
             state: event_hub::mesh_group::GroupRuntime::Idle,
             responsibilities: Default::default(),
             pending: vec![],
+            preferred_leader_id: None,
         },
         now,
     );

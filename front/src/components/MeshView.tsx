@@ -39,6 +39,7 @@ import {
   putMeshRelease,
   resolveMeshConflict,
   setMeshSubscription,
+  promoteMeshGroupNode,
   sleepMeshGroupNode,
   triggerMeshSync,
   wakeMeshGroupNode,
@@ -437,6 +438,20 @@ export default function MeshView() {
     }
   }, [fail]);
 
+  const onPromoteMember = useCallback(async (nodeId: string) => {
+    setGroupBusyId(nodeId);
+    try {
+      await promoteMeshGroupNode(nodeId);
+      setMessage({ kind: 'ok', text: `Leadership transfer requested to ${nodeId.slice(0, 8)}.` });
+      const g = await fetchMeshGroup().catch(() => null);
+      if (g) setGroup(g);
+    } catch (error) {
+      fail(error, 'Promote failed');
+    } finally {
+      setGroupBusyId(null);
+    }
+  }, [fail]);
+
   const identityRows: Array<{ label: string; value: string; mono?: boolean; title?: string }> = identity
     ? [
         { label: 'name', value: identity.name || '—' },
@@ -623,6 +638,15 @@ export default function MeshView() {
                         onClick={() => void onSleepMember(member.node_id)}
                       >
                         {groupBusyId === member.node_id ? '…' : 'Sleep'}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={groupBusyId === member.node_id || member.node_id === group.leader?.node_id}
+                        onClick={() => void onPromoteMember(member.node_id)}
+                        title="Transfer leadership to this node (blue/green cutover)"
+                      >
+                        {groupBusyId === member.node_id ? '…' : 'Promote'}
                       </Button>
                     </div>
                   </div>
