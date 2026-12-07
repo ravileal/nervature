@@ -58,5 +58,22 @@ ${z.badge}`})]},z.id)})})]})})]})}):s.jsx(Je,{title:"Topology",contentClassName:
   </head>
   <body>
     <div id="root"></div>
+<script>
+(async function(){
+  try{
+    const r=await fetch('/status',{cache:'no-store'});
+    const d=await r.json();
+    const ex=d&&d.executor; if(!ex) return;
+    const parts=[];
+    if(ex.cpus!=null) parts.push('cpu: '+ex.cpus);
+    if(ex.memory_mb!=null) parts.push('mem: '+ex.memory_mb+' MB');
+    if(!parts.length) parts.push('sem limite');
+    const el=document.createElement('div');
+    el.style.cssText='position:fixed;bottom:10px;right:12px;font:11px/1.4 ui-monospace,monospace;color:#8b949e;background:rgba(0,0,0,.35);padding:4px 8px;border-radius:8px;z-index:9999';
+    el.textContent='executor '+(ex.image||'')+' · '+parts.join(' · ');
+    document.body.appendChild(el);
+  }catch(e){}
+})();
+</script>
   </body>
 </html>

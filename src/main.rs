@@ -93,6 +93,14 @@ struct Args {
     #[arg(long, default_value_t = 60000)]
     run_timeout_max_ms: u64,
 
+    /// Limite de memória por container executor (MB). 0/desausente = sem limite.
+    #[arg(long, default_value_t = 0)]
+    executor_memory_mb: u64,
+
+    /// Limite de CPU por container executor (ex.: 1.5 = 1 CPU e meia). 0 = sem limite.
+    #[arg(long, default_value_t = 0.0)]
+    executor_cpus: f64,
+
     /// Config of the fluxo of events: routes of the POST /ingest + secao `topics`, that the hub
     /// reconcilia in the boot (empty = routing and provisioning desligados)
     #[arg(long = "config", default_value = "")]
@@ -442,6 +450,10 @@ async fn main() -> Result<()> {
             scripts: executor_scripts.clone(),
             stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,
+            memory_bytes: (args.executor_memory_mb > 0)
+                .then_some((args.executor_memory_mb as i64).saturating_mul(1024 * 1024)),
+            nano_cpus: (args.executor_cpus > 0.0)
+                .then_some((args.executor_cpus * 1_000_000_000.0) as i64),
         },
         stream: stream.clone(),
         group: group_gate.clone(),

@@ -516,9 +516,20 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
     .await
     {
         Ok(mut value) => {
-            // Presença do stream medida em memória (o `/status` não pode sondar conexão SSE).
             if let Some(map) = value.as_object_mut() {
+                // Presença do stream medida em memória (o `/status` não pode sondar conexão SSE).
                 map.insert("stream".to_string(), state.stream.presence().to_json());
+                if let Some(ctx) = state.executor.as_ref() {
+                    let c = &ctx.config;
+                    map.insert(
+                        "executor".to_string(),
+                        json!({
+                            "image": c.image,
+                            "memory_mb": c.memory_bytes.map(|b| b / (1024 * 1024)),
+                            "cpus": c.nano_cpus.map(|n| (n as f64) / 1_000_000_000.0),
+                        }),
+                    );
+                }
             }
             (StatusCode::OK, Json(value))
         }

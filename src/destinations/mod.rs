@@ -71,6 +71,10 @@ pub struct ExecutorConfig {
     /// limitado, não recusado; o default de um run sem `timeout_ms` é o menor entre este teto e
     /// `timeout_ms`.
     pub run_timeout_max_ms: u64,
+    /// Hard memory limit for each disposable executor container, in bytes. `None` = no limit.
+    pub memory_bytes: Option<i64>,
+    /// CPU limit for each disposable executor container, in nano CPUs (1e9 = 1 CPU). `None` = no limit.
+    pub nano_cpus: Option<i64>,
 }
 
 #[derive(Clone)]
