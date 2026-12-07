@@ -73,6 +73,7 @@ pub fn router(state: AppState) -> Router {
         .route("/status", get(status))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
+        .route("/executor/config", get(get_executor_config).put(put_executor_config))
         .route("/topics", post(create_topic).get(list_topics))
         .route("/topics/{topic}/subscribers", post(create_subscriber))
         .route("/events/{topic}", post(receber_event))
@@ -521,12 +522,13 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
                 map.insert("stream".to_string(), state.stream.presence().to_json());
                 if let Some(ctx) = state.executor.as_ref() {
                     let c = &ctx.config;
+                    let limits = c.limits.read().unwrap_or_else(|e| e.into_inner()).clone();
                     map.insert(
                         "executor".to_string(),
                         json!({
                             "image": c.image,
-                            "memory_mb": c.memory_bytes.map(|b| b / (1024 * 1024)),
-                            "cpus": c.nano_cpus.map(|n| (n as f64) / 1_000_000_000.0),
+                            "memory_mb": limits.memory_mb,
+                            "cpus": limits.cpus,
                         }),
                     );
                 }
@@ -538,6 +540,55 @@ async fn status(State(state): State<AppState>) -> impl IntoResponse {
             error_internal(&e)
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecutorLimitsUpdate {
+    memory_mb: Option<u64>,
+    cpus: Option<f64>,
+}
+
+async fn get_executor_config(State(state): State<AppState>) -> impl IntoResponse {
+    let Some(ctx) = state.executor.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "executor not configured" })),
+        );
+    };
+    let limits = ctx.config.limits.read().unwrap_or_else(|e| e.into_inner()).clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "image": ctx.config.image,
+            "memory_mb": limits.memory_mb,
+            "cpus": limits.cpus,
+        })),
+    )
+}
+
+async fn put_executor_config(
+    State(state): State<AppState>,
+    Json(body): Json<ExecutorLimitsUpdate>,
+) -> impl IntoResponse {
+    let Some(ctx) = state.executor.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "executor not configured" })),
+        );
+    };
+    let cpus = body.cpus.filter(|v| v.is_finite() && *v > 0.0);
+    let memory_mb = body.memory_mb.filter(|v| *v > 0);
+    let new_limits = crate::destinations::ExecutorLimits { memory_mb, cpus };
+    *ctx.config.limits.write().unwrap_or_else(|e| e.into_inner()) = new_limits.clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "image": ctx.config.image,
+            "memory_mb": new_limits.memory_mb,
+            "cpus": new_limits.cpus,
+        })),
+    )
 }
 
 async fn metrics(State(state): State<AppState>) -> impl IntoResponse {

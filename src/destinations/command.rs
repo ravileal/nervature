@@ -685,8 +685,9 @@ mod tests {
             scripts: scripts.to_string(),
             stack_dir: stack_dir.to_string(),
             run_timeout_max_ms: 60000,
-            memory_bytes: None,
-            nano_cpus: None,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                crate::destinations::ExecutorLimits::default(),
+            )),
         }
     }
 
@@ -768,9 +769,11 @@ mod tests {
 
     #[test]
     fn executor_host_config_applies_resource_limits_when_set() {
-        let mut config = executor_config("/srv/commands", "/srv/stack", "/var/run/docker.sock");
-        config.memory_bytes = Some(512 * 1024 * 1024);
-        config.nano_cpus = Some(1_500_000_000);
+        let config = executor_config("/srv/commands", "/srv/stack", "/var/run/docker.sock");
+        *config.limits.write().unwrap() = crate::destinations::ExecutorLimits {
+            memory_mb: Some(512),
+            cpus: Some(1.5),
+        };
 
         let host = executor_host_config(&config, false, None);
 

@@ -450,10 +450,12 @@ async fn main() -> Result<()> {
             scripts: executor_scripts.clone(),
             stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,
-            memory_bytes: (args.executor_memory_mb > 0)
-                .then_some((args.executor_memory_mb as i64).saturating_mul(1024 * 1024)),
-            nano_cpus: (args.executor_cpus > 0.0)
-                .then_some((args.executor_cpus * 1_000_000_000.0) as i64),
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                event_hub::destinations::ExecutorLimits {
+                    memory_mb: (args.executor_memory_mb > 0).then_some(args.executor_memory_mb),
+                    cpus: (args.executor_cpus > 0.0).then_some(args.executor_cpus),
+                },
+            )),
         },
         stream: stream.clone(),
         group: group_gate.clone(),

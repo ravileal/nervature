@@ -52,6 +52,30 @@ pub const EXECUTOR_SCRIPTS_TARGET: &str = "/scripts";
 /// environment pointing at this same path (on the Local executor it points at the host path).
 pub const EXECUTOR_DATA_TARGET: &str = "/data";
 
+/// Runtime-editable resource limits for disposable executor containers.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ExecutorLimits {
+    /// Hard memory limit in MB. `None` = no limit.
+    pub memory_mb: Option<u64>,
+    /// CPU limit (1.0 = 1 CPU). `None` = no limit.
+    pub cpus: Option<f64>,
+}
+
+impl ExecutorLimits {
+    pub fn memory_bytes(&self) -> Option<i64> {
+        self.memory_mb
+            .filter(|v| *v > 0)
+            .map(|mb| (mb as i64).saturating_mul(1024 * 1024))
+    }
+
+    pub fn nano_cpus(&self) -> Option<i64> {
+        self.cpus
+            .filter(|v| *v > 0.0)
+            .map(|c| (c * 1_000_000_000.0) as i64)
+    }
+}
+>>>>>>> fbf9bbb (feat(executor): make resource limits editable from the dashboard)
+
 /// Everything the command executor needs to build its disposable container.
 #[derive(Debug, Clone)]
 pub struct ExecutorConfig {
@@ -71,10 +95,8 @@ pub struct ExecutorConfig {
     /// limitado, não recusado; o default de um run sem `timeout_ms` é o menor entre este teto e
     /// `timeout_ms`.
     pub run_timeout_max_ms: u64,
-    /// Hard memory limit for each disposable executor container, in bytes. `None` = no limit.
-    pub memory_bytes: Option<i64>,
-    /// CPU limit for each disposable executor container, in nano CPUs (1e9 = 1 CPU). `None` = no limit.
-    pub nano_cpus: Option<i64>,
+    /// Mutable runtime limits (editable via API/UI); initial values come from CLI.
+    pub limits: std::sync::Arc<std::sync::RwLock<ExecutorLimits>>,
 }
 
 #[derive(Clone)]
