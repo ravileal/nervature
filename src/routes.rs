@@ -73,6 +73,11 @@ pub struct StageConfig {
     /// When true the stage pauses for manual approval instead of executing a command.
     #[serde(default)]
     pub manual: bool,
+    /// Input condition: the stage only runs when every entry matches the run input (string
+    /// equality on `input[key]`). Absent/empty means always run. A non-matching stage is
+    /// recorded as `skipped` and counts as a satisfied dependency for its dependents.
+    #[serde(default)]
+    pub when: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

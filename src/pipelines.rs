@@ -391,6 +391,16 @@ struct Evidence {
     code: Option<i64>,
     output: String,
     error: Option<String>,
+    /// stdout JSON object with a `kind` field, handed to later stages as EVENT_HUB_ARTIFACT.
+    artifact: Option<String>,
+}
+
+/// A stage runs when every `when` entry equals the corresponding string value in the run
+/// input. No `when` (or an empty one) always runs.
+fn when_matches(stage: &StageConfig, input: &Value) -> bool {
+    stage.when.iter().all(|(key, want)| {
+        input.get(key).and_then(Value::as_str).is_some_and(|got| got == want.as_str())
+    })
 }
 
 fn effective_deps(stages: &[StageConfig], idx: usize) -> Vec<String> {
@@ -463,16 +473,31 @@ async fn execute_run(
     } else if let Err(err) = validate_deps(&stages) {
         failure = Some(err.to_string());
     } else {
+        let input_value: Value = run
+            .input
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or(Value::Null);
         #[derive(Clone, Copy, PartialEq, Eq)]
-        enum SState { Pending, Running, Succeeded, Failed, Skipped }
+        enum SState { Pending, Running, Succeeded, Failed, Skipped, CondSkipped }
         let mut state: Vec<SState> = vec![SState::Pending; stages.len()];
         let name_to_idx: BTreeMap<String, usize> = stages.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
         let mut join: JoinSet<(usize, db::pipelines::Step, Evidence)> = JoinSet::new();
+        let mut last_artifact: Option<String> = None;
         let mut blocked = false;
 
         loop {
             // schedule ready stages
             if !blocked {
+                // Input condition: stages whose `when` does not match this run's input are
+                // recorded as skipped up front; dependents treat them as satisfied.
+                for idx in 0..stages.len() {
+                    if state[idx] == SState::Pending && !when_matches(&stages[idx], &input_value) {
+                        let step = db::pipelines::start_step(pool, run.id, idx).await?;
+                        db::pipelines::finish_step(pool, step.id, "skipped", None, None, None).await?;
+                        state[idx] = SState::CondSkipped;
+                    }
+                }
                 let mut ready: Vec<usize> = Vec::new();
                 for idx in 0..stages.len() {
                     if state[idx] != SState::Pending { continue; }
@@ -482,7 +507,7 @@ async fn execute_run(
                     for dep in &deps {
                         if let Some(&di) = name_to_idx.get(dep) {
                             match state[di] {
-                                SState::Succeeded => {}
+                                SState::Succeeded | SState::CondSkipped => {}
                                 SState::Failed | SState::Skipped => { dep_failed = true; ok = false; }
                                 SState::Pending | SState::Running => { ok = false; }
                             }
@@ -508,6 +533,7 @@ async fn execute_run(
                     let step2 = step.clone();
                     let env_overrides = env_overrides.clone();
                     let selected_env_name = selected_env_name.clone();
+                    let artifact = last_artifact.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -521,18 +547,18 @@ async fn execute_run(
                                     "SELECT status, error FROM pipeline_steps WHERE id = ?"
                                 ).bind(step2.id).fetch_optional(&pool).await.unwrap_or(None);
                                 match row.as_ref().map(|(s, _)| s.as_str()) {
-                                    Some("succeeded") => break Evidence { code: None, output: "approved".to_string(), error: None },
+                                    Some("succeeded") => break Evidence { code: None, output: "approved".to_string(), error: None, artifact: None },
                                     Some("failed") => {
                                         let err = row.and_then(|(_, e)| e).unwrap_or_else(|| "rejected".to_string());
-                                        break Evidence { code: None, output: String::new(), error: Some(err) };
+                                        break Evidence { code: None, output: String::new(), error: Some(err), artifact: None };
                                     }
                                     Some("waiting") => continue,
-                                    _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()) },
+                                    _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()), artifact: None },
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref()).await
-                                .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()) })
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact).await
+                                .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None })
                         };
                         (idx, step2, evidence)
                     });
@@ -550,6 +576,11 @@ async fn execute_run(
             let Some(res) = join.join_next().await else { break; };
             match res {
                 Ok((idx, step, evidence)) => {
+                    if evidence.error.is_none() {
+                        if let Some(artifact) = &evidence.artifact {
+                            last_artifact = Some(artifact.clone());
+                        }
+                    }
                     let stage = &stages[idx];
                     match evidence.error.as_deref() {
                         None => {
@@ -639,6 +670,7 @@ async fn attempt_stage(
     idx: usize,
     env_overrides: &std::collections::BTreeMap<String, String>,
     environment_name: Option<&str>,
+    artifact: Option<String>,
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -658,7 +690,7 @@ async fn attempt_stage(
     let mut evidence = Evidence::default();
 
     for attempt in 1..=max_attempts {
-        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name);
+        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref());
         let started = Instant::now();
         let result = command::execute_with_access(
             &ctx.executor,
@@ -679,10 +711,22 @@ async fn attempt_stage(
         } else {
             None
         };
+        // A stdout that parses as one JSON object with a `kind` field is an artifact:
+        // handed to later stages as EVENT_HUB_ARTIFACT (capture outputs, build results).
+        let artifact = if error.is_none() {
+            let text = result.stdout.trim();
+            serde_json::from_str::<Value>(text)
+                .ok()
+                .filter(|v| v.get("kind").is_some())
+                .map(|_| text.to_string())
+        } else {
+            None
+        };
         evidence = Evidence {
             code: result.code.map(i64::from),
             output: result.detail.clone(),
             error: error.clone(),
+            artifact,
         };
         db::pipelines::add_step_attempt(
             pool,
@@ -731,6 +775,7 @@ fn stage_env(
     attempt: i64,
     env_overrides: &std::collections::BTreeMap<String, String>,
     environment_name: Option<&str>,
+    artifact: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         ("EVENT_HUB_PIPELINE".to_string(), run.pipeline_slug.clone()),
@@ -746,6 +791,9 @@ fn stage_env(
             run.input.clone().unwrap_or_else(|| "{}".to_string()),
         ),
     ];
+    if let Some(artifact) = artifact {
+        env.push(("EVENT_HUB_ARTIFACT".to_string(), artifact.to_string()));
+    }
     if let Some(name) = environment_name {
         env.push(("EVENT_HUB_ENVIRONMENT".to_string(), name.to_string()));
     }

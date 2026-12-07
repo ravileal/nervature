@@ -1469,3 +1469,100 @@ async fn environment_selected_in_run_input_is_injected_into_stage_env() {
     assert_eq!(std::fs::read_to_string(&out).expect("out"), "bar");
     worker.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// `when` input condition + artifact passing
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn when_false_stage_is_skipped_and_dependents_still_run() {
+    let pool = pool_test("when-skip").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let trace = dir.path().join("trace.txt");
+    let always = script(dir.path(), "always.sh", &format!("printf 'always\\n' >> '{}'", trace.display()));
+    let gated = script(dir.path(), "gated.sh", &format!("printf 'gated\\n' >> '{}'", trace.display()));
+    let last = script(dir.path(), "last.sh", &format!("printf 'last\\n' >> '{}'", trace.display()));
+    seed(
+        &pool,
+        json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "cond",
+                "name": "Cond",
+                "stages": [
+                    {"name": "always", "command": always},
+                    {"name": "gated", "command": gated, "when": {"mode": "gated"}},
+                    {"name": "last", "command": last, "depends_on": ["always", "gated"]}
+                ]
+            }]
+        }),
+    )
+    .await;
+
+    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 2);
+    let run_id = worker.request("cond", "manual", json!({"mode": "remote"})).await.expect("request");
+    wait_for!("run to finish", status(&pool, run_id).await.2.is_some());
+    let (run_status, _, _, err) = status(&pool, run_id).await;
+    assert_eq!(run_status, "succeeded", "condition-skip must not fail the run: {err:?}");
+
+    let detail = db::pipelines::get_run_detail(&pool, run_id).await.expect("detail").expect("run exists");
+    let by_name: std::collections::BTreeMap<&str, &str> = detail.steps.iter().map(|s| (s.name.as_str(), s.status.as_str())).collect();
+    assert_eq!(by_name["always"], "succeeded");
+    assert_eq!(by_name["gated"], "skipped", "non-matching stage is recorded skipped");
+    assert_eq!(by_name["last"], "succeeded", "dependent of a skipped stage still runs");
+    assert_eq!(std::fs::read_to_string(&trace).expect("trace"), "always\nlast\n");
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn when_true_stage_runs_and_artifact_reaches_later_stage() {
+    let pool = pool_test("when-artifact").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let trace = dir.path().join("trace.txt");
+    let producer = script(
+        dir.path(),
+        "producer.sh",
+        &format!(
+            "printf 'producer\\n' >> '{}'\nprintf '%s' '{{\"kind\":\"image\",\"ref\":\"img:1\"}}'\n",
+            trace.display()
+        ),
+    );
+    let consumer = script(
+        dir.path(),
+        "consumer.sh",
+        &format!(
+            "printf 'consumer:%s\\n' \"$EVENT_HUB_ARTIFACT\" >> '{}'\nprintf '%s' '{{\"kind\":\"image\",\"ref\":\"img:1\"}}'\n",
+            trace.display()
+        ),
+    );
+    seed(
+        &pool,
+        json!({
+            "topics": {"pipeline.deployable": {"description": "artifact sink"}},
+            "pipelines": [{
+                "slug": "art",
+                "name": "Art",
+                "stages": [
+                    {"name": "producer", "command": producer, "when": {"mode": "gated"},
+                     "outputs": [{"kind": "event", "topic": "pipeline.deployable"}]},
+                    {"name": "consumer", "command": consumer, "depends_on": ["producer"],
+                     "outputs": [{"kind": "event", "topic": "pipeline.deployable"}]}
+                ]
+            }]
+        }),
+    )
+    .await;
+
+    let worker = PipelineWorker::spawn(pool.clone(), ctx(StreamHub::new()), FilaAviso::nova(), 2);
+    let run_id = worker.request("art", "manual", json!({"mode": "gated"})).await.expect("request");
+    wait_for!("run to finish", status(&pool, run_id).await.2.is_some());
+    let (run_status, _, _, err) = status(&pool, run_id).await;
+    assert_eq!(run_status, "succeeded", "err={err:?}");
+    let trace_text = std::fs::read_to_string(&trace).expect("trace");
+    assert!(trace_text.contains("producer\n"), "gated stage ran: {trace_text:?}");
+    assert!(
+        trace_text.contains("consumer:{\"kind\":\"image\",\"ref\":\"img:1\"}"),
+        "later stage received the artifact env: {trace_text:?}"
+    );
+    worker.shutdown().await;
+}
