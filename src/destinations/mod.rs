@@ -90,6 +90,56 @@ pub struct DeliveryContext {
     /// Canal ao vivo: é para onde vai o stdout de um command que declara `output_kind=stream`.
     /// Fire-and-forget — publicar aqui nunca muda o status da entrega.
     pub stream: crate::stream::StreamHub,
+    /// Host-group gate (opt-in). `None` = no group mode: claiming is never
+    /// gated (legacy behavior for tests and plain nodes).
+    pub group: Option<std::sync::Arc<crate::mesh_group::GroupGate>>,
+}
+
+impl DeliveryContext {
+    /// Whether this node may claim/execute work right now under the group
+    /// gate. Always true when no gate is wired.
+    pub fn group_allows_execution(&self) -> bool {
+        self.group
+            .as_ref()
+            .is_none_or(|gate| gate.allows_execution())
+    }
+
+    /// Atomically admit one unit of work under the gate (see
+    /// `GroupGate::begin_work`): claim paths must use this instead of
+    /// checking `group_allows_execution()` and registering work separately,
+    /// so an idle transition can never slip between check and increment.
+    pub fn group_begin_work(&self) -> GroupWorkPermit {
+        match &self.group {
+            None => GroupWorkPermit::Ungated,
+            Some(gate) => gate
+                .begin_work()
+                .map_or(GroupWorkPermit::Blocked, GroupWorkPermit::Gated),
+        }
+    }
+}
+
+/// Outcome of `DeliveryContext::group_begin_work`.
+pub enum GroupWorkPermit {
+    /// No gate wired: proceed unconditionally (legacy behavior).
+    Ungated,
+    /// Gate admitted the work; hold the guard until the work drains.
+    Gated(crate::mesh_group::WorkGuard),
+    /// Gate refused (electing/idle): claim nothing this round.
+    Blocked,
+}
+
+impl GroupWorkPermit {
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Self::Blocked)
+    }
+
+    /// The in-flight guard, if gated (`None` for ungated/blocked permits).
+    pub fn into_guard(self) -> Option<crate::mesh_group::WorkGuard> {
+        match self {
+            Self::Gated(guard) => Some(guard),
+            _ => None,
+        }
+    }
 }
 
 pub async fn dispatch(

@@ -163,6 +163,13 @@ pub fn router() -> Router<AppState> {
         .route("/mesh/sync", post(trigger_sync))
         .route("/mesh/group", get(get_group))
         .route("/mesh/group/heartbeat", post(post_group_heartbeat))
+        .route("/mesh/group/wake", post(post_group_wake))
+        .route("/mesh/group/sleep", post(post_group_sleep))
+        .route("/mesh/group/wake-node/{node_id}", post(post_group_wake_node))
+        .route(
+            "/mesh/group/sleep-node/{node_id}",
+            post(post_group_sleep_node),
+        )
         .route(
             "/mesh/registry/local",
             get(get_local_registry).post(post_local_registry),
@@ -478,6 +485,283 @@ async fn post_group_heartbeat(
         map.insert("accepted".to_string(), json!(true));
     }
     (StatusCode::OK, Json(body))
+}
+
+fn gate_error_response(err: &crate::mesh_group::GateError) -> (StatusCode, Json<Value>) {
+    use crate::mesh_group::GateError;
+    match err {
+        GateError::StaleEpoch { current } => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "stale_epoch", "epoch": current })),
+        ),
+        GateError::RunningWork { running } => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "running_work", "running": running })),
+        ),
+        GateError::LeaderCannotSleep => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "leader_cannot_sleep" })),
+        ),
+    }
+}
+
+async fn persist_gate_snapshot(
+    state: &AppState,
+    gate: &crate::mesh_group::GroupGate,
+) {
+    if let Err(e) = db::mesh::save_group_state(&state.pool, &gate.snapshot()).await {
+        warn!(error = %e, "mesh group: failed to persist snapshot after transition");
+    }
+}
+
+async fn post_group_wake(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<crate::mesh_group::WakeRequest>,
+) -> (StatusCode, Json<Value>) {
+    if !state.mesh.group.enabled() {
+        return group_not_enabled();
+    }
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    match gate.wake(req) {
+        Ok(ack) => {
+            persist_gate_snapshot(&state, &gate).await;
+            let body = serde_json::to_value(&ack).unwrap_or_else(|_| json!({}));
+            (StatusCode::OK, Json(body))
+        }
+        Err(e) => gate_error_response(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SleepRequest {
+    pub epoch: u64,
+}
+
+async fn post_group_sleep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SleepRequest>,
+) -> (StatusCode, Json<Value>) {
+    if !state.mesh.group.enabled() {
+        return group_not_enabled();
+    }
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    match gate.sleep(req.epoch) {
+        Ok(_) => {
+            persist_gate_snapshot(&state, &gate).await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "idle",
+                    "node_id": gate.node_id(),
+                    "epoch": gate.epoch(),
+                })),
+            )
+        }
+        Err(e) => gate_error_response(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WakeNodeRequest {
+    #[serde(default)]
+    pub reason: crate::mesh_group::WakeReason,
+    #[serde(default)]
+    pub responsibility: String,
+    #[serde(default)]
+    pub request_id: String,
+}
+
+fn member_not_found(node_id: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "member_not_found", "node_id": node_id })),
+    )
+}
+
+fn member_unreachable(node_id: &str, detail: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({
+            "error": "member_unreachable",
+            "node_id": node_id,
+            "detail": detail,
+        })),
+    )
+}
+
+/// Forward a JSON POST to a group member, mapping outcomes: 2xx -> parsed
+/// body, 409 -> propagated verbatim (epoch fencing must surface), anything
+/// else or a transport error -> 502 member_unreachable.
+async fn forward_to_member(
+    state: &AppState,
+    target: &crate::mesh_group::MemberInfo,
+    path: &str,
+    body: Value,
+) -> Result<Value, (StatusCode, Json<Value>)> {
+    let base = target.public_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(member_unreachable(&target.node_id, "member has no public_url"));
+    }
+    let mut req = state.http.post(format!("{base}{path}")).json(&body);
+    if let Some(token) = state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        req = req.header("x-mesh-token", token);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return Err(member_unreachable(&target.node_id, &e.to_string())),
+    };
+    let status = resp.status();
+    let value: Value = resp.json().await.unwrap_or(Value::Null);
+    if status.is_success() {
+        Ok(value)
+    } else if status.as_u16() == 409 {
+        Err((StatusCode::CONFLICT, Json(value)))
+    } else {
+        Err(member_unreachable(
+            &target.node_id,
+            &format!("member responded {status}"),
+        ))
+    }
+}
+
+async fn post_group_wake_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    Json(req): Json<WakeNodeRequest>,
+) -> (StatusCode, Json<Value>) {
+    if !state.mesh.group.enabled() {
+        return group_not_enabled();
+    }
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    if gate.state() != crate::mesh_group::GroupRuntime::Leader {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "not_leader",
+                "node_id": gate.node_id(),
+                "leader_node_id": gate.leader_node_id(),
+                "epoch": gate.epoch(),
+            })),
+        );
+    }
+    let epoch = gate.epoch();
+    let request_id = if req.request_id.trim().is_empty() {
+        mesh::generate_node_id()
+    } else {
+        req.request_id.clone()
+    };
+    let wake = crate::mesh_group::WakeRequest {
+        reason: req.reason,
+        responsibility: req.responsibility.clone(),
+        request_id,
+        epoch,
+    };
+    if node_id == gate.node_id() {
+        return match gate.wake(wake) {
+            Ok(ack) => {
+                persist_gate_snapshot(&state, &gate).await;
+                let body = serde_json::to_value(&ack).unwrap_or_else(|_| json!({}));
+                (StatusCode::OK, Json(body))
+            }
+            Err(e) => gate_error_response(&e),
+        };
+    }
+    let target = match gate.directory().into_iter().find(|m| m.node_id == node_id) {
+        Some(m) => m,
+        None => return member_not_found(&node_id),
+    };
+    let body = serde_json::to_value(&wake).unwrap_or_else(|_| json!({}));
+    match forward_to_member(&state, &target, "/mesh/group/wake", body).await {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => e,
+    }
+}
+
+async fn post_group_sleep_node(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    if !state.mesh.group.enabled() {
+        return group_not_enabled();
+    }
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    if gate.state() != crate::mesh_group::GroupRuntime::Leader {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "not_leader",
+                "node_id": gate.node_id(),
+                "leader_node_id": gate.leader_node_id(),
+                "epoch": gate.epoch(),
+            })),
+        );
+    }
+    let epoch = gate.epoch();
+    if node_id == gate.node_id() {
+        return match gate.sleep(epoch) {
+            Ok(_) => {
+                persist_gate_snapshot(&state, &gate).await;
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "status": "idle",
+                        "node_id": gate.node_id(),
+                        "epoch": gate.epoch(),
+                    })),
+                )
+            }
+            Err(e) => gate_error_response(&e),
+        };
+    }
+    let target = match gate.directory().into_iter().find(|m| m.node_id == node_id) {
+        Some(m) => m,
+        None => return member_not_found(&node_id),
+    };
+    match forward_to_member(
+        &state,
+        &target,
+        "/mesh/group/sleep",
+        json!({ "epoch": epoch }),
+    )
+    .await
+    {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => e,
+    }
 }
 
 async fn get_identity(State(state): State<AppState>) -> (StatusCode, Json<Value>) {

@@ -271,12 +271,32 @@ async fn run_loop(
         // Read the generation BEFORE claiming: a notify that arrives mid-work must not be lost.
         let vista = fila.geracao();
 
+        // Host-group gate: atomically admit this claim window so an idle
+        // transition cannot slip between the check and the DB claim. The
+        // guard is held across the whole run (moved into the task on success).
+        let work_guard = match ctx.group_begin_work() {
+            p if p.is_blocked() => {
+                tokio::select! {
+                    _ = fila.esperar(vista, POLL_INTERVAL) => {}
+                    _ = shutdown.changed() => break,
+                }
+                continue;
+            }
+            p => p.into_guard(),
+        };
+
         let permit = tokio::select! {
             permit = semaphore.clone().acquire_owned() => match permit {
                 Ok(permit) => permit,
-                Err(_) => break,
+                Err(_) => {
+                    drop(work_guard);
+                    break;
+                }
             },
-            _ = shutdown.changed() => break,
+            _ = shutdown.changed() => {
+                drop(work_guard);
+                break;
+            }
         };
 
         match db::pipelines::claim_next_run(&pool).await {
@@ -288,6 +308,12 @@ async fn run_loop(
                 let run_cache = cache.clone();
                 let run_tasks = tasks.clone();
                 let handle = tokio::spawn(async move {
+                    // Claimed work counts against the group gate's idle
+                    // deadline and blocks sleep until the run drains.
+                    let _work = work_guard;
+                    if let Some(gate) = &run_ctx.group {
+                        gate.note_work();
+                    }
                     // `supervise_run` catches both Err and panic. Without it a panic would skip
                     // cleanup and wedge the pipeline behind its still-`running` run.
                     supervise_run(
@@ -304,9 +330,13 @@ async fn run_loop(
                     .push(handle);
                 continue; // there may be more claimable runs
             }
-            Ok(None) => drop(permit),
+            Ok(None) => {
+                drop(work_guard);
+                drop(permit);
+            }
             Err(err) => {
                 error!(error = %err, "pipeline worker: claim failed");
+                drop(work_guard);
                 drop(permit);
             }
         }

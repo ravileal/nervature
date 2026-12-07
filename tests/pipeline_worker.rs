@@ -51,6 +51,7 @@ fn ctx(stream: StreamHub) -> Arc<DeliveryContext> {
             run_timeout_max_ms: 5_000,
         },
         stream,
+        group: None,
     })
 }
 

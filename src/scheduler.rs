@@ -52,6 +52,21 @@ pub async fn tick_once(pool: &SqlitePool) -> Result<usize> {
 /// `None` keeps the pre-trigger contract: a `run_pipeline` slot is recorded as an error instead
 /// of silently disappearing. The binary always passes its worker.
 pub async fn tick_once_with(pool: &SqlitePool, worker: Option<&PipelineWorker>) -> Result<usize> {
+    tick_once_gated(pool, worker, None).await
+}
+
+/// Same pass, gated by the host group: an idle/electing member fires nothing
+/// and consumes no slot — due activities stay due for after the wake.
+pub async fn tick_once_gated(
+    pool: &SqlitePool,
+    worker: Option<&PipelineWorker>,
+    gate: Option<&crate::mesh_group::GroupGate>,
+) -> Result<usize> {
+    if let Some(gate) = gate {
+        if !gate.allows_execution() {
+            return Ok(0);
+        }
+    }
     let now = Utc::now();
     let stamp = db::formatar(now);
 
@@ -61,6 +76,18 @@ pub async fn tick_once_with(pool: &SqlitePool, worker: Option<&PipelineWorker>) 
 
     let mut fired = 0usize;
     for activity in due {
+        // Atomically admit this fire: check+increment under the gate lock so
+        // an idle transition cannot slip between the check and the work.
+        let _work = match gate {
+            Some(g) => match g.begin_work() {
+                Some(guard) => {
+                    g.note_work();
+                    Some(guard)
+                }
+                None => break,
+            },
+            None => None,
+        };
         // `due_activities` only returns rows with a slot; keep the value for the claim.
         let Some(scheduled_for) = activity.next_run_at.clone() else {
             continue;
@@ -91,7 +118,17 @@ pub async fn tick_once_with(pool: &SqlitePool, worker: Option<&PipelineWorker>) 
 pub async fn run(
     pool: SqlitePool,
     worker: Option<Arc<PipelineWorker>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    run_with_gate(pool, worker, shutdown, None).await
+}
+
+/// Same worker loop, gated by the host group when a gate is wired.
+pub async fn run_with_gate(
+    pool: SqlitePool,
+    worker: Option<Arc<PipelineWorker>>,
     mut shutdown: watch::Receiver<bool>,
+    gate: Option<Arc<crate::mesh_group::GroupGate>>,
 ) {
     tracing::info!(tick_secs = TICK.as_secs(), "scheduler: worker started");
 
@@ -102,7 +139,7 @@ pub async fn run(
 
         tokio::select! {
             _ = tokio::time::sleep(TICK) => {
-                match tick_once_with(&pool, worker.as_deref()).await {
+                match tick_once_gated(&pool, worker.as_deref(), gate.as_deref()).await {
                     Ok(0) => {}
                     Ok(fired) => tracing::info!(fired, "scheduler: tick fired activities"),
                     Err(err) => tracing::warn!(error = %err, "scheduler: tick failed"),

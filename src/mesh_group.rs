@@ -1,10 +1,11 @@
-//! Host-group foundation (Task 1, shadow mode): election, settle window,
-//! heartbeat directory with TTL. Execution gating is Task 2 —
-//! `allows_execution()` always returns true here.
+//! Host-group runtime: election, settle window, heartbeat directory with
+//! TTL, and (Task 2) the idle gate — wake/sleep transitions with an
+//! in-flight work counter consulted by the claim loops.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
@@ -13,6 +14,9 @@ use crate::mesh::MeshGroupConfig;
 pub const SETTLE_WINDOW: Duration = Duration::from_secs(10);
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const DIRECTORY_TTL: Duration = Duration::from_secs(15);
+/// How long a wake `request_id` stays idempotent (duplicate wakes return the
+/// same ack instead of re-triggering work).
+pub const WAKE_IDEMPOTENCY_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +150,101 @@ struct MemberEntry {
     last_seen: Instant,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeReason {
+    Ingress,
+    Schedule,
+    Config,
+    #[default]
+    Manual,
+}
+
+impl WakeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ingress => "ingress",
+            Self::Schedule => "schedule",
+            Self::Config => "config",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ingress" => Some(Self::Ingress),
+            "schedule" => Some(Self::Schedule),
+            "config" => Some(Self::Config),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WakeRequest {
+    #[serde(default)]
+    pub reason: WakeReason,
+    #[serde(default)]
+    pub responsibility: String,
+    #[serde(default)]
+    pub request_id: String,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WakeAck {
+    pub status: String,
+    pub node_id: String,
+    pub state_until: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateError {
+    /// Wake/sleep carried an epoch other than the gate's current leader epoch.
+    StaleEpoch { current: u64 },
+    /// Manual sleep refused: work is in flight on this node.
+    RunningWork { running: u64 },
+    /// The leader is permanently active and never sleeps.
+    LeaderCannotSleep,
+}
+
+impl std::fmt::Display for GateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleEpoch { current } => write!(f, "stale_epoch (current={current})"),
+            Self::RunningWork { running } => write!(f, "running_work ({running} in flight)"),
+            Self::LeaderCannotSleep => write!(f, "leader_cannot_sleep"),
+        }
+    }
+}
+
+impl std::error::Error for GateError {}
+
+#[derive(Debug, Clone)]
+struct WakeRecord {
+    ack: WakeAck,
+    seen_at: Instant,
+}
+
+/// RAII handle for one unit of claimed work: drops decrement the gate's
+/// in-flight counter, so a panicking claim loop cannot wedge the gate awake.
+#[derive(Debug)]
+pub struct WorkGuard {
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn wall_deadline(now: Instant, deadline: Instant) -> String {
+    let remaining = deadline.saturating_duration_since(now);
+    (chrono::Utc::now() + chrono::Duration::from_std(remaining).unwrap_or_default()).to_rfc3339()
+}
+
 #[derive(Debug)]
 struct GroupInner {
     node_id: String,
@@ -157,6 +256,7 @@ struct GroupInner {
     leader_node_id: Option<String>,
     members: BTreeMap<String, MemberEntry>,
     pending: BTreeMap<(String, String), PendingKey>,
+    wakes: BTreeMap<String, WakeRecord>,
     started_at: Instant,
     idle_deadline: Option<Instant>,
     last_work_at: Option<Instant>,
@@ -167,6 +267,28 @@ impl GroupInner {
         let ttl = DIRECTORY_TTL;
         self.members
             .retain(|_, e| now.duration_since(e.last_seen) <= ttl);
+    }
+
+    fn prune_wakes(&mut self, now: Instant) {
+        let ttl = WAKE_IDEMPOTENCY_TTL;
+        self.wakes
+            .retain(|_, r| now.duration_since(r.seen_at) <= ttl);
+    }
+
+    /// ActiveTemp past its deadline with nothing running falls back to Idle.
+    /// Returns true when this call performed the transition.
+    fn try_sleep(&mut self, now: Instant, running: u64) -> bool {
+        if self.runtime != GroupRuntime::ActiveTemp || running > 0 {
+            return false;
+        }
+        match self.idle_deadline {
+            Some(deadline) if now >= deadline => {
+                self.runtime = GroupRuntime::Idle;
+                self.idle_deadline = None;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn max_seen_epoch(&self) -> u64 {
@@ -256,11 +378,13 @@ impl GroupInner {
     }
 }
 
-/// Runtime gate for one node. In Task 1 this is shadow-only:
-/// `allows_execution()` always returns true; real claim gating lands in Task 2.
+/// Runtime gate for one node. Claim loops consult `allows_execution()`:
+/// the leader and a woken member (`ActiveTemp`) execute; `Electing` and
+/// `Idle` members claim nothing.
 pub struct GroupGate {
     cfg: MeshGroupConfig,
     inner: Mutex<GroupInner>,
+    running: Arc<AtomicU64>,
 }
 
 impl GroupGate {
@@ -292,11 +416,21 @@ impl GroupGate {
                 leader_node_id,
                 members: BTreeMap::new(),
                 pending: BTreeMap::new(),
+                wakes: BTreeMap::new(),
                 started_at: Instant::now(),
                 idle_deadline: None,
                 last_work_at: None,
             }),
+            running: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Re-anchor the settle window. The background calls this on its first
+    /// tick so a slow boot (gate built in `main` before the listener) does
+    /// not expire the window before peers were ever probed.
+    pub fn begin_settle(&self, now: Instant) {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        g.started_at = now;
     }
 
     pub fn config(&self) -> &MeshGroupConfig {
@@ -336,13 +470,56 @@ impl GroupGate {
         self.state() == GroupRuntime::Leader
     }
 
-    /// Task 1 (shadow): always true. Task 2 replaces this with real gating.
+    /// True only for the leader and a woken member (`ActiveTemp`).
+    /// `Electing`/`Idle` claim nothing; `Waking` is transient and also gated.
     pub fn allows_execution(&self) -> bool {
-        true
+        self.allows_execution_at(Instant::now())
     }
 
     pub fn allows_execution_at(&self, _now: Instant) -> bool {
-        true
+        let g = self.inner.lock().expect("group gate mutex poisoned");
+        matches!(g.runtime, GroupRuntime::Leader | GroupRuntime::ActiveTemp)
+    }
+
+    /// Units of claimed work currently in flight on this node.
+    pub fn running_work(&self) -> u64 {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn work_started(&self) {
+        self.running.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn work_finished(&self) {
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Mark one unit of claimed work in flight until the guard drops.
+    pub fn track_work(&self) -> WorkGuard {
+        self.work_started();
+        WorkGuard {
+            counter: self.running.clone(),
+        }
+    }
+
+    /// Atomically admit one unit of work: under the same lock that guards
+    /// state transitions, verify execution is allowed and increment the
+    /// in-flight counter. Returns `None` when gated (electing/idle) — the
+    /// caller must claim nothing. Because the increment happens under the
+    /// lock, `try_sleep`/`sleep_at` (which read the counter under the lock)
+    /// can never transition to `Idle` between the check and the increment:
+    /// either the work registers first and blocks sleep, or the sleep lands
+    /// first and this returns `None`. Does not touch the idle deadline —
+    /// callers that accept real work follow with `note_work()`.
+    pub fn begin_work(&self) -> Option<WorkGuard> {
+        let g = self.inner.lock().expect("group gate mutex poisoned");
+        if !matches!(g.runtime, GroupRuntime::Leader | GroupRuntime::ActiveTemp) {
+            return None;
+        }
+        self.running.fetch_add(1, Ordering::SeqCst);
+        Some(WorkGuard {
+            counter: self.running.clone(),
+        })
     }
 
     pub fn epoch(&self) -> u64 {
@@ -523,6 +700,101 @@ impl GroupGate {
         }
     }
 
+    pub fn wake(&self, req: WakeRequest) -> Result<WakeAck, GateError> {
+        self.wake_at(req, Instant::now())
+    }
+
+    /// Accept a wake for the current epoch: the member becomes `ActiveTemp`
+    /// until `now + idle_timeout` (the leader stays `Leader`). A duplicate
+    /// `request_id` (within [`WAKE_IDEMPOTENCY_TTL`]) returns the stored ack
+    /// verbatim without re-triggering anything. Epoch fencing is checked
+    /// first, so a replayed wake under a stale epoch is still rejected.
+    pub fn wake_at(&self, req: WakeRequest, now: Instant) -> Result<WakeAck, GateError> {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        if req.epoch != g.epoch {
+            return Err(GateError::StaleEpoch { current: g.epoch });
+        }
+        g.prune_wakes(now);
+        if !req.request_id.is_empty() {
+            if let Some(rec) = g.wakes.get(&req.request_id) {
+                return Ok(rec.ack.clone());
+            }
+        }
+        let deadline = now + Duration::from_secs(self.cfg.idle_timeout_secs);
+        if g.runtime != GroupRuntime::Leader {
+            g.runtime = GroupRuntime::ActiveTemp;
+            g.idle_deadline = Some(deadline);
+        }
+        let ack = WakeAck {
+            status: "ready".into(),
+            node_id: g.node_id.clone(),
+            state_until: wall_deadline(now, deadline),
+        };
+        if !req.request_id.is_empty() {
+            g.wakes.insert(
+                req.request_id.clone(),
+                WakeRecord {
+                    ack: ack.clone(),
+                    seen_at: now,
+                },
+            );
+        }
+        Ok(ack)
+    }
+
+    pub fn sleep(&self, epoch: u64) -> Result<bool, GateError> {
+        self.sleep_at(epoch, Instant::now())
+    }
+
+    /// Manual early sleep. Returns true when this call transitioned
+    /// `ActiveTemp -> Idle`; sleeping an already-idle member is an
+    /// idempotent `Ok(false)`. Refused while work is running, and the
+    /// leader never sleeps.
+    pub fn sleep_at(&self, epoch: u64, _now: Instant) -> Result<bool, GateError> {
+        // Read the counter under the lock: a concurrent `begin_work` either
+        // registered before this read (sleep refused) or sees `Idle` after.
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        if epoch != g.epoch {
+            return Err(GateError::StaleEpoch { current: g.epoch });
+        }
+        if g.runtime == GroupRuntime::Leader {
+            return Err(GateError::LeaderCannotSleep);
+        }
+        let running = self.running.load(Ordering::SeqCst);
+        if running > 0 {
+            return Err(GateError::RunningWork { running });
+        }
+        if g.runtime == GroupRuntime::ActiveTemp {
+            g.runtime = GroupRuntime::Idle;
+            g.idle_deadline = None;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn try_sleep(&self) -> bool {
+        self.try_sleep_at(Instant::now())
+    }
+
+    /// Deadline-based sleep using the internal in-flight counter.
+    /// Returns true when this call transitioned to `Idle`.
+    pub fn try_sleep_at(&self, now: Instant) -> bool {
+        self.try_sleep_if_due(now, self.running_work() > 0)
+    }
+
+    pub fn try_sleep_if_due(&self, now: Instant, running_work: bool) -> bool {
+        // Read the counter under the lock (see `sleep_at`): no `begin_work`
+        // increment can slip between this check and the transition.
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        let running = if running_work {
+            1
+        } else {
+            self.running.load(Ordering::SeqCst)
+        };
+        g.try_sleep(now, running)
+    }
+
     pub fn snapshot(&self) -> PersistedGroupState {
         let g = self.inner.lock().expect("group gate mutex poisoned");
         PersistedGroupState {
@@ -547,9 +819,9 @@ impl GroupGate {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Background: settle-window probe, then 5s heartbeat loop to the leader.
-// Shadow only in Task 1 — persists snapshots and maintains the directory,
-// never gates execution.
+// Background: settle-window probe, then a 1s tick loop (idle-deadline checks
+// every tick, heartbeat to the leader every HEARTBEAT_INTERVAL). Persists a
+// snapshot whenever the gate transitions or the heartbeat round runs.
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -635,6 +907,11 @@ pub async fn run_group_background(ctx: GroupBackgroundContext) {
     };
     let self_node_id = ctx.gate.node_id();
 
+    // Re-anchor the settle window at the first background tick: the gate was
+    // built in main() before the listener existed, and a slow boot must not
+    // expire the window before peers were ever probed.
+    ctx.gate.begin_settle(Instant::now());
+
     // Settle window: probe known peers via /mesh/identity until SETTLE_WINDOW
     // elapses (gate.started_at is the clock source), then settle.
     loop {
@@ -673,15 +950,24 @@ pub async fn run_group_background(ctx: GroupBackgroundContext) {
     }
     persist_snapshot(&ctx).await;
 
-    // Heartbeat loop (5s): leader refreshes its persisted snapshot; members
-    // heartbeat to the leader and merge the discovery in the response.
+    // Tick loop (1s): idle-deadline checks every tick; heartbeat round every
+    // HEARTBEAT_INTERVAL ticks. Leader refreshes its persisted snapshot;
+    // members heartbeat to the leader and merge the discovery in the response.
+    let mut ticks: u64 = 0;
     loop {
         let mut shutdown = ctx.shutdown.clone();
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() { return; }
             }
-            _ = tokio::time::sleep(HEARTBEAT_INTERVAL) => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        if ctx.gate.try_sleep_at(Instant::now()) {
+            persist_snapshot(&ctx).await;
+        }
+        ticks += 1;
+        if ticks % HEARTBEAT_INTERVAL.as_secs().max(1) != 0 {
+            continue;
         }
         ctx.gate.settle(Instant::now());
         if ctx.gate.state() == GroupRuntime::Leader {
@@ -821,8 +1107,33 @@ mod tests {
         );
     }
 
+    fn wake_req(request_id: &str, epoch: u64) -> WakeRequest {
+        WakeRequest {
+            reason: WakeReason::Manual,
+            responsibility: "topic:movies".into(),
+            request_id: request_id.into(),
+            epoch,
+        }
+    }
+
+    /// Gate settled as an idle member under leader "peer-best" (epoch 3).
+    fn idle_member_gate() -> (GroupGate, Instant) {
+        let t0 = Instant::now();
+        let gate = GroupGate::new(
+            cfg(200),
+            "self".into(),
+            "ns-self".into(),
+            PersistedGroupState::default(),
+        );
+        gate.apply_heartbeat_at(hb("peer-best", 10, 3, GroupRuntime::Leader), t0);
+        let t11 = t0 + Duration::from_secs(11);
+        gate.settle(t11);
+        assert_eq!(gate.state_at(t11), GroupRuntime::Idle);
+        (gate, t11)
+    }
+
     #[test]
-    fn gate_starts_electing_and_shadow_allows_execution_in_every_state() {
+    fn gate_starts_electing_and_blocks_execution_until_settled() {
         let t0 = Instant::now();
         let gate = GroupGate::new(
             cfg(100),
@@ -830,19 +1141,18 @@ mod tests {
             "ns-self".into(),
             PersistedGroupState::default(),
         );
-        // ANTES: electing, nobody known, zero epoch.
+        // ANTES: electing, nobody known, zero epoch — execution gated.
         assert_eq!(gate.state_at(t0), GroupRuntime::Electing);
         assert_eq!(gate.epoch(), 0);
         assert!(gate.leader_at(t0).is_none());
-        // DURANTE (shadow): even while electing, execution is allowed in Task 1.
-        assert!(gate.allows_execution_at(t0));
+        assert!(!gate.allows_execution_at(t0));
 
         gate.apply_heartbeat_at(hb("peer-best", 10, 3, GroupRuntime::Leader), t0);
         gate.settle(t0 + Duration::from_secs(11));
-        // DEPOIS: settled as member (idle), leader learned, epoch adopted — still allowed (shadow).
+        // DEPOIS: settled as member (idle) — still gated, leader/epoch learned.
         let t11 = t0 + Duration::from_secs(11);
         assert_eq!(gate.state_at(t11), GroupRuntime::Idle);
-        assert!(gate.allows_execution_at(t11));
+        assert!(!gate.allows_execution_at(t11));
         assert_eq!(gate.leader_at(t11).unwrap().node_id, "peer-best");
         assert_eq!(gate.epoch(), 3);
     }
@@ -976,8 +1286,8 @@ mod tests {
         assert_eq!(gate.state_at(t12), GroupRuntime::Idle);
         assert_eq!(gate.leader_at(t12).unwrap().node_id, "late-better");
         assert!(
-            gate.allows_execution_at(t12),
-            "shadow: step-down must not gate in Task 1"
+            !gate.allows_execution_at(t12),
+            "stepped-down incumbent is an idle member: execution gated"
         );
     }
 
@@ -1053,7 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn note_work_is_noop_for_gating_in_shadow_mode() {
+    fn note_work_on_electing_does_not_open_gate() {
         let t0 = Instant::now();
         let gate = GroupGate::new(
             cfg(100),
@@ -1062,8 +1372,189 @@ mod tests {
             PersistedGroupState::default(),
         );
         gate.note_work_at(t0);
-        assert!(gate.allows_execution_at(t0));
+        assert!(!gate.allows_execution_at(t0));
         assert_eq!(gate.state_at(t0), GroupRuntime::Electing);
+    }
+
+    #[test]
+    fn begin_settle_reanchors_the_window() {
+        let t0 = Instant::now();
+        let gate = GroupGate::new(
+            cfg(10),
+            "self".into(),
+            "ns-self".into(),
+            PersistedGroupState::default(),
+        );
+        // Slow boot: background re-anchors at its first tick (t0+100s here).
+        gate.begin_settle(t0 + Duration::from_secs(100));
+        let t105 = t0 + Duration::from_secs(105);
+        gate.settle(t105);
+        assert_eq!(
+            gate.state_at(t105),
+            GroupRuntime::Electing,
+            "5s after re-anchor the window must still be open"
+        );
+        let t111 = t0 + Duration::from_secs(111);
+        gate.settle(t111);
+        assert_eq!(gate.state_at(t111), GroupRuntime::Leader);
+    }
+
+    #[test]
+    fn wake_moves_idle_to_active_temp_until_deadline() {
+        let (gate, t11) = idle_member_gate();
+        // ANTES: idle, gated.
+        assert!(!gate.allows_execution_at(t11));
+
+        let ack = gate
+            .wake_at(wake_req("req-1", 3), t11)
+            .expect("wake accepted");
+        assert_eq!(ack.status, "ready");
+        assert_eq!(ack.node_id, "self");
+        assert!(!ack.state_until.is_empty());
+
+        // DURANTE: active temp, allowed, still active just before the deadline.
+        assert_eq!(gate.state_at(t11), GroupRuntime::ActiveTemp);
+        assert!(gate.allows_execution_at(t11));
+        let before_deadline = t11 + Duration::from_secs(119);
+        assert!(!gate.try_sleep_at(before_deadline), "deadline not due yet");
+        assert_eq!(gate.state_at(before_deadline), GroupRuntime::ActiveTemp);
+    }
+
+    #[test]
+    fn duplicate_wake_returns_same_ack_without_retriggering() {
+        let (gate, t11) = idle_member_gate();
+        let ack1 = gate.wake_at(wake_req("req-1", 3), t11).expect("first wake");
+        // Sleep again after the deadline.
+        let t_sleep = t11 + Duration::from_secs(121);
+        assert!(gate.try_sleep_at(t_sleep));
+        assert_eq!(gate.state_at(t_sleep), GroupRuntime::Idle);
+
+        // DURANTE/DEPOIS duplicate: same ack verbatim, still idle (no re-wake).
+        let t_dup = t11 + Duration::from_secs(122);
+        let ack2 = gate
+            .wake_at(wake_req("req-1", 3), t_dup)
+            .expect("duplicate wake");
+        assert_eq!(ack2, ack1);
+        assert_eq!(gate.state_at(t_dup), GroupRuntime::Idle);
+        assert!(!gate.allows_execution_at(t_dup));
+    }
+
+    #[test]
+    fn wake_record_pruned_after_ten_minutes() {
+        let (gate, t11) = idle_member_gate();
+        gate.wake_at(wake_req("req-1", 3), t11).expect("wake");
+        let t_sleep = t11 + Duration::from_secs(121);
+        assert!(gate.try_sleep_at(t_sleep));
+        // After the 10 min idempotency TTL the same request_id wakes again.
+        let t_later = t11 + Duration::from_secs(700);
+        gate.wake_at(wake_req("req-1", 3), t_later)
+            .expect("wake after prune");
+        assert_eq!(gate.state_at(t_later), GroupRuntime::ActiveTemp);
+    }
+
+    #[test]
+    fn stale_epoch_wake_and_sleep_are_rejected() {
+        let (gate, t11) = idle_member_gate();
+        // ANTES: idle at epoch 3.
+        let err = gate
+            .wake_at(wake_req("req-x", 2), t11)
+            .expect_err("old epoch");
+        assert_eq!(err, GateError::StaleEpoch { current: 3 });
+        let err = gate
+            .wake_at(wake_req("req-y", 99), t11)
+            .expect_err("future epoch");
+        assert_eq!(err, GateError::StaleEpoch { current: 3 });
+        // DEPOIS: nothing changed (negative: no state change, no ack recorded).
+        assert_eq!(gate.state_at(t11), GroupRuntime::Idle);
+        assert!(!gate.allows_execution_at(t11));
+
+        let err = gate.sleep_at(2, t11).expect_err("stale sleep");
+        assert_eq!(err, GateError::StaleEpoch { current: 3 });
+    }
+
+    #[test]
+    fn note_work_extends_the_deadline() {
+        let (gate, t11) = idle_member_gate();
+        gate.wake_at(wake_req("req-1", 3), t11).expect("wake");
+        // Work at +100s pushes the deadline to +220s.
+        gate.note_work_at(t11 + Duration::from_secs(100));
+        let t121 = t11 + Duration::from_secs(121);
+        assert!(!gate.try_sleep_at(t121), "extended deadline must hold");
+        assert_eq!(gate.state_at(t121), GroupRuntime::ActiveTemp);
+        let t221 = t11 + Duration::from_secs(221);
+        assert!(
+            gate.try_sleep_at(t221),
+            "extended deadline eventually expires"
+        );
+        assert_eq!(gate.state_at(t221), GroupRuntime::Idle);
+    }
+
+    #[test]
+    fn running_work_blocks_sleep_until_drained() {
+        let (gate, t11) = idle_member_gate();
+        gate.wake_at(wake_req("req-1", 3), t11).expect("wake");
+        let guard = gate.track_work();
+        assert_eq!(gate.running_work(), 1);
+
+        let t_due = t11 + Duration::from_secs(121);
+        assert!(!gate.try_sleep_at(t_due), "running work must block sleep");
+        assert_eq!(gate.state_at(t_due), GroupRuntime::ActiveTemp);
+
+        drop(guard);
+        assert_eq!(gate.running_work(), 0);
+        assert!(gate.try_sleep_at(t_due), "drained: sleep now allowed");
+        assert_eq!(gate.state_at(t_due), GroupRuntime::Idle);
+    }
+
+    #[test]
+    fn leader_never_sleeps_and_wake_on_leader_is_ready() {
+        let t0 = Instant::now();
+        let gate = GroupGate::new(
+            cfg(10),
+            "self".into(),
+            "ns-self".into(),
+            PersistedGroupState::default(),
+        );
+        let t11 = t0 + Duration::from_secs(11);
+        gate.settle(t11);
+        assert_eq!(gate.state_at(t11), GroupRuntime::Leader);
+        let epoch = gate.epoch();
+
+        assert!(!gate.try_sleep_at(t11 + Duration::from_secs(10_000)));
+        assert_eq!(gate.state_at(t11), GroupRuntime::Leader);
+        assert_eq!(
+            gate.sleep_at(epoch, t11)
+                .expect_err("leader sleep rejected"),
+            GateError::LeaderCannotSleep
+        );
+
+        let ack = gate
+            .wake_at(wake_req("req-leader", epoch), t11)
+            .expect("leader wake");
+        assert_eq!(ack.status, "ready");
+        assert_eq!(gate.state_at(t11), GroupRuntime::Leader);
+        assert!(gate.allows_execution_at(t11));
+    }
+
+    #[test]
+    fn manual_sleep_transitions_and_running_work_rejected() {
+        let (gate, t11) = idle_member_gate();
+        // Already idle: idempotent no-op success.
+        assert_eq!(gate.sleep_at(3, t11), Ok(false));
+        assert_eq!(gate.state_at(t11), GroupRuntime::Idle);
+
+        gate.wake_at(wake_req("req-1", 3), t11).expect("wake");
+        let guard = gate.track_work();
+        let err = gate
+            .sleep_at(3, t11)
+            .expect_err("running work blocks manual sleep");
+        assert_eq!(err, GateError::RunningWork { running: 1 });
+        assert_eq!(gate.state_at(t11), GroupRuntime::ActiveTemp);
+
+        drop(guard);
+        assert_eq!(gate.sleep_at(3, t11), Ok(true));
+        assert_eq!(gate.state_at(t11), GroupRuntime::Idle);
+        assert!(!gate.allows_execution_at(t11));
     }
 
     #[test]

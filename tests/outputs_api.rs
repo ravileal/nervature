@@ -118,6 +118,7 @@ fn ctx(stream: &StreamHub) -> Arc<DeliveryContext> {
             run_timeout_max_ms: 60_000,
         },
         stream: stream.clone(),
+        group: None,
     })
 }
 

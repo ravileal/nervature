@@ -1712,3 +1712,319 @@ async fn group_heartbeat_requires_token_applies_and_foreign_group_rejected() {
     // Negative: the foreign member never appeared.
     assert!(members.iter().all(|m| m["node_id"] != "alien"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Task 2: wake/sleep gates + endpoints.
+// ---------------------------------------------------------------------------------------------
+
+fn group_cfg_priority(priority: i64) -> mesh::MeshConfig {
+    mesh::MeshConfig {
+        name: Some("node-a".into()),
+        token: Some("secret".into()),
+        group: mesh::MeshGroupConfig {
+            group_id: Some("host-1".into()),
+            priority,
+            idle_timeout_secs: 120,
+        },
+        ..Default::default()
+    }
+}
+
+/// A gate settled as an idle member (epoch 3) under leader "leader-1".
+fn idle_gate(node_id: &str, priority: i64) -> Arc<event_hub::mesh_group::GroupGate> {
+    let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+        group_cfg_priority(priority).group.clone(),
+        node_id.into(),
+        format!("ns-{node_id}"),
+        event_hub::mesh_group::PersistedGroupState::default(),
+    ));
+    gate.set_self(format!("name-{node_id}"), format!("http://127.0.0.1/{node_id}"));
+    let now = std::time::Instant::now();
+    gate.apply_heartbeat_at(
+        event_hub::mesh_group::Heartbeat {
+            node_id: "leader-1".into(),
+            name: "name-leader-1".into(),
+            namespace: "ns-leader-1".into(),
+            public_url: "http://127.0.0.1/leader-1".into(),
+            group_id: "host-1".into(),
+            priority: 10,
+            epoch: 3,
+            state: event_hub::mesh_group::GroupRuntime::Leader,
+            responsibilities: Default::default(),
+            pending: vec![],
+        },
+        now,
+    );
+    gate.settle(now + std::time::Duration::from_secs(11));
+    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert_eq!(gate.epoch(), 3);
+    gate
+}
+
+#[tokio::test]
+async fn group_wake_requires_token_epoch_and_is_idempotent() {
+    let (pool, _dir) = pool_temporario().await;
+    let _identity = seed_identity(&pool).await;
+    let gate = idle_gate("member-1", 200);
+    let app = app_with_gate(pool.clone(), group_cfg_priority(200), Some(gate.clone()));
+
+    let wake_body = json!({
+        "reason": "manual", "responsibility": "topic:movies",
+        "request_id": "req-1", "epoch": 3
+    });
+
+    // DURANTE: no token -> 401, still idle.
+    let (status, _body) = send(&app, Method::POST, "/mesh/group/wake", Some(wake_body.clone()), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+
+    // Wrong epoch -> 409 stale_epoch carrying the current epoch; still idle.
+    let mut stale = wake_body.clone();
+    stale["epoch"] = json!(2);
+    let (status, body) = send(&app, Method::POST, "/mesh/group/wake", Some(stale), Some("secret")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+    assert_eq!(body["error"], "stale_epoch");
+    assert_eq!(body["epoch"], 3);
+    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+
+    // Correct wake -> 200 ready; gate active; snapshot persisted.
+    let (status, ack) = send(&app, Method::POST, "/mesh/group/wake", Some(wake_body.clone()), Some("secret")).await;
+    assert_eq!(status, StatusCode::OK, "ack={ack}");
+    assert_eq!(ack["status"], "ready");
+    assert_eq!(ack["node_id"], "member-1");
+    assert!(ack["state_until"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::ActiveTemp);
+    assert!(gate.allows_execution());
+    let persisted = db::mesh::load_group_state(&pool).await.expect("load").expect("snapshot");
+    assert_eq!(persisted.state, "active_temp");
+    assert_eq!(persisted.epoch, 3);
+
+    // Duplicate (same request_id + epoch) -> same ack verbatim.
+    let (status, ack2) = send(&app, Method::POST, "/mesh/group/wake", Some(wake_body), Some("secret")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ack2, ack);
+}
+
+#[tokio::test]
+async fn group_sleep_running_work_conflict_then_ok() {
+    let (pool, _dir) = pool_temporario().await;
+    let _identity = seed_identity(&pool).await;
+    let gate = idle_gate("member-1", 200);
+    let app = app_with_gate(pool.clone(), group_cfg_priority(200), Some(gate.clone()));
+
+    gate.wake_at(
+        event_hub::mesh_group::WakeRequest {
+            reason: event_hub::mesh_group::WakeReason::Manual,
+            responsibility: "topic:movies".into(),
+            request_id: "req-1".into(),
+            epoch: 3,
+        },
+        std::time::Instant::now(),
+    )
+    .expect("wake");
+    let guard = gate.track_work();
+
+    // DURANTE running work: sleep -> 409 running_work, still active.
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/sleep",
+        Some(json!({"epoch": 3})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "body={body}");
+    assert_eq!(body["error"], "running_work");
+    assert_eq!(body["running"], 1);
+    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::ActiveTemp);
+
+    drop(guard);
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/sleep",
+        Some(json!({"epoch": 3})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["status"], "idle");
+    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert!(!gate.allows_execution());
+}
+
+#[tokio::test]
+async fn group_wake_sleep_routes_404_when_group_off() {
+    let (pool, _dir) = pool_temporario().await;
+    let _identity = seed_identity(&pool).await;
+    let app = app(
+        pool,
+        mesh::MeshConfig {
+            name: Some("node-a".into()),
+            token: Some("secret".into()),
+            ..Default::default()
+        },
+    );
+    for (uri, body) in [
+        ("/mesh/group/wake", json!({"reason":"manual","responsibility":"x","request_id":"r1","epoch":0})),
+        ("/mesh/group/sleep", json!({"epoch": 0})),
+        ("/mesh/group/wake-node/someone", json!({"reason":"manual","responsibility":"x","request_id":"r1"})),
+        ("/mesh/group/sleep-node/someone", json!({})),
+    ] {
+        let (status, _body) = send(&app, Method::POST, uri, Some(body), Some("secret")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn group_wake_node_via_leader_wakes_member_gate() {
+    // Member node: real router on an ephemeral port, gate idle at epoch 3 (pre-discovery).
+    let (member_pool, _member_dir) = pool_temporario().await;
+    let _member_identity = seed_identity(&member_pool).await;
+    let member_gate = idle_gate("member-1", 100);
+    let mut member_state = base_state(member_pool, group_cfg_priority(100));
+    member_state.group_gate = Some(member_gate.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind member");
+    let member_addr = listener.local_addr().expect("member addr");
+    tokio::spawn(async move {
+        axum::serve(listener, api::router(member_state)).await.expect("serve member");
+    });
+    let member_url = format!("http://{member_addr}");
+    member_gate.set_self("name-member-1".into(), member_url.clone());
+    assert!(!member_gate.allows_execution(), "ANTES: member idle/gated");
+
+    // Leader node (in-process app): gate learns the member via heartbeat, settles as leader.
+    let (leader_pool, _leader_dir) = pool_temporario().await;
+    let _leader_identity = seed_identity(&leader_pool).await;
+    let leader_gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+        group_cfg_priority(10).group.clone(),
+        "leader-1".into(),
+        "ns-leader-1".into(),
+        event_hub::mesh_group::PersistedGroupState::default(),
+    ));
+    leader_gate.set_self("name-leader-1".into(), "http://127.0.0.1/leader-1".into());
+    let now = std::time::Instant::now();
+    leader_gate.apply_heartbeat_at(
+        event_hub::mesh_group::Heartbeat {
+            node_id: "member-1".into(),
+            name: "name-member-1".into(),
+            namespace: "ns-member-1".into(),
+            public_url: member_url.clone(),
+            group_id: "host-1".into(),
+            priority: 100,
+            epoch: 3,
+            state: event_hub::mesh_group::GroupRuntime::Idle,
+            responsibilities: Default::default(),
+            pending: vec![],
+        },
+        now,
+    );
+    leader_gate.settle(now + std::time::Duration::from_secs(11));
+    assert_eq!(leader_gate.state(), event_hub::mesh_group::GroupRuntime::Leader);
+    let leader_epoch = leader_gate.epoch();
+    assert_eq!(leader_epoch, 4, "leader bumps epoch to max-seen + 1");
+
+    // Member learns the new epoch the way the heartbeat response does it.
+    member_gate.apply_discovery_at(
+        vec![event_hub::mesh_group::MemberInfo {
+            node_id: "leader-1".into(),
+            name: "name-leader-1".into(),
+            namespace: "ns-leader-1".into(),
+            public_url: "http://127.0.0.1/leader-1".into(),
+            priority: 10,
+            role: "leader".into(),
+            state: "leader".into(),
+            epoch: leader_epoch,
+            responsibilities: Default::default(),
+            last_seen_at: mesh::now_rfc3339(),
+        }],
+        Some("leader-1".into()),
+        leader_epoch,
+        std::time::Instant::now(),
+    );
+    assert_eq!(member_gate.epoch(), leader_epoch);
+
+    let app = app_with_gate(leader_pool, group_cfg_priority(10), Some(leader_gate));
+
+    // Unknown member -> 404.
+    let (status, _body) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/wake-node/ghost",
+        Some(json!({"reason":"manual","responsibility":"topic:movies","request_id":"req-ghost"})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(member_gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+
+    // DURANTE: wake-node without token -> 401, member untouched.
+    let (status, _body) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/wake-node/member-1",
+        Some(json!({"reason":"manual","responsibility":"topic:movies","request_id":"req-node-1"})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(member_gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+
+    // DEPOIS: leader wakes the member over HTTP; member gate flips active.
+    let (status, ack) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/wake-node/member-1",
+        Some(json!({"reason":"manual","responsibility":"topic:movies","request_id":"req-node-1"})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ack={ack}");
+    assert_eq!(ack["status"], "ready");
+    assert_eq!(ack["node_id"], "member-1");
+    assert_eq!(member_gate.state(), event_hub::mesh_group::GroupRuntime::ActiveTemp);
+    assert!(member_gate.allows_execution());
+
+    // Duplicate leader retry (same request_id) -> same ack.
+    let (status, ack2) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/wake-node/member-1",
+        Some(json!({"reason":"manual","responsibility":"topic:movies","request_id":"req-node-1"})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ack2, ack);
+
+    // sleep-node via leader puts the member back to sleep.
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/sleep-node/member-1",
+        Some(json!({})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(member_gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert!(!member_gate.allows_execution());
+
+    // wake-node on a non-leader -> 409 not_leader.
+    let member_app_state = {
+        // Rebuild a client-side call against the member server via reqwest.
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{member_url}/mesh/group/wake-node/leader-1"))
+            .header("x-mesh-token", "secret")
+            .json(&json!({"reason":"manual","responsibility":"topic:movies","request_id":"req-x"}))
+            .send()
+            .await
+            .expect("member wake-node call");
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        (status, body)
+    };
+    assert_eq!(member_app_state.0.as_u16(), 409);
+    assert_eq!(member_app_state.1["error"], "not_leader");
+}

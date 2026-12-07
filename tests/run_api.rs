@@ -47,6 +47,7 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
             run_timeout_max_ms,
         },
         stream: event_hub::stream::StreamHub::new(),
+        group: None,
     });
 
     router(AppState {

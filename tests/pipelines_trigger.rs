@@ -64,6 +64,7 @@ fn ctx_local() -> Arc<DeliveryContext> {
             run_timeout_max_ms: 5_000,
         },
         stream: StreamHub::new(),
+        group: None,
     })
 }
 

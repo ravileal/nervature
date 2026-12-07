@@ -132,21 +132,31 @@ async fn worker(
         // em `esperar` detecta e o worker volta a rodar sem dormir.
         let vista = fila.geracao();
 
-        match fetch_lote_com_retry(&pool).await {
-            Ok(lote) if !lote.is_empty() => {
-                let quantos = lote.len();
-                for delivery in lote {
-                    if let Err(e) = process(&ctx, &pool, &cache, &fila, delivery).await {
-                        error!(worker = id, "erro ao processar delivery: {}", e);
+        // Host-group gate: atomically admit the claim window so an idle
+        // transition cannot slip between the check and the fetch/process.
+        // The guard is held across the whole batch to block mid-batch sleep.
+        let permit = ctx.group_begin_work();
+        if !permit.is_blocked() {
+            let _work = permit.into_guard();
+            match fetch_lote_com_retry(&pool).await {
+                Ok(lote) if !lote.is_empty() => {
+                    let quantos = lote.len();
+                    for delivery in lote {
+                        if let Some(gate) = &ctx.group {
+                            gate.note_work();
+                        }
+                        if let Err(e) = process(&ctx, &pool, &cache, &fila, delivery).await {
+                            error!(worker = id, "erro ao processar delivery: {}", e);
+                        }
                     }
+                    // Processou: volta DIRETO ao fetch sem dormir — pode haver mais na fila (o lote e'
+                    // de 20, a fila pode ter mais).
+                    info!(worker = id, quantos, "lote processado");
+                    continue;
                 }
-                // Processou: volta DIRETO ao fetch sem dormir — pode haver mais na fila (o lote e'
-                // de 20, a fila pode ter mais).
-                info!(worker = id, quantos, "lote processado");
-                continue;
+                Ok(_) => {} // nada agora — cai no esperar
+                Err(e) => error!(worker = id, "erro ao selecionar lote: {}", e),
             }
-            Ok(_) => {} // nada agora — cai no esperar
-            Err(e) => error!(worker = id, "erro ao selecionar lote: {}", e),
         }
 
         tokio::select! {
@@ -210,6 +220,12 @@ async fn process(
     fila: &crate::fila::FilaAviso,
     delivery: Delivery,
 ) -> Result<()> {
+    // Claimed work counts against the group gate's idle deadline and blocks
+    // manual/deadline sleep until it drains.
+    let _work = ctx.group.as_ref().map(|gate| {
+        gate.note_work();
+        gate.track_work()
+    });
     let event = db::find_event(pool, delivery.event_id)
         .await?
         .with_context(|| format!("event {} not found", delivery.event_id))?;

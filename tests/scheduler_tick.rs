@@ -200,6 +200,7 @@ fn spawn_dispatcher(pool: &SqlitePool, fila: FilaAviso) {
             run_timeout_max_ms: 60_000,
         },
         stream: event_hub::stream::StreamHub::new(),
+        group: None,
     });
 
     let (recarga_tx, recarga_rx) = tokio::sync::watch::channel(0u64);
@@ -512,5 +513,111 @@ async fn tick_with_nothing_due_returns_zero_and_touches_nothing() -> Result<()> 
         "future slot is not due"
     );
     assert!(runs(&pool, activity.id).await.is_empty(), "no run created");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host-group claim gate: idle member fires nothing (slot untouched), wake
+// lets the tick fire, and after the idle timeout it sleeps again.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gated_tick_holds_slots_while_idle_fires_after_wake_and_sleeps_after_timeout() -> Result<()> {
+    use event_hub::mesh_group::{GroupGate, GroupRuntime, Heartbeat, WakeReason, WakeRequest};
+
+    let (pool, _dir) = pool_temporario().await;
+    db::create_topic(&pool, "anime.scan", None).await?;
+
+    // Idle member gate (priority 200) under a leader at epoch 3, timeout 30s.
+    let t0 = Instant::now();
+    let gate = GroupGate::new(
+        event_hub::mesh::MeshGroupConfig {
+            group_id: Some("host-1".into()),
+            priority: 200,
+            idle_timeout_secs: 30,
+        },
+        "member-1".into(),
+        "ns-member-1".into(),
+        Default::default(),
+    );
+    gate.apply_heartbeat_at(
+        Heartbeat {
+            node_id: "leader-1".into(),
+            name: "leader".into(),
+            namespace: "ns-leader-1".into(),
+            public_url: "http://127.0.0.1/leader-1".into(),
+            group_id: "host-1".into(),
+            priority: 10,
+            epoch: 3,
+            state: GroupRuntime::Leader,
+            responsibilities: Default::default(),
+            pending: vec![],
+        },
+        t0,
+    );
+    let t11 = t0 + StdDuration::from_secs(11);
+    gate.settle(t11);
+    assert_eq!(gate.state_at(t11), GroupRuntime::Idle);
+
+    let due_at = Utc::now() - Duration::seconds(1);
+    let first_id = seed_due_activity(
+        &pool,
+        &new_activity("Gated scan one", "anime.scan", once_schedule(&db::formatar(due_at))),
+        due_at,
+    )
+    .await;
+
+    // ANTES/DURANTE: idle gate -> tick fires nothing and does NOT consume the slot.
+    let fired = scheduler::tick_once_gated(&pool, None, Some(&gate)).await?;
+    assert_eq!(fired, 0, "idle member must not fire its own activities");
+    let held = db::get_activity(&pool, &first_id.to_string())
+        .await?
+        .expect("activity still there");
+    assert_eq!(held.status, "active");
+    assert_eq!(
+        held.next_run_at.as_deref(),
+        Some(db::formatar(due_at).as_str()),
+        "slot must remain due for after the wake"
+    );
+    assert_eq!(held.runs_count, 0);
+    assert!(runs(&pool, first_id).await.is_empty(), "no run recorded while idle");
+
+    // Wake -> the very next tick fires the held slot.
+    gate.wake_at(
+        WakeRequest {
+            reason: WakeReason::Schedule,
+            responsibility: "activity:gated-scan-one".into(),
+            request_id: "req-sched-1".into(),
+            epoch: 3,
+        },
+        Instant::now(),
+    )?;
+    assert!(gate.allows_execution());
+    let fired = scheduler::tick_once_gated(&pool, None, Some(&gate)).await?;
+    assert_eq!(fired, 1, "woken member fires the held slot");
+    let rows = runs(&pool, first_id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "published");
+
+    // After the idle timeout (30s) with no running work it sleeps again, and
+    // a second due activity is held untouched.
+    let second_id = seed_due_activity(
+        &pool,
+        &new_activity("Gated scan two", "anime.scan", once_schedule(&db::formatar(due_at))),
+        due_at,
+    )
+    .await;
+    assert!(
+        gate.try_sleep_at(Instant::now() + StdDuration::from_secs(31)),
+        "deadline passed with nothing running"
+    );
+    assert_eq!(gate.state(), GroupRuntime::Idle);
+    let fired = scheduler::tick_once_gated(&pool, None, Some(&gate)).await?;
+    assert_eq!(fired, 0, "back to idle: nothing fires");
+    let held2 = db::get_activity(&pool, &second_id.to_string())
+        .await?
+        .expect("second activity still there");
+    assert_eq!(held2.next_run_at.as_deref(), Some(db::formatar(due_at).as_str()));
+    assert!(runs(&pool, second_id).await.is_empty());
     Ok(())
 }

@@ -251,7 +251,7 @@ async fn main() -> Result<()> {
                         group_id = %mesh_config.group.group_id.as_deref().unwrap_or_default(),
                         priority = mesh_config.group.priority,
                         idle_timeout_secs = mesh_config.group.idle_timeout_secs,
-                        "mesh host group enabled (shadow: no execution gating yet)"
+                        "mesh host group enabled (idle gates active: idle members claim nothing until woken)"
                     );
                     Some(gate)
                 }
@@ -426,6 +426,7 @@ async fn main() -> Result<()> {
             run_timeout_max_ms: args.run_timeout_max_ms,
         },
         stream: stream.clone(),
+        group: group_gate.clone(),
     });
     // O `/run` usa o MESMO executor do dispatcher; o `Arc` é compartilhado antes de o contexto
     // ser movido para a task do dispatcher.
@@ -474,11 +475,13 @@ async fn main() -> Result<()> {
     // Agendador das atividades: um tick por `scheduler::TICK`, no ar enquanto o processo viver.
     // Ele dispara `run_pipeline` pelo MESMO worker que atende a API manual.
     let pool_scheduler = pool.clone();
+    let group_gate_scheduler = group_gate.clone();
     let mut scheduler_task = tokio::spawn(async move {
-        scheduler::run(
+        scheduler::run_with_gate(
             pool_scheduler,
             Some(pipeline_worker_scheduler),
             encerrar_rx_scheduler,
+            group_gate_scheduler,
         )
         .await;
     });

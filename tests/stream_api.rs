@@ -268,6 +268,7 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
             run_timeout_max_ms: 60_000,
         },
         stream: stream.clone(),
+        group: None,
     });
 
     let (recarga_tx, recarga_rx) = tokio::sync::watch::channel(0u64);

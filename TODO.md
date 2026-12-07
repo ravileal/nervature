@@ -25,3 +25,10 @@ Worktree: /home/ravi/projects/.worktrees/event-hub-mesh-ui (branch feat/mesh-ui-
 - [done] API: GET /mesh/group + POST /mesh/group/heartbeat (404 sem grupo), AppState.group_gate, background settle/heartbeat 5s em main.rs
 - [done] Front: tipos/fn em front/src/api.ts + seção Group read-only no MeshView (hidden sem grupo; sem rebuild do bundle)
 - [done] Prova: `cargo test --lib mesh_group --test api_mesh` (12 lib, filtro mesh_group zera api_mesh) + `cargo test --test api_mesh` 32/32; suíte completa --no-fail-fast 394 passed / 1 failed (run_api ambiental pré-existente); front 124/124 (MeshView 22) + typecheck 0 erros; sem commit/push (aguarda reviewer)
+
+## Host group — Task 2: idle gates + wake/sleep
+- [done] Pré-condição Task 1: begin_settle(now) no 1º tick do background (reancorar janela de settle)
+- [done] Gate real: wake/note_work/try_sleep com relógio injetável, contador de trabalho em voo, erros tipados (stale_epoch), allows_execution real
+- [done] Claim gates: dispatcher batch, scheduler (nunca consome slot), pipeline worker; DeliveryContext.group: Option<Arc<GroupGate>>
+- [done] Endpoints: POST /mesh/group/wake + /sleep, leader wake-node/sleep-node; persistir snapshot após transições; background com tick 1s de try_sleep
+- [done] Prova: `cargo test --lib mesh_group` 21/21 (9 novos puros) + `cargo test --test api_mesh --test scheduler_tick` 36/36 + 5/5; `cargo test --no-fail-fast` 408 passed / 1 failed (só run_api ambiental pré-existente); sem commit/push (aguarda reviewer)
