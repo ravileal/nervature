@@ -771,3 +771,48 @@ export function addMeshRegistryEntry(input: AddMeshRegistryEntryInput): Promise<
     }),
   });
 }
+
+
+export interface MeshRelease {
+  version: string;
+  image: string;
+  sha256: string;
+  notes: string;
+  url: string;
+  published_by: string;
+  published_at: string;
+}
+
+export interface MeshRolloutNode {
+  node_id: string;
+  name: string;
+  namespace: string;
+  app_version: string;
+  schema_version: number;
+  role: string;
+  state: string;
+  drift: 'ok' | 'drift' | 'no_target' | string;
+  suggested_step: number;
+  public_url: string;
+}
+
+export interface MeshRollout {
+  desired: MeshRelease;
+  group_id: string | null;
+  leader_node_id: string | null;
+  summary: { total: number; ok: number; drifted: number };
+  nodes: MeshRolloutNode[];
+  note?: string;
+}
+
+export function fetchMeshRelease(): Promise<MeshRelease> {
+  return meshFetch<MeshRelease>('mesh/release');
+}
+
+export function putMeshRelease(body: { version: string; image?: string; sha256?: string; notes?: string; url?: string }): Promise<MeshRelease> {
+  return meshFetch<MeshRelease>('mesh/release', { method: 'PUT', body });
+}
+
+export function fetchMeshRollout(): Promise<MeshRollout> {
+  return meshFetch<MeshRollout>('mesh/rollout');
+}

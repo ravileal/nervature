@@ -232,6 +232,19 @@ CREATE TABLE IF NOT EXISTS mesh_group_pending (
     PRIMARY KEY(namespace, revision_id)
 );
 
+-- Desired release for mesh/group rollout (single row, LWW by published_at).
+CREATE TABLE IF NOT EXISTS mesh_release (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version TEXT NOT NULL DEFAULT '',
+    image TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    published_by TEXT NOT NULL DEFAULT '',
+    published_at TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO mesh_release (id) VALUES (1);
+
 -- M2a pipelines: the declarative definition (`pipelines`, upserted by slug) and the durable
 -- execution history. Status vocabulary:
 --   run:  queued | running | succeeded | failed | interrupted

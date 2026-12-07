@@ -161,6 +161,8 @@ pub fn router() -> Router<AppState> {
         .route("/mesh/namespaces/{ns}/head", get(get_head))
         .route("/mesh/namespaces/{ns}/resolve", post(resolve_conflict))
         .route("/mesh/sync", post(trigger_sync))
+        .route("/mesh/release", get(get_release).put(put_release))
+        .route("/mesh/rollout", get(get_rollout))
         .route("/mesh/group", get(get_group))
         .route("/mesh/group/heartbeat", post(post_group_heartbeat))
         .route("/mesh/group/wake", post(post_group_wake))
@@ -2424,4 +2426,189 @@ async fn post_group_pipeline_run(
         Json(out),
     )
         .into_response()
+}
+
+
+#[derive(Debug, Deserialize)]
+struct PutReleaseBody {
+    version: String,
+    #[serde(default)]
+    image: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    url: String,
+}
+
+async fn get_release(State(state): State<AppState>) -> Response {
+    match db::mesh::get_release(&state.pool).await {
+        Ok(r) => (StatusCode::OK, Json(json!(r))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+async fn put_release(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<PutReleaseBody>) -> Response {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e.into_response();
+    }
+    let node = match db::mesh::get_node_identity(&state.pool).await {
+        Ok(Some(n)) => n,
+        Ok(None) => return (StatusCode::CONFLICT, Json(json!({"error":"mesh_not_configured"}))).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+    let input = db::mesh::ReleaseInput {
+        version: body.version,
+        image: body.image,
+        sha256: body.sha256,
+        notes: body.notes,
+        url: body.url,
+        published_by: node.node_id.clone(),
+        published_at: mesh::now_rfc3339(),
+    };
+    let row = match db::mesh::put_release(&state.pool, &input).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+
+    // Fan out to trusted peers (best-effort), mirroring config fanout.
+    let peers = db::mesh::list_peers(&state.pool).await.unwrap_or_default();
+    let client = state.http.clone();
+    let token = state.mesh.token.clone();
+    let body_json = serde_json::to_value(&row).unwrap_or_else(|_| json!({}));
+    for peer in peers.into_iter().filter(|p| p.trust == "trusted").take(5) {
+        let base = peer.base_url.trim_end_matches('/').to_string();
+        let client = client.clone();
+        let token = token.clone();
+        let body_json = body_json.clone();
+        tokio::spawn(async move {
+            let mut req = client.put(format!("{base}/mesh/release")).json(&body_json);
+            if let Some(t) = token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                req = req.header("x-mesh-token", t);
+            }
+            let _ = req.send().await;
+        });
+    }
+
+    (StatusCode::OK, Json(json!(row))).into_response()
+}
+
+#[derive(Debug, Serialize)]
+struct RolloutNodeView {
+    node_id: String,
+    name: String,
+    namespace: String,
+    app_version: String,
+    schema_version: i64,
+    role: String,
+    state: String,
+    drift: String,
+    suggested_step: i64,
+    public_url: String,
+}
+
+async fn get_rollout(State(state): State<AppState>) -> Response {
+    let desired = match db::mesh::get_release(&state.pool).await {
+        Ok(r) => r,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+    };
+    let self_node = db::mesh::get_node_identity(&state.pool).await.ok().flatten();
+    let peers = db::mesh::list_peers(&state.pool).await.unwrap_or_default();
+    let gate = state.group_gate.clone();
+    let (group_id, group_role, group_state, leader_id) = if let Some(g) = gate.as_ref() {
+        if g.config().enabled() {
+            let snap = g.snapshot();
+            (g.config().group_id.clone(), snap.role, snap.state, snap.leader_node_id)
+        } else {
+            (None, "standalone".to_string(), "standalone".to_string(), None)
+        }
+    } else {
+        (None, "standalone".to_string(), "standalone".to_string(), None)
+    };
+
+    let desired_version = desired.version.trim().to_string();
+    let mut nodes: Vec<RolloutNodeView> = Vec::new();
+
+    if let Some(me) = self_node.as_ref() {
+        let drift = if desired_version.is_empty() {
+            "no_target".to_string()
+        } else if me.app_version == desired_version {
+            "ok".to_string()
+        } else {
+            "drift".to_string()
+        };
+        let step = rollout_step(&group_role, &group_state);
+        nodes.push(RolloutNodeView {
+            node_id: me.node_id.clone(),
+            name: me.name.clone(),
+            namespace: me.namespace.clone(),
+            app_version: me.app_version.clone(),
+            schema_version: me.schema_version,
+            role: group_role.clone(),
+            state: group_state.clone(),
+            drift,
+            suggested_step: step,
+            public_url: state.mesh.public_url.clone().unwrap_or_default(),
+        });
+    }
+
+    // group directory gives us richer state for group members; prefer it
+    let dir_members = gate.as_ref().filter(|g| g.config().enabled()).map(|g| g.directory()).unwrap_or_default();
+    for p in peers {
+        if self_node.as_ref().map(|m| m.node_id.as_str()) == Some(p.node_id.as_str()) {
+            continue;
+        }
+        let drift = if desired_version.is_empty() {
+            "no_target".to_string()
+        } else if p.app_version == desired_version {
+            "ok".to_string()
+        } else {
+            "drift".to_string()
+        };
+        let (role, mstate) = dir_members
+            .iter()
+            .find(|m| m.node_id == p.node_id)
+            .map(|m| (m.role.clone(), format!("{:?}", m.state).to_lowercase()))
+            .unwrap_or_else(|| ("peer".to_string(), "unknown".to_string()));
+        let step = rollout_step(&role, &mstate);
+        nodes.push(RolloutNodeView {
+            node_id: p.node_id,
+            name: p.name,
+            namespace: p.namespace,
+            app_version: p.app_version,
+            schema_version: p.schema_version,
+            role,
+            state: mstate,
+            drift,
+            suggested_step: step,
+            public_url: p.base_url,
+        });
+    }
+
+    nodes.sort_by(|a, b| a.suggested_step.cmp(&b.suggested_step).then_with(|| a.name.cmp(&b.name)));
+
+    let total = nodes.len();
+    let drifted = nodes.iter().filter(|n| n.drift == "drift").count();
+    let ok = nodes.iter().filter(|n| n.drift == "ok").count();
+
+    (StatusCode::OK, Json(json!({
+        "desired": desired,
+        "group_id": group_id,
+        "leader_node_id": leader_id,
+        "summary": { "total": total, "ok": ok, "drifted": drifted },
+        "nodes": nodes,
+        "note": "Control plane only: publish desired version and track drift. No automatic restart/download."
+    }))).into_response()
+}
+
+fn rollout_step(role: &str, state: &str) -> i64 {
+    // Suggested safe order for a host group: idle members first, active members, leader last.
+    match (role, state) {
+        ("member", "idle") => 10,
+        ("member", "active_temp") | ("member", "waking") => 20,
+        ("member", _) => 15,
+        ("leader", _) => 90,
+        _ => 50,
+    }
 }

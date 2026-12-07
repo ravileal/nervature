@@ -628,3 +628,79 @@ pub async fn delete_pending(pool: &SqlitePool, namespace: &str, revision_id: &st
     .context("deleting mesh group pending")?;
     Ok(res.rows_affected() > 0)
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct ReleaseRow {
+    pub version: String,
+    pub image: String,
+    pub sha256: String,
+    pub notes: String,
+    pub url: String,
+    pub published_by: String,
+    pub published_at: String,
+}
+
+pub async fn get_release(pool: &SqlitePool) -> Result<ReleaseRow> {
+    let row = sqlx::query_as::<_, ReleaseRow>(
+        "SELECT version, image, sha256, notes, url, published_by, published_at FROM mesh_release WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .context("reading mesh release")?;
+    Ok(row.unwrap_or(ReleaseRow {
+        version: String::new(),
+        image: String::new(),
+        sha256: String::new(),
+        notes: String::new(),
+        url: String::new(),
+        published_by: String::new(),
+        published_at: String::new(),
+    }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseInput {
+    pub version: String,
+    pub image: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub published_by: String,
+    #[serde(default)]
+    pub published_at: String,
+}
+
+pub async fn put_release(pool: &SqlitePool, input: &ReleaseInput) -> Result<ReleaseRow> {
+    let published_at = if input.published_at.trim().is_empty() {
+        mesh::now_rfc3339()
+    } else {
+        input.published_at.clone()
+    };
+    sqlx::query(
+        "INSERT INTO mesh_release (id, version, image, sha256, notes, url, published_by, published_at)
+         VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+            version = excluded.version,
+            image = excluded.image,
+            sha256 = excluded.sha256,
+            notes = excluded.notes,
+            url = excluded.url,
+            published_by = excluded.published_by,
+            published_at = excluded.published_at",
+    )
+    .bind(input.version.trim())
+    .bind(input.image.trim())
+    .bind(input.sha256.trim())
+    .bind(input.notes.trim())
+    .bind(input.url.trim())
+    .bind(input.published_by.trim())
+    .bind(&published_at)
+    .execute(pool)
+    .await
+    .context("upserting mesh release")?;
+    get_release(pool).await
+}

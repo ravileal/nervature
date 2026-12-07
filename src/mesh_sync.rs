@@ -997,6 +997,45 @@ async fn sync_peer_namespace(
     result
 }
 
+
+async fn pull_release_from_peers(ctx: &SyncContext, http: &reqwest::Client, peers: &[db::mesh::PeerRow]) {
+    let local = match db::mesh::get_release(&ctx.pool).await {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let mut best = local.clone();
+    for peer in peers.iter().filter(|p| p.trust == "trusted") {
+        let base = peer.base_url.trim_end_matches('/');
+        let mut req = http.get(format!("{base}/mesh/release"));
+        if let Some(t) = ctx.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            req = req.header("x-mesh-token", t);
+        }
+        let Ok(resp) = req.send().await else { continue };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(remote) = resp.json::<db::mesh::ReleaseRow>().await else { continue };
+        if remote.version.trim().is_empty() || remote.published_at.trim().is_empty() {
+            continue;
+        }
+        if remote.published_at > best.published_at || best.published_at.trim().is_empty() {
+            best = remote;
+        }
+    }
+    if best.published_at != local.published_at && !best.version.trim().is_empty() {
+        let input = db::mesh::ReleaseInput {
+            version: best.version,
+            image: best.image,
+            sha256: best.sha256,
+            notes: best.notes,
+            url: best.url,
+            published_by: best.published_by,
+            published_at: best.published_at,
+        };
+        let _ = db::mesh::put_release(&ctx.pool, &input).await;
+    }
+}
+
 pub async fn run_round(ctx: &SyncContext) -> SyncSummary {
     let http = match build_http_client(Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS)) {
         Ok(c) => c,
@@ -1069,6 +1108,9 @@ pub async fn run_round(ctx: &SyncContext) -> SyncSummary {
             };
         }
     };
+
+    // LWW pull for desired release (control-plane rollout intent).
+    pull_release_from_peers(ctx, &http, &peers).await;
 
     let subscriptions = match db::mesh::list_subscriptions(&ctx.pool).await {
         Ok(v) => v,

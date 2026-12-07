@@ -12,6 +12,7 @@ import type {
   MeshIdentity,
   MeshPeer,
   MeshRegistryEntry,
+  MeshRollout,
   MeshResolveAction,
   MeshRevision,
   MeshStatus,
@@ -27,6 +28,7 @@ import {
   fetchMeshPeers,
   fetchMeshRegistry,
   fetchMeshRevisions,
+  fetchMeshRollout,
   fetchMeshStatus,
   fetchMeshSubscriptions,
   MeshApiError,
@@ -34,6 +36,7 @@ import {
   MESH_TOKEN_KEY,
   patchMeshPeer,
   proposeMeshRevision,
+  putMeshRelease,
   resolveMeshConflict,
   setMeshSubscription,
   sleepMeshGroupNode,
@@ -107,6 +110,9 @@ export default function MeshView() {
   const [registry, setRegistry] = useState<MeshRegistryEntry[]>([]);
   // `null` = group section hidden (group mode off / endpoint 404).
   const [group, setGroup] = useState<MeshGroupDiscovery | null>(null);
+  const [rollout, setRollout] = useState<MeshRollout | null>(null);
+  const [releaseForm, setReleaseForm] = useState({ version: '', image: '', notes: '' });
+  const [releaseBusy, setReleaseBusy] = useState(false);
   const [revisions, setRevisions] = useState<MeshRevision[]>([]);
   const [revisionsFor, setRevisionsFor] = useState('');
   const [selectedNs, setSelectedNs] = useState('');
@@ -162,12 +168,13 @@ export default function MeshView() {
         setIdentity(nextIdentity);
         setLoading(false);
 
-        const [statusRes, peersRes, subsRes, registryRes, groupRes] = await Promise.allSettled([
+        const [statusRes, peersRes, subsRes, registryRes, groupRes, rolloutRes] = await Promise.allSettled([
           fetchMeshStatus(),
           fetchMeshPeers(),
           fetchMeshSubscriptions(),
           fetchMeshRegistry(),
           fetchMeshGroup(),
+          fetchMeshRollout(),
         ]);
 
         let nextStatus: MeshStatus | null = null;
@@ -184,6 +191,7 @@ export default function MeshView() {
         // flip the whole mesh panel into the disabled state.
         if (groupRes.status === 'fulfilled') setGroup(groupRes.value);
         else setGroup(null);
+        if (rolloutRes.status === 'fulfilled') setRollout(rolloutRes.value);
       } finally {
         inflightRef.current = false;
       }
@@ -296,6 +304,30 @@ export default function MeshView() {
       fail(error, 'Subscription update failed');
     } finally {
       setSubBusyNs(null);
+    }
+  }
+
+  async function onPublishRelease(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    if (releaseBusy) return;
+    if (!releaseForm.version.trim()) {
+      setMessage({ kind: 'bad', text: 'version is required' });
+      return;
+    }
+    setReleaseBusy(true);
+    try {
+      await putMeshRelease({
+        version: releaseForm.version.trim(),
+        image: releaseForm.image.trim() || undefined,
+        notes: releaseForm.notes.trim() || undefined,
+      });
+      setMessage({ kind: 'ok', text: `Desired release ${releaseForm.version.trim()} published to mesh.` });
+      const r = await fetchMeshRollout().catch(() => null);
+      if (r) setRollout(r);
+    } catch (error) {
+      setMessage({ kind: 'bad', text: `Publish release failed: ${errorMessage(error)}` });
+    } finally {
+      setReleaseBusy(false);
     }
   }
 
@@ -462,6 +494,67 @@ export default function MeshView() {
           <div className="mesh-empty">Identity unavailable.</div>
         )}
       </Section>
+
+      {!disabled && rollout ? (
+        <Section title="Rollout" subtitle="Desired release (mesh control plane)" contentClassName="hub-flush">
+          <div className="mesh-meta">
+            <div>
+              <div className="mesh-meta-label">desired version</div>
+              <div className="mesh-meta-value">{rollout.desired.version || '—'}</div>
+            </div>
+            <div>
+              <div className="mesh-meta-label">drift</div>
+              <div className="mesh-meta-value">
+                <Badge tone={rollout.summary.drifted > 0 ? 'warning' : rollout.desired.version ? 'success' : 'neutral'} dot>
+                  {rollout.summary.drifted}/{rollout.summary.total} drifted
+                </Badge>
+              </div>
+            </div>
+            <div>
+              <div className="mesh-meta-label">published</div>
+              <div className="mesh-meta-value">{rel(rollout.desired.published_at) || '—'}</div>
+            </div>
+          </div>
+          {rollout.note ? <div className="mesh-note" style={{ margin: '0 12px 10px' }}>{rollout.note}</div> : null}
+          <div className="table-wrap mesh-table-wrap">
+            <table className="data-table">
+              <thead><tr><th>order</th><th>node</th><th>role/state</th><th>version</th><th>drift</th></tr></thead>
+              <tbody>
+                {rollout.nodes.length === 0 ? (
+                  <tr><td colSpan={5} className="mesh-empty">No nodes.</td></tr>
+                ) : (
+                  rollout.nodes.map((n) => (
+                    <tr key={n.node_id}>
+                      <td>{n.suggested_step}</td>
+                      <td title={n.node_id}><strong>{n.name || shortKey(n.node_id)}</strong><div className="mesh-muted">{n.namespace}</div></td>
+                      <td><Badge tone={groupTone(n.role === 'leader' ? 'leader' : n.state)}>{n.role}</Badge> <span className="mesh-muted">{n.state}</span></td>
+                      <td><code>{n.app_version || '—'}</code></td>
+                      <td><Badge tone={n.drift === 'ok' ? 'success' : n.drift === 'drift' ? 'warning' : 'neutral'} dot>{n.drift}</Badge></td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          <form className="mesh-form" onSubmit={onPublishRelease}>
+            <label className="mesh-field">
+              <span className="mesh-label">desired version</span>
+              <input className="input" value={releaseForm.version} onChange={(e) => setReleaseForm((p) => ({ ...p, version: e.target.value }))} placeholder="e.g. 1.1.0" required />
+            </label>
+            <label className="mesh-field">
+              <span className="mesh-label">image (optional)</span>
+              <input className="input" value={releaseForm.image} onChange={(e) => setReleaseForm((p) => ({ ...p, image: e.target.value }))} placeholder="ghcr.io/ravileal/event-hub:..." />
+            </label>
+            <label className="mesh-field">
+              <span className="mesh-label">notes (optional)</span>
+              <input className="input" value={releaseForm.notes} onChange={(e) => setReleaseForm((p) => ({ ...p, notes: e.target.value }))} placeholder="what changes" />
+            </label>
+            <div className="mesh-form-actions">
+              <Button type="submit" variant="primary" size="sm" disabled={releaseBusy}>{releaseBusy ? 'Publishing…' : 'Publish desired version'}</Button>
+            </div>
+          </form>
+        </Section>
+      ) : null}
 
       {group && !disabled ? (
         <Section title="Group" subtitle="Host group" contentClassName="hub-flush">
