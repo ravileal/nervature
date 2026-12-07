@@ -27,7 +27,7 @@ use crate::models::{
 use crate::routes::{ActivityConfig, EventsConfig, PipelineConfig, SubscriberConfig};
 use crate::schedule;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, serde::Serialize)]
 pub struct Summary {
     pub topics_criados: u64,
     pub subscribers_criados: u64,

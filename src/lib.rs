@@ -21,6 +21,7 @@ pub mod proxy;
 pub mod proxy_server;
 pub mod retention;
 pub mod routes;
+pub mod repo_config;
 pub mod schedule;
 pub mod scheduler;
 pub mod service;

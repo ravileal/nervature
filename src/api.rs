@@ -80,6 +80,8 @@ pub fn router(state: AppState) -> Router {
         // Execução síncrona: um command no container descartável, resposta com stdout/exit code.
         // Não é delivery: nada vai para `deliveries`/`attempts`.
         .route("/run", post(run_command))
+        // Apply a versioned repo-owned config file into a namespace (dry-run supported).
+        .route("/config/apply", post(apply_repo_config))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
@@ -103,6 +105,39 @@ pub fn router(state: AppState) -> Router {
     };
 
     app.with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyRepoConfigRequest {
+    namespace: String,
+    /// The config file content (YAML or JSON).
+    config: String,
+    #[serde(default)]
+    dry_run: bool,
+    /// Dangerous: prunes subscribers/activities not present in file. Default false.
+    #[serde(default)]
+    prune: bool,
+}
+
+async fn apply_repo_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApplyRepoConfigRequest>,
+) -> (StatusCode, Json<Value>) {
+    // Mutating endpoint: require mesh token when configured.
+    if let Some(expected) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let provided = headers
+            .get("x-mesh-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if provided != expected {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})));
+        }
+    }
+    match crate::repo_config::apply_text(&state.pool, &body.namespace, &body.config, body.dry_run, body.prune).await {
+        Ok(report) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"ok":true})))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+    }
 }
 
 fn error_internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
