@@ -216,6 +216,7 @@ fn manifest_from_routes(namespace: &str, routes: &EventsConfig) -> ConfigManifes
         default_topic: routes.default_topic.clone(),
         topics: routes.topics.clone(),
         activities: routes.activities.clone(),
+        pipelines: routes.pipelines.clone(),
     }
 }
 
@@ -264,7 +265,7 @@ fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
         default_topic: manifest.default_topic.clone(),
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
-        pipelines: Vec::new(),
+        pipelines: manifest.pipelines.clone(),
     }
 }
 

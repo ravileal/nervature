@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-use crate::routes::{ActivityConfig, EventsConfig, Producer, TopicConfig};
+use crate::routes::{ActivityConfig, EventsConfig, PipelineConfig, Producer, TopicConfig};
 
 pub const MESH_SCHEMA_VERSION: i64 = 1;
 
@@ -98,6 +98,10 @@ pub struct ConfigManifest {
     pub topics: BTreeMap<String, TopicConfig>,
     #[serde(default)]
     pub activities: Vec<ActivityConfig>,
+    /// Declarative pipelines. Optional and skipped when empty so manifests
+    /// written before this field existed keep the same canonical hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pipelines: Vec<PipelineConfig>,
 }
 
 pub fn canonical_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
@@ -113,7 +117,7 @@ pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
         default_topic: manifest.default_topic.clone(),
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
-        pipelines: Vec::new(),
+        pipelines: manifest.pipelines.clone(),
     };
 
     // EventsConfig::validate() skips reference checks when topics is empty.
@@ -515,6 +519,7 @@ mod tests {
             default_topic: Some("t1".into()),
             topics,
             activities: vec![],
+            pipelines: Vec::new(),
         }
     }
 
@@ -526,6 +531,63 @@ mod tests {
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64);
         assert!(h1.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn manifest_pipelines_survive_roundtrip_and_validate() {
+        // Regression: manifests used to drop `pipelines`, so a run_pipeline
+        // activity always failed validate_manifest ("pipeline not declared").
+        let mut m = sample_manifest();
+        m.pipelines.push(crate::routes::PipelineConfig {
+            slug: "pipe1".into(),
+            name: "Pipe".into(),
+            description: None,
+            stages: vec![crate::routes::StageConfig {
+                name: "s1".into(),
+                command: "echo".into(),
+                timeout_ms: None,
+                docker: false,
+                env: Vec::new(),
+                outputs: Vec::new(),
+                max_attempts: None,
+                backoff_ms: None,
+                depends_on: Vec::new(),
+                manual: false,
+                data_dir: None,
+                when: std::collections::BTreeMap::new(),
+            }],
+            environments: std::collections::BTreeMap::new(),
+        });
+        m.activities.push(crate::routes::ActivityConfig {
+            slug: "tick".into(),
+            name: "Tick".into(),
+            topic: None,
+            schedule: crate::models::ActivitySchedule {
+                kind: "interval".into(),
+                interval_minutes: Some(10),
+                interval_seconds: None,
+                at_time: None,
+                weekday: None,
+                day_of_month: None,
+                once_at: None,
+            },
+            description: None,
+            action: Some("run_pipeline".into()),
+            pipeline: Some("pipe1".into()),
+            payload: None,
+            headers: None,
+            tags: None,
+            pauses: None,
+            starts_at: None,
+            ends_at: None,
+            max_runs: None,
+        });
+        assert!(validate_manifest(&m).is_ok());
+        let json = canonical_json(&m).expect("canonical");
+        assert!(json.contains("\"pipelines\""));
+        let back: ConfigManifest = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(back.pipelines.len(), 1);
+        assert_eq!(back.pipelines[0].slug, "pipe1");
     }
 
     #[test]

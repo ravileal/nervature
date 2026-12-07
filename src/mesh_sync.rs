@@ -330,7 +330,7 @@ fn manifest_to_events_config(manifest: &mesh::ConfigManifest) -> crate::routes::
         default_topic: manifest.default_topic.clone(),
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
-        pipelines: Vec::new(),
+        pipelines: manifest.pipelines.clone(),
     }
 }
 
