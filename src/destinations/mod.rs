@@ -74,7 +74,6 @@ impl ExecutorLimits {
             .map(|c| (c * 1_000_000_000.0) as i64)
     }
 }
->>>>>>> fbf9bbb (feat(executor): make resource limits editable from the dashboard)
 
 /// Everything the command executor needs to build its disposable container.
 #[derive(Debug, Clone)]
