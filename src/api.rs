@@ -164,6 +164,8 @@ async fn apply_repo_config(
     {
         Ok(report) => {
             if let Some(mgr) = state.ephemeral.as_ref() {
+                let _ = mgr.load_from_db().await;
+                mgr.spawn_gates().await;
                 mgr.touch_namespace(&report.namespace).await;
             }
             // Record manual applies (non-dry-run) so they appear in history and can be rolled back.

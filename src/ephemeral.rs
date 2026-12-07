@@ -158,14 +158,16 @@ impl EphemeralManager {
                 );
             }
         }
-        // disable removed
-        let names: Vec<String> = map.keys().cloned().collect();
-        for name in names {
-            if !seen.contains(&name) {
-                if let Some(rt) = map.get_mut(&name) {
-                    rt.state = EphemeralState::Disabled;
+        // disable removed only when config explicitly declares ephemeral services
+        if !configs.is_empty() {
+            let names: Vec<String> = map.keys().cloned().collect();
+            for name in names {
+                if !seen.contains(&name) {
+                    if let Some(rt) = map.get_mut(&name) {
+                        rt.state = EphemeralState::Disabled;
+                    }
+                    let _ = db::ephemeral::mark_disabled(&self.inner.pool, &name).await;
                 }
-                let _ = db::ephemeral::mark_disabled(&self.inner.pool, &name).await;
             }
         }
         Ok(())
