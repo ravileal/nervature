@@ -117,7 +117,11 @@ pub fn generate_node_id() -> String {
 
 pub fn generate_placeholder_secret() -> String {
     // Placeholder until real keypair support lands. Two UUIDs give 256 bits of randomness.
-    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 pub fn now_rfc3339() -> String {
@@ -164,6 +168,9 @@ pub struct ConfigManifest {
     /// written before this field existed keep the same canonical hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pipelines: Vec<PipelineConfig>,
+    /// Ephemeral services. Optional and skipped when empty for manifest hash stability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ephemeral_services: Vec<crate::routes::EphemeralServiceConfig>,
 }
 
 pub fn canonical_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
@@ -180,6 +187,7 @@ pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
         pipelines: manifest.pipelines.clone(),
+        ephemeral_services: manifest.ephemeral_services.clone(),
     };
 
     // EventsConfig::validate() skips reference checks when topics is empty.
@@ -287,7 +295,14 @@ pub fn verify_hmac(
     author_node_id: &str,
     signature: &str,
 ) -> bool {
-    let expected = sign_hmac(token, revision_id, body_hash, prev_hash, namespace, author_node_id);
+    let expected = sign_hmac(
+        token,
+        revision_id,
+        body_hash,
+        prev_hash,
+        namespace,
+        author_node_id,
+    );
     // Constant-time-ish compare via hmac verify on bytes to avoid trivial timing leaks.
     type HmacSha256 = Hmac<Sha256>;
     let Ok(mut mac) = HmacSha256::new_from_slice(token.as_bytes()) else {
@@ -587,6 +602,7 @@ mod tests {
             topics,
             activities: vec![],
             pipelines: Vec::new(),
+            ephemeral_services: Vec::new(),
         }
     }
 
@@ -675,13 +691,48 @@ mod tests {
         let ns = "lab";
         let author = "node-a";
         let sig = sign_hmac(token, revision_id, body, prev, ns, author);
-        assert!(verify_hmac(token, revision_id, body, prev, ns, author, &sig));
-        assert!(!verify_hmac("wrong", revision_id, body, prev, ns, author, &sig));
-        assert!(!verify_hmac(token, revision_id, "tampered", prev, ns, author, &sig));
-        assert!(!verify_hmac(token, revision_id, body, prev, ns, author, "deadbeef"));
+        assert!(verify_hmac(
+            token,
+            revision_id,
+            body,
+            prev,
+            ns,
+            author,
+            &sig
+        ));
+        assert!(!verify_hmac(
+            "wrong",
+            revision_id,
+            body,
+            prev,
+            ns,
+            author,
+            &sig
+        ));
+        assert!(!verify_hmac(
+            token,
+            revision_id,
+            "tampered",
+            prev,
+            ns,
+            author,
+            &sig
+        ));
+        assert!(!verify_hmac(
+            token,
+            revision_id,
+            body,
+            prev,
+            ns,
+            author,
+            "deadbeef"
+        ));
     }
 
-    fn make_input(manifest: &ConfigManifest, created_at: &str) -> (RevisionInput<'static>, String, String, String) {
+    fn make_input(
+        manifest: &ConfigManifest,
+        created_at: &str,
+    ) -> (RevisionInput<'static>, String, String, String) {
         let body_json = canonical_json(manifest).expect("json");
         let bh = body_hash(manifest).expect("hash");
         let prev = "prev-body-hash";
@@ -708,7 +759,12 @@ mod tests {
             schema_version: MESH_SCHEMA_VERSION,
             signature: sig,
         };
-        (input, "secret".to_string(), created_at.to_string(), prev.to_string())
+        (
+            input,
+            "secret".to_string(),
+            created_at.to_string(),
+            prev.to_string(),
+        )
     }
 
     #[test]
@@ -763,7 +819,7 @@ mod tests {
             "password": "p1",
             "api_key": "k1",
             "nested": {
-                "authorization_token": "keep-name? no", 
+                "authorization_token": "keep-name? no",
                 "token": "nested-token",
                 "list": [
                     {"password": "p2", "safe": "yes"},

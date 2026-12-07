@@ -27,6 +27,7 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         pipeline_worker: None,
         mesh: mesh_cfg,
         group_gate: None,
+        ephemeral: None,
     }
 }
 
@@ -506,6 +507,7 @@ async fn ingest_revision_classifies_and_stores() {
         )]),
         activities: vec![],
         pipelines: Vec::new(),
+        ephemeral_services: Vec::new(),
     };
     let body_json = mesh::canonical_json(&manifest).unwrap();
     let body_hash = mesh::body_hash(&manifest).unwrap();
@@ -1435,6 +1437,7 @@ async fn ingest_rejects_invalid_manifest_topology() {
         topics: std::collections::BTreeMap::new(),
         activities: vec![],
         pipelines: Vec::new(),
+        ephemeral_services: Vec::new(),
     };
     let body_json = mesh::canonical_json(&manifest).unwrap();
     let body_hash = mesh::body_hash(&manifest).unwrap();

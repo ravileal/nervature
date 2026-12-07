@@ -46,6 +46,9 @@ pub struct Summary {
     pub pipelines_updated: u64,
     /// Pipelines disabled because the file no longer declares them (never deleted).
     pub pipelines_disabled: u64,
+    pub ephemeral_created: u64,
+    pub ephemeral_updated: u64,
+    pub ephemeral_disabled: u64,
 }
 
 impl Summary {
@@ -60,6 +63,9 @@ impl Summary {
             + self.pipelines_created
             + self.pipelines_updated
             + self.pipelines_disabled
+            + self.ephemeral_created
+            + self.ephemeral_updated
+            + self.ephemeral_disabled
             > 0
     }
 }
@@ -528,10 +534,7 @@ pub async fn aplicar(
                 info!("[dry_run] aposentaria a activity {}", atual.slug);
             } else {
                 db::set_status(pool, atual.id, "paused", None).await?;
-                warn!(
-                    "activity {}: paused (not esta in file)",
-                    atual.slug
-                );
+                warn!("activity {}: paused (not esta in file)", atual.slug);
             }
             summary.activities_pruned += 1;
         }
@@ -597,6 +600,71 @@ pub async fn aplicar(
                 warn!("pipeline {}: disabled (not esta in file)", atual.slug);
             }
             summary.pipelines_disabled += 1;
+        }
+    }
+
+    // Ephemeral services
+    let existing_ephemeral = db::ephemeral::list_services(pool).await.unwrap_or_default();
+    let declared_ephemeral: BTreeSet<&str> = config
+        .ephemeral_services
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    for svc in &config.ephemeral_services {
+        let config_json =
+            serde_json::to_string(svc).context("serializing ephemeral service config")?;
+        match existing_ephemeral.iter().find(|r| r.name == svc.name) {
+            None => {
+                if dry_run {
+                    info!("[dry_run] criaria ephemeral service {}", svc.name);
+                } else {
+                    db::ephemeral::upsert_service(
+                        pool,
+                        &svc.name,
+                        &svc.namespace,
+                        &config_json,
+                        "idle",
+                    )
+                    .await?;
+                    info!("ephemeral service {}: created", svc.name);
+                }
+                summary.ephemeral_created += 1;
+            }
+            Some(row) => {
+                if row.config_json == config_json
+                    && row.namespace == svc.namespace
+                    && row.state != "disabled"
+                {
+                    continue;
+                }
+                if dry_run {
+                    info!("[dry_run] atualizaria ephemeral service {}", svc.name);
+                } else {
+                    db::ephemeral::upsert_service(
+                        pool,
+                        &svc.name,
+                        &svc.namespace,
+                        &config_json,
+                        "idle",
+                    )
+                    .await?;
+                    info!("ephemeral service {}: updated", svc.name);
+                }
+                summary.ephemeral_updated += 1;
+            }
+        }
+    }
+    if !config.ephemeral_services.is_empty() {
+        for row in &existing_ephemeral {
+            if !declared_ephemeral.contains(row.name.as_str()) && row.state != "disabled" {
+                if dry_run {
+                    info!("[dry_run] desabilitaria ephemeral service {}", row.name);
+                } else {
+                    db::ephemeral::mark_disabled(pool, &row.name).await?;
+                    warn!("ephemeral service {}: disabled (not in file)", row.name);
+                }
+                summary.ephemeral_disabled += 1;
+            }
         }
     }
 

@@ -67,7 +67,10 @@ pub fn decide_sync(local_head: Option<&str>, peer_head: Option<&str>) -> SyncAct
 
 /// Pure helper: deterministic, deduped list of namespaces to sync.
 /// Includes local namespace plus all subscribed namespaces.
-pub fn namespaces_to_sync(local_namespace: &str, subscriptions: &[db::mesh::SubscriptionRow]) -> Vec<String> {
+pub fn namespaces_to_sync(
+    local_namespace: &str,
+    subscriptions: &[db::mesh::SubscriptionRow],
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let local = local_namespace.trim();
     if !local.is_empty() {
@@ -199,7 +202,10 @@ fn peer_base_url(raw: &str) -> Option<String> {
 }
 
 fn auth_header_value(token: &Option<String>) -> Option<String> {
-    token.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    token
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 async fn get_peer_identity(
@@ -225,7 +231,9 @@ fn encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => {
                 out.push('%');
                 out.push_str(&format!("{:02X}", b));
@@ -282,7 +290,10 @@ async fn get_peer_revisions(
     if let Some(t) = auth_header_value(token) {
         req = req.header("x-mesh-token", t);
     }
-    let resp = req.send().await.context("GET /mesh/namespaces/{ns}/revisions")?;
+    let resp = req
+        .send()
+        .await
+        .context("GET /mesh/namespaces/{ns}/revisions")?;
     let status = resp.status();
     let body = resp.text().await.context("reading revisions body")?;
     if !status.is_success() {
@@ -308,7 +319,10 @@ pub(crate) async fn post_revision_to_peer(
     if let Some(t) = auth_header_value(token) {
         req = req.header("x-mesh-token", t);
     }
-    let resp = req.send().await.context("POST /mesh/namespaces/{ns}/revisions")?;
+    let resp = req
+        .send()
+        .await
+        .context("POST /mesh/namespaces/{ns}/revisions")?;
     let status = resp.status();
     let body = resp.text().await.context("reading ingest response body")?;
     if !status.is_success() {
@@ -343,6 +357,7 @@ fn manifest_to_events_config(manifest: &mesh::ConfigManifest) -> crate::routes::
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
         pipelines: manifest.pipelines.clone(),
+        ephemeral_services: manifest.ephemeral_services.clone(),
     }
 }
 
@@ -367,7 +382,11 @@ pub(crate) async fn finalize_pending_owner_ack(
     db::mesh::mark_revision_status(&ctx.pool, revision_id, RevisionStatus::Active.as_str()).await?;
     db::mesh::supersede_active_heads(&ctx.pool, namespace, revision_id).await?;
     db::mesh::delete_pending(&ctx.pool, namespace, revision_id).await?;
-    info!(namespace = namespace, revision_id = revision_id, "mesh pending_owner_ack finalized");
+    info!(
+        namespace = namespace,
+        revision_id = revision_id,
+        "mesh pending_owner_ack finalized"
+    );
     Ok(true)
 }
 
@@ -570,7 +589,9 @@ async fn ingest_revision_locally(
     let token = ctx.mesh.token.clone().unwrap_or_default();
     let head = db::mesh::get_namespace_head(&ctx.pool, &rev.namespace).await?;
     let head_hash = head.as_ref().map(|h| h.body_hash.as_str());
-    let known = db::mesh::get_revision(&ctx.pool, &rev.revision_id).await?.is_some();
+    let known = db::mesh::get_revision(&ctx.pool, &rev.revision_id)
+        .await?
+        .is_some();
 
     let body_json = serde_json::to_string(&rev.manifest).context("serializing manifest")?;
     let input = RevisionInput {
@@ -623,7 +644,10 @@ async fn ingest_revision_locally(
         };
         db::mesh::insert_revision(&ctx.pool, &new_rev).await?;
         stored = true;
-        if matches!(effective_classification, RevisionClassification::PendingOwnerAck) {
+        if matches!(
+            effective_classification,
+            RevisionClassification::PendingOwnerAck
+        ) {
             if let (Some(owner), Some(row)) = (
                 foreign_owner.as_ref(),
                 db::mesh::get_revision(&ctx.pool, &rev.revision_id).await?,
@@ -635,7 +659,10 @@ async fn ingest_revision_locally(
                 revision_id = %rev.revision_id,
                 "mesh sync: revision gated as pending_owner_ack (owner-first)"
             );
-        } else if matches!(effective_classification, RevisionClassification::AcceptedFastForward) {
+        } else if matches!(
+            effective_classification,
+            RevisionClassification::AcceptedFastForward
+        ) {
             db::mesh::supersede_active_heads(&ctx.pool, &rev.namespace, &rev.revision_id).await?;
             if let Some(row) = db::mesh::get_revision(&ctx.pool, &rev.revision_id).await? {
                 applied = apply_revision_if_allowed(ctx, &rev.namespace, &row).await?;
@@ -892,7 +919,10 @@ async fn sync_peer_namespace(
                 &ctx.pool,
                 &peer.node_id,
                 namespace,
-                local_head.as_ref().map(|h| h.revision_id.as_str()).unwrap_or(""),
+                local_head
+                    .as_ref()
+                    .map(|h| h.revision_id.as_str())
+                    .unwrap_or(""),
                 "unreachable",
                 result.detail.as_deref(),
             )
@@ -922,7 +952,10 @@ async fn sync_peer_namespace(
                     &ctx.pool,
                     &peer.node_id,
                     namespace,
-                    local_head.as_ref().map(|h| h.revision_id.as_str()).unwrap_or(""),
+                    local_head
+                        .as_ref()
+                        .map(|h| h.revision_id.as_str())
+                        .unwrap_or(""),
                     "unreachable",
                     result.detail.as_deref(),
                 )
@@ -947,7 +980,10 @@ async fn sync_peer_namespace(
                     &ctx.pool,
                     &peer.node_id,
                     namespace,
-                    local_head.as_ref().map(|h| h.revision_id.as_str()).unwrap_or(""),
+                    local_head
+                        .as_ref()
+                        .map(|h| h.revision_id.as_str())
+                        .unwrap_or(""),
                     "unreachable",
                     result.detail.as_deref(),
                 )
@@ -958,21 +994,30 @@ async fn sync_peer_namespace(
     }
 
     // Refresh local head after pull.
-    let final_local_head = db::mesh::get_namespace_head(&ctx.pool, namespace).await.ok().flatten();
+    let final_local_head = db::mesh::get_namespace_head(&ctx.pool, namespace)
+        .await
+        .ok()
+        .flatten();
     let final_local_head_id = final_local_head
         .as_ref()
         .map(|h| h.revision_id.clone())
         .unwrap_or_default();
 
     // Determine final status.
-    let final_peer_head = get_peer_head(http, peer_base, namespace, &ctx.mesh.token).await.ok().flatten();
+    let final_peer_head = get_peer_head(http, peer_base, namespace, &ctx.mesh.token)
+        .await
+        .ok()
+        .flatten();
     let final_peer_head_id = final_peer_head.as_ref().map(|h| h.revision_id.as_str());
     let final_local_id_opt = final_local_head.as_ref().map(|h| h.revision_id.as_str());
 
     if let Some(status) = classify_issue_status(&issue) {
         result.status = status.to_string();
         result.detail = issue;
-    } else if matches!(decide_sync(final_local_id_opt, final_peer_head_id), SyncAction::InSync) {
+    } else if matches!(
+        decide_sync(final_local_id_opt, final_peer_head_id),
+        SyncAction::InSync
+    ) {
         result.status = "ok".to_string();
         result.detail = None;
     } else {
@@ -997,8 +1042,11 @@ async fn sync_peer_namespace(
     result
 }
 
-
-async fn pull_release_from_peers(ctx: &SyncContext, http: &reqwest::Client, peers: &[db::mesh::PeerRow]) {
+async fn pull_release_from_peers(
+    ctx: &SyncContext,
+    http: &reqwest::Client,
+    peers: &[db::mesh::PeerRow],
+) {
     let local = match db::mesh::get_release(&ctx.pool).await {
         Ok(r) => r,
         Err(_) => return,
@@ -1007,14 +1055,22 @@ async fn pull_release_from_peers(ctx: &SyncContext, http: &reqwest::Client, peer
     for peer in peers.iter().filter(|p| p.trust == "trusted") {
         let base = peer.base_url.trim_end_matches('/');
         let mut req = http.get(format!("{base}/mesh/release"));
-        if let Some(t) = ctx.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(t) = ctx
+            .mesh
+            .token
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             req = req.header("x-mesh-token", t);
         }
         let Ok(resp) = req.send().await else { continue };
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(remote) = resp.json::<db::mesh::ReleaseRow>().await else { continue };
+        let Ok(remote) = resp.json::<db::mesh::ReleaseRow>().await else {
+            continue;
+        };
         if remote.version.trim().is_empty() || remote.published_at.trim().is_empty() {
             continue;
         }
@@ -1171,7 +1227,7 @@ pub async fn run_round(ctx: &SyncContext) -> SyncSummary {
         }
     }
 
-    let ok = results.iter().all(|r| r.status == "ok") ;
+    let ok = results.iter().all(|r| r.status == "ok");
     SyncSummary {
         ok,
         peers_considered,
@@ -1361,7 +1417,13 @@ mod tests {
     #[test]
     fn select_fanout_peers_limits_to_five_trusted_with_base_url() {
         let peers: Vec<db::mesh::PeerRow> = (1..=8)
-            .map(|i| peer_row(&format!("p{i}"), "trusted", &format!("http://127.0.0.1:900{i}")))
+            .map(|i| {
+                peer_row(
+                    &format!("p{i}"),
+                    "trusted",
+                    &format!("http://127.0.0.1:900{i}"),
+                )
+            })
             .collect();
 
         let selected = select_fanout_peers(&peers, None, FANOUT_PEER_LIMIT);

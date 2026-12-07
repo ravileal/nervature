@@ -27,6 +27,7 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         pipeline_worker: None,
         mesh: mesh_cfg,
         group_gate: None,
+        ephemeral: None,
     }
 }
 

@@ -340,6 +340,20 @@ CREATE TABLE IF NOT EXISTS pipeline_step_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_step_attempts_step
     ON pipeline_step_attempts(step_id, attempt);
+
+CREATE TABLE IF NOT EXISTS ephemeral_services (
+    name TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    last_access_at TEXT,
+    last_started_at TEXT,
+    last_stopped_at TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ephemeral_services_namespace
+    ON ephemeral_services(namespace);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.
@@ -433,7 +447,13 @@ pub async fn init(path: &str) -> Result<SqlitePool> {
 /// Migracoes aditivas, idempotentes: bancos novos already nascem in the formato final
 /// (the schema acima) and bancos antigos ganham the colunas/variacoes abaixo.
 async fn migrate(pool: &SqlitePool) -> Result<()> {
-    add_column(pool, "subscribers", "kind", "TEXT NOT NULL DEFAULT 'webhook'").await?;
+    add_column(
+        pool,
+        "subscribers",
+        "kind",
+        "TEXT NOT NULL DEFAULT 'webhook'",
+    )
+    .await?;
     add_column(pool, "subscribers", "command", "TEXT").await?;
     add_column(pool, "subscribers", "timeout_ms", "INTEGER").await?;
     // Ferramenta de output do command (hoje: `stream` + tópico de destino).
@@ -442,7 +462,13 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     // Outputs declarativos: JSON array `[{"kind":"event"|"stream","topic":"..."}]`. O par acima
     // fica como compatibilidade de leitura para linhas escritas antes desta coluna existir.
     add_column(pool, "subscribers", "outputs", "TEXT").await?;
-    add_column(pool, "pipelines", "environments", "TEXT NOT NULL DEFAULT '{}'").await?;
+    add_column(
+        pool,
+        "pipelines",
+        "environments",
+        "TEXT NOT NULL DEFAULT '{}'",
+    )
+    .await?;
     add_column(pool, "mesh_group_state", "preferred_leader_id", "TEXT").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;
@@ -451,8 +477,20 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     add_column(pool, "proxied_requests", "response_body", "TEXT").await?;
     add_column(pool, "proxied_requests", "request_body_hash", "TEXT").await?;
     add_column(pool, "proxied_requests", "response_body_hash", "TEXT").await?;
-    add_column(pool, "proxied_requests", "request_truncated", "INTEGER NOT NULL DEFAULT 0").await?;
-    add_column(pool, "proxied_requests", "response_truncated", "INTEGER NOT NULL DEFAULT 0").await?;
+    add_column(
+        pool,
+        "proxied_requests",
+        "request_truncated",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
+    add_column(
+        pool,
+        "proxied_requests",
+        "response_truncated",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
     add_column(pool, "proxied_requests", "body_encoding", "TEXT").await?;
     // E13 etapa 3/4: os valores extraidos do corpo e a chave de correlacao que eles formam.
     add_column(pool, "proxied_requests", "correlation_key", "TEXT").await?;
@@ -547,12 +585,7 @@ async fn rename_legacy_columns(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn add_column(
-    pool: &SqlitePool,
-    table: &str,
-    column: &str,
-    definicao: &str,
-) -> Result<()> {
+async fn add_column(pool: &SqlitePool, table: &str, column: &str, definicao: &str) -> Result<()> {
     if column_exists(pool, table, column).await? {
         return Ok(());
     }
@@ -565,25 +598,22 @@ async fn add_column(
 }
 
 async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool> {
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
-    )
-    .bind(table)
-    .fetch_one(pool)
-    .await
-    .with_context(|| format!("inspecionando tabela {table}"))?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .with_context(|| format!("inspecionando tabela {table}"))?;
     Ok(total > 0)
 }
 
 async fn column_exists(pool: &SqlitePool, table: &str, column: &str) -> Result<bool> {
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
-    )
-    .bind(table)
-    .bind(column)
-    .fetch_one(pool)
-    .await
-    .with_context(|| format!("inspecionando colunas of {table}"))?;
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .with_context(|| format!("inspecionando colunas of {table}"))?;
     Ok(total > 0)
 }
 

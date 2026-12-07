@@ -29,6 +29,9 @@ pub struct EventsConfig {
     /// means "this file does not manage pipelines", so nothing is disabled.
     #[serde(default)]
     pub pipelines: Vec<PipelineConfig>,
+    /// Ephemeral docker services managed by the hub (sleep on idle, wake on access).
+    #[serde(default)]
+    pub ephemeral_services: Vec<EphemeralServiceConfig>,
 }
 
 /// One pipeline of the `pipelines` section: an ordered list of stages run as commands.
@@ -147,6 +150,27 @@ pub struct SubscriberConfig {
     pub data_dir: Option<String>,
 }
 
+/// Ephemeral docker service: hub stops containers after idle and wakes on access.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct EphemeralServiceConfig {
+    pub name: String,
+    pub namespace: String,
+    /// Docker container names/ids to stop/start together.
+    #[serde(default)]
+    pub containers: Vec<String>,
+    /// Base URL to proxy to when running (e.g. http://127.0.0.1:3000).
+    pub target_url: String,
+    /// Dedicated gate listen port for access signal A.
+    pub gate_port: u16,
+    /// Stop containers after this many seconds without access.
+    pub idle_after_seconds: u64,
+    /// Max time to wait for container readiness on wake.
+    pub wake_timeout_ms: u64,
+    /// Optional health probe path (defaults to "/").
+    #[serde(default)]
+    pub health_path: Option<String>,
+}
+
 fn default_kind() -> String {
     String::from("webhook")
 }
@@ -218,10 +242,7 @@ pub fn comando_valido(name: &str) -> bool {
 /// whitespace-only) is invalid; only an absent/`None` value means "no mount".
 pub fn data_dir_valido(s: &str) -> bool {
     let trimmed = s.trim();
-    !trimmed.is_empty()
-        && trimmed.starts_with('/')
-        && trimmed != "/"
-        && !s.contains('\0')
+    !trimmed.is_empty() && trimmed.starts_with('/') && trimmed != "/" && !s.contains('\0')
 }
 
 /// `^[a-z0-9][a-z0-9-]{0,63}$`: the stable identity format of activities, reused by pipelines.
@@ -258,9 +279,7 @@ impl EventsConfig {
     pub fn resolver(&self, origem: Option<&str>, body: &Value) -> Result<Resolution, ErrorRotas> {
         let (source, producer) = self.escolher_producer(origem)?;
 
-        let key = body
-            .pointer(&producer.selector)
-            .and_then(key_do_selector);
+        let key = body.pointer(&producer.selector).and_then(key_do_selector);
 
         let topics = match key.as_deref().and_then(|k| producer.routes.get(k)) {
             Some(list) if !list.is_empty() => list.clone(),
@@ -359,7 +378,13 @@ impl EventsConfig {
         for activity in &self.activities {
             match activity.action.as_deref().unwrap_or("publish_event") {
                 "publish_event" => {
-                    if activity.topic.as_deref().unwrap_or_default().trim().is_empty() {
+                    if activity
+                        .topic
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                    {
                         return Err(format!(
                             "activity '{}': topic is required for publish_event",
                             activity.slug
@@ -393,13 +418,85 @@ impl EventsConfig {
                 }
             }
         }
+        self.validate_ephemeral_services()?;
         self.validate_pipelines()
     }
 
     /// At least one declarative section owns the boot reconcile. An empty file keeps the old
     /// behaviour (no provisioning at all).
     pub fn has_declarative_section(&self) -> bool {
-        !self.topics.is_empty() || !self.activities.is_empty() || !self.pipelines.is_empty()
+        !self.topics.is_empty()
+            || !self.activities.is_empty()
+            || !self.pipelines.is_empty()
+            || !self.ephemeral_services.is_empty()
+    }
+
+    fn validate_ephemeral_services(&self) -> Result<(), String> {
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        let mut ports: BTreeSet<u16> = BTreeSet::new();
+        for svc in &self.ephemeral_services {
+            if !slug_valido(&svc.name) {
+                return Err(format!(
+                    "ephemeral service '{}': invalid name (use slug: [a-z0-9][a-z0-9-]{{0,63}})",
+                    svc.name
+                ));
+            }
+            if !names.insert(svc.name.as_str()) {
+                return Err(format!("ephemeral service '{}': duplicate name", svc.name));
+            }
+            if !slug_valido(&svc.namespace) {
+                return Err(format!(
+                    "ephemeral service '{}': invalid namespace '{}' (use slug)",
+                    svc.name, svc.namespace
+                ));
+            }
+            if svc.containers.is_empty() || svc.containers.iter().any(|c| c.trim().is_empty()) {
+                return Err(format!(
+                    "ephemeral service '{}': containers must not be empty",
+                    svc.name
+                ));
+            }
+            let url = svc.target_url.trim();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(format!(
+                    "ephemeral service '{}': target_url must start with http:// or https://",
+                    svc.name
+                ));
+            }
+            if svc.gate_port == 0 {
+                return Err(format!(
+                    "ephemeral service '{}': gate_port must be > 0",
+                    svc.name
+                ));
+            }
+            if !ports.insert(svc.gate_port) {
+                return Err(format!(
+                    "ephemeral service '{}': duplicate gate_port {}",
+                    svc.name, svc.gate_port
+                ));
+            }
+            if svc.idle_after_seconds < 30 {
+                return Err(format!(
+                    "ephemeral service '{}': idle_after_seconds must be >= 30",
+                    svc.name
+                ));
+            }
+            if svc.wake_timeout_ms < 1000 {
+                return Err(format!(
+                    "ephemeral service '{}': wake_timeout_ms must be >= 1000",
+                    svc.name
+                ));
+            }
+            if let Some(hp) = svc.health_path.as_deref() {
+                if !hp.starts_with('/') {
+                    return Err(format!(
+                        "ephemeral service '{}': health_path must start with '/'",
+                        svc.name
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_pipelines(&self) -> Result<(), String> {
@@ -686,10 +783,8 @@ mod tests {
         assert!(error.contains("nao.declarado"), "mensagem: {error}");
 
         // com o topico declarado a mesma atividade passa
-        c.topics.insert(
-            "nao.declarado".to_string(),
-            TopicConfig::default(),
-        );
+        c.topics
+            .insert("nao.declarado".to_string(), TopicConfig::default());
         assert!(c.validate().is_ok());
     }
 
@@ -701,14 +796,18 @@ mod tests {
 
     #[test]
     fn selector_por_json_pointer_decide_a_route() {
-        let r = config().resolver(None, &payload_download()).expect("resolve");
+        let r = config()
+            .resolver(None, &payload_download())
+            .expect("resolve");
         assert_eq!(r.source, "sonarr");
         assert_eq!(r.topics, vec!["media.imported"]);
     }
 
     #[test]
     fn fields_usam_json_pointer_e_missing_vira_string_vazia() {
-        let r = config().resolver(None, &payload_download()).expect("resolve");
+        let r = config()
+            .resolver(None, &payload_download())
+            .expect("resolve");
         assert_eq!(r.payload["event"], json!("Download"));
         assert_eq!(r.payload["title"], json!("Test Hub"));
         assert_eq!(r.payload["series_id"], json!(42));
@@ -733,13 +832,17 @@ mod tests {
 
     #[test]
     fn uma_route_vira_n_topics() {
-        let r = config().resolver(None, &json!({"eventType": "SeriesDelete"})).expect("resolve");
+        let r = config()
+            .resolver(None, &json!({"eventType": "SeriesDelete"}))
+            .expect("resolve");
         assert_eq!(r.topics, vec!["series.removed", "cleanup"]);
     }
 
     #[test]
     fn nada_casou_cai_no_default_topic() {
-        let r = config().resolver(None, &json!({"eventType": "Test"})).expect("resolve");
+        let r = config()
+            .resolver(None, &json!({"eventType": "Test"}))
+            .expect("resolve");
         assert_eq!(r.topics, vec!["not.classified"]);
     }
 
@@ -760,20 +863,29 @@ mod tests {
             c.resolver(Some("nope"), &json!({})),
             Err(ErrorRotas::ProdutorDesconhecido("nope".to_string()))
         );
-        let r = c.resolver(Some("sonarr"), &json!({"eventType": "Grab"})).expect("resolve");
+        let r = c
+            .resolver(Some("sonarr"), &json!({"eventType": "Grab"}))
+            .expect("resolve");
         assert_eq!(r.source, "sonarr");
         assert_eq!(r.topics, vec!["episode.grabbed"]);
     }
 
     #[test]
     fn sem_producers_e_ambiguous() {
-        let empty: EventsConfig = serde_json::from_str(r#"{"producers":{},"default_topic":"x"}"#).unwrap();
-        assert_eq!(empty.resolver(None, &json!({})), Err(ErrorRotas::SemProdutores));
+        let empty: EventsConfig =
+            serde_json::from_str(r#"{"producers":{},"default_topic":"x"}"#).unwrap();
+        assert_eq!(
+            empty.resolver(None, &json!({})),
+            Err(ErrorRotas::SemProdutores)
+        );
 
         let two: EventsConfig = serde_json::from_str(
             r#"{"producers":{"a":{"selector":"/e"},"b":{"selector":"/e"}},"default_topic":"x"}"#,
         )
         .unwrap();
-        assert_eq!(two.resolver(None, &json!({})), Err(ErrorRotas::ProdutorAmbiguo));
+        assert_eq!(
+            two.resolver(None, &json!({})),
+            Err(ErrorRotas::ProdutorAmbiguo)
+        );
     }
 }
