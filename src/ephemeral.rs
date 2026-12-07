@@ -454,10 +454,21 @@ async fn proxy_handler(State(state): State<GateState>, req: Request<Body>) -> Re
     if let Err(e) = state.mgr.touch_name(&name).await {
         return (StatusCode::BAD_GATEWAY, format!("touch error: {e}")).into_response();
     }
-    if let Err(e) = state.mgr.ensure_running(&name).await {
+    let running = {
+        let map = state.mgr.inner.services.lock().await;
+        map.get(&name).map(|rt| rt.state == EphemeralState::Running).unwrap_or(false)
+    };
+    if !running {
+        let mgr = state.mgr.clone();
+        let n = name.clone();
+        tokio::spawn(async move { let _ = mgr.ensure_running(&n).await; });
+        let html = format!(
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"2\"><title>Starting {name}</title><style>body{{font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;background:#111;color:#eee}}.box{{text-align:center}}.muted{{color:#aaa}}</style></head><body><div class=\"box\"><h2>Starting {name}…</h2><p class=\"muted\">Aguardando o serviço acordar. Esta página atualiza sozinha.</p></div></body></html>"
+        );
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("service waking failed: {e}"),
+            [("content-type", "text/html; charset=utf-8"), ("retry-after", "2")],
+            html,
         )
             .into_response();
     }
