@@ -12,6 +12,7 @@ pub mod activities;
 pub mod pipelines;
 pub mod flow;
 pub mod mesh;
+pub mod config_sync;
 
 pub use subscribers::*;
 pub use deliveries::*;

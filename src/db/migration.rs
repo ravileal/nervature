@@ -245,6 +245,37 @@ CREATE TABLE IF NOT EXISTS mesh_release (
 );
 INSERT OR IGNORE INTO mesh_release (id) VALUES (1);
 
+-- Fase 2: repo-config GitHub sync mapping + run/audit log.
+CREATE TABLE IF NOT EXISTS config_repo_mappings (
+    id INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'github',
+    repo TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    config_path TEXT NOT NULL DEFAULT '.event-hub.yml',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(provider, repo)
+);
+CREATE INDEX IF NOT EXISTS idx_config_repo_mappings_repo
+    ON config_repo_mappings(provider, repo);
+
+CREATE TABLE IF NOT EXISTS config_sync_runs (
+    id INTEGER PRIMARY KEY,
+    provider TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    ref_name TEXT,
+    sha TEXT NOT NULL,
+    config_path TEXT,
+    status TEXT NOT NULL,
+    summary_json TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_config_sync_runs_dedupe
+    ON config_sync_runs(provider, repo, sha, status);
+
 -- M2a pipelines: the declarative definition (`pipelines`, upserted by slug) and the durable
 -- execution history. Status vocabulary:
 --   run:  queued | running | succeeded | failed | interrupted

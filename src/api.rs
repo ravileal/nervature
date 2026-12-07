@@ -82,6 +82,9 @@ pub fn router(state: AppState) -> Router {
         .route("/run", post(run_command))
         // Apply a versioned repo-owned config file into a namespace (dry-run supported).
         .route("/config/apply", post(apply_repo_config))
+        .route("/config/mappings", get(list_config_mappings).post(upsert_config_mapping))
+        .route("/config/mappings/{id}", axum::routing::delete(delete_config_mapping))
+        .route("/config/sync/github", post(sync_github_config))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
@@ -136,6 +139,148 @@ async fn apply_repo_config(
     }
     match crate::repo_config::apply_text(&state.pool, &body.namespace, &body.config, body.dry_run, body.prune).await {
         Ok(report) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"ok":true})))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertConfigMappingRequest {
+    #[serde(default = "default_github_provider")]
+    provider: String,
+    repo: String,
+    namespace: String,
+    #[serde(default = "default_config_path")]
+    config_path: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_github_provider() -> String {
+    "github".to_string()
+}
+
+fn default_config_path() -> String {
+    crate::repo_sync::DEFAULT_CONFIG_PATH.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn require_mesh_token(state: &AppState, headers: &HeaderMap) -> Option<(StatusCode, Json<Value>)> {
+    if let Some(expected) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let provided = headers
+            .get("x-mesh-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if provided != expected {
+            return Some((StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))));
+        }
+    }
+    None
+}
+
+async fn list_config_mappings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    match crate::db::config_sync::list_mappings(&state.pool).await {
+        Ok(items) => (StatusCode::OK, Json(json!({ "mappings": items }))),
+        Err(e) => error_internal(&e),
+    }
+}
+
+async fn upsert_config_mapping(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UpsertConfigMappingRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let provider = body.provider.trim().to_lowercase();
+    let repo = body.repo.trim().to_string();
+    let namespace = body.namespace.trim().to_string();
+    let config_path = body.config_path.trim().to_string();
+    if provider.is_empty() || repo.is_empty() || namespace.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"provider, repo and namespace are required"})),
+        );
+    }
+    if provider != "github" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"unsupported provider (only 'github')"})),
+        );
+    }
+    if repo.split('/').filter(|p| !p.is_empty()).count() != 2 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"repo must be full_name owner/name"})),
+        );
+    }
+    let config_path = if config_path.is_empty() {
+        crate::repo_sync::DEFAULT_CONFIG_PATH.to_string()
+    } else {
+        config_path
+    };
+    let input = crate::db::config_sync::NewConfigRepoMapping {
+        provider: &provider,
+        repo: &repo,
+        namespace: &namespace,
+        config_path: &config_path,
+        enabled: body.enabled,
+    };
+    match crate::db::config_sync::upsert_mapping(&state.pool, &input).await {
+        Ok(mapping) => (StatusCode::OK, Json(serde_json::to_value(mapping).unwrap_or_else(|_| json!({"ok":true})))),
+        Err(e) => error_internal(&e),
+    }
+}
+
+async fn delete_config_mapping(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    match crate::db::config_sync::delete_mapping(&state.pool, id).await {
+        Ok(true) => (StatusCode::OK, Json(json!({"deleted": true, "id": id}))),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"error":"not_found", "id": id}))),
+        Err(e) => error_internal(&e),
+    }
+}
+
+async fn sync_github_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .user_agent("event-hub")
+        .build()
+        .unwrap_or_else(|_| state.http.clone());
+    let fetcher = crate::repo_sync::GithubConfigFetcher::from_env(client);
+    match crate::repo_sync::sync_github_push(&state.pool, &fetcher, &payload).await {
+        Ok(outcome) => {
+            let status = match (outcome.status.as_str(), outcome.reason.as_deref()) {
+                ("error", Some("apply_failed")) => StatusCode::BAD_REQUEST,
+                ("error", Some("config_not_found")) => StatusCode::NOT_FOUND,
+                ("error", Some("fetch_failed")) => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::OK,
+            };
+            (status, Json(serde_json::to_value(outcome).unwrap_or_else(|_| json!({"error":"serialize"}))))
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
     }
 }
