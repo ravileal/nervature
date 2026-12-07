@@ -50,6 +50,7 @@ fn estado(pool: SqlitePool, stream: StreamHub) -> AppState {
         stream,
         executor: None,
         mesh: event_hub::mesh::MeshConfig::default(),
+        group_gate: None,
         pipeline_worker: None,
     }
 }

@@ -55,6 +55,7 @@ fn app(pool: SqlitePool) -> Router {
         stream: StreamHub::new(),
         executor: None,
         mesh: event_hub::mesh::MeshConfig::default(),
+        group_gate: None,
         pipeline_worker: None,
     };
     Router::new().merge(pipelines_router()).with_state(state)

@@ -26,7 +26,38 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         executor: None,
         pipeline_worker: None,
         mesh: mesh_cfg,
+        group_gate: None,
     }
+}
+
+fn group_cfg() -> mesh::MeshConfig {
+    mesh::MeshConfig {
+        name: Some("node-a".into()),
+        token: Some("secret".into()),
+        group: mesh::MeshGroupConfig {
+            group_id: Some("host-1".into()),
+            priority: 10,
+            idle_timeout_secs: 120,
+        },
+        ..Default::default()
+    }
+}
+
+fn app_with_group_gate(pool: SqlitePool, cfg: mesh::MeshConfig, identity: &mesh::NodeIdentity) -> Router {
+    let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+        cfg.group.clone(),
+        identity.node_id.clone(),
+        identity.namespace.clone(),
+        event_hub::mesh_group::PersistedGroupState::default(),
+    ));
+    gate.set_self(identity.name.clone(), "http://127.0.0.1:8095".into());
+    app_with_gate(pool, cfg, Some(gate))
+}
+
+fn app_with_gate(pool: SqlitePool, cfg: mesh::MeshConfig, gate: Option<Arc<event_hub::mesh_group::GroupGate>>) -> Router {
+    let mut state = base_state(pool, cfg);
+    state.group_gate = gate;
+    api::router(state)
 }
 
 async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
@@ -1516,4 +1547,168 @@ async fn proxy_allows_explicit_allowlisted_prefix() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"], "peer not found");
+}
+
+fn peer_heartbeat(node_id: &str, priority: i64, epoch: u64) -> Value {
+    json!({
+        "node_id": node_id,
+        "name": format!("name-{node_id}"),
+        "namespace": format!("ns-{node_id}"),
+        "public_url": format!("http://127.0.0.1/{node_id}"),
+        "group_id": "host-1",
+        "priority": priority,
+        "epoch": epoch,
+        "state": "electing",
+        "responsibilities": {
+            "topics": ["movies"],
+            "activities": [{"slug": "tick", "next_run_at": "2026-12-07T01:00:00Z"}],
+            "pipelines": ["pipe-a"]
+        },
+        "pending": []
+    })
+}
+
+#[tokio::test]
+async fn group_routes_404_when_group_off_and_identity_has_null_group() {
+    let (pool, _dir) = pool_temporario().await;
+    let _identity = seed_identity(&pool).await;
+    let app = app(
+        pool,
+        mesh::MeshConfig {
+            name: Some("node-a".into()),
+            token: Some("secret".into()),
+            ..Default::default()
+        },
+    );
+
+    // ANTES/DURANTE: mesh on, group off -> identity works, group routes absent (404).
+    let (status, body) = send(&app, Method::GET, "/mesh/identity", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["host_group"].is_null(), "host_group must be null when off: {body}");
+    assert_eq!(body["group_priority"], 100);
+
+    let (status, _body) = send(&app, Method::GET, "/mesh/group", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _body) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/heartbeat",
+        Some(peer_heartbeat("peer-1", 50, 0)),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn group_discovery_shape_and_settle_transition() {
+    let (pool, _dir) = pool_temporario().await;
+    let identity = seed_identity(&pool).await;
+    let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+        group_cfg().group.clone(),
+        identity.node_id.clone(),
+        identity.namespace.clone(),
+        event_hub::mesh_group::PersistedGroupState::default(),
+    ));
+    gate.set_self(identity.name.clone(), "http://127.0.0.1:8095".into());
+    let started = std::time::Instant::now();
+    let app = app_with_gate(pool, group_cfg(), Some(gate.clone()));
+
+    let (status, body) = send(&app, Method::GET, "/mesh/identity", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["host_group"], "host-1");
+    assert_eq!(body["group_priority"], 10);
+
+    // ANTES (electing): leader is null, self is the only member, epoch 0.
+    let (status, disc) = send(&app, Method::GET, "/mesh/group", None, None).await;
+    assert_eq!(status, StatusCode::OK, "body={disc}");
+    assert_eq!(disc["group_id"], "host-1");
+    assert!(disc["leader"].is_null(), "no leader while electing: {disc}");
+    assert_eq!(disc["epoch"], 0);
+    assert_eq!(disc["self_node_id"], identity.node_id);
+    assert_eq!(disc["state"], "electing");
+    let members = disc["members"].as_array().expect("members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["node_id"], identity.node_id);
+    assert_eq!(members[0]["public_url"], "http://127.0.0.1:8095");
+
+    // DEPOIS settle (single node group): self becomes leader, epoch bumps to 1.
+    gate.settle(started + std::time::Duration::from_secs(30));
+    let (status, disc) = send(&app, Method::GET, "/mesh/group", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(disc["state"], "leader");
+    assert_eq!(disc["epoch"], 1);
+    assert_eq!(disc["leader"]["node_id"], identity.node_id);
+    assert_eq!(disc["leader"]["name"], identity.name);
+    assert_eq!(disc["leader"]["public_url"], "http://127.0.0.1:8095");
+    let members = disc["members"].as_array().expect("members");
+    assert_eq!(members[0]["role"], "leader");
+    assert_eq!(members[0]["state"], "leader");
+}
+
+#[tokio::test]
+async fn group_heartbeat_requires_token_applies_and_foreign_group_rejected() {
+    let (pool, _dir) = pool_temporario().await;
+    let identity = seed_identity(&pool).await;
+    let app = app_with_group_gate(pool.clone(), group_cfg(), &identity);
+
+    // DURANTE: no/bad token -> 401, member not applied.
+    let (status, _body) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/heartbeat",
+        Some(peer_heartbeat("peer-1", 5, 3)),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, disc) = send(&app, Method::GET, "/mesh/group", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        disc["members"].as_array().unwrap().iter().all(|m| m["node_id"] != "peer-1"),
+        "unauthenticated heartbeat must not enter directory: {disc}"
+    );
+
+    // Foreign group -> 400, not applied.
+    let mut foreign = peer_heartbeat("alien", 1, 9);
+    foreign["group_id"] = json!("other-host");
+    let (status, _body) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/heartbeat",
+        Some(foreign),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Valid heartbeat -> 200; directory now carries the member + responsibilities.
+    let (status, ack) = send(
+        &app,
+        Method::POST,
+        "/mesh/group/heartbeat",
+        Some(peer_heartbeat("peer-1", 5, 3)),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ack={ack}");
+    assert_eq!(ack["accepted"], true);
+
+    let (status, disc) = send(&app, Method::GET, "/mesh/group", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let members = disc["members"].as_array().expect("members");
+    assert_eq!(members.len(), 2, "self + peer: {disc}");
+    let peer = members.iter().find(|m| m["node_id"] == "peer-1").expect("peer member");
+    assert_eq!(peer["name"], "name-peer-1");
+    assert_eq!(peer["namespace"], "ns-peer-1");
+    assert_eq!(peer["priority"], 5);
+    assert_eq!(peer["role"], "member");
+    assert_eq!(peer["epoch"], 3);
+    assert_eq!(peer["responsibilities"]["topics"], json!(["movies"]));
+    assert_eq!(peer["responsibilities"]["activities"][0]["slug"], "tick");
+    assert_eq!(peer["responsibilities"]["activities"][0]["next_run_at"], "2026-12-07T01:00:00Z");
+    assert_eq!(peer["responsibilities"]["pipelines"], json!(["pipe-a"]));
+    assert!(peer["last_seen_at"].as_str().is_some_and(|s| !s.is_empty()));
+    // Negative: the foreign member never appeared.
+    assert!(members.iter().all(|m| m["node_id"] != "alien"));
 }

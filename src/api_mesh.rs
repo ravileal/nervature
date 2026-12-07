@@ -23,6 +23,10 @@ struct IdentityPublic {
     app_version: String,
     schema_version: i64,
     mesh_schema_version: i64,
+    /// Host-group id (`--mesh-host-group`); `null` when group mode is off.
+    host_group: Option<String>,
+    /// Election priority (`--mesh-group-priority`, lower wins); default 100.
+    group_priority: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -157,6 +161,8 @@ pub fn router() -> Router<AppState> {
         .route("/mesh/namespaces/{ns}/head", get(get_head))
         .route("/mesh/namespaces/{ns}/resolve", post(resolve_conflict))
         .route("/mesh/sync", post(trigger_sync))
+        .route("/mesh/group", get(get_group))
+        .route("/mesh/group/heartbeat", post(post_group_heartbeat))
         .route(
             "/mesh/registry/local",
             get(get_local_registry).post(post_local_registry),
@@ -196,7 +202,10 @@ fn require_mesh_token(state: &AppState, headers: &HeaderMap) -> Result<(), (Stat
     }
 }
 
-fn identity_public(id: crate::mesh::NodeIdentity) -> IdentityPublic {
+fn identity_public(
+    id: crate::mesh::NodeIdentity,
+    group: &crate::mesh::MeshGroupConfig,
+) -> IdentityPublic {
     IdentityPublic {
         node_id: id.node_id,
         name: id.name,
@@ -205,6 +214,11 @@ fn identity_public(id: crate::mesh::NodeIdentity) -> IdentityPublic {
         app_version: id.app_version,
         schema_version: id.schema_version,
         mesh_schema_version: mesh::MESH_SCHEMA_VERSION,
+        host_group: group
+            .group_id
+            .clone()
+            .filter(|s| !s.trim().is_empty()),
+        group_priority: group.priority,
     }
 }
 
@@ -343,10 +357,134 @@ async fn apply_revision_if_allowed(
     Ok(true)
 }
 
+fn group_not_enabled() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "host group not enabled" })),
+    )
+}
+
+/// Resolve the runtime gate: the wired `AppState` gate when present, else an
+/// ephemeral gate seeded from the DB identity + persisted snapshot (used by
+/// tests/legacy states that enable the group without wiring a gate). The
+/// binary always wires the persistent gate.
+async fn resolve_group_gate(
+    state: &AppState,
+) -> Result<std::sync::Arc<crate::mesh_group::GroupGate>, (StatusCode, Json<Value>)> {
+    if let Some(gate) = &state.group_gate {
+        return Ok(gate.clone());
+    }
+    let identity = match db::mesh::get_node_identity(&state.pool).await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "mesh identity not found"})),
+            ))
+        }
+        Err(e) => return Err(internal(&e)),
+    };
+    let persisted = db::mesh::load_group_state(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let gate = std::sync::Arc::new(crate::mesh_group::GroupGate::new(
+        state.mesh.group.clone(),
+        identity.node_id.clone(),
+        identity.namespace.clone(),
+        persisted,
+    ));
+    gate.set_self(
+        identity.name.clone(),
+        state.mesh.public_url.clone().unwrap_or_default(),
+    );
+    Ok(gate)
+}
+
+fn group_discovery_json(
+    gate: &crate::mesh_group::GroupGate,
+    group_id: &str,
+) -> Value {
+    let leader = gate.leader().map(|m| {
+        json!({
+            "node_id": m.node_id,
+            "name": m.name,
+            "public_url": m.public_url,
+        })
+    });
+    json!({
+        "group_id": group_id,
+        "leader": leader,
+        "epoch": gate.epoch(),
+        "members": gate.directory(),
+        "self_node_id": gate.node_id(),
+        "state": gate.state().as_str(),
+        "pending": gate.pending(),
+    })
+}
+
+async fn get_group(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    if !state.mesh.group.enabled() {
+        return group_not_enabled();
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    let group_id = state.mesh.group.group_id.clone().unwrap_or_default();
+    (StatusCode::OK, Json(group_discovery_json(&gate, &group_id)))
+}
+
+async fn post_group_heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(hb): Json<crate::mesh_group::Heartbeat>,
+) -> (StatusCode, Json<Value>) {
+    if !state.mesh.group.enabled() {
+        return group_not_enabled();
+    }
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e;
+    }
+    let group_id = state.mesh.group.group_id.clone().unwrap_or_default();
+    if hb.group_id.trim() != group_id {
+        return bad_request("group_id does not match this node's host group");
+    }
+    if hb.node_id.trim().is_empty() || hb.name.trim().is_empty() || hb.namespace.trim().is_empty() {
+        return bad_request("node_id, name and namespace obrigatorios");
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
+    let pending_in = hb.pending.clone();
+    gate.apply_heartbeat(hb);
+    // Persist pending owner-ack keys seen in the heartbeat (best-effort:
+    // the in-memory directory remains authoritative for this response).
+    for p in &pending_in {
+        if let Err(e) = db::mesh::upsert_pending(&state.pool, p).await {
+            warn!(error = %e, namespace = %p.namespace, revision_id = %p.revision_id,
+                "mesh group: failed to persist pending key from heartbeat");
+        }
+    }
+    if gate.state() == crate::mesh_group::GroupRuntime::Leader {
+        if let Err(e) = db::mesh::save_group_state(&state.pool, &gate.snapshot()).await {
+            warn!(error = %e, "mesh group: failed to persist leader snapshot on heartbeat");
+        }
+    }
+    let mut body = group_discovery_json(&gate, &group_id);
+    if let Some(map) = body.as_object_mut() {
+        map.insert("accepted".to_string(), json!(true));
+    }
+    (StatusCode::OK, Json(body))
+}
+
 async fn get_identity(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     match db::mesh::get_node_identity(&state.pool).await {
         Ok(Some(id)) => {
-            let body = serde_json::to_value(identity_public(id)).unwrap_or_else(|_| json!({}));
+            let body = serde_json::to_value(identity_public(id, &state.mesh.group))
+                .unwrap_or_else(|_| json!({}));
             (StatusCode::OK, Json(body))
         }
         Ok(None) => (
@@ -409,7 +547,7 @@ async fn get_status(State(state): State<AppState>) -> (StatusCode, Json<Value>) 
     let conflict_views: Vec<RevisionView> = conflicts.into_iter().map(revision_view).collect();
 
     let body = json!({
-        "node": node.map(identity_public),
+        "node": node.map(|id| identity_public(id, &state.mesh.group)),
         "peers": peers.into_iter().map(PeerView::from).collect::<Vec<_>>(),
         "subscriptions": subscriptions,
         "sync_states": sync_states,
@@ -578,7 +716,8 @@ async fn hello(
     (
         StatusCode::OK,
         Json(json!({
-            "identity": serde_json::to_value(identity_public(identity)).unwrap_or_else(|_| json!({})),
+            "identity": serde_json::to_value(identity_public(identity, &state.mesh.group))
+                .unwrap_or_else(|_| json!({})),
             "peer": serde_json::to_value(PeerView::from(peer)).unwrap_or_else(|_| json!({})),
         })),
     )

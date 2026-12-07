@@ -11,7 +11,7 @@ import { createRoot } from 'react-dom/client';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { MeshIdentity, MeshPeer, MeshRegistryEntry, MeshRevision, MeshStatus, MeshSubscription } from '../api';
+import type { MeshGroupDiscovery, MeshIdentity, MeshPeer, MeshRegistryEntry, MeshRevision, MeshStatus, MeshSubscription } from '../api';
 import MeshView from './MeshView';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -104,6 +104,45 @@ const registryEntry: MeshRegistryEntry = {
   pid: 0,
   started_at: '2026-01-01T00:00:00Z',
   port: 443,
+};
+
+const groupDiscovery: MeshGroupDiscovery = {
+  group_id: 'host-1',
+  leader: { node_id: 'node-1', name: 'alpha-hub', public_url: 'https://alpha.example' },
+  epoch: 2,
+  self_node_id: 'node-1',
+  state: 'leader',
+  members: [
+    {
+      node_id: 'node-1',
+      name: 'alpha-hub',
+      namespace: 'home',
+      public_url: 'https://alpha.example',
+      priority: 10,
+      role: 'leader',
+      state: 'leader',
+      epoch: 2,
+      responsibilities: {
+        topics: ['movies'],
+        activities: [{ slug: 'tick', next_run_at: '2026-12-07T01:00:00Z' }],
+        pipelines: ['pipe-a'],
+      },
+      last_seen_at: new Date().toISOString(),
+    },
+    {
+      node_id: 'peer-1',
+      name: 'beta-hub',
+      namespace: 'home',
+      public_url: 'https://beta.example',
+      priority: 100,
+      role: 'member',
+      state: 'idle',
+      epoch: 2,
+      responsibilities: { topics: [], activities: [], pipelines: [] },
+      last_seen_at: new Date().toISOString(),
+    },
+  ],
+  pending: [],
 };
 
 function statusBody(overrides: Partial<MeshStatus> = {}): MeshStatus {
@@ -630,5 +669,79 @@ describe('MeshView interactions', () => {
     });
 
     expect(callsTo(fetchMock, 'GET', 'mesh/identity').length).toBeGreaterThan(before);
+  });
+});
+
+describe('MeshView group section', () => {
+  it('shows the read-only Group section after load (absent while loading)', async () => {
+    let resolveIdentity!: (res: MockResponse) => void;
+    const pending = new Promise<MockResponse>((resolve) => {
+      resolveIdentity = resolve;
+    });
+    globalThis.fetch = router(
+      enabledHandlers({
+        'mesh/identity': () => pending,
+        'mesh/group': () => jsonRes(groupDiscovery),
+      }),
+    );
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<MeshView />);
+    });
+
+    // DURANTE: identity (and therefore the group fetch) is still in flight.
+    expect(container.textContent).toContain('Loading mesh identity…');
+    expect(container.textContent).not.toContain('host-1');
+
+    await act(async () => {
+      resolveIdentity(jsonRes(identity));
+    });
+    await flush();
+
+    // DEPOIS: group id, leader, epoch, member states and responsibility counts.
+    expect(container.textContent).toContain('Group');
+    expect(container.textContent).toContain('host-1');
+    expect(container.textContent).toContain('epoch 2');
+    expect(container.textContent).toContain('https://alpha.example');
+    expect(container.textContent).toContain('idle');
+    expect(container.textContent).toContain('1 topic(s)');
+    expect(container.textContent).toContain('1 activity(ies)');
+    expect(container.textContent).toContain('1 pipeline(s)');
+    // Read-only in Task 1: no wake/sleep actions anywhere.
+    expect(buttonWithText('wake')).toBeNull();
+    expect(buttonWithText('sleep')).toBeNull();
+  });
+
+  it('hides the Group section when /mesh/group is 404 (group off), mesh panel stays up', async () => {
+    globalThis.fetch = router(enabledHandlers());
+
+    const el = await mount();
+
+    expect(el.textContent).toContain('alpha-hub');
+    expect(el.textContent).not.toContain('host-1');
+    expect(el.textContent).not.toContain('epoch 2');
+  });
+
+  it('renders a degraded discovery (no leader, no members) without crashing', async () => {
+    const degraded: MeshGroupDiscovery = {
+      group_id: 'host-1',
+      leader: null,
+      epoch: 0,
+      self_node_id: 'node-1',
+      state: 'electing',
+      members: [],
+      pending: [],
+    };
+    globalThis.fetch = router(enabledHandlers({ 'mesh/group': () => jsonRes(degraded) }));
+
+    const el = await mount();
+
+    expect(el.textContent).toContain('host-1');
+    expect(el.textContent).toContain('No group members reported.');
+    expect(el.textContent).not.toContain('epoch 2');
   });
 });

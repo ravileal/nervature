@@ -17,3 +17,11 @@ Worktree: /home/ravi/projects/.worktrees/event-hub-mesh-ui (branch feat/mesh-ui-
 - [done] Task 2: telegram-monitor wiring (scripts in media-stack executor, DATA_DIR env adaptation, activity/pipeline) — deployed on anime2-hub (activity 10 min, state in /opt/stacks/anime2/telegram-monitor/data), host systemd timer desligado, E2E succeeded; dedupe persistence deferred to end-of-run (media-stack fix(telegram))
 - [done] Reviewer separado PASS 7/7 + commit local (sem push)
 - [x] Pendencias pos-review: journey local PASS 7/7 (player v0.6.3 do CI), translator recriado com ffmpeg/ffprobe, hub do host como unit systemd enabled (linger on)
+
+## Host group — Task 1: foundation + election (shadow)
+- [done] Rust: MeshGroupConfig em mesh.rs + flags CLI + identity host_group/group_priority
+- [done] src/mesh_group.rs: GroupGate (Electing/Leader/Idle/Waking/ActiveTemp), elect_leader puro, settle 10s, heartbeat/diretório TTL 15s, allows_execution() sempre true (shadow)
+- [done] DB: mesh_group_state + mesh_group_pending (idempotente) + load/save/upsert/list/delete_pending em src/db/mesh.rs
+- [done] API: GET /mesh/group + POST /mesh/group/heartbeat (404 sem grupo), AppState.group_gate, background settle/heartbeat 5s em main.rs
+- [done] Front: tipos/fn em front/src/api.ts + seção Group read-only no MeshView (hidden sem grupo; sem rebuild do bundle)
+- [done] Prova: `cargo test --lib mesh_group --test api_mesh` (12 lib, filtro mesh_group zera api_mesh) + `cargo test --test api_mesh` 32/32; suíte completa --no-fail-fast 394 passed / 1 failed (run_api ambiental pré-existente); front 124/124 (MeshView 22) + typecheck 0 erros; sem commit/push (aguarda reviewer)

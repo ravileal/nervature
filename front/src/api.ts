@@ -439,6 +439,63 @@ export interface MeshIdentity {
   app_version: string;
   schema_version: number;
   mesh_schema_version: number;
+  /** `--mesh-host-group`; `null` when group mode is off. */
+  host_group?: string | null;
+  /** `--mesh-group-priority` (lower wins election); 100 when unset. */
+  group_priority?: number;
+}
+
+/** `ActivityDigest` inside a group member's responsibilities. */
+export interface MeshGroupActivityDigest {
+  slug: string;
+  next_run_at: string | null;
+}
+
+/** `Responsibilities` digest published in group heartbeats. */
+export interface MeshGroupResponsibilities {
+  topics: string[];
+  activities: MeshGroupActivityDigest[];
+  pipelines: string[];
+}
+
+/** `MemberInfo` (`members` inside `GET /mesh/group`). */
+export interface MeshGroupMember {
+  node_id: string;
+  name: string;
+  namespace: string;
+  public_url: string;
+  priority: number;
+  role: string;
+  state: string;
+  epoch: number;
+  responsibilities: MeshGroupResponsibilities;
+  last_seen_at: string;
+}
+
+/** Leader subset of `GET /mesh/group` (`{node_id, name, public_url}` or `null` while electing). */
+export interface MeshGroupLeader {
+  node_id: string;
+  name: string;
+  public_url: string;
+}
+
+/** `PendingKey` inside `GET /mesh/group` (`pending`). */
+export interface MeshGroupPending {
+  namespace: string;
+  revision_id: string;
+  owner_node_id?: string;
+  since?: string | null;
+}
+
+/** `GET /mesh/group` discovery + own state; 404 when group mode is off. */
+export interface MeshGroupDiscovery {
+  group_id: string;
+  leader: MeshGroupLeader | null;
+  epoch: number;
+  members: MeshGroupMember[];
+  self_node_id: string;
+  state: string;
+  pending: MeshGroupPending[];
 }
 
 /** `PeerView` (`GET|POST /mesh/peers`, `PATCH /mesh/peers/{node_id}`). */
@@ -616,6 +673,11 @@ export function fetchMeshIdentity(): Promise<MeshIdentity> {
 
 export function fetchMeshStatus(): Promise<MeshStatus> {
   return meshFetch<MeshStatus>('mesh/status');
+}
+
+/** `GET /mesh/group`; rejects with `MeshApiError` 404 when group mode is off (section stays hidden). */
+export function fetchMeshGroup(): Promise<MeshGroupDiscovery> {
+  return meshFetch<MeshGroupDiscovery>('mesh/group');
 }
 
 export function fetchMeshPeers(): Promise<MeshPeer[]> {

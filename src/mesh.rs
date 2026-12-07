@@ -12,6 +12,47 @@ pub fn is_schema_supported(v: i64) -> bool {
     v == MESH_SCHEMA_VERSION
 }
 
+pub const DEFAULT_GROUP_PRIORITY: i64 = 100;
+pub const DEFAULT_GROUP_IDLE_TIMEOUT_SECS: u64 = 120;
+
+fn default_group_priority() -> i64 {
+    DEFAULT_GROUP_PRIORITY
+}
+
+fn default_group_idle_timeout_secs() -> u64 {
+    DEFAULT_GROUP_IDLE_TIMEOUT_SECS
+}
+
+/// Opt-in host-group mode (leader + idle members on one host).
+///
+/// Enabled only when `group_id` is set via `--mesh-host-group`; without it,
+/// behavior is byte-identical to a plain mesh node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshGroupConfig {
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default = "default_group_priority")]
+    pub priority: i64,
+    #[serde(default = "default_group_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for MeshGroupConfig {
+    fn default() -> Self {
+        Self {
+            group_id: None,
+            priority: DEFAULT_GROUP_PRIORITY,
+            idle_timeout_secs: DEFAULT_GROUP_IDLE_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl MeshGroupConfig {
+    pub fn enabled(&self) -> bool {
+        has_value(&self.group_id)
+    }
+}
+
 /// Mesh configuration derived from CLI flags / env.
 ///
 /// Conservative enablement: mesh is considered enabled only when an explicit
@@ -25,6 +66,8 @@ pub struct MeshConfig {
     pub peers: Vec<String>,
     pub public_url: Option<String>,
     pub registry_path: Option<String>,
+    #[serde(default)]
+    pub group: MeshGroupConfig,
 }
 
 impl MeshConfig {

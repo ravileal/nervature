@@ -7,6 +7,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 
 import type {
+  MeshGroupDiscovery,
+  MeshGroupMember,
   MeshIdentity,
   MeshPeer,
   MeshRegistryEntry,
@@ -20,6 +22,7 @@ import {
   addMeshPeer,
   addMeshRegistryEntry,
   errorMessage,
+  fetchMeshGroup,
   fetchMeshIdentity,
   fetchMeshPeers,
   fetchMeshRegistry,
@@ -66,6 +69,21 @@ function trustTone(trust: string): Tone {
   return 'neutral';
 }
 
+function groupTone(state: string): Tone {
+  const s = String(state || '').toLowerCase();
+  if (s === 'leader' || s === 'active_temp') return 'success';
+  if (s === 'electing' || s === 'waking') return 'warning';
+  return 'neutral';
+}
+
+function groupCounts(member: MeshGroupMember): string {
+  const r = member.responsibilities;
+  const topics = r?.topics?.length ?? 0;
+  const activities = r?.activities?.length ?? 0;
+  const pipelines = r?.pipelines?.length ?? 0;
+  return `${topics} topic(s) · ${activities} activity(ies) · ${pipelines} pipeline(s)`;
+}
+
 function revisionTone(status: string): Tone {
   const s = String(status || '').toLowerCase();
   if (/conflict|fail|reject/.test(s)) return 'danger';
@@ -85,6 +103,8 @@ export default function MeshView() {
   const [peers, setPeers] = useState<MeshPeer[]>([]);
   const [subscriptions, setSubscriptions] = useState<MeshSubscription[]>([]);
   const [registry, setRegistry] = useState<MeshRegistryEntry[]>([]);
+  // `null` = group section hidden (group mode off / endpoint 404).
+  const [group, setGroup] = useState<MeshGroupDiscovery | null>(null);
   const [revisions, setRevisions] = useState<MeshRevision[]>([]);
   const [revisionsFor, setRevisionsFor] = useState('');
   const [selectedNs, setSelectedNs] = useState('');
@@ -139,11 +159,12 @@ export default function MeshView() {
         setIdentity(nextIdentity);
         setLoading(false);
 
-        const [statusRes, peersRes, subsRes, registryRes] = await Promise.allSettled([
+        const [statusRes, peersRes, subsRes, registryRes, groupRes] = await Promise.allSettled([
           fetchMeshStatus(),
           fetchMeshPeers(),
           fetchMeshSubscriptions(),
           fetchMeshRegistry(),
+          fetchMeshGroup(),
         ]);
 
         let nextStatus: MeshStatus | null = null;
@@ -156,6 +177,10 @@ export default function MeshView() {
         if (subsRes.status === 'fulfilled') setSubscriptions(subsRes.value);
         else if (nextStatus) setSubscriptions(nextStatus.subscriptions);
         if (registryRes.status === 'fulfilled') setRegistry(registryRes.value);
+        // A group 404 (mode off) only hides the Group section; it must never
+        // flip the whole mesh panel into the disabled state.
+        if (groupRes.status === 'fulfilled') setGroup(groupRes.value);
+        else setGroup(null);
       } finally {
         inflightRef.current = false;
       }
@@ -406,6 +431,67 @@ export default function MeshView() {
           <div className="mesh-empty">Identity unavailable.</div>
         )}
       </Section>
+
+      {group && !disabled ? (
+        <Section title="Group" subtitle="Host group (read-only)" contentClassName="hub-flush">
+          <div className="mesh-meta">
+            <div>
+              <div className="mesh-meta-label">group id</div>
+              <div className="mesh-meta-value">{group.group_id || '—'}</div>
+            </div>
+            <div>
+              <div className="mesh-meta-label">leader</div>
+              <div className="mesh-meta-value" title={group.leader?.public_url || undefined}>
+                {group.leader?.name || '—'}
+              </div>
+            </div>
+            <div>
+              <div className="mesh-meta-label">epoch</div>
+              <div className="mesh-meta-value">{`epoch ${group.epoch}`}</div>
+            </div>
+            <div>
+              <div className="mesh-meta-label">this node</div>
+              <div className="mesh-meta-value">{group.state || '—'}</div>
+            </div>
+          </div>
+          {group.members.length ? (
+            group.members.map((member) => {
+              const meta = [
+                member.public_url,
+                member.namespace ? `ns ${member.namespace}` : '',
+                `priority ${member.priority}`,
+                groupCounts(member),
+                member.last_seen_at ? `last seen ${rel(member.last_seen_at)}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              return (
+                <div className="mesh-row" key={member.node_id}>
+                  <StatusDot className="mesh-row-dot" tone={groupTone(member.state)} title={member.state} />
+                  <div className="mesh-row-who">
+                    <div className="mesh-row-name">
+                      <span>{member.name || member.node_id || 'member'}</span>
+                      <Badge variant="outline" tone={groupTone(member.state)}>
+                        {member.state || 'unknown'}
+                      </Badge>
+                      <Badge variant="outline" tone="neutral">
+                        {member.role || 'member'}
+                      </Badge>
+                    </div>
+                    {meta ? (
+                      <div className="mesh-row-meta" title={meta}>
+                        {meta}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })
+          ) : (
+            <div className="mesh-empty">No group members reported.</div>
+          )}
+        </Section>
+      ) : null}
 
       <div className="mesh-split">
         <Section title="Peers" subtitle="Known mesh peers and trust" contentClassName="hub-flush">

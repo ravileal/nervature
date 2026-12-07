@@ -136,6 +136,18 @@ struct Args {
     /// Local mesh registry file path.
     #[arg(long = "mesh-registry", default_value = "")]
     mesh_registry: String,
+
+    /// Host group id (opt-in leader/member mode on one host; enables the group when set).
+    #[arg(long = "mesh-host-group", default_value = "")]
+    mesh_host_group: String,
+
+    /// Election priority inside the host group (lower wins).
+    #[arg(long = "mesh-group-priority", default_value_t = event_hub::mesh::DEFAULT_GROUP_PRIORITY)]
+    mesh_group_priority: i64,
+
+    /// Seconds a woken member stays active before returning to idle.
+    #[arg(long = "mesh-group-idle-timeout-secs", default_value_t = event_hub::mesh::DEFAULT_GROUP_IDLE_TIMEOUT_SECS)]
+    mesh_group_idle_timeout_secs: u64,
 }
 
 #[tokio::main]
@@ -176,6 +188,12 @@ async fn main() -> Result<()> {
             .collect(),
         public_url: (!args.mesh_public_url.trim().is_empty()).then(|| args.mesh_public_url.trim().to_string()),
         registry_path: (!args.mesh_registry.trim().is_empty()).then(|| args.mesh_registry.trim().to_string()),
+        group: event_hub::mesh::MeshGroupConfig {
+            group_id: (!args.mesh_host_group.trim().is_empty())
+                .then(|| args.mesh_host_group.trim().to_string()),
+            priority: args.mesh_group_priority,
+            idle_timeout_secs: args.mesh_group_idle_timeout_secs,
+        },
     };
     let mesh_identity = if mesh_config.enabled() {
         let name = mesh_config
@@ -205,6 +223,46 @@ async fn main() -> Result<()> {
         info!("mesh disabled");
         None
     };
+
+    // Host group gate (opt-in): needs a mesh identity; without one the group
+    // stays off and /mesh/group simply 404s with the rest of the mesh.
+    let mesh_self_public_url = mesh_config
+        .public_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", args.port));
+    let group_gate: Option<Arc<event_hub::mesh_group::GroupGate>> =
+        if mesh_config.group.enabled() {
+            match &mesh_identity {
+                Some(identity) => {
+                    let persisted = db::mesh::load_group_state(&pool)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+                        mesh_config.group.clone(),
+                        identity.node_id.clone(),
+                        identity.namespace.clone(),
+                        persisted,
+                    ));
+                    gate.set_self(identity.name.clone(), mesh_self_public_url.clone());
+                    info!(
+                        group_id = %mesh_config.group.group_id.as_deref().unwrap_or_default(),
+                        priority = mesh_config.group.priority,
+                        idle_timeout_secs = mesh_config.group.idle_timeout_secs,
+                        "mesh host group enabled (shadow: no execution gating yet)"
+                    );
+                    Some(gate)
+                }
+                None => {
+                    warn!("--mesh-host-group ignored: mesh is disabled (needs --mesh-name/--mesh-token)");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
     // A table (with the secao `topics`) and lida ANTES of the cache: the reconcile creates the topics
     // and the subscribers that faltam, and the `cache.load` logo abaixo already the fetches.
@@ -383,6 +441,7 @@ async fn main() -> Result<()> {
     // daqui, antes de o `encerrar_rx` ser movido para a task do dispatcher.
     let encerrar_rx_scheduler = encerrar_rx.clone();
     let encerrar_rx_mesh = encerrar_rx.clone();
+    let encerrar_rx_group = encerrar_rx.clone();
     let encerrar_rx_pipelines = encerrar_rx.clone();
     let mut dispatcher_task = tokio::spawn(async move {
         dispatcher::run(
@@ -461,6 +520,7 @@ async fn main() -> Result<()> {
         executor: Some(ctx_run),
         mesh: mesh_config.clone(),
         pipeline_worker: Some(pipeline_worker_api),
+        group_gate: group_gate.clone(),
     };
 
     let app = api::router(estado);
@@ -508,6 +568,32 @@ async fn main() -> Result<()> {
         }))
     } else {
         drop(encerrar_rx_mesh);
+        None
+    };
+
+    // Host-group background (settle probe + 5s heartbeat to the leader).
+    // Shadow mode in Task 1: maintains election/directory only.
+    let mut group_task = if let Some(gate) = group_gate.clone() {
+        let http = event_hub::mesh_sync::build_http_client(Duration::from_secs(5))
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let gctx = event_hub::mesh_group::GroupBackgroundContext {
+            pool: pool.clone(),
+            mesh: mesh_config.clone(),
+            gate,
+            http,
+            self_public_url: mesh_self_public_url.clone(),
+            shutdown: encerrar_rx_group,
+        };
+        info!(
+            settle_secs = event_hub::mesh_group::SETTLE_WINDOW.as_secs(),
+            heartbeat_secs = event_hub::mesh_group::HEARTBEAT_INTERVAL.as_secs(),
+            "mesh host group background enabled"
+        );
+        Some(tokio::spawn(async move {
+            event_hub::mesh_group::run_group_background(gctx).await;
+        }))
+    } else {
+        drop(encerrar_rx_group);
         None
     };
 
@@ -622,6 +708,17 @@ async fn main() -> Result<()> {
             Ok(_) => info!("mesh sync encerrado"),
             Err(_) => {
                 warn!("timeout aguardando mesh sync; abortando");
+                tarefa.abort();
+                let _ = tarefa.await;
+            }
+        }
+    }
+
+    if let Some(ref mut tarefa) = group_task {
+        match tokio::time::timeout(Duration::from_secs(5), &mut *tarefa).await {
+            Ok(_) => info!("mesh host group encerrado"),
+            Err(_) => {
+                warn!("timeout aguardando mesh host group; abortando");
                 tarefa.abort();
                 let _ = tarefa.await;
             }

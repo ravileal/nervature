@@ -54,6 +54,10 @@ pub struct AppState {
     /// Shared coordinator used by the activity scheduler and the manual `/pipelines/.../run` API.
     /// `None` in tests that do not trigger pipelines; the binary always fills it.
     pub pipeline_worker: Option<Arc<crate::pipelines::PipelineWorker>>,
+    /// Host-group runtime gate (opt-in via `--mesh-host-group`). `None` when
+    /// group mode is off or in tests that do not exercise it; the binary
+    /// fills it whenever the group is enabled.
+    pub group_gate: Option<Arc<crate::mesh_group::GroupGate>>,
 }
 
 impl AppState {

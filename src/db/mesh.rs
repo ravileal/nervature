@@ -477,3 +477,154 @@ pub async fn list_sync_state(pool: &SqlitePool) -> Result<Vec<SyncStateRow>> {
     .await
     .context("listing mesh sync state")
 }
+
+// ---------------------------------------------------------------------------------------------
+// Host group: persisted runtime snapshot (single row) + pending owner-ack keys.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]
+pub struct GroupPendingRow {
+    pub namespace: String,
+    pub revision_id: String,
+    pub owner_node_id: String,
+    pub since: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct GroupStateRow {
+    node_id: String,
+    group_id: String,
+    role: String,
+    leader_node_id: Option<String>,
+    epoch: i64,
+    state: String,
+    idle_deadline: Option<String>,
+    updated_at: String,
+}
+
+/// Load the single persisted group snapshot, if any.
+pub async fn load_group_state(
+    pool: &SqlitePool,
+) -> Result<Option<crate::mesh_group::PersistedGroupState>> {
+    let row = sqlx::query_as::<_, GroupStateRow>(
+        "SELECT node_id, group_id, role, leader_node_id, epoch, state, idle_deadline, updated_at
+         FROM mesh_group_state LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .context("reading mesh group state")?;
+    Ok(row.map(|r| crate::mesh_group::PersistedGroupState {
+        node_id: r.node_id,
+        group_id: r.group_id,
+        role: r.role,
+        leader_node_id: r.leader_node_id,
+        epoch: u64::try_from(r.epoch).unwrap_or(0),
+        state: r.state,
+        idle_deadline: r.idle_deadline,
+        updated_at: r.updated_at,
+    }))
+}
+
+/// Persist the group snapshot as the single row (replaces any previous row).
+pub async fn save_group_state(
+    pool: &SqlitePool,
+    state: &crate::mesh_group::PersistedGroupState,
+) -> Result<()> {
+    let epoch = i64::try_from(state.epoch).unwrap_or(i64::MAX);
+    sqlx::query(
+        "INSERT INTO mesh_group_state (
+            node_id, group_id, role, leader_node_id, epoch, state, idle_deadline, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET
+            group_id = excluded.group_id,
+            role = excluded.role,
+            leader_node_id = excluded.leader_node_id,
+            epoch = excluded.epoch,
+            state = excluded.state,
+            idle_deadline = excluded.idle_deadline,
+            updated_at = excluded.updated_at",
+    )
+    .bind(&state.node_id)
+    .bind(&state.group_id)
+    .bind(&state.role)
+    .bind(&state.leader_node_id)
+    .bind(epoch)
+    .bind(&state.state)
+    .bind(&state.idle_deadline)
+    .bind(&state.updated_at)
+    .execute(pool)
+    .await
+    .context("saving mesh group state")?;
+    // Keep it a single row even if the node identity changed between saves.
+    sqlx::query("DELETE FROM mesh_group_state WHERE node_id <> ?")
+        .bind(&state.node_id)
+        .execute(pool)
+        .await
+        .context("pruning stale mesh group state rows")?;
+    Ok(())
+}
+
+/// Insert or refresh a pending owner-ack key. `since` is preserved from the
+/// first insert; only `updated_at`/owner refresh on conflict.
+pub async fn upsert_pending(
+    pool: &SqlitePool,
+    key: &crate::mesh_group::PendingKey,
+) -> Result<GroupPendingRow> {
+    let now = mesh::now_rfc3339();
+    let since = key
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| now.clone());
+    sqlx::query(
+        "INSERT INTO mesh_group_pending (namespace, revision_id, owner_node_id, since, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(namespace, revision_id) DO UPDATE SET
+            owner_node_id = CASE WHEN excluded.owner_node_id = ''
+                THEN mesh_group_pending.owner_node_id ELSE excluded.owner_node_id END,
+            updated_at = excluded.updated_at",
+    )
+    .bind(&key.namespace)
+    .bind(&key.revision_id)
+    .bind(&key.owner_node_id)
+    .bind(&since)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .context("upserting mesh group pending")?;
+
+    sqlx::query_as::<_, GroupPendingRow>(
+        "SELECT namespace, revision_id, owner_node_id, since, updated_at
+         FROM mesh_group_pending WHERE namespace = ? AND revision_id = ?",
+    )
+    .bind(&key.namespace)
+    .bind(&key.revision_id)
+    .fetch_one(pool)
+    .await
+    .context("reading mesh group pending after upsert")
+}
+
+pub async fn list_pending(pool: &SqlitePool) -> Result<Vec<GroupPendingRow>> {
+    sqlx::query_as::<_, GroupPendingRow>(
+        "SELECT namespace, revision_id, owner_node_id, since, updated_at
+         FROM mesh_group_pending ORDER BY since ASC, namespace ASC, revision_id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .context("listing mesh group pending")
+}
+
+pub async fn delete_pending(pool: &SqlitePool, namespace: &str, revision_id: &str) -> Result<bool> {
+    let res = sqlx::query(
+        "DELETE FROM mesh_group_pending WHERE namespace = ? AND revision_id = ?",
+    )
+    .bind(namespace)
+    .bind(revision_id)
+    .execute(pool)
+    .await
+    .context("deleting mesh group pending")?;
+    Ok(res.rows_affected() > 0)
+}

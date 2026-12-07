@@ -61,6 +61,7 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
         stream: event_hub::stream::StreamHub::new(),
         executor: Some(ctx),
         mesh: event_hub::mesh::MeshConfig::default(),
+        group_gate: None,
         pipeline_worker: None,
     })
 }

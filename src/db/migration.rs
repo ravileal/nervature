@@ -210,6 +210,27 @@ CREATE TABLE IF NOT EXISTS mesh_sync_state (
     detail TEXT,
     PRIMARY KEY(peer_node_id, namespace)
 );
+-- Host group (opt-in): single-row snapshot of this node's group runtime state
+-- (restart consistency/debug; in-memory GroupGate is authoritative at runtime)
+-- plus owner-first pending config keys awaiting the owner's ack.
+CREATE TABLE IF NOT EXISTS mesh_group_state (
+    node_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    leader_node_id TEXT,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL,
+    idle_deadline TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mesh_group_pending (
+    namespace TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    owner_node_id TEXT NOT NULL DEFAULT '',
+    since TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(namespace, revision_id)
+);
 
 -- M2a pipelines: the declarative definition (`pipelines`, upserted by slug) and the durable
 -- execution history. Status vocabulary:
