@@ -242,6 +242,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
                 status: "ignored",
                 summary_json: None,
                 error: Some("deleted_ref"),
+                config_body: None,
             },
         )
         .await?;
@@ -265,6 +266,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
                 status: "ignored",
                 summary_json: None,
                 error: Some("no_mapping"),
+                config_body: None,
             },
         )
         .await?;
@@ -286,6 +288,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
                 status: "ignored",
                 summary_json: None,
                 error: Some("mapping_disabled"),
+                config_body: None,
             },
         )
         .await?;
@@ -310,6 +313,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
                 status: "deduped",
                 summary_json: None,
                 error: None,
+                config_body: None,
             },
         )
         .await?;
@@ -348,6 +352,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
                     status: "error",
                     summary_json: None,
                     error: Some(&err),
+                    config_body: None,
                 },
             )
             .await?;
@@ -383,6 +388,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
                 status: "error",
                 summary_json: None,
                 error: Some(&err),
+                config_body: None,
             },
         )
         .await?;
@@ -407,6 +413,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
     match crate::repo_config::apply_text(pool, &mapping.namespace, &fetched.content, false, false).await {
         Ok(report) => {
             let summary_json = serde_json::to_string(&report.summary).ok();
+            let config_body = config_sync::storable_config_body("applied", &fetched.content);
             let _run = config_sync::insert_sync_run(
                 pool,
                 &NewConfigSyncRun {
@@ -419,6 +426,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
                     status: "applied",
                     summary_json: summary_json.as_deref(),
                     error: None,
+                    config_body,
                 },
             )
             .await?;
@@ -453,6 +461,7 @@ pub async fn sync_github_push<F: ConfigFetcher + Sync>(
                     status: "error",
                     summary_json: None,
                     error: Some(&err),
+                    config_body: None,
                 },
             )
             .await?;

@@ -82,6 +82,10 @@ pub fn router(state: AppState) -> Router {
         .route("/run", post(run_command))
         // Apply a versioned repo-owned config file into a namespace (dry-run supported).
         .route("/config/apply", post(apply_repo_config))
+        .route("/config/plan", post(plan_repo_config))
+        .route("/config/rollback", post(rollback_repo_config))
+        .route("/config/status", get(config_status))
+        .route("/config/sync-runs", get(list_config_sync_runs))
         .route("/config/mappings", get(list_config_mappings).post(upsert_config_mapping))
         .route("/config/mappings/{id}", axum::routing::delete(delete_config_mapping))
         .route("/config/sync/github", post(sync_github_config))
@@ -127,20 +131,207 @@ async fn apply_repo_config(
     headers: HeaderMap,
     Json(body): Json<ApplyRepoConfigRequest>,
 ) -> (StatusCode, Json<Value>) {
-    // Mutating endpoint: require mesh token when configured.
-    if let Some(expected) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let provided = headers
-            .get("x-mesh-token")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if provided != expected {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})));
-        }
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
     }
-    match crate::repo_config::apply_text(&state.pool, &body.namespace, &body.config, body.dry_run, body.prune).await {
-        Ok(report) => (StatusCode::OK, Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"ok":true})))),
+    match crate::repo_config::apply_text(
+        &state.pool,
+        &body.namespace,
+        &body.config,
+        body.dry_run,
+        body.prune,
+    )
+    .await
+    {
+        Ok(report) => {
+            // Record manual applies (non-dry-run) so they appear in history and can be rolled back.
+            if !body.dry_run {
+                let summary_json = serde_json::to_string(&report.summary).ok();
+                let sha = format!("manual:{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
+                let run = crate::db::config_sync::insert_sync_run(
+                    &state.pool,
+                    &crate::db::config_sync::NewConfigSyncRun {
+                        provider: "manual",
+                        repo: &format!("manual/{}", body.namespace.trim()),
+                        namespace: &report.namespace,
+                        ref_name: None,
+                        sha: &sha,
+                        config_path: None,
+                        status: "applied",
+                        summary_json: summary_json.as_deref(),
+                        error: None,
+                        config_body: crate::db::config_sync::storable_config_body("applied", &body.config),
+                    },
+                )
+                .await;
+                if let Err(e) = run {
+                    return error_internal(&e);
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"ok":true}))),
+            )
+        }
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct PlanRepoConfigRequest {
+    namespace: String,
+    /// The config file content (YAML or JSON).
+    config: String,
+    /// Accepted for compatibility but ignored: /config/plan always runs as dry-run.
+    #[serde(default)]
+    dry_run: bool,
+    /// Accepted for compatibility but ignored: plan never prunes.
+    #[serde(default)]
+    prune: bool,
+}
+
+async fn plan_repo_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PlanRepoConfigRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    // Accepted for compatibility; plan always forces dry_run=true, prune=false.
+    let _ = (body.dry_run, body.prune);
+    match crate::repo_config::apply_text(&state.pool, &body.namespace, &body.config, true, false).await {
+        Ok(report) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"ok":true}))),
+        ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RollbackRepoConfigRequest {
+    namespace: String,
+}
+
+async fn rollback_repo_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RollbackRepoConfigRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let namespace = body.namespace.trim();
+    if namespace.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"namespace is required"})),
+        );
+    }
+    let run = match crate::db::config_sync::latest_applied_with_body(&state.pool, namespace).await {
+        Ok(r) => r,
+        Err(e) => return error_internal(&e),
+    };
+    let Some(run) = run else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"no applied config with stored body found for namespace", "namespace": namespace})),
+        );
+    };
+    let config_body = run.config_body.clone().unwrap_or_default();
+    match crate::repo_config::apply_text(&state.pool, namespace, &config_body, false, false).await {
+        Ok(report) => {
+            let summary_json = serde_json::to_string(&report.summary).ok();
+            let sha = format!("rollback:{}:{}", run.id, chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
+            let rollback_run = crate::db::config_sync::insert_sync_run(
+                &state.pool,
+                &crate::db::config_sync::NewConfigSyncRun {
+                    provider: "rollback",
+                    repo: &run.repo,
+                    namespace,
+                    ref_name: run.ref_name.as_deref(),
+                    sha: &sha,
+                    config_path: run.config_path.as_deref(),
+                    status: "applied",
+                    summary_json: summary_json.as_deref(),
+                    error: None,
+                    config_body: crate::db::config_sync::storable_config_body("applied", &config_body),
+                },
+            )
+            .await;
+            let rollback_run_id = match rollback_run {
+                Ok(r) => Some(r.id),
+                Err(e) => return error_internal(&e),
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "namespace": namespace,
+                    "rolled_back_to_run_id": run.id,
+                    "rolled_back_to_sha": run.sha,
+                    "rolled_back_to_created_at": run.created_at,
+                    "run_id": rollback_run_id,
+                    "summary": report.summary,
+                    "changed": report.changed
+                })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string(), "rolled_back_to_run_id": run.id}))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ListSyncRunsQuery {
+    limit: Option<i64>,
+    namespace: Option<String>,
+    repo: Option<String>,
+}
+
+async fn list_config_sync_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListSyncRunsQuery>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let namespace = query.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let repo = query.repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match crate::db::config_sync::list_sync_runs(
+        &state.pool,
+        crate::db::config_sync::SyncRunFilter { namespace, repo, limit },
+    )
+    .await
+    {
+        Ok(runs) => (StatusCode::OK, Json(json!({ "runs": runs, "limit": limit }))),
+        Err(e) => error_internal(&e),
+    }
+}
+
+async fn config_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let counts = match crate::db::config_sync::count_runs_by_status(&state.pool).await {
+        Ok(v) => v,
+        Err(e) => return error_internal(&e),
+    };
+    let last_runs = match crate::db::config_sync::last_runs_by_target(&state.pool).await {
+        Ok(v) => v,
+        Err(e) => return error_internal(&e),
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "counts_by_status": counts,
+            "last_runs_by_target": last_runs,
+        })),
+    )
 }
 
 #[derive(Debug, Deserialize)]

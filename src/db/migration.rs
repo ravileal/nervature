@@ -271,6 +271,7 @@ CREATE TABLE IF NOT EXISTS config_sync_runs (
     status TEXT NOT NULL,
     summary_json TEXT,
     error TEXT,
+    config_body TEXT,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_config_sync_runs_dedupe
@@ -508,6 +509,8 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     add_column(pool, "subscribers", "docker", "INTEGER NOT NULL DEFAULT 0").await?;
     // Per-subscriber env (M2d): JSON array of hub env var names.
     add_column(pool, "subscribers", "env", "TEXT NOT NULL DEFAULT '[]'").await?;
+    // Fase 3: stores applied config body for rollback (only when applied and small enough).
+    add_column(pool, "config_sync_runs", "config_body", "TEXT").await?;
     Ok(())
 }
 
