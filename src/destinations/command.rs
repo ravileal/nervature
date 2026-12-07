@@ -323,6 +323,22 @@ fn executor_mounts(
     }
 }
 
+fn executor_host_config(config: &ExecutorConfig, docker_access: bool, data_dir: Option<&str>) -> HostConfig {
+    let limits = config.limits.read().unwrap_or_else(|e| e.into_inner()).clone();
+    HostConfig {
+        auto_remove: Some(false),
+        network_mode: if config.network.is_empty() {
+            None
+        } else {
+            Some(config.network.clone())
+        },
+        mounts: executor_mounts(config, docker_access, data_dir),
+        memory: limits.memory_bytes(),
+        nano_cpus: limits.nano_cpus(),
+        ..Default::default()
+    }
+}
+
 async fn docker_run(
     docker: &Docker,
     config: &ExecutorConfig,
@@ -335,16 +351,7 @@ async fn docker_run(
 ) -> ExecRun {
     let start = Instant::now();
 
-    let host_config = HostConfig {
-        auto_remove: Some(false),
-        network_mode: if config.network.is_empty() {
-            None
-        } else {
-            Some(config.network.clone())
-        },
-        mounts: executor_mounts(config, docker_access, data_dir),
-        ..Default::default()
-    };
+    let host_config = executor_host_config(config, docker_access, data_dir);
     let body = Config {
         image: Some(config.image.clone()),
         cmd: Some(vec![command.to_string()]),
@@ -663,7 +670,9 @@ fn failure(motivo: &str) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{coletar_env_executor, executor_mounts, scripts_mount, ExecutorConfig};
+    use super::{
+        coletar_env_executor, executor_host_config, executor_mounts, scripts_mount, ExecutorConfig,
+    };
     use bollard::models::MountTypeEnum;
 
     fn executor_config(scripts: &str, stack_dir: &str, socket: &str) -> ExecutorConfig {
@@ -676,6 +685,9 @@ mod tests {
             scripts: scripts.to_string(),
             stack_dir: stack_dir.to_string(),
             run_timeout_max_ms: 60000,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                crate::destinations::ExecutorLimits::default(),
+            )),
         }
     }
 
@@ -753,6 +765,31 @@ mod tests {
         assert_eq!(mounts[2].target.as_deref(), Some("/stack"));
         assert_eq!(mounts[2].typ, Some(MountTypeEnum::BIND));
         assert_eq!(mounts[2].read_only, Some(true));
+    }
+
+    #[test]
+    fn executor_host_config_applies_resource_limits_when_set() {
+        let config = executor_config("/srv/commands", "/srv/stack", "/var/run/docker.sock");
+        *config.limits.write().unwrap() = crate::destinations::ExecutorLimits {
+            memory_mb: Some(512),
+            cpus: Some(1.5),
+        };
+
+        let host = executor_host_config(&config, false, None);
+
+        assert_eq!(host.memory, Some(512 * 1024 * 1024));
+        assert_eq!(host.nano_cpus, Some(1_500_000_000));
+        assert_eq!(host.auto_remove, Some(false));
+    }
+
+    #[test]
+    fn executor_host_config_omits_limits_when_unset() {
+        let config = executor_config("/srv/commands", "/srv/stack", "/var/run/docker.sock");
+
+        let host = executor_host_config(&config, false, None);
+
+        assert_eq!(host.memory, None);
+        assert_eq!(host.nano_cpus, None);
     }
 
     #[test]
