@@ -309,6 +309,7 @@ pub enum RevisionStatus {
     Superseded,
     Conflict,
     Rejected,
+    PendingOwnerAck,
 }
 
 impl RevisionStatus {
@@ -318,6 +319,7 @@ impl RevisionStatus {
             Self::Superseded => "superseded",
             Self::Conflict => "conflict",
             Self::Rejected => "rejected",
+            Self::PendingOwnerAck => "pending_owner_ack",
         }
     }
 
@@ -327,6 +329,7 @@ impl RevisionStatus {
             "superseded" => Some(Self::Superseded),
             "conflict" => Some(Self::Conflict),
             "rejected" => Some(Self::Rejected),
+            "pending_owner_ack" => Some(Self::PendingOwnerAck),
             _ => None,
         }
     }
@@ -341,6 +344,7 @@ pub enum RevisionClassification {
     SchemaTooNew,
     BadSignature,
     BadHash,
+    PendingOwnerAck,
 }
 
 impl RevisionClassification {
@@ -352,6 +356,7 @@ impl RevisionClassification {
             Self::SchemaTooNew => "schema_too_new",
             Self::BadSignature => "bad_signature",
             Self::BadHash => "bad_hash",
+            Self::PendingOwnerAck => "pending_owner_ack",
         }
     }
 }

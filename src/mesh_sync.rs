@@ -158,28 +158,28 @@ struct PeerRevisionView {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct IngestRevisionBody {
-    revision_id: String,
-    namespace: String,
-    author_node_id: String,
-    prev_hash: String,
-    body_hash: String,
-    body_json: String,
-    schema_version: i64,
-    app_version: String,
-    signature: String,
-    created_at: String,
+pub(crate) struct IngestRevisionBody {
+    pub revision_id: String,
+    pub namespace: String,
+    pub author_node_id: String,
+    pub prev_hash: String,
+    pub body_hash: String,
+    pub body_json: String,
+    pub schema_version: i64,
+    pub app_version: String,
+    pub signature: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
-struct IngestResponse {
+pub(crate) struct IngestResponse {
     #[serde(default)]
-    classification: String,
+    pub classification: String,
     #[serde(default)]
-    stored: bool,
+    pub stored: bool,
     #[serde(default)]
-    applied: bool,
+    pub applied: bool,
 }
 
 pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
@@ -291,7 +291,7 @@ async fn get_peer_revisions(
     serde_json::from_str(&body).context("parsing revisions json")
 }
 
-async fn post_revision_to_peer(
+pub(crate) async fn post_revision_to_peer(
     http: &reqwest::Client,
     base_url: &str,
     namespace: &str,
@@ -317,11 +317,23 @@ async fn post_revision_to_peer(
     serde_json::from_str(&body).context("parsing ingest response json")
 }
 
+pub(crate) async fn push_revision_row_to_base(
+    http: &reqwest::Client,
+    peer_base: &str,
+    token: &Option<String>,
+    row: &db::mesh::RevisionRow,
+) -> Result<IngestResponse> {
+    let base = peer_base.trim().trim_end_matches('/');
+    let body = revision_to_ingest_body(row);
+    post_revision_to_peer(http, base, &row.namespace, token, &body).await
+}
+
 #[derive(Clone)]
 pub struct SyncContext {
     pub pool: SqlitePool,
     pub mesh: crate::mesh::MeshConfig,
     pub routes: Option<std::sync::Arc<crate::routes::EventsConfig>>,
+    pub gate: Option<std::sync::Arc<crate::mesh_group::GroupGate>>,
 }
 
 fn manifest_to_events_config(manifest: &mesh::ConfigManifest) -> crate::routes::EventsConfig {
@@ -336,6 +348,120 @@ fn manifest_to_events_config(manifest: &mesh::ConfigManifest) -> crate::routes::
 
 fn mode_allows_apply(mode: &str) -> bool {
     mode == "apply"
+}
+
+pub(crate) async fn finalize_pending_owner_ack(
+    ctx: &SyncContext,
+    namespace: &str,
+    revision_id: &str,
+) -> Result<bool> {
+    let Some(row) = db::mesh::get_revision(&ctx.pool, revision_id).await? else {
+        return Ok(false);
+    };
+    if row.status != RevisionStatus::PendingOwnerAck.as_str() || row.namespace != namespace {
+        return Ok(false);
+    }
+    // Apply before promotion: a failed apply keeps the revision pending so
+    // the next round retries (no head advance, no pending deletion).
+    let _ = apply_revision_if_allowed(ctx, namespace, &row).await?;
+    db::mesh::mark_revision_status(&ctx.pool, revision_id, RevisionStatus::Active.as_str()).await?;
+    db::mesh::supersede_active_heads(&ctx.pool, namespace, revision_id).await?;
+    db::mesh::delete_pending(&ctx.pool, namespace, revision_id).await?;
+    info!(namespace = namespace, revision_id = revision_id, "mesh pending_owner_ack finalized");
+    Ok(true)
+}
+
+async fn revision_is_active_on_peer(
+    http: &reqwest::Client,
+    peer_base: &str,
+    namespace: &str,
+    revision_id: &str,
+    token: &Option<String>,
+) -> bool {
+    let Ok(revisions) = get_peer_revisions(http, peer_base, namespace, None, token).await else {
+        return false;
+    };
+    revisions
+        .iter()
+        .any(|r| r.revision_id == revision_id && r.status == "active")
+}
+
+pub async fn run_pending_finalize_round(ctx: &SyncContext, http: &reqwest::Client) {
+    let pending = match db::mesh::list_pending(&ctx.pool).await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(error = %e, "mesh pending finalize: failed to list pending keys");
+            return;
+        }
+    };
+    for p in pending {
+        let owner_base = if let Some(gate) = ctx.gate.as_ref() {
+            gate.directory()
+                .into_iter()
+                .find(|m| m.node_id == p.owner_node_id)
+                .map(|m| m.public_url)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let owner_base = if owner_base.trim().is_empty() {
+            match db::mesh::list_peers(&ctx.pool).await {
+                Ok(peers) => peers
+                    .into_iter()
+                    .find(|r| r.node_id == p.owner_node_id)
+                    .map(|r| r.base_url)
+                    .unwrap_or_default(),
+                Err(_) => String::new(),
+            }
+        } else {
+            owner_base
+        };
+        let owner_base = owner_base.trim().trim_end_matches('/').to_string();
+        if owner_base.is_empty() {
+            continue;
+        }
+
+        let head = match get_peer_head(http, &owner_base, &p.namespace, &ctx.mesh.token).await {
+            Ok(v) => v,
+            Err(_) => continue, // owner unreachable => pending persists
+        };
+        let owner_has_it = match head {
+            Some(h) if h.revision_id == p.revision_id => true,
+            Some(_) => {
+                revision_is_active_on_peer(
+                    http,
+                    &owner_base,
+                    &p.namespace,
+                    &p.revision_id,
+                    &ctx.mesh.token,
+                )
+                .await
+            }
+            None => false,
+        };
+        if !owner_has_it {
+            continue;
+        }
+        match finalize_pending_owner_ack(ctx, &p.namespace, &p.revision_id).await {
+            Ok(true) => {
+                if let Some(gate) = ctx.gate.as_ref() {
+                    gate.remove_pending_key(&p.namespace, &p.revision_id);
+                }
+            }
+            Ok(false) => {
+                let _ = db::mesh::delete_pending(&ctx.pool, &p.namespace, &p.revision_id).await;
+                if let Some(gate) = ctx.gate.as_ref() {
+                    gate.remove_pending_key(&p.namespace, &p.revision_id);
+                }
+            }
+            Err(e) => {
+                warn!(
+                    error = %e, namespace = %p.namespace, revision_id = %p.revision_id,
+                    "mesh pending finalize failed"
+                );
+            }
+        }
+    }
 }
 
 async fn apply_revision_if_allowed(
@@ -393,8 +519,52 @@ async fn apply_revision_if_allowed(
     Ok(true)
 }
 
+async fn record_pending_owner_ack_sync(
+    ctx: &SyncContext,
+    http: &reqwest::Client,
+    owner: &crate::mesh_group::MemberInfo,
+    row: &db::mesh::RevisionRow,
+) {
+    let key = crate::mesh_group::PendingKey {
+        namespace: row.namespace.clone(),
+        revision_id: row.revision_id.clone(),
+        owner_node_id: owner.node_id.clone(),
+        since: Some(row.created_at.clone()),
+    };
+    if let Err(e) = db::mesh::upsert_pending(&ctx.pool, &key).await {
+        warn!(error = %e, namespace = %row.namespace, revision_id = %row.revision_id,
+            "mesh sync owner-first gate: failed to persist pending key");
+    }
+    let epoch = if let Some(gate) = ctx.gate.as_ref() {
+        gate.upsert_pending_key(key.clone());
+        gate.epoch()
+    } else {
+        0
+    };
+    let base = owner.public_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return;
+    }
+    let wake = crate::mesh_group::WakeRequest {
+        reason: crate::mesh_group::WakeReason::Config,
+        responsibility: format!("config:{}", row.namespace),
+        request_id: format!("config:{}:{}", row.namespace, row.revision_id),
+        epoch,
+    };
+    let mut req = http.post(format!("{base}/mesh/group/wake")).json(&wake);
+    if let Some(t) = auth_header_value(&ctx.mesh.token) {
+        req = req.header("x-mesh-token", t);
+    }
+    let _ = req.send().await;
+    if let Err(e) = push_revision_row_to_base(http, base, &ctx.mesh.token, row).await {
+        warn!(error = %e, namespace = %row.namespace, revision_id = %row.revision_id,
+            "mesh sync owner-first gate: failed to push pending revision to owner");
+    }
+}
+
 async fn ingest_revision_locally(
     ctx: &SyncContext,
+    http: &reqwest::Client,
     rev: &PeerRevisionView,
 ) -> Result<(RevisionClassification, bool, bool)> {
     let token = ctx.mesh.token.clone().unwrap_or_default();
@@ -415,9 +585,23 @@ async fn ingest_revision_locally(
     };
     let classification = mesh::classify_revision(&input, &rev.created_at, &token, head_hash, known);
 
-    let stored_status = match classification {
+    let foreign_owner = if matches!(classification, RevisionClassification::AcceptedFastForward) {
+        ctx.gate
+            .as_ref()
+            .and_then(|g| g.foreign_owner_for_namespace(&rev.namespace))
+    } else {
+        None
+    };
+    let effective_classification = if foreign_owner.is_some() {
+        RevisionClassification::PendingOwnerAck
+    } else {
+        classification
+    };
+
+    let stored_status = match effective_classification {
         RevisionClassification::AcceptedFastForward => Some(RevisionStatus::Active.as_str()),
         RevisionClassification::Conflict => Some(RevisionStatus::Conflict.as_str()),
+        RevisionClassification::PendingOwnerAck => Some(RevisionStatus::PendingOwnerAck.as_str()),
         _ => None,
     };
 
@@ -439,12 +623,24 @@ async fn ingest_revision_locally(
         };
         db::mesh::insert_revision(&ctx.pool, &new_rev).await?;
         stored = true;
-        if matches!(classification, RevisionClassification::AcceptedFastForward) {
+        if matches!(effective_classification, RevisionClassification::PendingOwnerAck) {
+            if let (Some(owner), Some(row)) = (
+                foreign_owner.as_ref(),
+                db::mesh::get_revision(&ctx.pool, &rev.revision_id).await?,
+            ) {
+                record_pending_owner_ack_sync(ctx, http, owner, &row).await;
+            }
+            warn!(
+                namespace = %rev.namespace,
+                revision_id = %rev.revision_id,
+                "mesh sync: revision gated as pending_owner_ack (owner-first)"
+            );
+        } else if matches!(effective_classification, RevisionClassification::AcceptedFastForward) {
             db::mesh::supersede_active_heads(&ctx.pool, &rev.namespace, &rev.revision_id).await?;
             if let Some(row) = db::mesh::get_revision(&ctx.pool, &rev.revision_id).await? {
                 applied = apply_revision_if_allowed(ctx, &rev.namespace, &row).await?;
             }
-        } else if matches!(classification, RevisionClassification::Conflict) {
+        } else if matches!(effective_classification, RevisionClassification::Conflict) {
             warn!(
                 namespace = %rev.namespace,
                 revision_id = %rev.revision_id,
@@ -454,10 +650,10 @@ async fn ingest_revision_locally(
         }
     }
 
-    Ok((classification, stored, applied))
+    Ok((effective_classification, stored, applied))
 }
 
-fn revision_to_ingest_body(row: &db::mesh::RevisionRow) -> IngestRevisionBody {
+pub(crate) fn revision_to_ingest_body(row: &db::mesh::RevisionRow) -> IngestRevisionBody {
     IngestRevisionBody {
         revision_id: row.revision_id.clone(),
         namespace: row.namespace.clone(),
@@ -484,13 +680,16 @@ async fn pull_missing(
     let mut pulled = 0usize;
     let mut last_issue: Option<String> = None;
     for rev in &revisions {
-        let (classification, stored, _applied) = ingest_revision_locally(ctx, rev).await?;
+        let (classification, stored, _applied) = ingest_revision_locally(ctx, http, rev).await?;
         if stored {
             pulled += 1;
         }
         match classification {
             RevisionClassification::Conflict => {
                 last_issue = Some(format!("conflict:{}", rev.revision_id));
+            }
+            RevisionClassification::PendingOwnerAck => {
+                last_issue = Some(format!("pending_owner_ack:{}", rev.revision_id));
             }
             RevisionClassification::SchemaTooNew
             | RevisionClassification::BadSignature
@@ -638,9 +837,13 @@ pub async fn fanout_revision(
 }
 
 fn classify_issue_status(issue: &Option<String>) -> Option<&'static str> {
-    let Some(issue) = issue else { return None; };
+    let Some(issue) = issue else {
+        return None;
+    };
     if issue.starts_with("conflict:") || issue.starts_with("peer_conflict:") {
         Some("conflict")
+    } else if issue.starts_with("pending_owner_ack:") {
+        Some("pending_owner_ack")
     } else if issue.starts_with("schema_too_new:")
         || issue.starts_with("bad_signature:")
         || issue.starts_with("bad_hash:")
@@ -842,6 +1045,10 @@ pub async fn run_round(ctx: &SyncContext) -> SyncSummary {
             };
         }
     };
+
+    // Owner-first ack/finalize: if the owner has the revision active, promote
+    // the local pending_owner_ack copy into the normal apply/sync cycle.
+    run_pending_finalize_round(ctx, &http).await;
 
     let peers = match db::mesh::list_peers(&ctx.pool).await {
         Ok(v) => v,
@@ -1184,6 +1391,7 @@ mod tests {
                 ..Default::default()
             },
             routes: None,
+            gate: None,
         };
         let summary = run_round(&ctx).await;
         assert!(summary.ok);

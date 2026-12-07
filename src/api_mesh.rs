@@ -408,6 +408,18 @@ async fn resolve_group_gate(
         identity.name.clone(),
         state.mesh.public_url.clone().unwrap_or_default(),
     );
+    if let Ok(rows) = db::mesh::list_pending(&state.pool).await {
+        gate.replace_pending_keys(
+            rows.into_iter()
+                .map(|r| crate::mesh_group::PendingKey {
+                    namespace: r.namespace,
+                    revision_id: r.revision_id,
+                    owner_node_id: r.owner_node_id,
+                    since: Some(r.since),
+                })
+                .collect(),
+        );
+    }
     Ok(gate)
 }
 
@@ -422,6 +434,18 @@ fn group_discovery_json(
             "public_url": m.public_url,
         })
     });
+    let pending = gate.pending();
+    let pending_configs: Vec<Value> = pending
+        .iter()
+        .map(|p| {
+            json!({
+                "namespace": p.namespace,
+                "revision_id": p.revision_id,
+                "owner_node_id": p.owner_node_id,
+                "since": p.since,
+            })
+        })
+        .collect();
     json!({
         "group_id": group_id,
         "leader": leader,
@@ -429,7 +453,8 @@ fn group_discovery_json(
         "members": gate.directory(),
         "self_node_id": gate.node_id(),
         "state": gate.state().as_str(),
-        "pending": gate.pending(),
+        "pending": pending,
+        "pending_configs": pending_configs,
         "missed_schedules": gate.missed_schedules(),
     })
 }
@@ -470,13 +495,14 @@ async fn post_group_heartbeat(
     };
     let pending_in = hb.pending.clone();
     gate.apply_heartbeat(hb);
-    // Persist pending owner-ack keys seen in the heartbeat (best-effort:
-    // the in-memory directory remains authoritative for this response).
+    // Persist and merge pending owner-ack keys seen in the heartbeat so the
+    // leader's status/UI exposes them (gossip) and restarts can recover them.
     for p in &pending_in {
         if let Err(e) = db::mesh::upsert_pending(&state.pool, p).await {
             warn!(error = %e, namespace = %p.namespace, revision_id = %p.revision_id,
                 "mesh group: failed to persist pending key from heartbeat");
         }
+        gate.upsert_pending_key(p.clone());
     }
     if gate.state() == crate::mesh_group::GroupRuntime::Leader {
         if let Err(e) = db::mesh::save_group_state(&state.pool, &gate.snapshot()).await {
@@ -1326,6 +1352,80 @@ async fn get_revisions(
     }
 }
 
+async fn gate_foreign_owner(
+    state: &AppState,
+    namespace: &str,
+) -> Option<crate::mesh_group::MemberInfo> {
+    if !state.mesh.group.enabled() {
+        return None;
+    }
+    let gate = resolve_group_gate(state).await.ok()?;
+    gate.foreign_owner_for_namespace(namespace)
+}
+
+async fn record_pending_owner_ack(
+    state: &AppState,
+    owner: &crate::mesh_group::MemberInfo,
+    row: &db::mesh::RevisionRow,
+) {
+    let key = crate::mesh_group::PendingKey {
+        namespace: row.namespace.clone(),
+        revision_id: row.revision_id.clone(),
+        owner_node_id: owner.node_id.clone(),
+        since: Some(row.created_at.clone()),
+    };
+    if let Err(e) = db::mesh::upsert_pending(&state.pool, &key).await {
+        warn!(
+            error = %e, namespace = %row.namespace, revision_id = %row.revision_id,
+            "mesh owner-first gate: failed to persist pending key"
+        );
+    }
+    let epoch = if let Ok(gate) = resolve_group_gate(state).await {
+        gate.upsert_pending_key(key.clone());
+        gate.epoch()
+    } else {
+        0
+    };
+
+    let http = state.http.clone();
+    let mesh_cfg = state.mesh.clone();
+    let owner = owner.clone();
+    let row = row.clone();
+    tokio::spawn(async move {
+        let base = owner.public_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return;
+        }
+        // Wake the owner so it can apply its own namespace revision.
+        let wake = crate::mesh_group::WakeRequest {
+            reason: crate::mesh_group::WakeReason::Config,
+            responsibility: format!("config:{}", row.namespace),
+            request_id: format!("config:{}:{}", row.namespace, row.revision_id),
+            epoch,
+        };
+        let mut req = http.post(format!("{base}/mesh/group/wake")).json(&wake);
+        if let Some(t) = mesh_cfg.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            req = req.header("x-mesh-token", t);
+        }
+        let _ = req.send().await;
+
+        // Push the pending revision to the owner.
+        if let Err(e) = crate::mesh_sync::push_revision_row_to_base(
+            &http,
+            base,
+            &mesh_cfg.token,
+            &row,
+        )
+        .await
+        {
+            warn!(
+                error = %e, namespace = %row.namespace, revision_id = %row.revision_id,
+                "mesh owner-first gate: failed to push pending revision to owner"
+            );
+        }
+    });
+}
+
 async fn ingest_revision(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1368,9 +1468,25 @@ async fn ingest_revision(
     let created_at = req.created_at.clone().unwrap_or_default();
     let classification = mesh::classify_revision(&input, &created_at, &token, head_hash, known);
 
-    let stored_status = match classification {
+    // Owner-first gate (group mode): a valid fast-forward for a namespace owned
+    // by another group member is stored as pending_owner_ack, not applied, and
+    // the owner is woken + receives the revision. Owner=self or no group owner
+    // keeps the normal flow.
+    let foreign_owner = if matches!(classification, RevisionClassification::AcceptedFastForward) {
+        gate_foreign_owner(&state, &namespace_path).await
+    } else {
+        None
+    };
+    let effective_classification = if foreign_owner.is_some() {
+        RevisionClassification::PendingOwnerAck
+    } else {
+        classification
+    };
+
+    let stored_status = match effective_classification {
         RevisionClassification::AcceptedFastForward => Some(RevisionStatus::Active.as_str()),
         RevisionClassification::Conflict => Some(RevisionStatus::Conflict.as_str()),
+        RevisionClassification::PendingOwnerAck => Some(RevisionStatus::PendingOwnerAck.as_str()),
         _ => None,
     };
 
@@ -1402,7 +1518,22 @@ async fn ingest_revision(
         match db::mesh::insert_revision(&state.pool, &new_rev).await {
             Ok(_) => {
                 stored = true;
-                if matches!(classification, RevisionClassification::AcceptedFastForward) {
+                if matches!(effective_classification, RevisionClassification::PendingOwnerAck) {
+                    let row = match db::mesh::get_revision(&state.pool, &req.revision_id).await {
+                        Ok(Some(v)) => v,
+                        Ok(None) => return internal(&"revision missing after insert"),
+                        Err(e) => return internal(&e),
+                    };
+                    if let Some(owner) = foreign_owner.as_ref() {
+                        record_pending_owner_ack(&state, owner, &row).await;
+                    }
+                    warn!(
+                        namespace = %namespace_path,
+                        revision_id = %req.revision_id,
+                        owner = ?foreign_owner.as_ref().map(|o| o.node_id.as_str()),
+                        "mesh revision gated as pending_owner_ack (owner-first)"
+                    );
+                } else if matches!(effective_classification, RevisionClassification::AcceptedFastForward) {
                     if let Err(e) = db::mesh::supersede_active_heads(
                         &state.pool,
                         &namespace_path,
@@ -1436,7 +1567,7 @@ async fn ingest_revision(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 Json(json!({
                                     "error": e,
-                                    "classification": classification.as_str(),
+                                    "classification": effective_classification.as_str(),
                                     "stored": stored,
                                     "applied": false,
                                     "revision_id": req.revision_id,
@@ -1469,7 +1600,7 @@ async fn ingest_revision(
                             "mesh fanout after ingest"
                         );
                     });
-                } else if matches!(classification, RevisionClassification::Conflict) {
+                } else if matches!(effective_classification, RevisionClassification::Conflict) {
                     warn!(
                         namespace = %namespace_path,
                         revision_id = %req.revision_id,
@@ -1512,7 +1643,7 @@ async fn ingest_revision(
     (
         StatusCode::OK,
         Json(json!({
-            "classification": classification.as_str(),
+            "classification": effective_classification.as_str(),
             "stored": stored,
             "applied": applied,
             "revision_id": req.revision_id,
@@ -1532,6 +1663,7 @@ async fn trigger_sync(
         pool: state.pool.clone(),
         mesh: state.mesh.clone(),
         routes: state.routes.clone(),
+        gate: state.group_gate.clone(),
     };
     let summary = crate::mesh_sync::run_round(&ctx).await;
     let body = serde_json::to_value(&summary).unwrap_or_else(|_| json!({"ok": false}));
@@ -1922,6 +2054,148 @@ async fn forward_event_to_owner(
     }
 }
 
+async fn accelerate_and_wait_pending_acks(
+    state: &AppState,
+    gate: &std::sync::Arc<crate::mesh_group::GroupGate>,
+    owners: &[crate::mesh_group::MemberInfo],
+) -> Result<(), Vec<Value>> {
+    let mut pending: Vec<crate::mesh_group::PendingKey> = Vec::new();
+    for o in owners {
+        for p in gate.pending_for_owner(&o.node_id) {
+            pending.push(p);
+        }
+    }
+    if pending.is_empty() {
+        if let Ok(rows) = db::mesh::list_pending(&state.pool).await {
+            for r in rows {
+                if owners.iter().any(|o| o.node_id == r.owner_node_id) {
+                    pending.push(crate::mesh_group::PendingKey {
+                        namespace: r.namespace,
+                        revision_id: r.revision_id,
+                        owner_node_id: r.owner_node_id,
+                        since: Some(r.since),
+                    });
+                }
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    pending.sort_by(|a, b| {
+        (&a.namespace, &a.revision_id, &a.owner_node_id).cmp(&(
+            &b.namespace,
+            &b.revision_id,
+            &b.owner_node_id,
+        ))
+    });
+    pending.dedup_by(|a, b| a.namespace == b.namespace && a.revision_id == b.revision_id);
+
+    let http = &state.http;
+    for p in &pending {
+        if let Ok(Some(row)) = db::mesh::get_revision(&state.pool, &p.revision_id).await {
+            let owner = owners
+                .iter()
+                .find(|o| o.node_id == p.owner_node_id)
+                .cloned()
+                .or_else(|| {
+                    gate.directory()
+                        .into_iter()
+                        .find(|m| m.node_id == p.owner_node_id)
+                });
+            if let Some(owner) = owner {
+                let base = owner.public_url.trim().trim_end_matches('/');
+                if !base.is_empty() {
+                    let _ = crate::mesh_sync::push_revision_row_to_base(
+                        http,
+                        base,
+                        &state.mesh.token,
+                        &row,
+                    )
+                    .await;
+                    let wake = crate::mesh_group::WakeRequest {
+                        reason: crate::mesh_group::WakeReason::Config,
+                        responsibility: format!("config:{}", p.namespace),
+                        request_id: format!("config:{}:{}", p.namespace, p.revision_id),
+                        epoch: gate.epoch(),
+                    };
+                    let mut req = http
+                        .post(format!("{base}/mesh/group/wake"))
+                        .json(&wake);
+                    if let Some(t) = state
+                        .mesh
+                        .token
+                        .as_ref()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        req = req.header("x-mesh-token", t);
+                    }
+                    let _ = req.send().await;
+                }
+            }
+        }
+    }
+
+    let ctx = crate::mesh_sync::SyncContext {
+        pool: state.pool.clone(),
+        mesh: state.mesh.clone(),
+        routes: state.routes.clone(),
+        gate: Some(gate.clone()),
+    };
+    for _ in 0..20 {
+        crate::mesh_sync::run_pending_finalize_round(&ctx, http).await;
+        let mut still = Vec::new();
+        for p in &pending {
+            let exists = db::mesh::list_pending(&state.pool)
+                .await
+                .ok()
+                .map(|rows| {
+                    rows.iter().any(|r| {
+                        r.namespace == p.namespace && r.revision_id == p.revision_id
+                    })
+                })
+                .unwrap_or(false);
+            if exists {
+                still.push(p.clone());
+            } else {
+                gate.remove_pending_key(&p.namespace, &p.revision_id);
+            }
+        }
+        if still.is_empty() {
+            return Ok(());
+        }
+        pending = still;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+
+    crate::mesh_sync::run_pending_finalize_round(&ctx, http).await;
+    let mut still: Vec<Value> = Vec::new();
+    if let Ok(rows) = db::mesh::list_pending(&state.pool).await {
+        for r in rows {
+            if owners.iter().any(|o| o.node_id == r.owner_node_id) {
+                gate.upsert_pending_key(crate::mesh_group::PendingKey {
+                    namespace: r.namespace.clone(),
+                    revision_id: r.revision_id.clone(),
+                    owner_node_id: r.owner_node_id.clone(),
+                    since: Some(r.since.clone()),
+                });
+                still.push(json!({
+                    "namespace": r.namespace,
+                    "revision_id": r.revision_id,
+                    "owner_node_id": r.owner_node_id,
+                    "since": r.since
+                }));
+            }
+        }
+    }
+    if still.is_empty() {
+        Ok(())
+    } else {
+        Err(still)
+    }
+}
+
 async fn post_group_event(
     State(state): State<AppState>,
     Path(topic): Path<String>,
@@ -1956,6 +2230,15 @@ async fn post_group_event(
             StatusCode::NOT_FOUND,
             [(axum::http::header::HeaderName::from_static("x-request-id"), request_id.clone())],
             Json(json!({ "error": "topic_not_in_group", "topics": topics_union(&gate), "request_id": request_id })),
+        )
+            .into_response();
+    }
+
+    if let Err(pending) = accelerate_and_wait_pending_acks(&state, &gate, &owners).await {
+        return (
+            StatusCode::CONFLICT,
+            [(axum::http::header::HeaderName::from_static("x-request-id"), request_id.clone())],
+            Json(json!({ "error": "rules_pending", "pending": pending, "request_id": request_id })),
         )
             .into_response();
     }

@@ -248,6 +248,23 @@ async fn main() -> Result<()> {
                         persisted,
                     ));
                     gate.set_self(identity.name.clone(), mesh_self_public_url.clone());
+                    match event_hub::db::mesh::list_pending(&pool).await {
+                        Ok(rows) => {
+                            let keys = rows
+                                .into_iter()
+                                .map(|r| event_hub::mesh_group::PendingKey {
+                                    namespace: r.namespace,
+                                    revision_id: r.revision_id,
+                                    owner_node_id: r.owner_node_id,
+                                    since: Some(r.since),
+                                })
+                                .collect();
+                            gate.replace_pending_keys(keys);
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "mesh host group: failed to load pending keys");
+                        }
+                    }
                     info!(
                         group_id = %mesh_config.group.group_id.as_deref().unwrap_or_default(),
                         priority = mesh_config.group.priority,
@@ -564,6 +581,7 @@ async fn main() -> Result<()> {
             pool: pool.clone(),
             mesh: mesh_config.clone(),
             routes: mesh_routes.clone(),
+            gate: group_gate.clone(),
         };
         let rx = encerrar_rx_mesh;
         info!(interval_secs = event_hub::mesh_sync::DEFAULT_INTERVAL_SECS, "mesh sync background enabled");

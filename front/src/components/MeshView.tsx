@@ -36,7 +36,9 @@ import {
   proposeMeshRevision,
   resolveMeshConflict,
   setMeshSubscription,
+  sleepMeshGroupNode,
   triggerMeshSync,
+  wakeMeshGroupNode,
 } from '../api';
 import { rel } from '../format';
 
@@ -122,6 +124,7 @@ export default function MeshView() {
   const [syncBusy, setSyncBusy] = useState(false);
   const [proposeBusy, setProposeBusy] = useState(false);
   const [revisionsBusy, setRevisionsBusy] = useState(false);
+  const [groupBusyId, setGroupBusyId] = useState<string | null>(null);
 
   const inflightRef = useRef(false);
   const lastRef = useRef(0);
@@ -374,6 +377,34 @@ export default function MeshView() {
     }
   }
 
+  const onWakeMember = useCallback(async (nodeId: string) => {
+    setGroupBusyId(nodeId);
+    try {
+      await wakeMeshGroupNode(nodeId);
+      setMessage({ kind: 'ok', text: `Wake sent to ${nodeId.slice(0, 8)}.` });
+      const g = await fetchMeshGroup().catch(() => null);
+      if (g) setGroup(g);
+    } catch (error) {
+      fail(error, 'Wake failed');
+    } finally {
+      setGroupBusyId(null);
+    }
+  }, [fail]);
+
+  const onSleepMember = useCallback(async (nodeId: string) => {
+    setGroupBusyId(nodeId);
+    try {
+      await sleepMeshGroupNode(nodeId);
+      setMessage({ kind: 'ok', text: `Sleep sent to ${nodeId.slice(0, 8)}.` });
+      const g = await fetchMeshGroup().catch(() => null);
+      if (g) setGroup(g);
+    } catch (error) {
+      fail(error, 'Sleep failed');
+    } finally {
+      setGroupBusyId(null);
+    }
+  }, [fail]);
+
   const identityRows: Array<{ label: string; value: string; mono?: boolean; title?: string }> = identity
     ? [
         { label: 'name', value: identity.name || '—' },
@@ -433,7 +464,7 @@ export default function MeshView() {
       </Section>
 
       {group && !disabled ? (
-        <Section title="Group" subtitle="Host group (read-only)" contentClassName="hub-flush">
+        <Section title="Group" subtitle="Host group" contentClassName="hub-flush">
           <div className="mesh-meta">
             <div>
               <div className="mesh-meta-label">group id</div>
@@ -483,12 +514,54 @@ export default function MeshView() {
                         {meta}
                       </div>
                     ) : null}
+                    <div className="mesh-subbar" style={{ marginTop: 8, display: 'flex', gap: 8 }}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={groupBusyId === member.node_id}
+                        onClick={() => void onWakeMember(member.node_id)}
+                      >
+                        {groupBusyId === member.node_id ? '…' : 'Wake'}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={groupBusyId === member.node_id}
+                        onClick={() => void onSleepMember(member.node_id)}
+                      >
+                        {groupBusyId === member.node_id ? '…' : 'Sleep'}
+                      </Button>
+                    </div>
                   </div>
                 </div>
               );
             })
           ) : (
             <div className="mesh-empty">No group members reported.</div>
+          )}
+          <div className="mesh-meta" style={{ marginTop: 12 }}>
+            <div>
+              <div className="mesh-meta-label">pending configs</div>
+              <div className="mesh-meta-value">{(group.pending_configs ?? group.pending ?? []).length || 0}</div>
+            </div>
+          </div>
+          {(group.pending_configs ?? group.pending ?? []).length ? (
+            (group.pending_configs ?? group.pending ?? []).map((p) => (
+              <div className="mesh-row" key={`${p.namespace}:${p.revision_id}`}>
+                <StatusDot className="mesh-row-dot" tone="warning" title="pending_owner_ack" />
+                <div className="mesh-row-who">
+                  <div className="mesh-row-name">
+                    <span>{p.namespace}</span>
+                    <Badge variant="outline" tone="warning">pending_owner_ack</Badge>
+                  </div>
+                  <div className="mesh-row-meta" title={p.revision_id}>
+                    {`rev ${p.revision_id.slice(0, 12)} · owner ${p.owner_node_id ?? '—'}${p.since ? ` · since ${rel(p.since)}` : ''}`}
+                  </div>
+                </div>
+              </div>
+            ))
+          ) : (
+            <div className="mesh-empty">No pending owner-ack configs.</div>
           )}
         </Section>
       ) : null}

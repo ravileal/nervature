@@ -683,8 +683,6 @@ async fn validar_outputs(
 }
 
 const GROUP_HOPS_HEADER: &str = "x-mesh-group-hops";
-const GROUP_WAKE_HEADER: &str = "x-mesh-group-wake";
-const GROUP_EPOCH_HEADER: &str = "x-mesh-group-epoch";
 
 fn group_hops(headers: &HeaderMap) -> u32 {
     headers
@@ -694,22 +692,6 @@ fn group_hops(headers: &HeaderMap) -> u32 {
         .unwrap_or(0)
 }
 
-fn is_mesh_token_valid(state: &AppState, headers: &HeaderMap) -> bool {
-    state
-        .mesh
-        .token
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|expected| {
-            headers
-                .get("x-mesh-token")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                == expected
-        })
-        .unwrap_or(false)
-}
 
 /// For idle-only local actions (activity run_now, pipeline approve/reject):
 /// self-wake locally when epoch is known; otherwise proxy to leader.

@@ -372,3 +372,322 @@ async fn schedule_wake_wakes_idle_member_for_due_activity() {
     assert!(runs >= 1, "runs_count={runs}");
     let _ = shutdown_tx.send(true);
 }
+
+fn signed_revision(
+    namespace: &str,
+    author: &str,
+    prev_hash: &str,
+    token: &str,
+    manifest: event_hub::mesh::ConfigManifest,
+) -> (String, String, String, String, String) {
+    let body_json = serde_json::to_string(&manifest).unwrap();
+    let body_hash = event_hub::mesh::body_hash(&manifest).unwrap();
+    let created_at = Utc::now().to_rfc3339();
+    let revision_id = event_hub::mesh::revision_id_for(&body_hash, prev_hash, namespace, author, &created_at);
+    let signature = event_hub::mesh::sign_hmac(token, &revision_id, &body_hash, prev_hash, namespace, author);
+    (revision_id, body_hash, body_json, created_at, signature)
+}
+
+#[tokio::test]
+async fn owner_first_revision_is_pending_until_owner_acks() {
+    let dir = TempDir::new().unwrap();
+    let leader_pool = pool(&dir, "leader.db").await;
+    let member_pool = pool(&dir, "member.db").await;
+
+    // placeholder URLs; wire after serving
+    let (mut leader_state, leader_gate, leader_id) = make_state(
+        leader_pool.clone(), "leader", "g1", 10, String::new(), 120, vec![],
+    ).await;
+    let (mut member_state, member_gate, member_id) = make_state(
+        member_pool.clone(), "member", "g1", 100, String::new(), 120, vec![],
+    ).await;
+
+    let leader_app = event_hub::api::router(leader_state.clone());
+    let (leader_url, _lh) = serve(leader_app).await;
+    let member_app = event_hub::api::router(member_state.clone());
+    let (member_url, _mh) = serve(member_app).await;
+
+    // patch public_url in gate and state so they can talk
+    leader_gate.set_self("leader".into(), leader_url.clone());
+    member_gate.set_self("member".into(), member_url.clone());
+    leader_state.mesh.public_url = Some(leader_url.clone());
+    member_state.mesh.public_url = Some(member_url.clone());
+    // tell leader about member
+    leader_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        node_id: member_id.clone(),
+        name: "member".into(),
+        namespace: "member".into(),
+        public_url: member_url.clone(),
+        group_id: "g1".into(),
+        priority: 100,
+        epoch: 0,
+        state: event_hub::mesh_group::GroupRuntime::Idle,
+        responsibilities: event_hub::mesh_group::Responsibilities::default(),
+        pending: vec![],
+    });
+    // tell member about leader
+    member_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        node_id: leader_id.clone(),
+        name: "leader".into(),
+        namespace: "leader".into(),
+        public_url: leader_url.clone(),
+        group_id: "g1".into(),
+        priority: 10,
+        epoch: 1,
+        state: event_hub::mesh_group::GroupRuntime::Leader,
+        responsibilities: event_hub::mesh_group::Responsibilities::default(),
+        pending: vec![],
+    });
+    leader_gate.begin_settle(std::time::Instant::now() - Duration::from_secs(20));
+    leader_gate.settle(std::time::Instant::now());
+    let epoch = leader_gate.epoch();
+    // align member gate epoch so config wake (sent with leader epoch) is accepted
+    member_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        node_id: leader_id.clone(), name: "leader".into(), namespace: "leader".into(), public_url: leader_url.clone(),
+        group_id: "g1".into(), priority: 10, epoch,
+        state: event_hub::mesh_group::GroupRuntime::Leader,
+        responsibilities: event_hub::mesh_group::Responsibilities::default(), pending: vec![],
+    });
+
+    // craft a revision for the MEMBER's namespace (foreign to leader)
+    let manifest = event_hub::mesh::ConfigManifest {
+        namespace: "member".into(),
+        schema_version: 1,
+        producers: Default::default(),
+        default_topic: None,
+        topics: Default::default(),
+        activities: vec![],
+        pipelines: vec![],
+    };
+    let (revision_id, body_hash, body_json, created_at, signature) =
+        signed_revision("member", &member_id, "", "secret", manifest);
+
+    // ingest at leader (as if pushed by member/origin)
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{leader_url}/mesh/namespaces/member/revisions"))
+        .header("x-mesh-token", "secret")
+        .json(&json!({
+            "revision_id": revision_id,
+            "namespace": "member",
+            "author_node_id": member_id,
+            "prev_hash": "",
+            "body_hash": body_hash,
+            "body_json": body_json,
+            "schema_version": 1,
+            "app_version": "test",
+            "signature": signature,
+            "created_at": created_at,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 200, "ingest response: {body}");
+    assert_eq!(body["classification"], "pending_owner_ack");
+    assert_eq!(body["stored"], true);
+    assert_eq!(body["applied"], false);
+
+    // leader must NOT have an active head for member namespace
+    let leader_head = db::mesh::get_namespace_head(&leader_pool, "member").await.unwrap();
+    assert!(leader_head.is_none(), "leader head must remain none while pending");
+
+    // pending key exists in DB
+    let pending = db::mesh::list_pending(&leader_pool).await.unwrap();
+    assert!(pending.iter().any(|p| p.revision_id == body["revision_id"].as_str().unwrap()));
+
+    // wait for owner to receive/apply (record_pending_owner_ack pushes to owner)
+    let mut owner_head = None;
+    for _ in 0..40 {
+        owner_head = db::mesh::get_namespace_head(&member_pool, "member").await.unwrap();
+        if owner_head.is_some() { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(owner_head.is_some(), "owner should have applied the revision");
+
+    // run finalize on leader context
+    let ctx = event_hub::mesh_sync::SyncContext {
+        pool: leader_pool.clone(),
+        mesh: leader_state.mesh.clone(),
+        routes: None,
+        gate: Some(leader_gate.clone()),
+    };
+    let http = reqwest::Client::new();
+    event_hub::mesh_sync::run_pending_finalize_round(&ctx, &http).await;
+
+    let leader_head_after = db::mesh::get_namespace_head(&leader_pool, "member").await.unwrap();
+    assert!(leader_head_after.is_some(), "leader should finalize after owner ack");
+    let pending_after = db::mesh::list_pending(&leader_pool).await.unwrap();
+    assert!(!pending_after.iter().any(|p| p.revision_id == body["revision_id"].as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn pending_owner_ack_persists_across_restart_and_appears_in_status() {
+    let dir = TempDir::new().unwrap();
+    let leader_pool = pool(&dir, "leader.db").await;
+    let (mut leader_state, _leader_gate, _leader_id) = make_state(
+        leader_pool.clone(), "leader", "g1", 10, "http://127.0.0.1:9999".into(), 120, vec![],
+    ).await;
+    // insert a pending row directly (simulates pending recorded before restart)
+    let key = event_hub::mesh_group::PendingKey {
+        namespace: "member".into(),
+        revision_id: "rev-dead-owner".into(),
+        owner_node_id: "dead-owner".into(),
+        since: Some(Utc::now().to_rfc3339()),
+    };
+    db::mesh::upsert_pending(&leader_pool, &key).await.unwrap();
+
+    // Simulate restart: no wired gate in state => resolve_group_gate loads from DB (including pending).
+    leader_state.group_gate = None;
+    let app = event_hub::api::router(leader_state);
+    let (url, _h) = serve(app).await;
+
+    let client = reqwest::Client::new();
+    let resp = client.get(format!("{url}/mesh/group")).header("x-mesh-token", "secret").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let pending = body["pending_configs"].as_array().cloned().unwrap_or_default();
+    assert!(pending.iter().any(|p| p["revision_id"] == "rev-dead-owner" && p["owner_node_id"] == "dead-owner"));
+}
+
+#[tokio::test]
+async fn leader_kill_elects_next_with_epoch_bump_and_rejects_stale_epoch_wake() {
+    let dir = TempDir::new().unwrap();
+    let a_pool = pool(&dir, "a.db").await;
+    let b_pool = pool(&dir, "b.db").await;
+    let c_pool = pool(&dir, "c.db").await;
+
+    // A has best priority (leader). We'll "kill" it by just not running it after initial election info.
+    let (a_state, _a_gate, a_id) = make_state(a_pool.clone(), "a", "g1", 10, "http://127.0.0.1:1".into(), 120, vec![]).await;
+    let (mut b_state, b_gate, b_id) = make_state(b_pool.clone(), "b", "g1", 20, String::new(), 120, vec![]).await;
+    let (mut c_state, c_gate, c_id) = make_state(c_pool.clone(), "c", "g1", 30, String::new(), 120, vec![]).await;
+
+    let b_app = event_hub::api::router(b_state.clone());
+    let (b_url, _bh) = serve(b_app).await;
+    let c_app = event_hub::api::router(c_state.clone());
+    let (c_url, _ch) = serve(c_app).await;
+    b_gate.set_self("b".into(), b_url.clone());
+    c_gate.set_self("c".into(), c_url.clone());
+    b_state.mesh.public_url = Some(b_url.clone());
+    c_state.mesh.public_url = Some(c_url.clone());
+
+    // Simulate that A was leader at epoch 5, then disappears. B and C see A as leader but A is dead.
+    for gate in [&b_gate, &c_gate] {
+        gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+            node_id: a_id.clone(), name: "a".into(), namespace: "a".into(), public_url: "http://127.0.0.1:1".into(),
+            group_id: "g1".into(), priority: 10, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Leader,
+            responsibilities: Default::default(), pending: vec![],
+        });
+        gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+            node_id: b_id.clone(), name: "b".into(), namespace: "b".into(), public_url: b_url.clone(),
+            group_id: "g1".into(), priority: 20, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
+            responsibilities: Default::default(), pending: vec![],
+        });
+        gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+            node_id: c_id.clone(), name: "c".into(), namespace: "c".into(), public_url: c_url.clone(),
+            group_id: "g1".into(), priority: 30, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
+            responsibilities: Default::default(), pending: vec![],
+        });
+    }
+
+    // settle: A is not reachable but is still in directory; prune makes it expire? not immediately.
+    // Force election by removing A's lease via settle after expiry is simulated by using fresh gate state.
+    // Easier: create gates where A is absent and epoch was 5 persisted.
+    let b_gate2 = Arc::new(GroupGate::new(
+        b_state.mesh.group.clone(), b_id.clone(), "b".into(),
+        PersistedGroupState { node_id: b_id.clone(), group_id: "g1".into(), role: "member".into(), leader_node_id: Some(a_id.clone()), epoch: 5, state: "idle".into(), idle_deadline: None, updated_at: Utc::now().to_rfc3339() },
+    ));
+    b_gate2.set_self("b".into(), b_url.clone());
+    b_gate2.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        node_id: c_id.clone(), name: "c".into(), namespace: "c".into(), public_url: c_url.clone(),
+        group_id: "g1".into(), priority: 30, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
+        responsibilities: Default::default(), pending: vec![],
+    });
+    // settle window elapsed: force by calling settle after begin_settle in past-like way.
+    b_gate2.begin_settle(std::time::Instant::now() - Duration::from_secs(20));
+    b_gate2.settle(std::time::Instant::now());
+    assert_eq!(b_gate2.leader().map(|m| m.node_id), Some(b_id.clone()), "B should become leader when A absent");
+    assert!(b_gate2.epoch() >= 6, "epoch must bump (was 5), got {}", b_gate2.epoch());
+
+    // stale epoch wake rejected by member C gate (which knows epoch 5 context) -> use C gate with epoch 5
+    let stale = c_gate.wake(event_hub::mesh_group::WakeRequest {
+        reason: event_hub::mesh_group::WakeReason::Manual,
+        responsibility: "x".into(),
+        request_id: "r1".into(),
+        epoch: 1, // stale
+    });
+    assert!(stale.is_err(), "stale epoch must be rejected");
+}
+
+#[tokio::test]
+async fn group_event_during_pending_without_ack_returns_rules_pending() {
+    let dir = TempDir::new().unwrap();
+    let leader_pool = pool(&dir, "leader.db").await;
+    let member_pool = pool(&dir, "member.db").await;
+    insert_webhook_subscriber(&member_pool, "movies.scan", "sub1").await;
+
+    let (mut leader_state, leader_gate, leader_id) = make_state(
+        leader_pool.clone(), "leader", "g1", 10, String::new(), 120, vec![],
+    ).await;
+    let (mut member_state, member_gate, member_id) = make_state(
+        member_pool.clone(), "member", "g1", 100, String::new(), 120, vec![],
+    ).await;
+
+    let leader_app = event_hub::api::router(leader_state.clone());
+    let (leader_url, _lh) = serve(leader_app).await;
+    let member_app = event_hub::api::router(member_state.clone());
+    let (member_url, _mh) = serve(member_app).await;
+    leader_gate.set_self("leader".into(), leader_url.clone());
+    member_gate.set_self("member".into(), member_url.clone());
+    leader_state.mesh.public_url = Some(leader_url.clone());
+    member_state.mesh.public_url = Some(member_url.clone());
+
+    // register member as topic owner in leader directory
+    leader_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        node_id: member_id.clone(), name: "member".into(), namespace: "member".into(), public_url: member_url.clone(),
+        group_id: "g1".into(), priority: 100, epoch: 0, state: event_hub::mesh_group::GroupRuntime::Idle,
+        responsibilities: event_hub::mesh_group::Responsibilities { topics: vec!["movies.scan".into()], activities: vec![], pipelines: vec![] },
+        pending: vec![],
+    });
+    // make leader the leader
+    leader_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        node_id: leader_id.clone(), name: "leader".into(), namespace: "leader".into(), public_url: leader_url.clone(),
+        group_id: "g1".into(), priority: 10, epoch: 1, state: event_hub::mesh_group::GroupRuntime::Leader,
+        responsibilities: Default::default(), pending: vec![],
+    });
+    leader_gate.begin_settle(std::time::Instant::now() - Duration::from_secs(20));
+    leader_gate.settle(std::time::Instant::now());
+    let epoch = leader_gate.epoch();
+    member_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        node_id: leader_id.clone(), name: "leader".into(), namespace: "leader".into(), public_url: leader_url.clone(),
+        group_id: "g1".into(), priority: 10, epoch, state: event_hub::mesh_group::GroupRuntime::Leader,
+        responsibilities: Default::default(), pending: vec![],
+    });
+
+    // create a pending key for the member's owner node
+    let key = event_hub::mesh_group::PendingKey {
+        namespace: "member".into(),
+        revision_id: "rev-pending-1".into(),
+        owner_node_id: member_id.clone(),
+        since: Some(Utc::now().to_rfc3339()),
+    };
+    db::mesh::upsert_pending(&leader_pool, &key).await.unwrap();
+    leader_gate.upsert_pending_key(key);
+    // also store a dummy pending revision row so accelerate path doesn't panic; (not required but realistic)
+    // send group event while pending with no ack
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+    let resp = client
+        .post(format!("{leader_url}/group/events/movies.scan"))
+        .header("x-mesh-token", "secret")
+        .header("content-type", "application/json")
+        .body(r#"{"x":1}"#)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(status, 409, "expected rules_pending, got {status} body={body}");
+    assert_eq!(body["error"], "rules_pending");
+    assert!(body["pending"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+}

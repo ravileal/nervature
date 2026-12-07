@@ -496,6 +496,7 @@ export interface MeshGroupDiscovery {
   self_node_id: string;
   state: string;
   pending: MeshGroupPending[];
+  pending_configs?: MeshGroupPending[];
 }
 
 /** `PeerView` (`GET|POST /mesh/peers`, `PATCH /mesh/peers/{node_id}`). */
@@ -678,6 +679,19 @@ export function fetchMeshStatus(): Promise<MeshStatus> {
 /** `GET /mesh/group`; rejects with `MeshApiError` 404 when group mode is off (section stays hidden). */
 export function fetchMeshGroup(): Promise<MeshGroupDiscovery> {
   return meshFetch<MeshGroupDiscovery>('mesh/group');
+}
+
+export function wakeMeshGroupNode(nodeId: string): Promise<unknown> {
+  return meshFetch<unknown>(`mesh/group/wake-node/${encodeURIComponent(nodeId)}`, {
+    method: 'POST',
+    body: { reason: 'manual', responsibility: 'manual', request_id: `ui-${Date.now()}` },
+  });
+}
+
+export function sleepMeshGroupNode(nodeId: string): Promise<unknown> {
+  return meshFetch<unknown>(`mesh/group/sleep-node/${encodeURIComponent(nodeId)}`, {
+    method: 'POST',
+  });
 }
 
 export function fetchMeshPeers(): Promise<MeshPeer[]> {

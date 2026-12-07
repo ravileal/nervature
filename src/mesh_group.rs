@@ -604,6 +604,49 @@ impl GroupGate {
             .collect()
     }
 
+    /// Returns the group member (other than self) that owns `namespace`
+    /// (identity.namespace == ns), or `None` when the owner is self or no
+    /// group member owns it. Used by the owner-first config gate.
+    pub fn foreign_owner_for_namespace(&self, namespace: &str) -> Option<MemberInfo> {
+        let ns = namespace.trim();
+        if ns.is_empty() {
+            return None;
+        }
+        let self_id = self.node_id();
+        self.directory()
+            .into_iter()
+            .find(|m| m.namespace == ns && m.node_id != self_id)
+    }
+
+    /// Pending owner-ack keys for a given owner node.
+    pub fn pending_for_owner(&self, owner_node_id: &str) -> Vec<PendingKey> {
+        self.pending()
+            .into_iter()
+            .filter(|p| p.owner_node_id == owner_node_id)
+            .collect()
+    }
+
+    pub fn upsert_pending_key(&self, key: PendingKey) {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        g.pending
+            .insert((key.namespace.clone(), key.revision_id.clone()), key);
+    }
+
+    pub fn remove_pending_key(&self, namespace: &str, revision_id: &str) -> bool {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        g.pending
+            .remove(&(namespace.to_string(), revision_id.to_string()))
+            .is_some()
+    }
+
+    pub fn replace_pending_keys(&self, keys: Vec<PendingKey>) {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        g.pending.clear();
+        for k in keys {
+            g.pending.insert((k.namespace.clone(), k.revision_id.clone()), k);
+        }
+    }
+
     pub fn missed_schedules(&self) -> Vec<MissedSchedule> {
         self.inner
             .lock()
