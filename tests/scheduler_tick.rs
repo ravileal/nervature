@@ -535,6 +535,7 @@ async fn gated_tick_holds_slots_while_idle_fires_after_wake_and_sleeps_after_tim
             group_id: Some("host-1".into()),
             priority: 200,
             idle_timeout_secs: 30,
+            ..event_hub::mesh::MeshGroupConfig::default()
         },
         "member-1".into(),
         "ns-member-1".into(),

@@ -193,6 +193,7 @@ async fn main() -> Result<()> {
                 .then(|| args.mesh_host_group.trim().to_string()),
             priority: args.mesh_group_priority,
             idle_timeout_secs: args.mesh_group_idle_timeout_secs,
+            ..event_hub::mesh::MeshGroupConfig::default()
         },
     };
     let mesh_identity = if mesh_config.enabled() {

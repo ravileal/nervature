@@ -170,6 +170,8 @@ pub fn router() -> Router<AppState> {
             "/mesh/group/sleep-node/{node_id}",
             post(post_group_sleep_node),
         )
+        .route("/group/events/{topic}", post(post_group_event))
+        .route("/group/pipelines/{slug}/run", post(post_group_pipeline_run))
         .route(
             "/mesh/registry/local",
             get(get_local_registry).post(post_local_registry),
@@ -428,6 +430,7 @@ fn group_discovery_json(
         "self_node_id": gate.node_id(),
         "state": gate.state().as_str(),
         "pending": gate.pending(),
+        "missed_schedules": gate.missed_schedules(),
     })
 }
 
@@ -1747,4 +1750,395 @@ async fn proxy_peer(
     resp.body(Body::from(bytes)).unwrap_or_else(|_| {
         (StatusCode::INTERNAL_SERVER_ERROR, "proxy response build failed").into_response()
     })
+}
+
+fn group_electing() -> (StatusCode, Json<Value>) {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "group_electing" })))
+}
+
+fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn request_id_from_headers(headers: &HeaderMap) -> String {
+    header_string(headers, "idempotency-key").unwrap_or_else(crate::mesh::generate_node_id)
+}
+
+async fn forward_raw_to_leader(
+    state: &AppState,
+    leader: &crate::mesh_group::MemberInfo,
+    method: Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let base = leader.public_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return group_electing().into_response();
+    }
+    let path_q = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or(uri.path());
+    let url = format!("{base}{path_q}");
+    let mut req = state.http.request(method.clone(), &url);
+    for (name, value) in headers.iter() {
+        let n = name.as_str();
+        if matches!(n, "host" | "content-length" | "connection") {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    if method != Method::GET && method != Method::HEAD {
+        req = req.body(body.to_vec());
+    }
+    match req.send().await {
+        Ok(upstream) => {
+            let status = StatusCode::from_u16(upstream.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut builder = Response::builder().status(status);
+            if let Some(ct) = upstream
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+            {
+                builder = builder.header(axum::http::header::CONTENT_TYPE, ct);
+            }
+            if let Some(rid) = upstream.headers().get("x-request-id").and_then(|v| v.to_str().ok()) {
+                builder = builder.header("x-request-id", rid);
+            }
+            let bytes = upstream.bytes().await.unwrap_or_default();
+            builder.body(Body::from(bytes)).unwrap_or_else(|_| {
+                (StatusCode::BAD_GATEWAY, "proxy response build failed").into_response()
+            })
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "group_proxy_failed", "detail": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn topics_union(gate: &crate::mesh_group::GroupGate) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in gate.directory() {
+        for t in &m.responsibilities.topics {
+            if !out.iter().any(|x| x == t) {
+                out.push(t.clone());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn owners_for_topic(gate: &crate::mesh_group::GroupGate, topic: &str) -> Vec<crate::mesh_group::MemberInfo> {
+    gate.directory()
+        .into_iter()
+        .filter(|m| m.responsibilities.topics.iter().any(|t| t == topic))
+        .collect()
+}
+
+fn owners_for_pipeline(gate: &crate::mesh_group::GroupGate, slug: &str) -> Vec<crate::mesh_group::MemberInfo> {
+    gate.directory()
+        .into_iter()
+        .filter(|m| m.responsibilities.pipelines.iter().any(|p| p == slug))
+        .collect()
+}
+
+async fn wake_remote_member(
+    state: &AppState,
+    target: &crate::mesh_group::MemberInfo,
+    wake: &crate::mesh_group::WakeRequest,
+) -> Result<(), String> {
+    let base = target.public_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("member has no public_url".to_string());
+    }
+    let mut req = state.http.post(format!("{base}/mesh/group/wake")).json(wake);
+    if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        req = req.header("x-mesh-token", token);
+    }
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    if resp.status().is_success() || resp.status().as_u16() == 409 {
+        Ok(())
+    } else {
+        Err(format!("wake rejected: {}", resp.status()))
+    }
+}
+
+async fn forward_event_to_owner(
+    state: &AppState,
+    target: &crate::mesh_group::MemberInfo,
+    topic: &str,
+    headers: &HeaderMap,
+    body: &Bytes,
+    request_id: &str,
+    epoch: u64,
+) -> (String, String, String) {
+    let base = target.public_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return (target.node_id.clone(), "error".into(), "member has no public_url".into());
+    }
+    let url = format!("{base}/events/{topic}");
+    let mut req = state.http.post(&url);
+    for (name, value) in headers.iter() {
+        let n = name.as_str();
+        if matches!(n, "host" | "content-length" | "connection") {
+            continue;
+        }
+        if n.eq_ignore_ascii_case("x-mesh-token")
+            || n.eq_ignore_ascii_case("x-mesh-group-wake")
+            || n.eq_ignore_ascii_case("x-mesh-group-epoch")
+        {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        req = req.header("x-mesh-token", token);
+    }
+    req = req.header("x-mesh-group-wake", request_id);
+    req = req.header("x-mesh-group-epoch", epoch.to_string());
+    req = req.body(body.to_vec());
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let bytes = resp.bytes().await.unwrap_or_default();
+            let detail = String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>();
+            if status.is_success() {
+                (target.node_id.clone(), "acked".into(), detail)
+            } else {
+                (target.node_id.clone(), "error".into(), format!("status {}: {}", status.as_u16(), detail))
+            }
+        }
+        Err(e) => (target.node_id.clone(), "error".into(), e.to_string()),
+    }
+}
+
+async fn post_group_event(
+    State(state): State<AppState>,
+    Path(topic): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e.into_response();
+    }
+    if !state.mesh.group.enabled() {
+        return group_not_enabled().into_response();
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e.into_response(),
+    };
+    if gate.state() != crate::mesh_group::GroupRuntime::Leader {
+        if let Some(leader) = gate.leader() {
+            if leader.node_id != gate.node_id() {
+                return forward_raw_to_leader(&state, &leader, Method::POST, &uri, &headers, body).await;
+            }
+        }
+        return group_electing().into_response();
+    }
+
+    let request_id = request_id_from_headers(&headers);
+    let epoch = gate.epoch();
+    let owners = owners_for_topic(&gate, &topic);
+    if owners.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            [(axum::http::header::HeaderName::from_static("x-request-id"), request_id.clone())],
+            Json(json!({ "error": "topic_not_in_group", "topics": topics_union(&gate), "request_id": request_id })),
+        )
+            .into_response();
+    }
+
+    let mut results: Vec<Value> = Vec::new();
+    let mut acked = 0usize;
+    for owner in &owners {
+        if owner.node_id == gate.node_id() {
+            if let Err(e) = gate.ensure_awake(epoch) {
+                results.push(json!({"node_id": owner.node_id, "status":"error", "detail": e.to_string()}));
+                continue;
+            }
+            let (status, Json(val)) = crate::api::ingest_event_local(&state, &topic, &headers, body.clone(), true, Some(&request_id)).await;
+            if status.is_success() {
+                acked += 1;
+                results.push(json!({"node_id": owner.node_id, "status":"acked", "detail": val}));
+            } else {
+                results.push(json!({"node_id": owner.node_id, "status":"error", "detail": val}));
+            }
+            continue;
+        }
+
+        let wake = crate::mesh_group::WakeRequest {
+            reason: crate::mesh_group::WakeReason::Ingress,
+            responsibility: format!("topic:{topic}"),
+            request_id: request_id.clone(),
+            epoch,
+        };
+        let _ = wake_remote_member(&state, owner, &wake).await;
+        let (node_id, status, detail) = forward_event_to_owner(&state, owner, &topic, &headers, &body, &request_id, epoch).await;
+        if status == "acked" {
+            acked += 1;
+        }
+        results.push(json!({"node_id": node_id, "status": status, "detail": detail}));
+    }
+
+    let total = owners.len();
+    let code = if acked == total {
+        StatusCode::OK
+    } else if acked > 0 {
+        StatusCode::from_u16(207).unwrap()
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (
+        code,
+        [(axum::http::header::HeaderName::from_static("x-request-id"), request_id.clone())],
+        Json(json!({ "request_id": request_id, "results": results })),
+    )
+        .into_response()
+}
+
+async fn post_group_pipeline_run(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = require_mesh_token(&state, &headers) {
+        return e.into_response();
+    }
+    if !state.mesh.group.enabled() {
+        return group_not_enabled().into_response();
+    }
+    let gate = match resolve_group_gate(&state).await {
+        Ok(g) => g,
+        Err(e) => return e.into_response(),
+    };
+    if gate.state() != crate::mesh_group::GroupRuntime::Leader {
+        if let Some(leader) = gate.leader() {
+            if leader.node_id != gate.node_id() {
+                return forward_raw_to_leader(&state, &leader, Method::POST, &uri, &headers, body).await;
+            }
+        }
+        return group_electing().into_response();
+    }
+
+    let request_id = request_id_from_headers(&headers);
+    let epoch = gate.epoch();
+    let owners = owners_for_pipeline(&gate, &slug);
+    if owners.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "pipeline_not_in_group", "slug": slug, "request_id": request_id })),
+        )
+            .into_response();
+    }
+    if owners.len() > 1 {
+        let owner_ids: Vec<String> = owners.iter().map(|o| o.node_id.clone()).collect();
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "ambiguous_pipeline", "owners": owner_ids, "request_id": request_id })),
+        )
+            .into_response();
+    }
+    let owner = owners.into_iter().next().unwrap();
+
+    let wake = crate::mesh_group::WakeRequest {
+        reason: crate::mesh_group::WakeReason::Ingress,
+        responsibility: format!("pipeline:{slug}"),
+        request_id: request_id.clone(),
+        epoch,
+    };
+    if owner.node_id == gate.node_id() {
+        if let Err(e) = gate.ensure_awake(epoch) {
+            return (
+                StatusCode::CONFLICT,
+                [(axum::http::header::HeaderName::from_static("x-request-id"), request_id.clone())],
+                Json(json!({"error":"stale_epoch","detail": e.to_string(),"request_id": request_id})),
+            )
+                .into_response();
+        }
+    } else {
+        // Best-effort wake: the forwarded request carries X-Mesh-Group-Epoch
+        // and the owner enforces ensure_awake before execution.
+        let _ = wake_remote_member(&state, &owner, &wake).await;
+    }
+
+    let base = owner.public_url.trim().trim_end_matches('/');
+    let target_path = format!("/pipelines/{slug}/run");
+    let (status, response_val) = if owner.node_id == gate.node_id() {
+        // local: call handler logic by proxying to self via direct service would be complex;
+        // easier to forward to own public url if present, else return error.
+        // But we can just call the pipeline run endpoint internally via http to localhost? Not known.
+        // Fallback: proxy through own public_url.
+        if base.is_empty() {
+            (StatusCode::BAD_GATEWAY, json!({"error":"member_unreachable","detail":"self has no public_url"}))
+        } else {
+            let mut req = state.http.post(format!("{base}{target_path}"));
+            for (name, value) in headers.iter() {
+                let n = name.as_str();
+                if matches!(n, "host" | "content-length" | "connection") { continue; }
+                if n.eq_ignore_ascii_case("x-mesh-token") || n.eq_ignore_ascii_case("x-mesh-group-wake") || n.eq_ignore_ascii_case("x-mesh-group-epoch") { continue; }
+                req = req.header(name, value);
+            }
+            if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) { req = req.header("x-mesh-token", token); }
+            req = req.header("x-mesh-group-wake", &request_id);
+            req = req.header("x-mesh-group-epoch", epoch.to_string());
+            req = req.body(body.to_vec());
+            match req.send().await {
+                Ok(resp) => { let st=resp.status(); let bytes=resp.bytes().await.unwrap_or_default(); let val=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()})); (StatusCode::from_u16(st.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY), val) }
+                Err(e) => (StatusCode::BAD_GATEWAY, json!({"error":"group_proxy_failed","detail": e.to_string()}))
+            }
+        }
+    } else if base.is_empty() {
+        (StatusCode::BAD_GATEWAY, json!({"error":"member_unreachable","detail":"member has no public_url"}))
+    } else {
+        let mut req = state.http.post(format!("{base}{target_path}"));
+        for (name, value) in headers.iter() {
+            let n = name.as_str();
+            if matches!(n, "host" | "content-length" | "connection") { continue; }
+            if n.eq_ignore_ascii_case("x-mesh-token") || n.eq_ignore_ascii_case("x-mesh-group-wake") || n.eq_ignore_ascii_case("x-mesh-group-epoch") { continue; }
+            req = req.header(name, value);
+        }
+        if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) { req = req.header("x-mesh-token", token); }
+        req = req.header("x-mesh-group-wake", &request_id);
+        req = req.header("x-mesh-group-epoch", epoch.to_string());
+        req = req.body(body.to_vec());
+        match req.send().await {
+            Ok(resp) => { let st=resp.status(); let bytes=resp.bytes().await.unwrap_or_default(); let val=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()})); (StatusCode::from_u16(st.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY), val) }
+            Err(e) => (StatusCode::BAD_GATEWAY, json!({"error":"group_proxy_failed","detail": e.to_string()}))
+        }
+    };
+
+    let run_id = response_val
+        .get("run_id")
+        .or_else(|| response_val.get("id"))
+        .and_then(|v| v.as_i64());
+    let mut result = json!({"node_id": owner.node_id, "status": status.as_u16()});
+    if let Some(id) = run_id {
+        result["run_id"] = json!(id);
+    } else {
+        result["detail"] = response_val;
+    }
+    let out = json!({
+        "request_id": request_id,
+        "results": [result]
+    });
+    (
+        status,
+        [(axum::http::header::HeaderName::from_static("x-request-id"), request_id)],
+        Json(out),
+    )
+        .into_response()
 }

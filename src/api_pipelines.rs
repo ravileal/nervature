@@ -10,6 +10,7 @@
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Method};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -37,7 +38,13 @@ pub fn router() -> Router<AppState> {
 async fn approve(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> (StatusCode, Json<Value>) {
+    let path_q = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| format!("/pipeline-runs/{id}/approve"));
+    if let Some(resp) = crate::api::ensure_local_or_proxy_to_leader(&state, &headers, Method::POST, &path_q, &axum::body::Bytes::new()).await {
+        return resp;
+    }
     match db::pipelines::approve_waiting_step(&state.pool, id).await {
         Ok(true) => {
             if let Some(worker) = &state.pipeline_worker {
@@ -53,7 +60,13 @@ async fn approve(
 async fn reject(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> (StatusCode, Json<Value>) {
+    let path_q = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| format!("/pipeline-runs/{id}/reject"));
+    if let Some(resp) = crate::api::ensure_local_or_proxy_to_leader(&state, &headers, Method::POST, &path_q, &axum::body::Bytes::new()).await {
+        return resp;
+    }
     match db::pipelines::reject_waiting_step(&state.pool, id, "rejected").await {
         Ok(true) => {
             if let Some(worker) = &state.pipeline_worker {
@@ -308,9 +321,22 @@ fn expand_matrix(input: &Value) -> Option<Vec<Value>> {
 /// When `input.matrix` is an object of key -> array, enqueues one run per cartesian combination.
 async fn run(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Path(slug): Path<String>,
     body: Bytes,
 ) -> impl IntoResponse {
+    if let Some(proxied) = crate::api::ensure_local_or_proxy_to_leader(
+        &state,
+        &headers,
+        Method::POST,
+        uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(uri.path()),
+        &body,
+    )
+    .await
+    {
+        return proxied;
+    }
     let enabled = match db::pipelines::pipeline_enabled(&state.pool, &slug).await {
         Ok(enabled) => enabled,
         Err(err) => return internal(&err),

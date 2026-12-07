@@ -400,8 +400,14 @@ async fn stream_live(
 async fn publish_stream(
     State(state): State<AppState>,
     Path(topic): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
+    let path_q = uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| format!("/stream/{topic}"));
+    if let Some((status, json)) = maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, &path_q, &body).await {
+        return (status, json).into_response();
+    }
     if !crate::stream::valid_topic(&topic) {
         return (
             StatusCode::BAD_REQUEST,
@@ -536,7 +542,10 @@ fn cauda(texto: &str, limite: usize) -> String {
     chars[total - limite..].iter().collect()
 }
 
-async fn run_command(State(state): State<AppState>, body: Bytes) -> Response {
+async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some((status, json)) = maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, "/run", &body).await {
+        return (status, json).into_response();
+    }
     let Some(ctx) = state.executor.as_ref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -673,27 +682,164 @@ async fn validar_outputs(
     Ok(sinks)
 }
 
-async fn receber_event(
-    State(state): State<AppState>,
-    Path(topic): Path<String>,
-    headers: HeaderMap,
+const GROUP_HOPS_HEADER: &str = "x-mesh-group-hops";
+const GROUP_WAKE_HEADER: &str = "x-mesh-group-wake";
+const GROUP_EPOCH_HEADER: &str = "x-mesh-group-epoch";
+
+fn group_hops(headers: &HeaderMap) -> u32 {
+    headers
+        .get(GROUP_HOPS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn is_mesh_token_valid(state: &AppState, headers: &HeaderMap) -> bool {
+    state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|expected| {
+            headers
+                .get("x-mesh-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                == expected
+        })
+        .unwrap_or(false)
+}
+
+/// For idle-only local actions (activity run_now, pipeline approve/reject):
+/// self-wake locally when epoch is known; otherwise proxy to leader.
+pub(crate) async fn ensure_local_or_proxy_to_leader(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: axum::http::Method,
+    path_and_query: &str,
+    body: &Bytes,
+) -> Option<(StatusCode, Json<Value>)> {
+    let gate = state.group_gate.as_ref()?;
+    if !gate.config().enabled() || gate.allows_execution() {
+        return None;
+    }
+    let epoch = gate.epoch();
+    let has_known_epoch = gate.leader_node_id().is_some() || epoch > 0;
+    if has_known_epoch && epoch > 0 {
+        if gate.ensure_awake(epoch).is_ok() {
+            return None;
+        }
+    }
+    // No known epoch (or self-wake rejected) -> proxy to leader.
+    maybe_proxy_to_leader(state, headers, method, path_and_query, body).await
+}
+
+async fn maybe_proxy_to_leader(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: axum::http::Method,
+    path_and_query: &str,
+    body: &Bytes,
+) -> Option<(StatusCode, Json<Value>)> {
+    let gate = state.group_gate.as_ref()?;
+    if !gate.config().enabled() {
+        return None;
+    }
+    if gate.allows_execution() {
+        return None;
+    }
+    let hops = group_hops(headers);
+    if hops >= 3 {
+        return Some((
+            StatusCode::from_u16(508).unwrap_or(StatusCode::LOOP_DETECTED),
+            Json(json!({ "error": "group_proxy_loop" })),
+        ));
+    }
+    let leader = gate.leader()?;
+    let base = leader.public_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "group_electing" })),
+        ));
+    }
+    // Avoid proxy loop to self.
+    if leader.node_id == gate.node_id() {
+        return Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "group_electing" })),
+        ));
+    }
+    let url = format!("{base}{path_and_query}");
+    let mut req = state.http.request(method.clone(), &url);
+    // copy headers (best-effort) except host/content-length/hop header
+    for (name, value) in headers.iter() {
+        let n = name.as_str();
+        if matches!(n, "host" | "content-length" | "connection") {
+            continue;
+        }
+        if n.eq_ignore_ascii_case(GROUP_HOPS_HEADER) {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    req = req.header(GROUP_HOPS_HEADER, (hops + 1).to_string());
+    if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        req = req.header("x-mesh-token", token);
+    }
+    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
+        req = req.body(body.to_vec());
+    }
+    match req.send().await {
+        Ok(upstream) => {
+            let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let bytes = upstream.bytes().await.unwrap_or_default();
+            let value = serde_json::from_slice::<Value>(&bytes)
+                .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
+            Some((status, Json(value)))
+        }
+        Err(e) => Some((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": "group_proxy_failed", "detail": e.to_string() })),
+        )),
+    }
+}
+
+pub(crate) async fn ingest_event_local(
+    state: &AppState,
+    topic: &str,
+    headers: &HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
+    skip_hmac: bool,
+    idempotency_override: Option<&str>,
+) -> (StatusCode, Json<Value>) {
     let signature = headers
         .get("X-Signature")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let key = idempotency_key(&headers);
-    let headers = serializar_headers(&headers);
+    let key = idempotency_key(headers).or_else(|| {
+        idempotency_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    });
+    let headers_json = serializar_headers(headers);
+
+    let secret = if skip_hmac {
+        None
+    } else {
+        state.hmac_secret.as_deref().map(|s| s.as_str())
+    };
 
     let result = service::ingest_event(
         &state.pool,
         &state.cache,
-        state.hmac_secret.as_deref().map(|s| s.as_str()),
-        &topic,
+        secret,
+        topic,
         &body,
-        headers.as_deref(),
+        headers_json.as_deref(),
         key.as_deref(),
         &signature,
     )
@@ -702,12 +848,6 @@ async fn receber_event(
     match result {
         Ok(accepted) if accepted.duplicado => json_status(StatusCode::OK, &accepted),
         Ok(accepted) => {
-            // FILA EM MEMÓRIA: avisa o dispatcher que entrou trabalho, para ele entregar JÁ em vez
-            // de esperar o próximo tick de polling. O evento já está gravado no SQLite (durável);
-            // este aviso é só latência.
-            //
-            // O aviso vem DEPOIS do commit de propósito: avisar antes seria anunciar trabalho que
-            // ainda não existe no banco, e o worker acordaria para não achar nada.
             state.fila.acordar();
             json_status(StatusCode::ACCEPTED, &accepted)
         }
@@ -717,13 +857,67 @@ async fn receber_event(
         ),
         Err(ErrorIngestao::TopicNotFound) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "topic not_found" })),
+            Json(json!({ "error": "topic_not_found" })),
         ),
         Err(ErrorIngestao::Internal(e)) => {
             error!("failure to ingest event: {}", e);
             error_internal(&e)
         }
     }
+}
+
+async fn receber_event(
+    State(state): State<AppState>,
+    Path(topic): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    // Internal group wake forward: valid mesh token + X-Mesh-Group-Wake means the
+    // leader already authenticated the caller; skip per-node HMAC and ensure the
+    // owner is awake for the carried epoch before ingesting.
+    let group_wake = headers
+        .get("x-mesh-group-wake")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let group_epoch = headers
+        .get("x-mesh-group-epoch")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let mesh_token_ok = state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|expected| {
+            headers
+                .get("x-mesh-token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                == expected
+        })
+        .unwrap_or(false);
+    let internal_group = group_wake.is_some() && mesh_token_ok;
+    if internal_group {
+        if let (Some(gate), Some(epoch)) = (&state.group_gate, group_epoch) {
+            if let Err(e) = gate.ensure_awake(epoch) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "stale_epoch", "detail": e.to_string() })),
+                );
+            }
+        }
+    }
+    // Idle-member proxy (Task 3): a direct external call to an idle node is
+    // forwarded to the leader instead of executing locally.
+    if !internal_group {
+        if let Some(resp) = maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, &format!("/events/{topic}"), &body).await {
+            return resp;
+        }
+    }
+    ingest_event_local(&state, &topic, &headers, body, internal_group, group_wake.as_deref()).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -734,8 +928,14 @@ struct ParamsIngest {
 async fn ingest(
     State(state): State<AppState>,
     Query(params): Query<ParamsIngest>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     body: Bytes,
 ) -> impl IntoResponse {
+    let path_q = uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| "/ingest".to_string());
+    if let Some(resp) = maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, &path_q, &body).await {
+        return resp;
+    }
     match ingest::process(
         &state.pool,
         &state.cache,

@@ -16,6 +16,7 @@
 //! implementation there, not duplicated here).
 
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Method};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -589,7 +590,16 @@ fn headers_text(headers: Option<&Value>) -> Option<String> {
 /// deliveries, webhooks and retries behave exactly like an event posted to the topic. The slot is
 /// recorded as `running` first, then closed as `published` or `error`, and `next_run_at` is
 /// recomputed afterwards so a manual run never desynchronizes the schedule.
-async fn run_now(State(state): State<AppState>, Path(id_or_slug): Path<String>) -> ApiResponse {
+async fn run_now(
+    State(state): State<AppState>,
+    Path(id_or_slug): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> ApiResponse {
+    let path_q = uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| format!("/activities/{id_or_slug}/run"));
+    if let Some((status, json)) = crate::api::ensure_local_or_proxy_to_leader(&state, &headers, Method::POST, &path_q, &axum::body::Bytes::new()).await {
+        return (status, json).into_response();
+    }
     let activity = match load_or_404(&state, &id_or_slug).await {
         Ok(activity) => activity,
         Err(response) => return response,

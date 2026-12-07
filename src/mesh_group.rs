@@ -113,6 +113,13 @@ pub struct PendingKey {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MissedSchedule {
+    pub node_id: String,
+    pub slug: String,
+    pub next_run_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Heartbeat {
     pub node_id: String,
     pub name: String,
@@ -257,6 +264,10 @@ struct GroupInner {
     members: BTreeMap<String, MemberEntry>,
     pending: BTreeMap<(String, String), PendingKey>,
     wakes: BTreeMap<String, WakeRecord>,
+    missed_schedules: Vec<MissedSchedule>,
+    /// Anti-spam: (node, slug, next_run_at) -> last wake attempt.
+    schedule_wake_marks: BTreeMap<(String, String, String), Instant>,
+    self_responsibilities: Responsibilities,
     started_at: Instant,
     idle_deadline: Option<Instant>,
     last_work_at: Option<Instant>,
@@ -372,7 +383,7 @@ impl GroupInner {
             },
             state: self.runtime.as_str().into(),
             epoch: self.epoch,
-            responsibilities: Responsibilities::default(),
+            responsibilities: self.self_responsibilities.clone(),
             last_seen_at: crate::mesh::now_rfc3339(),
         }
     }
@@ -417,6 +428,9 @@ impl GroupGate {
                 members: BTreeMap::new(),
                 pending: BTreeMap::new(),
                 wakes: BTreeMap::new(),
+                missed_schedules: Vec::new(),
+                schedule_wake_marks: BTreeMap::new(),
+                self_responsibilities: Responsibilities::default(),
                 started_at: Instant::now(),
                 idle_deadline: None,
                 last_work_at: None,
@@ -445,6 +459,11 @@ impl GroupGate {
         if !public_url.trim().is_empty() {
             g.public_url = public_url.trim_end_matches('/').to_string();
         }
+    }
+
+    pub fn set_self_responsibilities(&self, r: Responsibilities) {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        g.self_responsibilities = r;
     }
 
     pub fn node_id(&self) -> String {
@@ -585,6 +604,43 @@ impl GroupGate {
             .collect()
     }
 
+    pub fn missed_schedules(&self) -> Vec<MissedSchedule> {
+        self.inner
+            .lock()
+            .expect("group gate mutex poisoned")
+            .missed_schedules
+            .clone()
+    }
+
+    pub fn set_missed_schedules(&self, items: Vec<MissedSchedule>) {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        g.missed_schedules = items;
+    }
+
+    /// Returns `true` when a schedule wake should be attempted now for this
+    /// (node, slug, next_run_at) key. Records the attempt to enforce a 5s
+    /// anti-spam window.
+    pub fn note_schedule_wake_attempt(
+        &self,
+        node: &str,
+        slug: &str,
+        next_run_at: &str,
+        now: Instant,
+    ) -> bool {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        let key = (node.to_string(), slug.to_string(), next_run_at.to_string());
+        if let Some(last) = g.schedule_wake_marks.get(&key) {
+            if now.duration_since(*last) < Duration::from_secs(5) {
+                return false;
+            }
+        }
+        g.schedule_wake_marks.insert(key, now);
+        // keep the map bounded: drop entries older than 10 minutes
+        g.schedule_wake_marks
+            .retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
+        true
+    }
+
     pub fn apply_heartbeat(&self, hb: Heartbeat) {
         self.apply_heartbeat_at(hb, Instant::now());
     }
@@ -681,7 +737,8 @@ impl GroupGate {
 
     pub fn settle(&self, now: Instant) {
         let mut g = self.inner.lock().expect("group gate mutex poisoned");
-        if g.runtime == GroupRuntime::Electing && now.duration_since(g.started_at) < SETTLE_WINDOW {
+        let settle_window = Duration::from_secs(self.cfg.settle_secs.max(1));
+        if g.runtime == GroupRuntime::Electing && now.duration_since(g.started_at) < settle_window {
             return;
         }
         g.prune_expired(now);
@@ -740,6 +797,26 @@ impl GroupGate {
             );
         }
         Ok(ack)
+    }
+
+    /// Ensure this node is awake for `epoch` (idempotent). Unlike `wake_at` it
+    /// carries no request_id and never returns a cached ack: it is the local
+    /// "I must be active now" guard used before owner-side ingest of a forwarded
+    /// group wake and by local self-wake paths (manual/run-now/approve/reject).
+    pub fn ensure_awake(&self, epoch: u64) -> Result<(), GateError> {
+        self.ensure_awake_at(epoch, Instant::now())
+    }
+
+    pub fn ensure_awake_at(&self, epoch: u64, now: Instant) -> Result<(), GateError> {
+        let mut g = self.inner.lock().expect("group gate mutex poisoned");
+        if epoch != g.epoch {
+            return Err(GateError::StaleEpoch { current: g.epoch });
+        }
+        if g.runtime != GroupRuntime::Leader {
+            g.runtime = GroupRuntime::ActiveTemp;
+            g.idle_deadline = Some(now + Duration::from_secs(self.cfg.idle_timeout_secs));
+        }
+        Ok(())
     }
 
     pub fn sleep(&self, epoch: u64) -> Result<bool, GateError> {
@@ -854,6 +931,39 @@ fn auth_value(token: &Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+pub async fn compute_responsibilities(pool: &sqlx::SqlitePool) -> Responsibilities {
+    let topics: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT t.name \
+         FROM topics t INNER JOIN subscribers s ON s.topic_id = t.id \
+         ORDER BY t.name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let activity_rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT slug, next_run_at FROM activities WHERE status = 'active' ORDER BY slug",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let pipelines: Vec<String> =
+        sqlx::query_scalar("SELECT slug FROM pipelines WHERE enabled = 1 ORDER BY slug")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+
+    Responsibilities {
+        topics,
+        activities: activity_rows
+            .into_iter()
+            .map(|(slug, next_run_at)| ActivityDigest { slug, next_run_at })
+            .collect(),
+        pipelines,
+    }
+}
+
 async fn probe_urls(ctx: &GroupBackgroundContext) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     let mut push = |raw: &str| {
@@ -900,19 +1010,122 @@ async fn persist_snapshot(ctx: &GroupBackgroundContext) {
     }
 }
 
+async fn post_member_wake(
+    ctx: &GroupBackgroundContext,
+    target: &MemberInfo,
+    req: &WakeRequest,
+) -> Result<(), String> {
+    let base = target.public_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("member has no public_url".to_string());
+    }
+    let mut http_req = ctx
+        .http
+        .post(format!("{base}/mesh/group/wake"))
+        .json(req);
+    if let Some(t) = auth_value(&ctx.mesh.token) {
+        http_req = http_req.header("x-mesh-token", t);
+    }
+    let resp = http_req.send().await.map_err(|e| e.to_string())?;
+    if resp.status().is_success() || resp.status().as_u16() == 409 {
+        // 409 stale_epoch is surfaced by caller context; treat as delivered response.
+        Ok(())
+    } else {
+        Err(format!("member responded {}", resp.status()))
+    }
+}
+
+async fn run_schedule_wakes(ctx: &GroupBackgroundContext) {
+    if ctx.gate.state() != GroupRuntime::Leader {
+        return;
+    }
+    let now_chrono = chrono::Utc::now();
+    let now_inst = Instant::now();
+    let epoch = ctx.gate.epoch();
+    let mut missed: Vec<MissedSchedule> = Vec::new();
+
+    for member in ctx.gate.directory() {
+        for act in &member.responsibilities.activities {
+            let Some(next_run_at) = act.next_run_at.as_deref() else {
+                continue;
+            };
+            let Ok(next) = chrono::DateTime::parse_from_rfc3339(next_run_at) else {
+                continue;
+            };
+            let next_utc = next.with_timezone(&chrono::Utc);
+            let secs_until = (next_utc - now_chrono).num_seconds();
+            if secs_until > 5 {
+                continue;
+            }
+            let secs_after = (now_chrono - next_utc).num_seconds();
+            if secs_after > 60 {
+                missed.push(MissedSchedule {
+                    node_id: member.node_id.clone(),
+                    slug: act.slug.clone(),
+                    next_run_at: next_run_at.to_string(),
+                });
+                continue;
+            }
+            // due window: [next_run_at-5s, next_run_at+60s]
+            if !ctx.gate.note_schedule_wake_attempt(
+                &member.node_id,
+                &act.slug,
+                next_run_at,
+                now_inst,
+            ) {
+                continue;
+            }
+            let request_id = format!(
+                "sched:{}:{}:{}:{}",
+                member.node_id,
+                act.slug,
+                next_run_at,
+                now_chrono.timestamp_millis()
+            );
+            let wake = WakeRequest {
+                reason: WakeReason::Schedule,
+                responsibility: format!("activity:{}", act.slug),
+                request_id,
+                epoch,
+            };
+            if member.node_id == ctx.gate.node_id() {
+                let _ = ctx.gate.wake(wake);
+            } else {
+                if member.public_url.trim().is_empty() {
+                    continue;
+                }
+                match post_member_wake(ctx, &member, &wake).await {
+                    Ok(()) => {}
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            node = %member.node_id,
+                            slug = %act.slug,
+                            "mesh group: schedule wake failed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.gate.set_missed_schedules(missed);
+}
+
 pub async fn run_group_background(ctx: GroupBackgroundContext) {
     let cfg = ctx.gate.config().clone();
     let Some(group_id) = cfg.group_id.clone().filter(|s| !s.trim().is_empty()) else {
         return;
     };
     let self_node_id = ctx.gate.node_id();
+    let heartbeat_secs = cfg.heartbeat_secs.max(1);
 
     // Re-anchor the settle window at the first background tick: the gate was
     // built in main() before the listener existed, and a slow boot must not
     // expire the window before peers were ever probed.
     ctx.gate.begin_settle(Instant::now());
 
-    // Settle window: probe known peers via /mesh/identity until SETTLE_WINDOW
+    // Settle window: probe known peers via /mesh/identity until settle window
     // elapses (gate.started_at is the clock source), then settle.
     loop {
         let mut shutdown = ctx.shutdown.clone();
@@ -950,9 +1163,8 @@ pub async fn run_group_background(ctx: GroupBackgroundContext) {
     }
     persist_snapshot(&ctx).await;
 
-    // Tick loop (1s): idle-deadline checks every tick; heartbeat round every
-    // HEARTBEAT_INTERVAL ticks. Leader refreshes its persisted snapshot;
-    // members heartbeat to the leader and merge the discovery in the response.
+    // Tick loop (1s): idle-deadline checks every tick; schedule wakes run
+    // every tick on the leader; heartbeat round every heartbeat_secs ticks.
     let mut ticks: u64 = 0;
     loop {
         let mut shutdown = ctx.shutdown.clone();
@@ -966,9 +1178,20 @@ pub async fn run_group_background(ctx: GroupBackgroundContext) {
             persist_snapshot(&ctx).await;
         }
         ticks += 1;
-        if ticks % HEARTBEAT_INTERVAL.as_secs().max(1) != 0 {
+
+        let is_leader = ctx.gate.state() == GroupRuntime::Leader;
+        if is_leader {
+            run_schedule_wakes(&ctx).await;
+        }
+
+        if ticks % heartbeat_secs != 0 {
             continue;
         }
+
+        // Refresh self responsibilities (real DB digest) on every heartbeat round.
+        let resp = compute_responsibilities(&ctx.pool).await;
+        ctx.gate.set_self_responsibilities(resp.clone());
+
         ctx.gate.settle(Instant::now());
         if ctx.gate.state() == GroupRuntime::Leader {
             persist_snapshot(&ctx).await;
@@ -980,7 +1203,7 @@ pub async fn run_group_background(ctx: GroupBackgroundContext) {
         if leader.node_id == self_node_id || leader.public_url.trim().is_empty() {
             continue;
         }
-        let hb = Heartbeat {
+        let mut hb = Heartbeat {
             node_id: self_node_id.clone(),
             name: String::new(),
             namespace: String::new(),
@@ -989,19 +1212,22 @@ pub async fn run_group_background(ctx: GroupBackgroundContext) {
             priority: cfg.priority,
             epoch: ctx.gate.epoch(),
             state: ctx.gate.state(),
-            responsibilities: Responsibilities::default(),
+            responsibilities: resp,
             pending: ctx.gate.pending(),
         };
         // Fill identity fields from the gate's own directory entry.
-        let mut hb = hb;
         if let Some(me) = ctx
             .gate
             .directory()
             .into_iter()
             .find(|m| m.node_id == self_node_id)
         {
-            hb.name = me.name;
-            hb.namespace = me.namespace;
+            if !me.name.is_empty() {
+                hb.name = me.name;
+            }
+            if !me.namespace.is_empty() {
+                hb.namespace = me.namespace;
+            }
         }
         let mut req = ctx
             .http
@@ -1051,6 +1277,8 @@ mod tests {
             group_id: Some("host-1".into()),
             priority,
             idle_timeout_secs: 120,
+            settle_secs: 10,
+            heartbeat_secs: 5,
         }
     }
 

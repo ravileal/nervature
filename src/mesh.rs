@@ -14,6 +14,8 @@ pub fn is_schema_supported(v: i64) -> bool {
 
 pub const DEFAULT_GROUP_PRIORITY: i64 = 100;
 pub const DEFAULT_GROUP_IDLE_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_GROUP_SETTLE_SECS: u64 = 10;
+pub const DEFAULT_GROUP_HEARTBEAT_SECS: u64 = 5;
 
 fn default_group_priority() -> i64 {
     DEFAULT_GROUP_PRIORITY
@@ -21,6 +23,14 @@ fn default_group_priority() -> i64 {
 
 fn default_group_idle_timeout_secs() -> u64 {
     DEFAULT_GROUP_IDLE_TIMEOUT_SECS
+}
+
+fn default_group_settle_secs() -> u64 {
+    DEFAULT_GROUP_SETTLE_SECS
+}
+
+fn default_group_heartbeat_secs() -> u64 {
+    DEFAULT_GROUP_HEARTBEAT_SECS
 }
 
 /// Opt-in host-group mode (leader + idle members on one host).
@@ -35,6 +45,13 @@ pub struct MeshGroupConfig {
     pub priority: i64,
     #[serde(default = "default_group_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// Seconds to wait probing peers before the first election settles.
+    /// Not a CLI flag (defaults 10); tests override to keep runs fast.
+    #[serde(default = "default_group_settle_secs")]
+    pub settle_secs: u64,
+    /// Leader/member heartbeat cadence in seconds (default 5). Not a CLI flag.
+    #[serde(default = "default_group_heartbeat_secs")]
+    pub heartbeat_secs: u64,
 }
 
 impl Default for MeshGroupConfig {
@@ -43,6 +60,8 @@ impl Default for MeshGroupConfig {
             group_id: None,
             priority: DEFAULT_GROUP_PRIORITY,
             idle_timeout_secs: DEFAULT_GROUP_IDLE_TIMEOUT_SECS,
+            settle_secs: DEFAULT_GROUP_SETTLE_SECS,
+            heartbeat_secs: DEFAULT_GROUP_HEARTBEAT_SECS,
         }
     }
 }

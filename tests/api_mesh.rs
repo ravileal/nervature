@@ -38,6 +38,7 @@ fn group_cfg() -> mesh::MeshConfig {
             group_id: Some("host-1".into()),
             priority: 10,
             idle_timeout_secs: 120,
+            ..mesh::MeshGroupConfig::default()
         },
         ..Default::default()
     }
@@ -1725,6 +1726,7 @@ fn group_cfg_priority(priority: i64) -> mesh::MeshConfig {
             group_id: Some("host-1".into()),
             priority,
             idle_timeout_secs: 120,
+            ..mesh::MeshGroupConfig::default()
         },
         ..Default::default()
     }
