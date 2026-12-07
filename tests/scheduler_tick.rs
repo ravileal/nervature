@@ -107,6 +107,7 @@ fn webhook_subscriber(url: &str) -> NewSubscriberRequest {
     
         docker: None,
         env: Vec::new(),
+        data_dir: None,
 }
 }
 

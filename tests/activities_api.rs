@@ -738,6 +738,7 @@ async fn resume_of_a_finished_activity_is_400_activity_finished() {
         
             docker: None,
         env: Vec::new(),
+        data_dir: None,
 },
     )
     .await
@@ -804,6 +805,7 @@ async fn manual_run_publishes_an_event_and_runs_are_paginated() {
             outputs: None,
             docker: None,
         env: Vec::new(),
+        data_dir: None,
         },
     )
     .await

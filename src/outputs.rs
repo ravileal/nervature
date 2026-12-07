@@ -244,6 +244,7 @@ mod tests {
         
             docker: None,
             env: Vec::new(),
+            data_dir: None,
 }
     }
 

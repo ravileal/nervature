@@ -238,6 +238,7 @@ async fn process(
                 ),
                 docker: a.docker != 0,
                 env: crate::models::parse_env_column(&a.env),
+                data_dir: a.data_dir.clone(),
             },
             None => {
                 db::marcar_failure(

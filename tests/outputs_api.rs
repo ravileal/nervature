@@ -70,6 +70,21 @@ async fn post(app: Router, uri: &str, body: &str) -> (StatusCode, Value) {
     (status, value)
 }
 
+async fn obter(app: Router, uri: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request");
+    let response = app.oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
 /// Escreve um script executável que imprime `saida` no stdout.
 fn script(dir: &tempfile::TempDir, saida: &str) -> String {
     let path = dir.path().join("emit.sh");
@@ -523,4 +538,46 @@ async fn idempotency_key_impede_duplicata_no_replay() {
     .await
     .expect("count");
     assert_eq!(total, 1);
+}
+
+#[tokio::test]
+async fn subscriber_com_data_dir_faz_round_trip_e_relativo_e_400() {
+    let (pool, _dir) = pool_temporario().await;
+    let app = router(estado(pool.clone(), StreamHub::new()));
+    criar_topic(&pool, "origem").await;
+
+    let (status, body) = post(
+        app.clone(),
+        "/topics/origem/subscribers",
+        &json!({
+            "name": "stateful",
+            "kind": "command",
+            "command": "stateful.sh",
+            "data_dir": "/srv/hub-data",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data_dir"], json!("/srv/hub-data"), "{body}");
+
+    let (status, topics) = obter(app.clone(), "/topics").await;
+    assert_eq!(status, StatusCode::OK, "{topics}");
+    let subscriber = &topics.as_array().expect("topics")[0]["subscribers"][0];
+    assert_eq!(subscriber["data_dir"], json!("/srv/hub-data"), "{topics}");
+
+    let (status, body) = post(
+        app,
+        "/topics/origem/subscribers",
+        &json!({
+            "name": "relativo",
+            "kind": "command",
+            "command": "stateful.sh",
+            "data_dir": "relative/path",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().expect("error").contains("data_dir"), "{body}");
 }

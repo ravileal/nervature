@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS subscribers (
     output_topic TEXT,
     outputs TEXT,
     docker INTEGER NOT NULL DEFAULT 0,
-    env TEXT NOT NULL DEFAULT '[]'
+    env TEXT NOT NULL DEFAULT '[]',
+    data_dir TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -326,12 +327,13 @@ CREATE TABLE subscribers_new (
     output_topic TEXT,
     outputs TEXT,
     docker INTEGER NOT NULL DEFAULT 0,
-    env TEXT NOT NULL DEFAULT '[]'
+    env TEXT NOT NULL DEFAULT '[]',
+    data_dir TEXT
 );
 INSERT INTO subscribers_new
-    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs, docker, env)
+    (id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs, docker, env, data_dir)
     SELECT id, topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs,
-           COALESCE(docker, 0), COALESCE(env, '[]')
+           COALESCE(docker, 0), COALESCE(env, '[]'), data_dir
     FROM subscribers;
 DROP TABLE subscribers;
 ALTER TABLE subscribers_new RENAME TO subscribers;
@@ -431,6 +433,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     // (which now carries those columns) can copy their values instead of dropping them.
     add_column(pool, "subscribers", "docker", "INTEGER NOT NULL DEFAULT 0").await?;
     add_column(pool, "subscribers", "env", "TEXT NOT NULL DEFAULT '[]'").await?;
+    add_column(pool, "subscribers", "data_dir", "TEXT").await?;
     make_url_optional(pool).await?;
     rename_legacy_columns(pool).await?;
     // Subscribers that declare `docker: true` get the socket and the stack dir in the executor.

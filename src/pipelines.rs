@@ -700,6 +700,7 @@ async fn attempt_stage(
             timeout,
             capture,
             stage.docker,
+            stage.data_dir.as_deref(),
         )
         .await;
         let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;

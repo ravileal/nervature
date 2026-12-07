@@ -82,6 +82,7 @@ fn new_subscriber(name: &str, url: &str) -> NewSubscriberRequest {
     
         docker: None,
         env: Vec::new(),
+        data_dir: None,
 }
 }
 

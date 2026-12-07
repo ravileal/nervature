@@ -244,6 +244,7 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
         
             docker: None,
         env: Vec::new(),
+        data_dir: None,
 },
     )
     .await

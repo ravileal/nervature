@@ -285,6 +285,7 @@ async fn create_subscriber(
                     "output_topic": subscriber.output_topic,
                     "outputs": sinks,
                     "env": crate::models::normalize_env(&req.env),
+                    "data_dir": subscriber.data_dir,
                 })),
             )
         }
@@ -625,6 +626,13 @@ async fn run_command(State(state): State<AppState>, body: Bytes) -> Response {
 }
 
 fn validar_destination(req: &NewSubscriberRequest) -> Result<(), String> {
+    if let Some(data_dir) = req.data_dir.as_deref() {
+        if !crate::routes::data_dir_valido(data_dir) {
+            return Err(format!(
+                "data_dir invalid '{data_dir}': use an absolute host path (e.g. /srv/data)"
+            ));
+        }
+    }
     match req.kind.trim() {
         "webhook" => {
             let url = req.url.as_deref().map(str::trim).unwrap_or_default();

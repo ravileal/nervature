@@ -47,6 +47,11 @@ pub struct Outcome {
 /// this same path), so the hub never has to pass an environment variable around.
 pub const EXECUTOR_SCRIPTS_TARGET: &str = "/scripts";
 
+/// Where the subscriber/stage-declared HOST data directory appears inside the disposable
+/// executor container, mounted READ-WRITE. Paired with `EVENT_HUB_DATA_DIR` in the container
+/// environment pointing at this same path (on the Local executor it points at the host path).
+pub const EXECUTOR_DATA_TARGET: &str = "/data";
+
 /// Everything the command executor needs to build its disposable container.
 #[derive(Debug, Clone)]
 pub struct ExecutorConfig {

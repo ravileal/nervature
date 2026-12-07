@@ -504,6 +504,7 @@ mod tests {
                     outputs: None,
                     docker: false,
                     env: Vec::new(),
+                    data_dir: Some("/srv/mesh-data".into()),
                 }],
             },
         );

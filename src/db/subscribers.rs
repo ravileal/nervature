@@ -4,11 +4,23 @@ use sqlx::SqlitePool;
 use super::now;
 use crate::models::{Subscriber, NewSubscriberRequest};
 
+fn validar_data_dir(req: &NewSubscriberRequest) -> Result<()> {
+    if let Some(data_dir) = req.data_dir.as_deref() {
+        if !crate::routes::data_dir_valido(data_dir) {
+            anyhow::bail!(
+                "data_dir invalid '{data_dir}': use an absolute host path (e.g. /srv/data)"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_subscriber(
     pool: &SqlitePool,
     topic_id: i64,
     req: &NewSubscriberRequest,
 ) -> Result<Subscriber> {
+    validar_data_dir(req)?;
     let max_attempts = req.max_attempts.unwrap_or(5);
     let backoff_ms = req.backoff_ms.unwrap_or(30000);
     // `outputs` é gravado como JSON; o par legado continua indo para as colunas dele (uma linha
@@ -22,8 +34,8 @@ pub async fn create_subscriber(
 
     let subscriber = sqlx::query_as::<_, Subscriber>(
         "INSERT INTO subscribers \
-             (topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs, docker, env) \
-         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+             (topic_id, name, url, active, secret, max_attempts, backoff_ms, created_at, kind, command, timeout_ms, output_kind, output_topic, outputs, docker, env, data_dir) \
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     )
     .bind(topic_id)
     .bind(&req.name)
@@ -40,6 +52,7 @@ pub async fn create_subscriber(
     .bind(outputs)
     .bind(req.docker.unwrap_or(false))
     .bind(env)
+    .bind(&req.data_dir)
     .fetch_one(pool)
     .await
     .context("inserindo subscriber")?;
@@ -69,6 +82,7 @@ pub async fn update_subscriber(
     id: i64,
     req: &NewSubscriberRequest,
 ) -> Result<Subscriber> {
+    validar_data_dir(req)?;
     let max_attempts = req.max_attempts.unwrap_or(5);
     let backoff_ms = req.backoff_ms.unwrap_or(30000);
     let outputs = req
@@ -81,7 +95,7 @@ pub async fn update_subscriber(
         "UPDATE subscribers \
             SET name = ?, url = ?, max_attempts = ?, backoff_ms = ?, \
                 kind = ?, command = ?, timeout_ms = ?, \
-                output_kind = ?, output_topic = ?, outputs = ?, docker = ?, env = ? \
+                output_kind = ?, output_topic = ?, outputs = ?, docker = ?, env = ?, data_dir = ? \
           WHERE id = ? RETURNING *",
     )
     .bind(&req.name)
@@ -96,6 +110,7 @@ pub async fn update_subscriber(
     .bind(outputs)
     .bind(req.docker.unwrap_or(false))
     .bind(env)
+    .bind(&req.data_dir)
     .bind(id)
     .fetch_one(pool)
     .await

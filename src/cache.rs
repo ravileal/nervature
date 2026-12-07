@@ -29,6 +29,8 @@ pub struct CachedSubscriber {
     pub docker: bool,
     /// Names of hub environment variables forwarded into this subscriber's command container.
     pub env: Vec<String>,
+    /// HOST directory bind-mounted READ-WRITE at `/data` in the executor container.
+    pub data_dir: Option<String>,
 }
 
 impl CachedSubscriber {
@@ -99,6 +101,7 @@ impl SubscriberCache {
                 ),
                 docker: subscriber.docker != 0,
                 env: crate::models::parse_env_column(&subscriber.env),
+                data_dir: subscriber.data_dir.clone(),
             };
 
             by_topic.entry(topic_name).or_default().push(cached.clone());

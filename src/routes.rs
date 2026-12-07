@@ -78,6 +78,10 @@ pub struct StageConfig {
     /// recorded as `skipped` and counts as a satisfied dependency for its dependents.
     #[serde(default)]
     pub when: BTreeMap<String, String>,
+    /// HOST directory bind-mounted READ-WRITE at `/data` in the executor container, with
+    /// `EVENT_HUB_DATA_DIR=/data` in its environment. Absent = no mount (historical behaviour).
+    #[serde(default)]
+    pub data_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -137,6 +141,10 @@ pub struct SubscriberConfig {
     /// Names of hub environment variables forwarded into this subscriber's command container.
     #[serde(default)]
     pub env: Vec<String>,
+    /// HOST directory bind-mounted READ-WRITE at `/data` in the executor container, with
+    /// `EVENT_HUB_DATA_DIR=/data` in its environment. Absent = no mount (historical behaviour).
+    #[serde(default)]
+    pub data_dir: Option<String>,
 }
 
 fn default_kind() -> String {
@@ -202,6 +210,18 @@ pub fn comando_valido(name: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
+}
+
+/// A `data_dir` is a HOST absolute path: the Docker daemon resolves the bind source on the host,
+/// so a relative path would silently mount whatever the daemon's cwd happens to be. Trimmed
+/// non-empty, starts with `/`, is not the root itself and carries no NUL. `Some("")` (or
+/// whitespace-only) is invalid; only an absent/`None` value means "no mount".
+pub fn data_dir_valido(s: &str) -> bool {
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed.starts_with('/')
+        && trimmed != "/"
+        && !s.contains('\0')
 }
 
 /// `^[a-z0-9][a-z0-9-]{0,63}$`: the stable identity format of activities, reused by pipelines.
@@ -285,6 +305,18 @@ impl EventsConfig {
     /// a valid config, but a stage that points at a missing output topic or carries an invalid
     /// command is still refused at boot.
     pub fn validate(&self) -> Result<(), String> {
+        for (topic_name, topic) in &self.topics {
+            for subscriber in &topic.subscribers {
+                if let Some(data_dir) = subscriber.data_dir.as_deref() {
+                    if !data_dir_valido(data_dir) {
+                        return Err(format!(
+                            "topic '{topic_name}' subscriber '{}': data_dir invalid '{data_dir}' (use an absolute host path, e.g. /srv/data)",
+                            subscriber.name
+                        ));
+                    }
+                }
+            }
+        }
         if !self.topics.is_empty() {
             let mut faltando: BTreeSet<&str> = BTreeSet::new();
             for producer in self.producers.values() {
@@ -415,6 +447,14 @@ impl EventsConfig {
                         pipeline.slug, name
                     ));
                 }
+                if let Some(data_dir) = stage.data_dir.as_deref() {
+                    if !data_dir_valido(data_dir) {
+                        return Err(format!(
+                            "pipeline '{}' stage '{}': data_dir invalid '{data_dir}' (use an absolute host path, e.g. /srv/data)",
+                            pipeline.slug, name
+                        ));
+                    }
+                }
                 // Same rules as `outputs.rs` (kind, topic format, duplicates)...
                 let sinks = crate::outputs::validate(&stage.outputs)
                     .map_err(|e| format!("pipeline '{}' stage '{}': {e}", pipeline.slug, name))?;
@@ -535,6 +575,64 @@ mod tests {
       },
       "default_topic": "not.classified"
     }"#;
+
+    #[test]
+    fn data_dir_valido_aceita_caminho_absoluto_e_recusa_o_resto() {
+        assert!(data_dir_valido("/srv/data"));
+        assert!(data_dir_valido("  /srv/data/sub  "));
+        assert!(!data_dir_valido("relative/path"));
+        assert!(!data_dir_valido("/"));
+        assert!(!data_dir_valido("  "));
+        assert!(!data_dir_valido(""));
+        assert!(!data_dir_valido("/srv/data\0junk"));
+    }
+
+    #[test]
+    fn validar_recusa_data_dir_relativo_em_subscriber() {
+        let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        c.topics
+            .get_mut("media.imported")
+            .expect("topic")
+            .subscribers[0]
+            .data_dir = Some("relative/path".to_string());
+        let error = c.validate().expect_err("deveria recusar");
+        assert!(error.contains("data_dir"), "mensagem: {error}");
+        assert!(error.contains("ptbr-subs"), "mensagem: {error}");
+
+        c.topics
+            .get_mut("media.imported")
+            .expect("topic")
+            .subscribers[0]
+            .data_dir = Some("/srv/data".to_string());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn validar_recusa_data_dir_relativo_em_stage() {
+        let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        c.pipelines.push(PipelineConfig {
+            slug: "pipe".to_string(),
+            name: "Pipe".to_string(),
+            description: None,
+            stages: vec![StageConfig {
+                name: "s1".to_string(),
+                command: "true".to_string(),
+                timeout_ms: None,
+                docker: false,
+                env: Vec::new(),
+                outputs: Vec::new(),
+                max_attempts: None,
+                backoff_ms: None,
+                depends_on: Vec::new(),
+                manual: false,
+                when: BTreeMap::new(),
+                data_dir: Some("relative/path".to_string()),
+            }],
+            environments: BTreeMap::new(),
+        });
+        let error = c.validate().expect_err("deveria recusar");
+        assert!(error.contains("data_dir"), "mensagem: {error}");
+    }
 
     #[test]
     fn validar_aprova_when_todo_topic_citado_exists() {

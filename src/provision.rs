@@ -95,6 +95,7 @@ fn para_request(cfg: &SubscriberConfig) -> Result<NewSubscriberRequest> {
         outputs: Some(sinks),
         docker: Some(cfg.docker),
         env: crate::models::normalize_env(&cfg.env),
+        data_dir: cfg.data_dir.clone(),
     })
 }
 
@@ -137,6 +138,7 @@ fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
         || atual.max_attempts != req.max_attempts.unwrap_or(5)
         || atual.backoff_ms != req.backoff_ms.unwrap_or(30000)
         || atual.docker != req.docker.unwrap_or(false)
+        || atual.data_dir != req.data_dir
         || crate::models::normalize_env(&atual.env) != crate::models::normalize_env(&req.env)
 }
 
@@ -621,6 +623,7 @@ mod tests {
             outputs: Vec::new(),
             docker,
             env: Vec::new(),
+            data_dir: None,
         }
     }
 
@@ -639,6 +642,7 @@ mod tests {
             outputs: Some(Vec::new()),
             docker: Some(docker),
             env: Vec::new(),
+            data_dir: None,
         }
     }
 
@@ -648,5 +652,20 @@ mod tests {
         assert!(!divergiu(&summary(true), &request(true)));
         assert!(divergiu(&summary(false), &request(true)));
         assert!(divergiu(&summary(true), &request(false)));
+    }
+
+    #[test]
+    fn data_dir_divergente_entre_file_e_banco_e_divergencia() {
+        let mut stored = summary(false);
+        stored.data_dir = Some("/srv/data".to_string());
+        let mut declared = request(false);
+        declared.data_dir = Some("/srv/data".to_string());
+        assert!(!divergiu(&stored, &declared));
+
+        declared.data_dir = Some("/srv/other".to_string());
+        assert!(divergiu(&stored, &declared));
+
+        declared.data_dir = None;
+        assert!(divergiu(&stored, &declared));
     }
 }

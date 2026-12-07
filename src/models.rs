@@ -79,6 +79,8 @@ pub struct Subscriber {
     pub docker: i64,
     /// Names of hub environment variables forwarded into the command container (JSON array).
     pub env: String,
+    /// HOST directory bind-mounted READ-WRITE at `/data` in the executor container.
+    pub data_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -184,6 +186,9 @@ pub struct NewSubscriberRequest {
     /// Names of hub environment variables forwarded into this subscriber's command container.
     #[serde(default)]
     pub env: Vec<String>,
+    /// HOST directory bind-mounted READ-WRITE at `/data` in the executor container.
+    #[serde(default)]
+    pub data_dir: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,6 +211,8 @@ pub struct SubscriberSummary {
     pub docker: bool,
     /// Names of hub environment variables forwarded into this subscriber's command container.
     pub env: Vec<String>,
+    /// HOST directory bind-mounted READ-WRITE at `/data` in the executor container.
+    pub data_dir: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

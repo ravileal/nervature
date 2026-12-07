@@ -60,7 +60,10 @@ pub async fn execute(
     timeout: Duration,
     capture: Capture,
 ) -> ExecRun {
-    execute_with_access(executor, config, command, env, timeout, capture, false).await
+    execute_with_access(
+        executor, config, command, env, timeout, capture, false, None,
+    )
+    .await
 }
 
 /// Same lifecycle as `execute`, plus the `docker_access` flag that decides whether the container
@@ -75,21 +78,41 @@ pub async fn execute_with_access(
     timeout: Duration,
     capture: Capture,
     docker_access: bool,
+    data_dir: Option<&str>,
 ) -> ExecRun {
     match executor {
         Executor::Docker(docker) => {
+            let env_owned = data_dir
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+                .map(|_| {
+                    env_com_event_hub_data_dir(env, crate::destinations::EXECUTOR_DATA_TARGET)
+                });
             docker_run(
                 docker,
                 config,
                 command,
-                env,
+                env_owned.as_deref().unwrap_or(env),
                 timeout,
                 capture,
                 docker_access,
+                data_dir,
             )
             .await
         }
-        Executor::Local => local_run(command, env, timeout, capture).await,
+        Executor::Local => {
+            let env_owned = data_dir
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| env_com_event_hub_data_dir(env, dir));
+            local_run(
+                command,
+                env_owned.as_deref().unwrap_or(env),
+                timeout,
+                capture,
+            )
+            .await
+        }
         Executor::Unavailable(motivo) => ExecRun {
             detail: format!("docker unavailable: {motivo}"),
             error: Some(format!("docker unavailable: {motivo}")),
@@ -128,6 +151,7 @@ pub async fn deliver(
         timeout,
         capture,
         subscriber.docker,
+        subscriber.data_dir.as_deref(),
     )
     .await;
 
@@ -252,9 +276,13 @@ const EXECUTOR_STACK_TARGET: &str = "/stack";
 ///
 /// A subscriber that declares `docker: true` additionally gets the Docker socket (read-write,
 /// with source `config.socket`) and, when `stack_dir` is configured, the stack directory
-/// read-only at `/stack`. Any other subscriber keeps exactly the historical single `/scripts`
-/// mount.
-fn executor_mounts(config: &ExecutorConfig, docker: bool) -> Option<Vec<Mount>> {
+/// read-only at `/stack`. A declared `data_dir` (HOST absolute path) is bound READ-WRITE at
+/// `/data`, always as the last mount; absent/blank keeps the historical mounts byte-identical.
+fn executor_mounts(
+    config: &ExecutorConfig,
+    docker: bool,
+    data_dir: Option<&str>,
+) -> Option<Vec<Mount>> {
     let mut mounts: Vec<Mount> = scripts_mount(&config.scripts).into_iter().collect();
 
     if docker {
@@ -278,6 +306,16 @@ fn executor_mounts(config: &ExecutorConfig, docker: bool) -> Option<Vec<Mount>> 
         }
     }
 
+    if let Some(data_dir) = data_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        mounts.push(Mount {
+            typ: Some(MountTypeEnum::BIND),
+            source: Some(data_dir.to_string()),
+            target: Some(crate::destinations::EXECUTOR_DATA_TARGET.to_string()),
+            read_only: Some(false),
+            ..Default::default()
+        });
+    }
+
     if mounts.is_empty() {
         None
     } else {
@@ -293,6 +331,7 @@ async fn docker_run(
     timeout: Duration,
     capture: Capture,
     docker_access: bool,
+    data_dir: Option<&str>,
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -303,7 +342,7 @@ async fn docker_run(
         } else {
             Some(config.network.clone())
         },
-        mounts: executor_mounts(config, docker_access),
+        mounts: executor_mounts(config, docker_access, data_dir),
         ..Default::default()
     };
     let body = Config {
@@ -556,6 +595,18 @@ fn montar_env(event: &Event, attempt_number: i64) -> Vec<(String, String)> {
     ]
 }
 
+/// `EVENT_HUB_DATA_DIR` for one execution: any pre-existing entry is replaced, never duplicated
+/// (a stale value forwarded from the hub environment must not shadow the declared mount).
+fn env_com_event_hub_data_dir(env: &[(String, String)], valor: &str) -> Vec<(String, String)> {
+    let mut ajustado: Vec<(String, String)> = env
+        .iter()
+        .filter(|(name, _)| name != "EVENT_HUB_DATA_DIR")
+        .cloned()
+        .collect();
+    ajustado.push(("EVENT_HUB_DATA_DIR".to_string(), valor.to_string()));
+    ajustado
+}
+
 /// Repassa of the environment of the hub the variables pedidas in `--executor-env`
 /// (same contrato of `docker run -e NOME`). Name without value in the hub not enters
 /// in the delivery; the ausencia and devolvida for ser registrada in the log.
@@ -667,7 +718,7 @@ mod tests {
     #[test]
     fn executor_mounts_without_docker_keeps_only_scripts() {
         let config = executor_config("/srv/commands", "/srv/stack", "/var/run/docker.sock");
-        let mounts = executor_mounts(&config, false).expect("scripts mount");
+        let mounts = executor_mounts(&config, false, None).expect("scripts mount");
 
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].source.as_deref(), Some("/srv/commands"));
@@ -679,13 +730,13 @@ mod tests {
     #[test]
     fn executor_mounts_without_docker_and_empty_scripts_mounts_nothing() {
         let config = executor_config("", "/srv/stack", "/var/run/docker.sock");
-        assert!(executor_mounts(&config, false).is_none());
+        assert!(executor_mounts(&config, false, None).is_none());
     }
 
     #[test]
     fn executor_mounts_with_docker_adds_socket_rw_and_stack_ro() {
         let config = executor_config("/srv/commands", "/srv/stack", "/run/host-docker.sock");
-        let mounts = executor_mounts(&config, true).expect("mounts");
+        let mounts = executor_mounts(&config, true, None).expect("mounts");
 
         assert_eq!(mounts.len(), 3);
 
@@ -707,7 +758,7 @@ mod tests {
     #[test]
     fn executor_mounts_with_docker_and_empty_stack_adds_only_socket() {
         let config = executor_config("/srv/commands", "", "/var/run/docker.sock");
-        let mounts = executor_mounts(&config, true).expect("mounts");
+        let mounts = executor_mounts(&config, true, None).expect("mounts");
 
         assert_eq!(mounts.len(), 2);
         assert_eq!(mounts[0].target.as_deref(), Some("/scripts"));
@@ -716,5 +767,61 @@ mod tests {
         assert!(mounts
             .iter()
             .all(|mount| mount.target.as_deref() != Some("/stack")));
+    }
+
+    #[test]
+    fn executor_mounts_with_data_dir_adds_rw_bind_at_data_last() {
+        let config = executor_config("/srv/commands", "/srv/stack", "/var/run/docker.sock");
+        let mounts = executor_mounts(&config, true, Some("/srv/hub-data")).expect("mounts");
+
+        assert_eq!(mounts.len(), 4);
+        let data = mounts.last().expect("last mount");
+        assert_eq!(data.source.as_deref(), Some("/srv/hub-data"));
+        assert_eq!(data.target.as_deref(), Some("/data"));
+        assert_eq!(data.typ, Some(MountTypeEnum::BIND));
+        assert_eq!(data.read_only, Some(false));
+    }
+
+    #[test]
+    fn executor_mounts_with_data_dir_without_scripts_mounts_only_data() {
+        let config = executor_config("", "", "/var/run/docker.sock");
+        let mounts = executor_mounts(&config, false, Some("  /srv/hub-data  ")).expect("mounts");
+
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].source.as_deref(), Some("/srv/hub-data"));
+        assert_eq!(mounts[0].target.as_deref(), Some("/data"));
+        assert_eq!(mounts[0].read_only, Some(false));
+    }
+
+    #[test]
+    fn executor_mounts_without_data_dir_keeps_historical_mounts() {
+        let config = executor_config("/srv/commands", "/srv/stack", "/var/run/docker.sock");
+        for data_dir in [None, Some(""), Some("   ")] {
+            let mounts = executor_mounts(&config, true, data_dir).expect("mounts");
+            assert_eq!(mounts.len(), 3, "data_dir={data_dir:?}");
+            assert!(mounts
+                .iter()
+                .all(|mount| mount.target.as_deref() != Some("/data")));
+        }
+    }
+
+    #[test]
+    fn env_data_dir_substitui_entrada_existente_sem_duplicar() {
+        let env = vec![
+            ("EVENT_HUB_DATA_DIR".to_string(), "/stale".to_string()),
+            ("OTHER".to_string(), "1".to_string()),
+        ];
+        let ajustado = super::env_com_event_hub_data_dir(&env, "/data");
+
+        assert_eq!(
+            ajustado
+                .iter()
+                .filter(|(name, _)| name == "EVENT_HUB_DATA_DIR")
+                .count(),
+            1
+        );
+        assert!(ajustado.contains(&("EVENT_HUB_DATA_DIR".to_string(), "/data".to_string())));
+        assert!(ajustado.contains(&("OTHER".to_string(), "1".to_string())));
+        assert!(!ajustado.contains(&("EVENT_HUB_DATA_DIR".to_string(), "/stale".to_string())));
     }
 }

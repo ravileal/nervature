@@ -59,6 +59,7 @@ fn sub(name: &str, kind: &str, url: Option<String>, command: Option<&str>) -> Ne
     
         docker: None,
         env: Vec::new(),
+        data_dir: None,
 }
 }
 
