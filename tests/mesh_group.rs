@@ -65,6 +65,7 @@ async fn make_state(
         mesh: cfg,
         pipeline_worker: None,
         group_gate: Some(gate.clone()),
+        ephemeral: None,
     };
     (st, gate, node_id)
 }

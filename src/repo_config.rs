@@ -21,6 +21,8 @@ pub struct RepoConfigFile {
     pub activities: Vec<crate::routes::ActivityConfig>,
     #[serde(default)]
     pub pipelines: Vec<crate::routes::PipelineConfig>,
+    #[serde(default)]
+    pub ephemeral_services: Vec<crate::routes::EphemeralServiceConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,21 +37,23 @@ const MAX_CONFIG_BYTES: usize = 512 * 1024;
 
 pub fn parse(text: &str) -> Result<RepoConfigFile> {
     if text.len() > MAX_CONFIG_BYTES {
-        bail!("config file too large ({} bytes > {} limit)", text.len(), MAX_CONFIG_BYTES);
+        bail!(
+            "config file too large ({} bytes > {} limit)",
+            text.len(),
+            MAX_CONFIG_BYTES
+        );
     }
     // JSON first (strict), then YAML.
     match serde_json::from_str::<RepoConfigFile>(text) {
         Ok(v) => Ok(v),
-        Err(json_err) => {
-            serde_yaml::from_str::<RepoConfigFile>(text).map_err(|yaml_err| {
-                let trimmed = text.trim_start();
-                if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                    anyhow::anyhow!("invalid config: {json_err}")
-                } else {
-                    anyhow::anyhow!("invalid config: {yaml_err}")
-                }
-            })
-        }
+        Err(json_err) => serde_yaml::from_str::<RepoConfigFile>(text).map_err(|yaml_err| {
+            let trimmed = text.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                anyhow::anyhow!("invalid config: {json_err}")
+            } else {
+                anyhow::anyhow!("invalid config: {yaml_err}")
+            }
+        }),
     }
 }
 
@@ -91,10 +95,16 @@ fn scan_for_secrets(v: &serde_json::Value) -> Result<()> {
         serde_json::Value::Object(map) => {
             for (k, val) in map {
                 let key = k.to_ascii_lowercase();
-                if matches!(key.as_str(), "password" | "token" | "api_key" | "apikey" | "secret_value") {
+                if matches!(
+                    key.as_str(),
+                    "password" | "token" | "api_key" | "apikey" | "secret_value"
+                ) {
                     if let Some(s) = val.as_str() {
                         if !s.is_empty() && !s.starts_with("${") {
-                            bail!("inline secret field {:?} is not allowed; use env/var reference", k);
+                            bail!(
+                                "inline secret field {:?} is not allowed; use env/var reference",
+                                k
+                            );
                         }
                     }
                 }
@@ -153,6 +163,7 @@ pub fn to_events_config(cfg: &RepoConfigFile) -> EventsConfig {
         topics: cfg.topics.clone(),
         activities: cfg.activities.clone(),
         pipelines: cfg.pipelines.clone(),
+        ephemeral_services: cfg.ephemeral_services.clone(),
     }
 }
 
@@ -166,7 +177,8 @@ pub async fn apply_text(
     let cfg = parse(text)?;
     validate(&cfg, expected_namespace)?;
     let events = to_events_config(&cfg);
-    let summary = crate::provision::aplicar(pool, &events, dry_run, prune).await
+    let summary = crate::provision::aplicar(pool, &events, dry_run, prune)
+        .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
     Ok(ApplyReport {
         namespace: cfg.namespace,
@@ -194,7 +206,8 @@ mod tests {
 
     #[test]
     fn parse_yaml() {
-        let y = "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded:\n    subscribers: []\n";
+        let y =
+            "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded:\n    subscribers: []\n";
         let cfg = parse(y).unwrap();
         validate(&cfg, "anime2").unwrap();
     }
@@ -203,7 +216,10 @@ mod tests {
     fn reject_wrong_version_and_inline_secret() {
         let bad = r#"{"version":2,"namespace":"a","topics":{}}"#;
         let cfg = parse(bad).unwrap();
-        assert!(validate(&cfg, "a").unwrap_err().to_string().contains("version"));
+        assert!(validate(&cfg, "a")
+            .unwrap_err()
+            .to_string()
+            .contains("version"));
 
         let bad2 = r#"{"version":1,"namespace":"a","topics":{"t":{"subscribers":[{"name":"s","kind":"webhook","url":"http://x","secret":"Bearer supersecret with spaces"}]}}}"#;
         let cfg = parse(bad2).unwrap();

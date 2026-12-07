@@ -167,15 +167,15 @@ pub fn router() -> Router<AppState> {
         .route("/mesh/group/heartbeat", post(post_group_heartbeat))
         .route("/mesh/group/wake", post(post_group_wake))
         .route("/mesh/group/sleep", post(post_group_sleep))
-        .route("/mesh/group/wake-node/{node_id}", post(post_group_wake_node))
+        .route(
+            "/mesh/group/wake-node/{node_id}",
+            post(post_group_wake_node),
+        )
         .route(
             "/mesh/group/sleep-node/{node_id}",
             post(post_group_sleep_node),
         )
-        .route(
-            "/mesh/group/promote/{node_id}",
-            post(post_group_promote),
-        )
+        .route("/mesh/group/promote/{node_id}", post(post_group_promote))
         .route("/group/events/{topic}", post(post_group_event))
         .route("/group/pipelines/{slug}/run", post(post_group_pipeline_run))
         .route(
@@ -202,8 +202,17 @@ fn internal(err: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
     )
 }
 
-fn require_mesh_token(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
-    let Some(expected) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+fn require_mesh_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let Some(expected) = state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
         return Ok(());
     };
     let provided = headers
@@ -229,10 +238,7 @@ fn identity_public(
         app_version: id.app_version,
         schema_version: id.schema_version,
         mesh_schema_version: mesh::MESH_SCHEMA_VERSION,
-        host_group: group
-            .group_id
-            .clone()
-            .filter(|s| !s.trim().is_empty()),
+        host_group: group.group_id.clone().filter(|s| !s.trim().is_empty()),
         group_priority: group.priority,
     }
 }
@@ -246,14 +252,15 @@ fn manifest_from_routes(namespace: &str, routes: &EventsConfig) -> ConfigManifes
         topics: routes.topics.clone(),
         activities: routes.activities.clone(),
         pipelines: routes.pipelines.clone(),
+        ephemeral_services: routes.ephemeral_services.clone(),
     }
 }
 
 fn redact_manifest_value(body_json: &str) -> Value {
     match serde_json::from_str::<ConfigManifest>(body_json) {
         Ok(manifest) => {
-            let mut v = serde_json::to_value(mesh::redact_manifest(manifest))
-                .unwrap_or_else(|_| json!({}));
+            let mut v =
+                serde_json::to_value(mesh::redact_manifest(manifest)).unwrap_or_else(|_| json!({}));
             mesh::redact_secrets(&mut v);
             v
         }
@@ -295,6 +302,7 @@ fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
         topics: manifest.topics.clone(),
         activities: manifest.activities.clone(),
         pipelines: manifest.pipelines.clone(),
+        ephemeral_services: manifest.ephemeral_services.clone(),
     }
 }
 
@@ -355,8 +363,8 @@ async fn apply_revision_if_allowed(
         );
     }
 
-    let manifest: ConfigManifest =
-        serde_json::from_str(&revision.body_json).map_err(|e| format!("invalid manifest json: {e}"))?;
+    let manifest: ConfigManifest = serde_json::from_str(&revision.body_json)
+        .map_err(|e| format!("invalid manifest json: {e}"))?;
     if manifest.namespace != namespace {
         return Err("manifest namespace mismatch".to_string());
     }
@@ -429,10 +437,7 @@ async fn resolve_group_gate(
     Ok(gate)
 }
 
-fn group_discovery_json(
-    gate: &crate::mesh_group::GroupGate,
-    group_id: &str,
-) -> Value {
+fn group_discovery_json(gate: &crate::mesh_group::GroupGate, group_id: &str) -> Value {
     let leader = gate.leader().map(|m| {
         json!({
             "node_id": m.node_id,
@@ -541,13 +546,16 @@ async fn post_group_promote(
     match gate.promote(&node_id) {
         Ok(snap) => {
             persist_gate_snapshot(&state, &gate).await;
-            (StatusCode::OK, Json(json!({
-                "status": "promoted",
-                "target_node_id": node_id,
-                "leader_node_id": snap.leader_node_id,
-                "epoch": snap.epoch,
-                "preferred_leader_id": snap.preferred_leader_id,
-            })))
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "promoted",
+                    "target_node_id": node_id,
+                    "leader_node_id": snap.leader_node_id,
+                    "epoch": snap.epoch,
+                    "preferred_leader_id": snap.preferred_leader_id,
+                })),
+            )
         }
         Err(e) => gate_error_response(&e),
     }
@@ -579,10 +587,7 @@ fn gate_error_response(err: &crate::mesh_group::GateError) -> (StatusCode, Json<
     }
 }
 
-async fn persist_gate_snapshot(
-    state: &AppState,
-    gate: &crate::mesh_group::GroupGate,
-) {
+async fn persist_gate_snapshot(state: &AppState, gate: &crate::mesh_group::GroupGate) {
     if let Err(e) = db::mesh::save_group_state(&state.pool, &gate.snapshot()).await {
         warn!(error = %e, "mesh group: failed to persist snapshot after transition");
     }
@@ -688,7 +693,10 @@ async fn forward_to_member(
 ) -> Result<Value, (StatusCode, Json<Value>)> {
     let base = target.public_url.trim().trim_end_matches('/');
     if base.is_empty() {
-        return Err(member_unreachable(&target.node_id, "member has no public_url"));
+        return Err(member_unreachable(
+            &target.node_id,
+            "member has no public_url",
+        ));
     }
     let mut req = state.http.post(format!("{base}{path}")).json(&body);
     if let Some(token) = state
@@ -980,7 +988,12 @@ async fn patch_peer(
 
     let existing = match db::mesh::get_peer(&state.pool, &node_id).await {
         Ok(Some(p)) => p,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"peer not found"}))),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":"peer not found"})),
+            )
+        }
         Err(e) => return internal(&e),
     };
 
@@ -1020,7 +1033,10 @@ async fn patch_peer(
             let body = serde_json::to_value(PeerView::from(peer)).unwrap_or_else(|_| json!({}));
             (StatusCode::OK, Json(body))
         }
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error":"peer not found"}))),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"peer not found"})),
+        ),
         Err(e) => internal(&e),
     }
 }
@@ -1061,13 +1077,23 @@ async fn hello(
     }
     let peer = match db::mesh::get_peer(&state.pool, &peer.node_id).await {
         Ok(Some(p)) => p,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"peer not found"}))),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":"peer not found"})),
+            )
+        }
         Err(e) => return internal(&e),
     };
 
     let identity = match db::mesh::get_node_identity(&state.pool).await {
         Ok(Some(id)) => id,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"mesh identity not found"}))),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":"mesh identity not found"})),
+            )
+        }
         Err(e) => return internal(&e),
     };
 
@@ -1089,12 +1115,12 @@ fn parse_optional_json<T: for<'de> Deserialize<'de>>(bytes: &Bytes) -> Result<Op
     if text.trim().is_empty() {
         return Ok(None);
     }
-    serde_json::from_str(text).map(Some).map_err(|e| e.to_string())
+    serde_json::from_str(text)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
-async fn list_subscriptions(
-    State(state): State<AppState>,
-) -> (StatusCode, Json<Value>) {
+async fn list_subscriptions(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     match db::mesh::list_subscriptions(&state.pool).await {
         Ok(rows) => (StatusCode::OK, Json(json!(rows))),
         Err(e) => internal(&e),
@@ -1165,7 +1191,12 @@ async fn propose(
 
     let identity = match db::mesh::get_node_identity(&state.pool).await {
         Ok(Some(id)) => id,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"mesh identity not found"}))),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":"mesh identity not found"})),
+            )
+        }
         Err(e) => return internal(&e),
     };
 
@@ -1173,15 +1204,31 @@ async fn propose(
         Ok(v) => v,
         Err(e) => return internal(&e),
     };
-    let prev_hash = head.as_ref().map(|h| h.body_hash.clone()).unwrap_or_default();
+    let prev_hash = head
+        .as_ref()
+        .map(|h| h.body_hash.clone())
+        .unwrap_or_default();
     let created_at = mesh::now_rfc3339();
     let body_hash = match mesh::body_hash(&manifest) {
         Ok(v) => v,
         Err(e) => return internal(&e),
     };
-    let revision_id = mesh::revision_id_for(&body_hash, &prev_hash, &namespace, &identity.node_id, &created_at);
+    let revision_id = mesh::revision_id_for(
+        &body_hash,
+        &prev_hash,
+        &namespace,
+        &identity.node_id,
+        &created_at,
+    );
     let token = state.mesh.token.clone().unwrap_or_default();
-    let signature = mesh::sign_hmac(&token, &revision_id, &body_hash, &prev_hash, &namespace, &identity.node_id);
+    let signature = mesh::sign_hmac(
+        &token,
+        &revision_id,
+        &body_hash,
+        &prev_hash,
+        &namespace,
+        &identity.node_id,
+    );
     let body_json = match mesh::canonical_json(&manifest) {
         Ok(v) => v,
         Err(e) => return internal(&e),
@@ -1205,7 +1252,9 @@ async fn propose(
         Ok(v) => v,
         Err(e) => return internal(&e),
     };
-    if let Err(e) = db::mesh::supersede_active_heads(&state.pool, &namespace, &row.revision_id).await {
+    if let Err(e) =
+        db::mesh::supersede_active_heads(&state.pool, &namespace, &row.revision_id).await
+    {
         return internal(&e);
     }
     // Re-read to return current stored row.
@@ -1247,7 +1296,10 @@ async fn get_head(
             let body = serde_json::to_value(revision_view(row)).unwrap_or_else(|_| json!({}));
             (StatusCode::OK, Json(body))
         }
-        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error":"head not found"}))),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"head not found"})),
+        ),
         Err(e) => internal(&e),
     }
 }
@@ -1277,7 +1329,12 @@ async fn resolve_conflict(
 
     let revision = match db::mesh::get_revision(&state.pool, revision_id).await {
         Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"revision not found"}))),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":"revision not found"})),
+            )
+        }
         Err(e) => return internal(&e),
     };
     if revision.namespace != namespace {
@@ -1285,12 +1342,23 @@ async fn resolve_conflict(
     }
 
     if action == "reject" {
-        if let Err(e) = db::mesh::mark_revision_status(&state.pool, revision_id, RevisionStatus::Rejected.as_str()).await {
+        if let Err(e) = db::mesh::mark_revision_status(
+            &state.pool,
+            revision_id,
+            RevisionStatus::Rejected.as_str(),
+        )
+        .await
+        {
             return internal(&e);
         }
         let row = match db::mesh::get_revision(&state.pool, revision_id).await {
             Ok(Some(v)) => v,
-            Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"revision not found"}))),
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":"revision not found"})),
+                )
+            }
             Err(e) => return internal(&e),
         };
         info!(namespace = %namespace, revision_id = %revision_id, "mesh revision rejected");
@@ -1315,7 +1383,10 @@ async fn resolve_conflict(
         return bad_request(&format!("invalid manifest topology: {e}"));
     }
 
-    if let Err(e) = db::mesh::mark_revision_status(&state.pool, revision_id, RevisionStatus::Active.as_str()).await {
+    if let Err(e) =
+        db::mesh::mark_revision_status(&state.pool, revision_id, RevisionStatus::Active.as_str())
+            .await
+    {
         return internal(&e);
     }
     if let Err(e) = db::mesh::supersede_active_heads(&state.pool, &namespace, revision_id).await {
@@ -1323,7 +1394,12 @@ async fn resolve_conflict(
     }
     let row = match db::mesh::get_revision(&state.pool, revision_id).await {
         Ok(Some(v)) => v,
-        Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error":"revision not found"}))),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":"revision not found"})),
+            )
+        }
         Err(e) => return internal(&e),
     };
 
@@ -1336,7 +1412,12 @@ async fn resolve_conflict(
                 error = %e,
                 "mesh conflict resolution accepted but apply failed; marking revision rejected"
             );
-            let _ = db::mesh::mark_revision_status(&state.pool, revision_id, RevisionStatus::Rejected.as_str()).await;
+            let _ = db::mesh::mark_revision_status(
+                &state.pool,
+                revision_id,
+                RevisionStatus::Rejected.as_str(),
+            )
+            .await;
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
@@ -1449,19 +1530,19 @@ async fn record_pending_owner_ack(
             epoch,
         };
         let mut req = http.post(format!("{base}/mesh/group/wake")).json(&wake);
-        if let Some(t) = mesh_cfg.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(t) = mesh_cfg
+            .token
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             req = req.header("x-mesh-token", t);
         }
         let _ = req.send().await;
 
         // Push the pending revision to the owner.
-        if let Err(e) = crate::mesh_sync::push_revision_row_to_base(
-            &http,
-            base,
-            &mesh_cfg.token,
-            &row,
-        )
-        .await
+        if let Err(e) =
+            crate::mesh_sync::push_revision_row_to_base(&http, base, &mesh_cfg.token, &row).await
         {
             warn!(
                 error = %e, namespace = %row.namespace, revision_id = %row.revision_id,
@@ -1563,7 +1644,10 @@ async fn ingest_revision(
         match db::mesh::insert_revision(&state.pool, &new_rev).await {
             Ok(_) => {
                 stored = true;
-                if matches!(effective_classification, RevisionClassification::PendingOwnerAck) {
+                if matches!(
+                    effective_classification,
+                    RevisionClassification::PendingOwnerAck
+                ) {
                     let row = match db::mesh::get_revision(&state.pool, &req.revision_id).await {
                         Ok(Some(v)) => v,
                         Ok(None) => return internal(&"revision missing after insert"),
@@ -1578,7 +1662,10 @@ async fn ingest_revision(
                         owner = ?foreign_owner.as_ref().map(|o| o.node_id.as_str()),
                         "mesh revision gated as pending_owner_ack (owner-first)"
                     );
-                } else if matches!(effective_classification, RevisionClassification::AcceptedFastForward) {
+                } else if matches!(
+                    effective_classification,
+                    RevisionClassification::AcceptedFastForward
+                ) {
                     if let Err(e) = db::mesh::supersede_active_heads(
                         &state.pool,
                         &namespace_path,
@@ -1903,7 +1990,8 @@ async fn proxy_peer(
         }
     };
 
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = upstream
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1925,12 +2013,19 @@ async fn proxy_peer(
         resp = resp.header(axum::http::header::CONTENT_TYPE, ct);
     }
     resp.body(Body::from(bytes)).unwrap_or_else(|_| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "proxy response build failed").into_response()
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "proxy response build failed",
+        )
+            .into_response()
     })
 }
 
 fn group_electing() -> (StatusCode, Json<Value>) {
-    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "group_electing" })))
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": "group_electing" })),
+    )
 }
 
 fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -1976,8 +2071,8 @@ async fn forward_raw_to_leader(
     }
     match req.send().await {
         Ok(upstream) => {
-            let status = StatusCode::from_u16(upstream.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let mut builder = Response::builder().status(status);
             if let Some(ct) = upstream
                 .headers()
@@ -1986,7 +2081,11 @@ async fn forward_raw_to_leader(
             {
                 builder = builder.header(axum::http::header::CONTENT_TYPE, ct);
             }
-            if let Some(rid) = upstream.headers().get("x-request-id").and_then(|v| v.to_str().ok()) {
+            if let Some(rid) = upstream
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+            {
                 builder = builder.header("x-request-id", rid);
             }
             let bytes = upstream.bytes().await.unwrap_or_default();
@@ -2015,14 +2114,20 @@ fn topics_union(gate: &crate::mesh_group::GroupGate) -> Vec<String> {
     out
 }
 
-fn owners_for_topic(gate: &crate::mesh_group::GroupGate, topic: &str) -> Vec<crate::mesh_group::MemberInfo> {
+fn owners_for_topic(
+    gate: &crate::mesh_group::GroupGate,
+    topic: &str,
+) -> Vec<crate::mesh_group::MemberInfo> {
     gate.directory()
         .into_iter()
         .filter(|m| m.responsibilities.topics.iter().any(|t| t == topic))
         .collect()
 }
 
-fn owners_for_pipeline(gate: &crate::mesh_group::GroupGate, slug: &str) -> Vec<crate::mesh_group::MemberInfo> {
+fn owners_for_pipeline(
+    gate: &crate::mesh_group::GroupGate,
+    slug: &str,
+) -> Vec<crate::mesh_group::MemberInfo> {
     gate.directory()
         .into_iter()
         .filter(|m| m.responsibilities.pipelines.iter().any(|p| p == slug))
@@ -2038,8 +2143,17 @@ async fn wake_remote_member(
     if base.is_empty() {
         return Err("member has no public_url".to_string());
     }
-    let mut req = state.http.post(format!("{base}/mesh/group/wake")).json(wake);
-    if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    let mut req = state
+        .http
+        .post(format!("{base}/mesh/group/wake"))
+        .json(wake);
+    if let Some(token) = state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         req = req.header("x-mesh-token", token);
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
@@ -2061,7 +2175,11 @@ async fn forward_event_to_owner(
 ) -> (String, String, String) {
     let base = target.public_url.trim().trim_end_matches('/');
     if base.is_empty() {
-        return (target.node_id.clone(), "error".into(), "member has no public_url".into());
+        return (
+            target.node_id.clone(),
+            "error".into(),
+            "member has no public_url".into(),
+        );
     }
     let url = format!("{base}/events/{topic}");
     let mut req = state.http.post(&url);
@@ -2078,7 +2196,13 @@ async fn forward_event_to_owner(
         }
         req = req.header(name, value);
     }
-    if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(token) = state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         req = req.header("x-mesh-token", token);
     }
     req = req.header("x-mesh-group-wake", request_id);
@@ -2088,11 +2212,18 @@ async fn forward_event_to_owner(
         Ok(resp) => {
             let status = resp.status();
             let bytes = resp.bytes().await.unwrap_or_default();
-            let detail = String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>();
+            let detail = String::from_utf8_lossy(&bytes)
+                .chars()
+                .take(300)
+                .collect::<String>();
             if status.is_success() {
                 (target.node_id.clone(), "acked".into(), detail)
             } else {
-                (target.node_id.clone(), "error".into(), format!("status {}: {}", status.as_u16(), detail))
+                (
+                    target.node_id.clone(),
+                    "error".into(),
+                    format!("status {}: {}", status.as_u16(), detail),
+                )
             }
         }
         Err(e) => (target.node_id.clone(), "error".into(), e.to_string()),
@@ -2164,9 +2295,7 @@ async fn accelerate_and_wait_pending_acks(
                         request_id: format!("config:{}:{}", p.namespace, p.revision_id),
                         epoch: gate.epoch(),
                     };
-                    let mut req = http
-                        .post(format!("{base}/mesh/group/wake"))
-                        .json(&wake);
+                    let mut req = http.post(format!("{base}/mesh/group/wake")).json(&wake);
                     if let Some(t) = state
                         .mesh
                         .token
@@ -2196,9 +2325,8 @@ async fn accelerate_and_wait_pending_acks(
                 .await
                 .ok()
                 .map(|rows| {
-                    rows.iter().any(|r| {
-                        r.namespace == p.namespace && r.revision_id == p.revision_id
-                    })
+                    rows.iter()
+                        .any(|r| r.namespace == p.namespace && r.revision_id == p.revision_id)
                 })
                 .unwrap_or(false);
             if exists {
@@ -2261,7 +2389,8 @@ async fn post_group_event(
     if gate.state() != crate::mesh_group::GroupRuntime::Leader {
         if let Some(leader) = gate.leader() {
             if leader.node_id != gate.node_id() {
-                return forward_raw_to_leader(&state, &leader, Method::POST, &uri, &headers, body).await;
+                return forward_raw_to_leader(&state, &leader, Method::POST, &uri, &headers, body)
+                    .await;
             }
         }
         return group_electing().into_response();
@@ -2282,7 +2411,10 @@ async fn post_group_event(
     if let Err(pending) = accelerate_and_wait_pending_acks(&state, &gate, &owners).await {
         return (
             StatusCode::CONFLICT,
-            [(axum::http::header::HeaderName::from_static("x-request-id"), request_id.clone())],
+            [(
+                axum::http::header::HeaderName::from_static("x-request-id"),
+                request_id.clone(),
+            )],
             Json(json!({ "error": "rules_pending", "pending": pending, "request_id": request_id })),
         )
             .into_response();
@@ -2293,10 +2425,20 @@ async fn post_group_event(
     for owner in &owners {
         if owner.node_id == gate.node_id() {
             if let Err(e) = gate.ensure_awake(epoch) {
-                results.push(json!({"node_id": owner.node_id, "status":"error", "detail": e.to_string()}));
+                results.push(
+                    json!({"node_id": owner.node_id, "status":"error", "detail": e.to_string()}),
+                );
                 continue;
             }
-            let (status, Json(val)) = crate::api::ingest_event_local(&state, &topic, &headers, body.clone(), true, Some(&request_id)).await;
+            let (status, Json(val)) = crate::api::ingest_event_local(
+                &state,
+                &topic,
+                &headers,
+                body.clone(),
+                true,
+                Some(&request_id),
+            )
+            .await;
             if status.is_success() {
                 acked += 1;
                 results.push(json!({"node_id": owner.node_id, "status":"acked", "detail": val}));
@@ -2313,7 +2455,9 @@ async fn post_group_event(
             epoch,
         };
         let _ = wake_remote_member(&state, owner, &wake).await;
-        let (node_id, status, detail) = forward_event_to_owner(&state, owner, &topic, &headers, &body, &request_id, epoch).await;
+        let (node_id, status, detail) =
+            forward_event_to_owner(&state, owner, &topic, &headers, &body, &request_id, epoch)
+                .await;
         if status == "acked" {
             acked += 1;
         }
@@ -2330,7 +2474,10 @@ async fn post_group_event(
     };
     (
         code,
-        [(axum::http::header::HeaderName::from_static("x-request-id"), request_id.clone())],
+        [(
+            axum::http::header::HeaderName::from_static("x-request-id"),
+            request_id.clone(),
+        )],
         Json(json!({ "request_id": request_id, "results": results })),
     )
         .into_response()
@@ -2356,7 +2503,8 @@ async fn post_group_pipeline_run(
     if gate.state() != crate::mesh_group::GroupRuntime::Leader {
         if let Some(leader) = gate.leader() {
             if leader.node_id != gate.node_id() {
-                return forward_raw_to_leader(&state, &leader, Method::POST, &uri, &headers, body).await;
+                return forward_raw_to_leader(&state, &leader, Method::POST, &uri, &headers, body)
+                    .await;
             }
         }
         return group_electing().into_response();
@@ -2368,7 +2516,9 @@ async fn post_group_pipeline_run(
     if owners.is_empty() {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "pipeline_not_in_group", "slug": slug, "request_id": request_id })),
+            Json(
+                json!({ "error": "pipeline_not_in_group", "slug": slug, "request_id": request_id }),
+            ),
         )
             .into_response();
     }
@@ -2392,8 +2542,13 @@ async fn post_group_pipeline_run(
         if let Err(e) = gate.ensure_awake(epoch) {
             return (
                 StatusCode::CONFLICT,
-                [(axum::http::header::HeaderName::from_static("x-request-id"), request_id.clone())],
-                Json(json!({"error":"stale_epoch","detail": e.to_string(),"request_id": request_id})),
+                [(
+                    axum::http::header::HeaderName::from_static("x-request-id"),
+                    request_id.clone(),
+                )],
+                Json(
+                    json!({"error":"stale_epoch","detail": e.to_string(),"request_id": request_id}),
+                ),
             )
                 .into_response();
         }
@@ -2411,41 +2566,103 @@ async fn post_group_pipeline_run(
         // But we can just call the pipeline run endpoint internally via http to localhost? Not known.
         // Fallback: proxy through own public_url.
         if base.is_empty() {
-            (StatusCode::BAD_GATEWAY, json!({"error":"member_unreachable","detail":"self has no public_url"}))
+            (
+                StatusCode::BAD_GATEWAY,
+                json!({"error":"member_unreachable","detail":"self has no public_url"}),
+            )
         } else {
             let mut req = state.http.post(format!("{base}{target_path}"));
             for (name, value) in headers.iter() {
                 let n = name.as_str();
-                if matches!(n, "host" | "content-length" | "connection") { continue; }
-                if n.eq_ignore_ascii_case("x-mesh-token") || n.eq_ignore_ascii_case("x-mesh-group-wake") || n.eq_ignore_ascii_case("x-mesh-group-epoch") { continue; }
+                if matches!(n, "host" | "content-length" | "connection") {
+                    continue;
+                }
+                if n.eq_ignore_ascii_case("x-mesh-token")
+                    || n.eq_ignore_ascii_case("x-mesh-group-wake")
+                    || n.eq_ignore_ascii_case("x-mesh-group-epoch")
+                {
+                    continue;
+                }
                 req = req.header(name, value);
             }
-            if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) { req = req.header("x-mesh-token", token); }
+            if let Some(token) = state
+                .mesh
+                .token
+                .as_ref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                req = req.header("x-mesh-token", token);
+            }
             req = req.header("x-mesh-group-wake", &request_id);
             req = req.header("x-mesh-group-epoch", epoch.to_string());
             req = req.body(body.to_vec());
             match req.send().await {
-                Ok(resp) => { let st=resp.status(); let bytes=resp.bytes().await.unwrap_or_default(); let val=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()})); (StatusCode::from_u16(st.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY), val) }
-                Err(e) => (StatusCode::BAD_GATEWAY, json!({"error":"group_proxy_failed","detail": e.to_string()}))
+                Ok(resp) => {
+                    let st = resp.status();
+                    let bytes = resp.bytes().await.unwrap_or_default();
+                    let val = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(
+                        |_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}),
+                    );
+                    (
+                        StatusCode::from_u16(st.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                        val,
+                    )
+                }
+                Err(e) => (
+                    StatusCode::BAD_GATEWAY,
+                    json!({"error":"group_proxy_failed","detail": e.to_string()}),
+                ),
             }
         }
     } else if base.is_empty() {
-        (StatusCode::BAD_GATEWAY, json!({"error":"member_unreachable","detail":"member has no public_url"}))
+        (
+            StatusCode::BAD_GATEWAY,
+            json!({"error":"member_unreachable","detail":"member has no public_url"}),
+        )
     } else {
         let mut req = state.http.post(format!("{base}{target_path}"));
         for (name, value) in headers.iter() {
             let n = name.as_str();
-            if matches!(n, "host" | "content-length" | "connection") { continue; }
-            if n.eq_ignore_ascii_case("x-mesh-token") || n.eq_ignore_ascii_case("x-mesh-group-wake") || n.eq_ignore_ascii_case("x-mesh-group-epoch") { continue; }
+            if matches!(n, "host" | "content-length" | "connection") {
+                continue;
+            }
+            if n.eq_ignore_ascii_case("x-mesh-token")
+                || n.eq_ignore_ascii_case("x-mesh-group-wake")
+                || n.eq_ignore_ascii_case("x-mesh-group-epoch")
+            {
+                continue;
+            }
             req = req.header(name, value);
         }
-        if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) { req = req.header("x-mesh-token", token); }
+        if let Some(token) = state
+            .mesh
+            .token
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            req = req.header("x-mesh-token", token);
+        }
         req = req.header("x-mesh-group-wake", &request_id);
         req = req.header("x-mesh-group-epoch", epoch.to_string());
         req = req.body(body.to_vec());
         match req.send().await {
-            Ok(resp) => { let st=resp.status(); let bytes=resp.bytes().await.unwrap_or_default(); let val=serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()})); (StatusCode::from_u16(st.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY), val) }
-            Err(e) => (StatusCode::BAD_GATEWAY, json!({"error":"group_proxy_failed","detail": e.to_string()}))
+            Ok(resp) => {
+                let st = resp.status();
+                let bytes = resp.bytes().await.unwrap_or_default();
+                let val = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(
+                    |_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}),
+                );
+                (
+                    StatusCode::from_u16(st.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                    val,
+                )
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                json!({"error":"group_proxy_failed","detail": e.to_string()}),
+            ),
         }
     };
 
@@ -2465,12 +2682,14 @@ async fn post_group_pipeline_run(
     });
     (
         status,
-        [(axum::http::header::HeaderName::from_static("x-request-id"), request_id)],
+        [(
+            axum::http::header::HeaderName::from_static("x-request-id"),
+            request_id,
+        )],
         Json(out),
     )
         .into_response()
 }
-
 
 #[derive(Debug, Deserialize)]
 struct PutReleaseBody {
@@ -2488,18 +2707,38 @@ struct PutReleaseBody {
 async fn get_release(State(state): State<AppState>) -> Response {
     match db::mesh::get_release(&state.pool).await {
         Ok(r) => (StatusCode::OK, Json(json!(r))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
-async fn put_release(State(state): State<AppState>, headers: HeaderMap, Json(body): Json<PutReleaseBody>) -> Response {
+async fn put_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PutReleaseBody>,
+) -> Response {
     if let Err(e) = require_mesh_token(&state, &headers) {
         return e.into_response();
     }
     let node = match db::mesh::get_node_identity(&state.pool).await {
         Ok(Some(n)) => n,
-        Ok(None) => return (StatusCode::CONFLICT, Json(json!({"error":"mesh_not_configured"}))).into_response(),
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Ok(None) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"error":"mesh_not_configured"})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
     };
     let input = db::mesh::ReleaseInput {
         version: body.version,
@@ -2512,7 +2751,13 @@ async fn put_release(State(state): State<AppState>, headers: HeaderMap, Json(bod
     };
     let row = match db::mesh::put_release(&state.pool, &input).await {
         Ok(r) => r,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
     };
 
     // Fan out to trusted peers (best-effort), mirroring config fanout.
@@ -2554,20 +2799,44 @@ struct RolloutNodeView {
 async fn get_rollout(State(state): State<AppState>) -> Response {
     let desired = match db::mesh::get_release(&state.pool).await {
         Ok(r) => r,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
     };
-    let self_node = db::mesh::get_node_identity(&state.pool).await.ok().flatten();
+    let self_node = db::mesh::get_node_identity(&state.pool)
+        .await
+        .ok()
+        .flatten();
     let peers = db::mesh::list_peers(&state.pool).await.unwrap_or_default();
     let gate = state.group_gate.clone();
     let (group_id, group_role, group_state, leader_id) = if let Some(g) = gate.as_ref() {
         if g.config().enabled() {
             let snap = g.snapshot();
-            (g.config().group_id.clone(), snap.role, snap.state, snap.leader_node_id)
+            (
+                g.config().group_id.clone(),
+                snap.role,
+                snap.state,
+                snap.leader_node_id,
+            )
         } else {
-            (None, "standalone".to_string(), "standalone".to_string(), None)
+            (
+                None,
+                "standalone".to_string(),
+                "standalone".to_string(),
+                None,
+            )
         }
     } else {
-        (None, "standalone".to_string(), "standalone".to_string(), None)
+        (
+            None,
+            "standalone".to_string(),
+            "standalone".to_string(),
+            None,
+        )
     };
 
     let desired_version = desired.version.trim().to_string();
@@ -2597,7 +2866,11 @@ async fn get_rollout(State(state): State<AppState>) -> Response {
     }
 
     // group directory gives us richer state for group members; prefer it
-    let dir_members = gate.as_ref().filter(|g| g.config().enabled()).map(|g| g.directory()).unwrap_or_default();
+    let dir_members = gate
+        .as_ref()
+        .filter(|g| g.config().enabled())
+        .map(|g| g.directory())
+        .unwrap_or_default();
     for p in peers {
         if self_node.as_ref().map(|m| m.node_id.as_str()) == Some(p.node_id.as_str()) {
             continue;
@@ -2629,7 +2902,11 @@ async fn get_rollout(State(state): State<AppState>) -> Response {
         });
     }
 
-    nodes.sort_by(|a, b| a.suggested_step.cmp(&b.suggested_step).then_with(|| a.name.cmp(&b.name)));
+    nodes.sort_by(|a, b| {
+        a.suggested_step
+            .cmp(&b.suggested_step)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     let total = nodes.len();
     let drifted = nodes.iter().filter(|n| n.drift == "drift").count();

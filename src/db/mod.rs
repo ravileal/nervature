@@ -2,33 +2,34 @@ use anyhow::Result;
 use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 
-pub mod subscribers;
-pub mod deliveries;
-pub mod events;
-pub mod migration;
-pub mod proxied;
-pub mod topics;
 pub mod activities;
-pub mod pipelines;
+pub mod config_sync;
+pub mod deliveries;
+pub mod ephemeral;
+pub mod events;
 pub mod flow;
 pub mod mesh;
-pub mod config_sync;
+pub mod migration;
+pub mod pipelines;
+pub mod proxied;
+pub mod subscribers;
+pub mod topics;
 
-pub use subscribers::*;
+pub use activities::*;
 pub use deliveries::*;
 pub use events::*;
 pub use migration::*;
 pub use proxied::*;
+pub use subscribers::*;
 pub use topics::*;
-pub use activities::*;
 // Explicit list: `finish_run` and `list_runs` already belong to `activities` at this root.
 // The pipeline versions stay at `db::pipelines::finish_run` / `db::pipelines::list_runs`.
+pub use flow::*;
 pub use pipelines::{
     add_step_attempt, claim_next_run, create_run, disable_pipeline, finish_step, get_run_detail,
-    list_pipelines, normalize_stages, recover_running, start_step, upsert_pipeline,
-    DEFAULT_BACKOFF_MS, DEFAULT_MAX_ATTEMPTS, Pipeline, Run, RunDetail, Step, StepAttempt,
+    list_pipelines, normalize_stages, recover_running, start_step, upsert_pipeline, Pipeline, Run,
+    RunDetail, Step, StepAttempt, DEFAULT_BACKOFF_MS, DEFAULT_MAX_ATTEMPTS,
 };
-pub use flow::*;
 
 pub fn now() -> String {
     formatar(Utc::now())

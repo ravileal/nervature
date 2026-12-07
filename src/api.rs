@@ -1,3 +1,4 @@
+use crate::trace;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{HeaderValue, CACHE_CONTROL};
@@ -10,7 +11,6 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde::Serialize;
-use crate::trace;
 use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::convert::Infallible;
@@ -58,6 +58,8 @@ pub struct AppState {
     /// group mode is off or in tests that do not exercise it; the binary
     /// fills it whenever the group is enabled.
     pub group_gate: Option<Arc<crate::mesh_group::GroupGate>>,
+    /// Ephemeral service manager (optional).
+    pub ephemeral: Option<Arc<crate::ephemeral::EphemeralManager>>,
 }
 
 impl AppState {
@@ -86,8 +88,14 @@ pub fn router(state: AppState) -> Router {
         .route("/config/rollback", post(rollback_repo_config))
         .route("/config/status", get(config_status))
         .route("/config/sync-runs", get(list_config_sync_runs))
-        .route("/config/mappings", get(list_config_mappings).post(upsert_config_mapping))
-        .route("/config/mappings/{id}", axum::routing::delete(delete_config_mapping))
+        .route(
+            "/config/mappings",
+            get(list_config_mappings).post(upsert_config_mapping),
+        )
+        .route(
+            "/config/mappings/{id}",
+            axum::routing::delete(delete_config_mapping),
+        )
         .route("/config/sync/github", post(sync_github_config))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
@@ -100,6 +108,16 @@ pub fn router(state: AppState) -> Router {
         .route("/stream", get(stream_live))
         .route("/stream/stats", get(stream_stats))
         .route("/stream/{topic}", post(publish_stream))
+        // Ephemeral services
+        .route("/ephemeral/services", get(list_ephemeral_services))
+        .route(
+            "/ephemeral/services/{name}/wake",
+            post(wake_ephemeral_service),
+        )
+        .route(
+            "/ephemeral/services/{name}/sleep",
+            post(sleep_ephemeral_service),
+        )
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
         .merge(crate::api_activities::router())
@@ -144,10 +162,16 @@ async fn apply_repo_config(
     .await
     {
         Ok(report) => {
+            if let Some(mgr) = state.ephemeral.as_ref() {
+                mgr.touch_namespace(&report.namespace).await;
+            }
             // Record manual applies (non-dry-run) so they appear in history and can be rolled back.
             if !body.dry_run {
                 let summary_json = serde_json::to_string(&report.summary).ok();
-                let sha = format!("manual:{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
+                let sha = format!(
+                    "manual:{}",
+                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                );
                 let run = crate::db::config_sync::insert_sync_run(
                     &state.pool,
                     &crate::db::config_sync::NewConfigSyncRun {
@@ -160,7 +184,10 @@ async fn apply_repo_config(
                         status: "applied",
                         summary_json: summary_json.as_deref(),
                         error: None,
-                        config_body: crate::db::config_sync::storable_config_body("applied", &body.config),
+                        config_body: crate::db::config_sync::storable_config_body(
+                            "applied",
+                            &body.config,
+                        ),
                     },
                 )
                 .await;
@@ -173,7 +200,10 @@ async fn apply_repo_config(
                 Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"ok":true}))),
             )
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 
@@ -200,12 +230,17 @@ async fn plan_repo_config(
     }
     // Accepted for compatibility; plan always forces dry_run=true, prune=false.
     let _ = (body.dry_run, body.prune);
-    match crate::repo_config::apply_text(&state.pool, &body.namespace, &body.config, true, false).await {
+    match crate::repo_config::apply_text(&state.pool, &body.namespace, &body.config, true, false)
+        .await
+    {
         Ok(report) => (
             StatusCode::OK,
             Json(serde_json::to_value(report).unwrap_or_else(|_| json!({"ok":true}))),
         ),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 
@@ -236,14 +271,20 @@ async fn rollback_repo_config(
     let Some(run) = run else {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({"error":"no applied config with stored body found for namespace", "namespace": namespace})),
+            Json(
+                json!({"error":"no applied config with stored body found for namespace", "namespace": namespace}),
+            ),
         );
     };
     let config_body = run.config_body.clone().unwrap_or_default();
     match crate::repo_config::apply_text(&state.pool, namespace, &config_body, false, false).await {
         Ok(report) => {
             let summary_json = serde_json::to_string(&report.summary).ok();
-            let sha = format!("rollback:{}:{}", run.id, chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
+            let sha = format!(
+                "rollback:{}:{}",
+                run.id,
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
             let rollback_run = crate::db::config_sync::insert_sync_run(
                 &state.pool,
                 &crate::db::config_sync::NewConfigSyncRun {
@@ -256,7 +297,10 @@ async fn rollback_repo_config(
                     status: "applied",
                     summary_json: summary_json.as_deref(),
                     error: None,
-                    config_body: crate::db::config_sync::storable_config_body("applied", &config_body),
+                    config_body: crate::db::config_sync::storable_config_body(
+                        "applied",
+                        &config_body,
+                    ),
                 },
             )
             .await;
@@ -277,7 +321,10 @@ async fn rollback_repo_config(
                 })),
             )
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string(), "rolled_back_to_run_id": run.id}))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string(), "rolled_back_to_run_id": run.id})),
+        ),
     }
 }
 
@@ -297,15 +344,30 @@ async fn list_config_sync_runs(
         return err;
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 500);
-    let namespace = query.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let repo = query.repo.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let namespace = query
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let repo = query
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match crate::db::config_sync::list_sync_runs(
         &state.pool,
-        crate::db::config_sync::SyncRunFilter { namespace, repo, limit },
+        crate::db::config_sync::SyncRunFilter {
+            namespace,
+            repo,
+            limit,
+        },
     )
     .await
     {
-        Ok(runs) => (StatusCode::OK, Json(json!({ "runs": runs, "limit": limit }))),
+        Ok(runs) => (
+            StatusCode::OK,
+            Json(json!({ "runs": runs, "limit": limit })),
+        ),
         Err(e) => error_internal(&e),
     }
 }
@@ -359,13 +421,22 @@ fn default_true() -> bool {
 }
 
 fn require_mesh_token(state: &AppState, headers: &HeaderMap) -> Option<(StatusCode, Json<Value>)> {
-    if let Some(expected) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(expected) = state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         let provided = headers
             .get("x-mesh-token")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if provided != expected {
-            return Some((StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))));
+            return Some((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":"unauthorized"})),
+            ));
         }
     }
     None
@@ -427,7 +498,10 @@ async fn upsert_config_mapping(
         enabled: body.enabled,
     };
     match crate::db::config_sync::upsert_mapping(&state.pool, &input).await {
-        Ok(mapping) => (StatusCode::OK, Json(serde_json::to_value(mapping).unwrap_or_else(|_| json!({"ok":true})))),
+        Ok(mapping) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(mapping).unwrap_or_else(|_| json!({"ok":true}))),
+        ),
         Err(e) => error_internal(&e),
     }
 }
@@ -442,7 +516,10 @@ async fn delete_config_mapping(
     }
     match crate::db::config_sync::delete_mapping(&state.pool, id).await {
         Ok(true) => (StatusCode::OK, Json(json!({"deleted": true, "id": id}))),
-        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"error":"not_found", "id": id}))),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":"not_found", "id": id})),
+        ),
         Err(e) => error_internal(&e),
     }
 }
@@ -470,9 +547,17 @@ async fn sync_github_config(
                 ("error", Some("fetch_failed")) => StatusCode::BAD_GATEWAY,
                 _ => StatusCode::OK,
             };
-            (status, Json(serde_json::to_value(outcome).unwrap_or_else(|_| json!({"error":"serialize"}))))
+            (
+                status,
+                Json(
+                    serde_json::to_value(outcome).unwrap_or_else(|_| json!({"error":"serialize"})),
+                ),
+            )
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 
@@ -483,7 +568,10 @@ fn error_internal(error: &dyn std::fmt::Display) -> (StatusCode, Json<Value>) {
     )
 }
 
-pub(crate) fn json_status<T: Serialize>(status: StatusCode, value: &T) -> (StatusCode, Json<Value>) {
+pub(crate) fn json_status<T: Serialize>(
+    status: StatusCode,
+    value: &T,
+) -> (StatusCode, Json<Value>) {
     match serde_json::to_value(value) {
         Ok(value) => (status, Json(value)),
         Err(e) => {
@@ -612,20 +700,12 @@ async fn create_subscriber(
     };
 
     if let Err(mensagem) = validar_destination(&req) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": mensagem })),
-        );
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": mensagem })));
     }
 
     let sinks = match validar_outputs(&state.pool, &req).await {
         Ok(sinks) => sinks,
-        Err(mensagem) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": mensagem })),
-            )
-        }
+        Err(mensagem) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": mensagem }))),
     };
 
     // Normalização: daqui pra frente `outputs` é a única fonte da verdade. O par legado é zerado
@@ -703,10 +783,7 @@ fn parse_topics(raw: Option<&str>) -> Result<Vec<String>, String> {
 
 /// `GET /stream?topic=a` (repetido por vírgula) — mantém a conexão aberta e empurra cada mensagem
 /// publicada no(s) tópico(s). Não há replay: conectar no meio do fluxo perde o que passou.
-async fn stream_live(
-    State(state): State<AppState>,
-    Query(query): Query<StreamQuery>,
-) -> Response {
+async fn stream_live(State(state): State<AppState>, Query(query): Query<StreamQuery>) -> Response {
     let topics = match parse_topics(query.topic.as_deref()) {
         Ok(topics) => topics,
         Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
@@ -775,8 +852,13 @@ async fn publish_stream(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> Response {
-    let path_q = uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| format!("/stream/{topic}"));
-    if let Some((status, json)) = maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, &path_q, &body).await {
+    let path_q = uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| format!("/stream/{topic}"));
+    if let Some((status, json)) =
+        maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, &path_q, &body).await
+    {
         return (status, json).into_response();
     }
     if !crate::stream::valid_topic(&topic) {
@@ -865,9 +947,7 @@ fn validar_run(
         Some(_) => return Err("command must be a string".to_string()),
     };
     if !comando_valido(&command) {
-        return Err(
-            "command invalid: use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$".to_string(),
-        );
+        return Err("command invalid: use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$".to_string());
     }
 
     let event = match req.event {
@@ -914,7 +994,9 @@ fn cauda(texto: &str, limite: usize) -> String {
 }
 
 async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if let Some((status, json)) = maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, "/run", &body).await {
+    if let Some((status, json)) =
+        maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, "/run", &body).await
+    {
         return (status, json).into_response();
     }
     let Some(ctx) = state.executor.as_ref() else {
@@ -988,7 +1070,10 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
     // Falha de transporte: o comando não chegou a rodar (create/start/spawn). Timeout é outra
     // coisa: a execução começou, então vira 200 com `timed_out: true`.
     if let Some(error) = run.error {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": error })))
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": error })),
+        )
             .into_response();
     }
 
@@ -1062,7 +1147,6 @@ fn group_hops(headers: &HeaderMap) -> u32 {
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(0)
 }
-
 
 /// For idle-only local actions (activity run_now, pipeline approve/reject):
 /// self-wake locally when epoch is known; otherwise proxy to leader.
@@ -1138,7 +1222,13 @@ async fn maybe_proxy_to_leader(
         req = req.header(name, value);
     }
     req = req.header(GROUP_HOPS_HEADER, (hops + 1).to_string());
-    if let Some(token) = state.mesh.token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(token) = state
+        .mesh
+        .token
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
         req = req.header("x-mesh-token", token);
     }
     if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
@@ -1146,7 +1236,8 @@ async fn maybe_proxy_to_leader(
     }
     match req.send().await {
         Ok(upstream) => {
-            let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let bytes = upstream.bytes().await.unwrap_or_default();
             let value = serde_json::from_slice::<Value>(&bytes)
                 .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes).to_string()}));
@@ -1266,11 +1357,27 @@ async fn receber_event(
     // Idle-member proxy (Task 3): a direct external call to an idle node is
     // forwarded to the leader instead of executing locally.
     if !internal_group {
-        if let Some(resp) = maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, &format!("/events/{topic}"), &body).await {
+        if let Some(resp) = maybe_proxy_to_leader(
+            &state,
+            &headers,
+            axum::http::Method::POST,
+            &format!("/events/{topic}"),
+            &body,
+        )
+        .await
+        {
             return resp;
         }
     }
-    ingest_event_local(&state, &topic, &headers, body, internal_group, group_wake.as_deref()).await
+    ingest_event_local(
+        &state,
+        &topic,
+        &headers,
+        body,
+        internal_group,
+        group_wake.as_deref(),
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1285,8 +1392,13 @@ async fn ingest(
     uri: axum::http::Uri,
     body: Bytes,
 ) -> impl IntoResponse {
-    let path_q = uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| "/ingest".to_string());
-    if let Some(resp) = maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, &path_q, &body).await {
+    let path_q = uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/ingest".to_string());
+    if let Some(resp) =
+        maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, &path_q, &body).await
+    {
         return resp;
     }
     match ingest::process(
@@ -1342,16 +1454,14 @@ async fn ingest(
 /// spelling (`X-Idempotency`) and falling back to the legacy Portuguese alias
 /// (`X-Idempotencia`). Values are trimmed; empty or missing candidates yield `None`.
 fn idempotency_key(headers: &HeaderMap) -> Option<String> {
-    ["X-Idempotency", "X-Idempotencia"]
-        .iter()
-        .find_map(|name| {
-            headers
-                .get(*name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-        })
+    ["X-Idempotency", "X-Idempotencia"].iter().find_map(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    })
 }
 
 fn serializar_headers(headers: &HeaderMap) -> Option<String> {
@@ -1573,10 +1683,7 @@ async fn post_retry_falhas(
     }
 }
 
-async fn retry_delivery(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> impl IntoResponse {
+async fn retry_delivery(State(state): State<AppState>, Path(id): Path<i64>) -> impl IntoResponse {
     match db::retry_delivery(&state.pool, id).await {
         Ok(true) => (
             StatusCode::ACCEPTED,
@@ -1710,8 +1817,12 @@ mod tests {
         let padrao = validar(json!("echo"), json!({"a": 1}), Value::Null).expect("válido");
         assert_eq!(padrao.timeout.as_millis(), 20_000);
 
-        let cap_menor = validar_run(req(json!("echo"), json!({"a": 1}), Value::Null), 90_000, 25_000)
-            .expect("válido");
+        let cap_menor = validar_run(
+            req(json!("echo"), json!({"a": 1}), Value::Null),
+            90_000,
+            25_000,
+        )
+        .expect("válido");
         assert_eq!(cap_menor.timeout.as_millis(), 25_000);
     }
 
@@ -1742,5 +1853,61 @@ mod tests {
         assert_eq!(cauda("abc", 2000), "abc");
         assert_eq!(cauda("abcdef", 3), "def");
         assert_eq!(cauda("ação", 2), "ão");
+    }
+}
+
+async fn list_ephemeral_services(State(state): State<AppState>) -> impl IntoResponse {
+    let Some(mgr) = state.ephemeral.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":"ephemeral services not enabled"})),
+        )
+            .into_response();
+    };
+    Json(serde_json::json!({"services": mgr.list_status().await})).into_response()
+}
+
+async fn wake_ephemeral_service(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let Some(mgr) = state.ephemeral.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":"ephemeral services not enabled"})),
+        )
+            .into_response();
+    };
+    let _ = mgr.touch_name(&name).await;
+    match mgr.ensure_running(&name).await {
+        Ok(()) => {
+            Json(serde_json::json!({"ok":true,"name":name,"state":"running"})).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn sleep_ephemeral_service(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let Some(mgr) = state.ephemeral.as_ref() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":"ephemeral services not enabled"})),
+        )
+            .into_response();
+    };
+    match mgr.sleep(&name).await {
+        Ok(()) => Json(serde_json::json!({"ok":true,"name":name,"state":"idle"})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error":e.to_string()})),
+        )
+            .into_response(),
     }
 }

@@ -72,6 +72,7 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         executor: None,
         mesh: event_hub::mesh::MeshConfig::default(),
         group_gate: None,
+        ephemeral: None,
         pipeline_worker: None,
     }
 }

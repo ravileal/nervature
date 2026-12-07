@@ -8,12 +8,15 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use event_hub::fila;
 use event_hub::api::{self, AppState};
 use event_hub::cache::SubscriberCache;
-use event_hub::destinations::{ExecutorConfig, DeliveryContext, Executor};
+use event_hub::destinations::{DeliveryContext, Executor, ExecutorConfig};
+use event_hub::fila;
 use event_hub::routes::EventsConfig;
-use event_hub::{backup, db, dispatcher, cleanup, pipelines, provision, retention, proxy, proxy_server, scheduler};
+use event_hub::{
+    backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server, retention,
+    scheduler,
+};
 #[derive(Debug, Parser)]
 #[command(name = "event-hub", version, about = "Hub of events by webhook")]
 struct Args {
@@ -153,7 +156,9 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     let args = Args::parse();
@@ -178,7 +183,8 @@ async fn main() -> Result<()> {
 
     let mesh_config = event_hub::mesh::MeshConfig {
         name: (!args.mesh_name.trim().is_empty()).then(|| args.mesh_name.trim().to_string()),
-        namespace: (!args.mesh_namespace.trim().is_empty()).then(|| args.mesh_namespace.trim().to_string()),
+        namespace: (!args.mesh_namespace.trim().is_empty())
+            .then(|| args.mesh_namespace.trim().to_string()),
         token: (!args.mesh_token.trim().is_empty()).then(|| args.mesh_token.trim().to_string()),
         peers: args
             .mesh_peer
@@ -186,8 +192,10 @@ async fn main() -> Result<()> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
-        public_url: (!args.mesh_public_url.trim().is_empty()).then(|| args.mesh_public_url.trim().to_string()),
-        registry_path: (!args.mesh_registry.trim().is_empty()).then(|| args.mesh_registry.trim().to_string()),
+        public_url: (!args.mesh_public_url.trim().is_empty())
+            .then(|| args.mesh_public_url.trim().to_string()),
+        registry_path: (!args.mesh_registry.trim().is_empty())
+            .then(|| args.mesh_registry.trim().to_string()),
         group: event_hub::mesh::MeshGroupConfig {
             group_id: (!args.mesh_host_group.trim().is_empty())
                 .then(|| args.mesh_host_group.trim().to_string()),
@@ -205,13 +213,9 @@ async fn main() -> Result<()> {
             .namespace
             .clone()
             .unwrap_or_else(|| event_hub::mesh::default_namespace(&name));
-        let identity = db::mesh::ensure_node_identity(
-            &pool,
-            &name,
-            &namespace,
-            env!("CARGO_PKG_VERSION"),
-        )
-        .await?;
+        let identity =
+            db::mesh::ensure_node_identity(&pool, &name, &namespace, env!("CARGO_PKG_VERSION"))
+                .await?;
         info!(
             node_id = %identity.node_id,
             name = %identity.name,
@@ -232,55 +236,56 @@ async fn main() -> Result<()> {
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", args.port));
-    let group_gate: Option<Arc<event_hub::mesh_group::GroupGate>> =
-        if mesh_config.group.enabled() {
-            match &mesh_identity {
-                Some(identity) => {
-                    let persisted = db::mesh::load_group_state(&pool)
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default();
-                    let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
-                        mesh_config.group.clone(),
-                        identity.node_id.clone(),
-                        identity.namespace.clone(),
-                        persisted,
-                    ));
-                    gate.set_self(identity.name.clone(), mesh_self_public_url.clone());
-                    match event_hub::db::mesh::list_pending(&pool).await {
-                        Ok(rows) => {
-                            let keys = rows
-                                .into_iter()
-                                .map(|r| event_hub::mesh_group::PendingKey {
-                                    namespace: r.namespace,
-                                    revision_id: r.revision_id,
-                                    owner_node_id: r.owner_node_id,
-                                    since: Some(r.since),
-                                })
-                                .collect();
-                            gate.replace_pending_keys(keys);
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "mesh host group: failed to load pending keys");
-                        }
+    let group_gate: Option<Arc<event_hub::mesh_group::GroupGate>> = if mesh_config.group.enabled() {
+        match &mesh_identity {
+            Some(identity) => {
+                let persisted = db::mesh::load_group_state(&pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+                    mesh_config.group.clone(),
+                    identity.node_id.clone(),
+                    identity.namespace.clone(),
+                    persisted,
+                ));
+                gate.set_self(identity.name.clone(), mesh_self_public_url.clone());
+                match event_hub::db::mesh::list_pending(&pool).await {
+                    Ok(rows) => {
+                        let keys = rows
+                            .into_iter()
+                            .map(|r| event_hub::mesh_group::PendingKey {
+                                namespace: r.namespace,
+                                revision_id: r.revision_id,
+                                owner_node_id: r.owner_node_id,
+                                since: Some(r.since),
+                            })
+                            .collect();
+                        gate.replace_pending_keys(keys);
                     }
-                    info!(
-                        group_id = %mesh_config.group.group_id.as_deref().unwrap_or_default(),
-                        priority = mesh_config.group.priority,
-                        idle_timeout_secs = mesh_config.group.idle_timeout_secs,
-                        "mesh host group enabled (idle gates active: idle members claim nothing until woken)"
-                    );
-                    Some(gate)
+                    Err(e) => {
+                        warn!(error = %e, "mesh host group: failed to load pending keys");
+                    }
                 }
-                None => {
-                    warn!("--mesh-host-group ignored: mesh is disabled (needs --mesh-name/--mesh-token)");
-                    None
-                }
+                info!(
+                    group_id = %mesh_config.group.group_id.as_deref().unwrap_or_default(),
+                    priority = mesh_config.group.priority,
+                    idle_timeout_secs = mesh_config.group.idle_timeout_secs,
+                    "mesh host group enabled (idle gates active: idle members claim nothing until woken)"
+                );
+                Some(gate)
             }
-        } else {
-            None
-        };
+            None => {
+                warn!(
+                    "--mesh-host-group ignored: mesh is disabled (needs --mesh-name/--mesh-token)"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // A table (with the secao `topics`) and lida ANTES of the cache: the reconcile creates the topics
     // and the subscribers that faltam, and the `cache.load` logo abaixo already the fetches.
@@ -293,8 +298,7 @@ async fn main() -> Result<()> {
         config.validate().map_err(anyhow::Error::msg)?;
         if config.has_declarative_section() {
             let summary =
-                provision::aplicar(&pool, &config, args.config_dry_run, args.config_prune)
-                    .await?;
+                provision::aplicar(&pool, &config, args.config_dry_run, args.config_prune).await?;
             let declared: usize = config.topics.values().map(|t| t.subscribers.len()).sum();
             if !summary.mudou() {
                 info!(
@@ -528,6 +532,30 @@ async fn main() -> Result<()> {
     };
 
     let mesh_routes = routes.clone();
+    let ephemeral_mgr = {
+        let docker = match bollard::Docker::connect_with_local_defaults() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                warn!("ephemeral: docker unavailable: {e}");
+                None
+            }
+        };
+        let mgr = std::sync::Arc::new(event_hub::ephemeral::EphemeralManager::new(
+            pool.clone(),
+            docker,
+        ));
+        if let Err(e) = mgr.load_from_db().await {
+            warn!("ephemeral: load_from_db failed: {e}");
+        }
+        if let Some(cfg) = mesh_routes.as_ref() {
+            if let Err(e) = mgr.reconcile(&cfg.ephemeral_services).await {
+                warn!("ephemeral: reconcile failed: {e}");
+            }
+        }
+        mgr.spawn_gates().await;
+        mgr.spawn_reaper();
+        Some(mgr)
+    };
     let estado = AppState {
         pool: pool.clone(),
         cache,
@@ -542,6 +570,7 @@ async fn main() -> Result<()> {
         mesh: mesh_config.clone(),
         pipeline_worker: Some(pipeline_worker_api),
         group_gate: group_gate.clone(),
+        ephemeral: ephemeral_mgr,
     };
 
     let app = api::router(estado);
@@ -584,7 +613,10 @@ async fn main() -> Result<()> {
             gate: group_gate.clone(),
         };
         let rx = encerrar_rx_mesh;
-        info!(interval_secs = event_hub::mesh_sync::DEFAULT_INTERVAL_SECS, "mesh sync background enabled");
+        info!(
+            interval_secs = event_hub::mesh_sync::DEFAULT_INTERVAL_SECS,
+            "mesh sync background enabled"
+        );
         Some(tokio::spawn(async move {
             event_hub::mesh_sync::run_background(ctx, rx).await;
         }))
@@ -642,7 +674,12 @@ async fn main() -> Result<()> {
             let end = format!("0.0.0.0:{p}");
             listeners.push(tokio::net::TcpListener::bind(&end).await?);
         }
-        info!(?portas, servicos, regras_bypass = bypass, "proxy transparente ouvindo (E4)");
+        info!(
+            ?portas,
+            servicos,
+            regras_bypass = bypass,
+            "proxy transparente ouvindo (E4)"
+        );
 
         let encerrar_proxy = encerrar_tx.clone();
         let (parar_tx, parar_rx) = tokio::sync::watch::channel(false);
@@ -664,7 +701,10 @@ async fn main() -> Result<()> {
                     let aguardar = async move {
                         let _ = parar.changed().await;
                     };
-                    if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(aguardar).await {
+                    if let Err(e) = axum::serve(listener, app)
+                        .with_graceful_shutdown(aguardar)
+                        .await
+                    {
                         tracing::error!("listener do proxy encerrado com erro: {e}");
                     }
                 }));
@@ -747,8 +787,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let (Some(path), Some(node_id)) = (mesh_registry_path.as_ref(), mesh_registry_node_id.as_ref()) {
-        if let Err(e) = event_hub::mesh_sync::unregister_local_entry(path, node_id, mesh_registry_pid) {
+    if let (Some(path), Some(node_id)) =
+        (mesh_registry_path.as_ref(), mesh_registry_node_id.as_ref())
+    {
+        if let Err(e) =
+            event_hub::mesh_sync::unregister_local_entry(path, node_id, mesh_registry_pid)
+        {
             warn!(error = %e, path = %path.display(), "mesh: falha ao remover registro local");
         } else {
             info!(path = %path.display(), "mesh: registro local removido");

@@ -203,6 +203,7 @@ fn app_state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState 
         executor: None,
         mesh: event_hub::mesh::MeshConfig::default(),
         group_gate: None,
+        ephemeral: None,
         pipeline_worker: worker,
     }
 }
