@@ -243,7 +243,7 @@ async fn raiz_serve_a_pagina_do_dashboard() {
     let (pool, _dir) = pool_temporario().await;
     let (status_code, corpo) = obter(router(estado(pool)), "/").await;
     assert_eq!(status_code, StatusCode::OK);
-    assert!(corpo.contains("Event Hub"), "titulo da pagina");
+    assert!(corpo.contains("Nervature"), "titulo da pagina");
     assert!(corpo.contains("Connection points"), "secao dos pontos de conexao");
     assert!(corpo.contains("hub-pipeline-row"), "a aba Pipelines esta presente no bundle");
     assert!(corpo.contains("hub-pipeline-diagram"), "o diagrama da pipeline esta presente no bundle");
