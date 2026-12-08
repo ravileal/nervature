@@ -25,9 +25,10 @@ impl Default for AgentChatConfig {
 }
 
 impl AgentChatConfig {
-    /// Lê as três flags longas, ignorando argumentos desconhecidos.
+    /// Lê as três flags longas sobre o ambiente: só os valores presentes são
+    /// sobrescritos; os demais continuam vindos das variáveis de ambiente.
     pub fn parse_args(args: &[String]) -> Self {
-        let mut config = Self::default();
+        let mut config = Self::from_env();
         let mut index = 1;
         while index < args.len() {
             let (flag, value) = match args[index].split_once('=') {
@@ -82,12 +83,12 @@ impl AgentChatConfig {
     pub fn current() -> &'static Self {
         static CURRENT: OnceLock<AgentChatConfig> = OnceLock::new();
         CURRENT.get_or_init(|| {
-            let mut config = Self::from_env();
             let args: Vec<String> = std::env::args().collect();
             if args.iter().any(|arg| arg.starts_with("--agent-chat-")) {
-                config = Self::parse_args(&args);
+                Self::parse_args(&args)
+            } else {
+                Self::from_env()
             }
-            config
         })
     }
 }

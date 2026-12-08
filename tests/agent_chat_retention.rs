@@ -64,6 +64,15 @@ async fn day_retention_removes_only_old_messages_of_the_requested_channel() {
 }
 
 #[tokio::test]
+async fn retention_loop_spawn_marks_itself_started() {
+    let (_dir, pool) = setup().await;
+    let task = retention::spawn_agent_chat_retention(pool, AgentChatConfig::default());
+    tokio::task::yield_now().await;
+    assert!(retention::agent_chat_retention_started(), "loop não foi spawned");
+    task.abort();
+}
+
+#[tokio::test]
 async fn flags_have_defaults_and_accept_custom_values() {
     let defaults = AgentChatConfig::parse_args(&["nervature".to_string()]);
     assert_eq!(defaults.max_msgs_per_channel, DEFAULT_MAX_MSGS);

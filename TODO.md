@@ -10,6 +10,9 @@ Histórico: `8e99fec` (store) e `1f3d6c6` (hub) permanecem. `234eed8` (HTTP), `e
 2. [in progress] Task 2 — Flags de retenção e conexões (500/7/20), isoladas por canal via `retention.rs`.
    - RED medido ANTES da implementação: `cargo test --test agent_chat_retention` → `0 passed; 3 failed` (teto não aplicado, retenção não removeu, flags customizadas ignoradas).
    - [done] GREEN: retenção 3/0, `cargo test --lib` 127/0, suíte 525/0 (522 + 3). `AgentChatConfig` com defaults 500/7/20, `parse_args`, `from_env` e `current`; `publish` faz DELETE por canal antes de inserir; `clean_agent_chat` e `run_agent_chat` em `retention.rs` isolados por canal. Limitação registrada: `src/main.rs` não foi tocado, então o loop `run_agent_chat` ainda não é spawned pelo binário e as flags longas só são realmente aceitas se o parser do hub as conhecer; variantes de ambiente já funcionam.
+   - Revisão (`05f0b780…`): K1 `run_agent_chat` sem chamador no binário; K2 clap rígido rejeita as flags; K3 doc de `parse_args` não truthful. RULING: autorizado tocar `src/main.rs` no mínimo necessário — 3 flags + spawn do loop, nada mais no hub.
+   - RED medido ANTES da correção: `cargo test --test agent_chat_binary_flags` → `0 passed; 3 failed` (help sem as flags, flag rejeitada, spawn ausente).
+   - [done] GREEN: flags no binário 4/0, retenção 4/0, `cargo test --lib` 127/0, suíte 530/0 (525 + 5). `src/main.rs` recebeu somente as 3 flags no `Args` e o spawn/abort de `spawn_agent_chat_retention`; K3 corrigido com `parse_args` partindo do ambiente, preservando valores não informados. Nenhuma rota HTTP/SSE, `/stream`, `/topics`, pipelines ou skill v1.0 alterados.
 3. [pending] Task 3 — Regressão `/stream`/skill v1.0/`topics`/pipelines, E2E com dois WS, suíte verde, review, merge, `cargo clean` e remoção da lane. Sem push.
 
 Revisão da Task 1 (`ee6a4d18…`): C3 ainda vácuo (history `[]`, loop não executa); semear mensagem antes do history e exigir exatamente as seis chaves. Opcional: `Lagged` deve afirmar `error:"limit_exceeded"`.
@@ -18,4 +21,4 @@ Revisão da Task 1 (`ee6a4d18…`): C3 ainda vácuo (history `[]`, loop não exe
    - RED medido ANTES da implementação: `cargo test --test agent_chat_transports` → `4 passed; 1 failed` (C1: ramo `Lagged` não executado mesmo com 1000 mensagens; C2 e C3 passaram).
    - [done] GREEN: transports 5 passed / 0 failed; `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 522 passed / 0 failed. C1: atraso injetado apenas no canal `lagtest` via `set_lag_delay_for_tests` executa o ramo `Lagged` e afere `type:error` com seis chaves. C2: dois WS no mesmo canal recebem o mesmo `id`. C3: cada linha de `history` tem as seis chaves e o import `json` não usado foi removido.
 
-Regras: não tocar `src/main.rs`, `/stream`, `/topics`, pipelines ou skill v1.0. Atualizar status na mesma ação que produz a mudança; item `done` só com prova medida.
+Regras: `src/main.rs` só pode receber as 3 flags e o spawn de `run_agent_chat` (ruling do controller);`/stream`, `/topics`, pipelines e skill v1.0 intactos; nenhuma rota HTTP/SSE. Atualizar status na mesma ação que produz a mudança; item `done` só com prova medida.

@@ -1,5 +1,6 @@
 use chrono::{Duration, Utc};
 use sqlx::SqlitePool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration as StdDuration;
 use tracing::{error, info};
 
@@ -21,11 +22,28 @@ pub async fn clean_agent_chat(
         .await?)
 }
 
+static AGENT_CHAT_RETENTION_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn agent_chat_retention_started() -> bool {
+    AGENT_CHAT_RETENTION_STARTED.load(Ordering::SeqCst)
+}
+
+/// Spawn usado pelo binário do hub junto de `retention::run`.
+pub fn spawn_agent_chat_retention(
+    pool: SqlitePool,
+    config: crate::agent_chat_config::AgentChatConfig,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        run_agent_chat(pool, config).await;
+    })
+}
+
 /// Loop periódico de retenção do chat nativo, isolado por canal.
 pub async fn run_agent_chat(
     pool: SqlitePool,
     config: crate::agent_chat_config::AgentChatConfig,
 ) {
+    AGENT_CHAT_RETENTION_STARTED.store(true, Ordering::SeqCst);
     if config.retention_days <= 0 {
         info!("agent-chat retention desligada (retention-days 0)");
         return;

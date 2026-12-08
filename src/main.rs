@@ -14,8 +14,8 @@ use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
 use nervature::fila;
 use nervature::routes::EventsConfig;
 use nervature::{
-    backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server, retention,
-    scheduler,
+    agent_chat_config, backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server,
+    retention, scheduler,
 };
 #[derive(Debug, Parser)]
 #[command(name = "nervature", version, about = "Hub of events by webhook")]
@@ -35,6 +35,18 @@ struct Args {
     /// Days of retention of the deliveries (0 = disabled)
     #[arg(long, default_value_t = 30)]
     retention_days: i64,
+
+    /// Chat nativo: teto de mensagens por canal
+    #[arg(long, default_value_t = agent_chat_config::DEFAULT_MAX_MSGS)]
+    agent_chat_max_msgs_por_canal: i64,
+
+    /// Chat nativo: dias de retenção do histórico por canal
+    #[arg(long, default_value_t = agent_chat_config::DEFAULT_RETENTION_DAYS)]
+    agent_chat_retention_days: i64,
+
+    /// Chat nativo: conexões máximas por canal
+    #[arg(long, default_value_t = agent_chat_config::DEFAULT_MAX_CONNECTIONS)]
+    agent_chat_max_connections_per_channel: usize,
 
     /// Diretorio for backups periodicos of the SQLite (empty = disabled)
     /// Quantos lotes de entrega processar EM PARALELO.
@@ -543,6 +555,14 @@ async fn main() -> Result<()> {
         retention::run(pool_retention, days).await;
     });
 
+    let chat_config = agent_chat_config::AgentChatConfig {
+        max_msgs_per_channel: args.agent_chat_max_msgs_por_canal,
+        retention_days: args.agent_chat_retention_days,
+        max_connections_per_channel: args.agent_chat_max_connections_per_channel,
+    };
+    let chat_retention_task =
+        retention::spawn_agent_chat_retention(pool.clone(), chat_config);
+
     let backup_task = if args.backup_dir.is_empty() {
         None
     } else {
@@ -774,6 +794,7 @@ async fn main() -> Result<()> {
     }
 
     retention_task.abort();
+    chat_retention_task.abort();
     if let Some(tarefa) = backup_task {
         tarefa.abort();
     }
