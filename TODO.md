@@ -7,7 +7,9 @@ Spec: `docs/superpowers/specs/2026-12-08-agent-chat-design.md` (v3). Plano: `doc
 1. [in progress] Task 1 — Persistência e contrato: migração `agent_chat_messages` + índice `(channel,id)` e `src/db/agent_chat.rs` com `insert_message` atômico (transação + `last_insert_rowid`), `history(channel,before,limit)`, `delete_before`, `delete_excess`. Prova: 20 inserts concorrentes no mesmo canal → ids 1..20 sem buraco; paginação `before` exclusiva; delete por canal não afeta outro.
    - RED medido ANTES da implementação: `cargo test --test agent_chat_db` → `FAILED. 0 passed; 3 failed` (stubs em `src/db/agent_chat.rs` devolviam id 0, histórico vazio e delete 0).
    - [done] GREEN: `cargo test --test agent_chat_db` → 3 passed / 0 failed (20 inserts concorrentes → ids 1..20 sem buraco; `before` exclusivo; retenção isolada por canal); `cargo test --lib` → 127/0; suíte `cargo test --no-fail-fast` → 512 passed / 0 failed (509 baseline + 3 novos). Tabela e índice criados em `src/db/migration.rs`; `src/main.rs`, `/stream`, `/topics` e pipelines intactos.
-2. [pending] Task 2 — Hub de canais e validação (`src/agent_chat.rs`): nomes/canal inválidos, 8 KiB, 21ª conexão, broadcast pós-commit.
+2. [in progress] Task 2 — Hub de canais e validação (`src/agent_chat.rs`): nomes/canal inválidos, 8 KiB, 21ª conexão, broadcast pós-commit.
+   - RED medido ANTES da implementação: `cargo test --test agent_chat_hub` → `FAILED. 0 passed; 5 failed` (stubs aceitavam nomes/canais inválidos, não limitavam conexões e não publicavam).
+   - [done] GREEN: `cargo test --test agent_chat_hub` → 5 passed / 0 failed; `cargo test --lib` → 127/0; suíte `cargo test --no-fail-fast` → 517 passed / 0 failed (512 após a Task 1 + 5 novos). `src/main.rs`, rotas do hub, `/stream`, `/topics` e pipelines intactos.
 3. [pending] Task 3 — Rotas HTTP (POST msg, GET history) + auth `x-mesh-token` por header.
 4. [pending] Task 4 — SSE fallback e WebSocket opcional com mesmo contrato.
 5. [pending] Task 5 — Flags, retenção 500/7 via `retention.rs` e 20 conexões.
