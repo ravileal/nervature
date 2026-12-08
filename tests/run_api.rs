@@ -93,6 +93,9 @@ async fn run_returns_stdout_and_exit_code_of_the_command() {
     let app = app_local(pool.clone(), 20_000, 60_000);
 
     // `env` sem argumentos imprime o ambiente e sai 0. O env do child é exatamente o da entrega.
+    // O PATH do processo de teste é fixado para que um wrapper `env` do operador (ex.:
+    // ~/.local/bin/env) não seja resolvido no lugar de /usr/bin/env.
+    std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin");
     let (status, body) = post_run(app, r#"{"command":"env","event":{"a":1}}"#).await;
 
     assert_eq!(status, StatusCode::OK, "corpo: {body}");
