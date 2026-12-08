@@ -1,6 +1,31 @@
-# Agent Chat WS-only (nervature-agent-chat-ws)
+# TODO — Agent Chat Nativo WS-only (lane `nervature-agent-chat-native`, branch `feat/agent-chat-native`)
 
-- [done] Task 1 — Persistência (migration + db/agent_chat.rs + tests) — commit 08dff91, review PASS
-- [done] Task 2 — Protocolo + hub (validate_name, ChatHub, tipos) — commit 3e438ad, review PASS
-- [done] Task 3 — Endpoint WS `/agent-chat/:channel/ws` + wiring router/main — commit c825b54, review encontrou bug de history; corrigido (últimas N) + testes
-- [in progress] Task 4 — Regressão ampla + limpeza (`cargo clean`, remover worktree)
+Autoridade: `docs/superpowers/specs/2026-12-08-agent-chat-design.md` (v4, WS-only) e `docs/superpowers/plans/2026-12-08-agent-chat-native.md` (reescrito). A v3 foi substituída por decisão do operador.
+
+Histórico: `8e99fec` (store) e `1f3d6c6` (hub) permanecem. `234eed8` (HTTP), `e98cf01` (SSE+WS) e `780c7a4` (correções) contêm rotas HTTP/SSE que a v4 exige remover; a parte WS é mantida e consolidada. Baseline pré-remoção medido: suíte 530 passed / 0 failed e recipe 12/12.
+
+1. [in progress] Task 1 — Remover HTTP/SSE e consolidar WS. Prova: `POST /msg`, `GET /history`, `GET /stream` → 404/405; WS real com `hello`/`error`/`pong` nas seis chaves; `ping` com espaço → `pong`; auth por header e token em query (inclusive `%74oken`) → 401.
+   - RED medido ANTES da implementação: `cargo test --test agent_chat_transports` → `1 passed; 3 failed` (rotas HTTP/SSE ainda 200; pong sem as seis chaves; Lagged sem `type:error`).
+   - [done] GREEN: transports 4 passed / 0 failed; `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 521 passed / 0 failed; recipe 12/12 (seq 17). Router expõe só `GET /agent-chat/:channel/ws`; `POST /msg`, `GET /history` e `GET /stream` respondem 404/405; `hello`/`pong`/`error` com seis chaves; broadcast ao remetente por mensagem enviada no WS; `ping` com espaço → `pong`; token codificado na query → 401; erro de DB sem detalhe cru. Testes HTTP/SSE removidos. `src/main.rs`, `/stream`, `/topics`, pipelines e skill v1.0 intactos.
+2. [in progress] Task 2 — Flags de retenção e conexões (500/7/20), isoladas por canal via `retention.rs`.
+   - RED medido ANTES da implementação: `cargo test --test agent_chat_retention` → `0 passed; 3 failed` (teto não aplicado, retenção não removeu, flags customizadas ignoradas).
+   - [done] GREEN: retenção 3/0, `cargo test --lib` 127/0, suíte 525/0 (522 + 3). `AgentChatConfig` com defaults 500/7/20, `parse_args`, `from_env` e `current`; `publish` faz DELETE por canal antes de inserir; `clean_agent_chat` e `run_agent_chat` em `retention.rs` isolados por canal. Limitação registrada: `src/main.rs` não foi tocado, então o loop `run_agent_chat` ainda não é spawned pelo binário e as flags longas só são realmente aceitas se o parser do hub as conhecer; variantes de ambiente já funcionam.
+   - Revisão (`05f0b780…`): K1 `run_agent_chat` sem chamador no binário; K2 clap rígido rejeita as flags; K3 doc de `parse_args` não truthful. RULING: autorizado tocar `src/main.rs` no mínimo necessário — 3 flags + spawn do loop, nada mais no hub.
+   - RED medido ANTES da correção: `cargo test --test agent_chat_binary_flags` → `0 passed; 3 failed` (help sem as flags, flag rejeitada, spawn ausente).
+   - [done] GREEN: flags no binário 4/0, retenção 4/0, `cargo test --lib` 127/0, suíte 530/0 (525 + 5). `src/main.rs` recebeu somente as 3 flags no `Args` e o spawn/abort de `spawn_agent_chat_retention`; K3 corrigido com `parse_args` partindo do ambiente, preservando valores não informados. Nenhuma rota HTTP/SSE, `/stream`, `/topics`, pipelines ou skill v1.0 alterados.
+   - Revisão `982f9431…`: env-only não chega ao loop spawnado porque `chat_config` é montado dos args com defaults do clap. Corrigir usando `AgentChatConfig::current()` no spawn.
+   - RED medido ANTES da correção: `cargo test --test agent_chat_binary_flags env_only_retention_reaches_the_spawned_loop` → `0 passed; 1 failed` (env-only não chegava ao loop).
+   - [done] GREEN: flags 5/0, `cargo test --lib` 127/0, suíte 531/0 (530 + 1). O spawn usa `AgentChatConfig::current()`, então env-only e flags explícitas chegam ao loop; as três flags seguem registradas no clap e nenhuma rota HTTP/SSE foi tocada.
+3. [in progress] Task 3 — Regressão `/stream`/skill v1.0/`topics`/pipelines, E2E com dois WS, suíte verde, review, merge, `cargo clean` e remoção da lane. Sem push.
+   - [done] Verificação: regressão 3/0; skill 12/12 no host (seq 35); E2E WS dois peers no servidor TCP real 1/0; `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 534/0 (531 + 3). `rustfmt --check` passou nos arquivos da frente (`src/bin/nervature-cli.rs` e `tests/agent_chat_regression.rs`); drift pré-existente nos demais 68 arquivos não foi reformatado para evitar churn.
+   - [done] Deploy local autorizado: `cargo build --release`, cópia via `.new`+`mv` para `/home/ravi/.local/state/nervature/nervature-bin`, `systemctl --user restart nervature.service` → `active`, health `{"ok":true}`.
+   - [done] E2E real no hub 8097 via `scripts/agent-chat-e2e-8097.py` (token lido de `/home/ravi/.config/event-hub/mesh-token`): `hello`, `history`, `pong` (ping com espaço) e broadcast a dois WS no mesmo canal com o mesmo `id`, todos com exatamente as seis chaves; `POST /msg`, `GET /history` e `GET /stream` → 404/405. Resultado `all_pass: true`.
+   - Suíte 534/0; recipe 12/12 no hub deployado (seq 1 no journal reiniciado); `rustfmt --check` ok nos arquivos da frente. Limitação anterior (binary antigo) resolvida.
+
+Revisão da Task 1 (`ee6a4d18…`): C3 ainda vácuo (history `[]`, loop não executa); semear mensagem antes do history e exigir exatamente as seis chaves. Opcional: `Lagged` deve afirmar `error:"limit_exceeded"`.
+   - RED medido ANTES da correção: `cargo test --test agent_chat_transports ws_upgrade_delivers_contract_broadcast_and_pong` → `0 passed; 1 failed` (history vazio, `rows.len()` 0 vs 1).
+   - [done] GREEN: transports 5 passed / 0 failed; `cargo test --lib` 127/0; suíte 522/0. History agora é semeado antes do connect e cada linha é checada com exatamente as seis chaves (sem extras); `Lagged` também afere `payload.error == limit_exceeded`.
+   - RED medido ANTES da implementação: `cargo test --test agent_chat_transports` → `4 passed; 1 failed` (C1: ramo `Lagged` não executado mesmo com 1000 mensagens; C2 e C3 passaram).
+   - [done] GREEN: transports 5 passed / 0 failed; `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 522 passed / 0 failed. C1: atraso injetado apenas no canal `lagtest` via `set_lag_delay_for_tests` executa o ramo `Lagged` e afere `type:error` com seis chaves. C2: dois WS no mesmo canal recebem o mesmo `id`. C3: cada linha de `history` tem as seis chaves e o import `json` não usado foi removido.
+
+Regras: `src/main.rs` só pode receber as 3 flags e o spawn de `run_agent_chat` (ruling do controller);`/stream`, `/topics`, pipelines e skill v1.0 intactos; nenhuma rota HTTP/SSE. Atualizar status na mesma ação que produz a mudança; item `done` só com prova medida.

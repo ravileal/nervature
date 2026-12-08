@@ -426,7 +426,10 @@ fn default_true() -> bool {
     true
 }
 
-fn require_mesh_token(state: &AppState, headers: &HeaderMap) -> Option<(StatusCode, Json<Value>)> {
+pub(crate) fn require_mesh_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(StatusCode, Json<Value>)> {
     if let Some(expected) = state
         .mesh
         .token

@@ -156,7 +156,9 @@ const SENSITIVE_KEYS: &[&str] = &[
 /// Mesma regra de `repo_config`: campos sensíveis nunca saem em texto/JSON.
 fn is_sensitive(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    SENSITIVE_KEYS.iter().any(|sensitive| *sensitive == key.as_str())
+    SENSITIVE_KEYS
+        .iter()
+        .any(|sensitive| *sensitive == key.as_str())
 }
 
 /// Lista explícita: sufixos genéricos (`*_at`, `*_time`, `*_date`) também
@@ -176,7 +178,9 @@ const VOLATILE_KEYS: &[&str] = &[
 
 fn is_volatile(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    VOLATILE_KEYS.iter().any(|volatile| *volatile == key.as_str())
+    VOLATILE_KEYS
+        .iter()
+        .any(|volatile| *volatile == key.as_str())
 }
 
 fn redact_json(value: &serde_json::Value) -> serde_json::Value {
@@ -234,12 +238,14 @@ fn redact_line(line: &str) -> String {
                 || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
             let after_index = index + key.len();
             let after_ok = after_index >= bytes.len()
-                || matches!(bytes[after_index], b':' | b'=' | b' ' | b'\t' | b'/' | b'.' | b',');
+                || matches!(
+                    bytes[after_index],
+                    b':' | b'=' | b' ' | b'\t' | b'/' | b'.' | b','
+                );
             if before_ok && after_ok {
                 let tail = &line[after_index..];
-                let value = tail.trim_start_matches(|c: char| {
-                    c == ':' || c == '=' || c == ' ' || c == '\t'
-                });
+                let value = tail
+                    .trim_start_matches(|c: char| c == ':' || c == '=' || c == ' ' || c == '\t');
                 if !value.is_empty() {
                     let lead = &tail[..tail.len() - value.len()];
                     return format!("{}{}{}", &line[..after_index], lead, REDACTED);
@@ -253,11 +259,7 @@ fn redact_line(line: &str) -> String {
 
 /// Redação em linhas, usada no diff textual e em mensagens de erro HTTP.
 fn redact_text(text: &str) -> String {
-    let mut out = text
-        .lines()
-        .map(redact_line)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut out = text.lines().map(redact_line).collect::<Vec<_>>().join("\n");
     if text.ends_with('\n') {
         out.push('\n');
     }
@@ -446,7 +448,9 @@ fn resolve_base_url(cli: &Cli) -> String {
 
 /// NERVATURE_TOKEN (preferido) ou --token; nunca impresso em stdout/stderr.
 fn resolve_token(cli: &Cli) -> Option<String> {
-    std::env::var("NERVATURE_TOKEN").ok().or_else(|| cli.token.clone())
+    std::env::var("NERVATURE_TOKEN")
+        .ok()
+        .or_else(|| cli.token.clone())
 }
 
 fn read_config(file: &std::path::Path) -> Result<String, CliError> {
@@ -484,11 +488,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     None => String::new(),
                 };
                 let body = config_body(&namespace, &text, true);
-                let value = request_json(&base, "/config/plan", Some(body), token.as_deref()).await?;
-                let output = plan_output(&namespace, &before, &text, &value, compact)
-                    .map_err(|err| CliError {
-                        code: 1,
-                        message: format!("diff error: {err}"),
+                let value =
+                    request_json(&base, "/config/plan", Some(body), token.as_deref()).await?;
+                let output =
+                    plan_output(&namespace, &before, &text, &value, compact).map_err(|err| {
+                        CliError {
+                            code: 1,
+                            message: format!("diff error: {err}"),
+                        }
                     })?;
                 println!("{output}");
                 Ok(())
@@ -497,7 +504,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 let text = read_config(&file)?;
                 validate_text(&text, &namespace)?;
                 let body = config_body(&namespace, &text, false);
-                let value = request_json(&base, "/config/apply", Some(body), token.as_deref()).await?;
+                let value =
+                    request_json(&base, "/config/apply", Some(body), token.as_deref()).await?;
                 print_json(&value, compact);
                 Ok(())
             }
@@ -537,11 +545,20 @@ mod tests {
     #[test]
     fn diff_renderer_shows_namespace_sections_and_signals() {
         let out = render_diff("anime2", BEFORE, AFTER).expect("diff");
-        assert!(out.contains("# namespace: anime2"), "falta o namespace: {out}");
+        assert!(
+            out.contains("# namespace: anime2"),
+            "falta o namespace: {out}"
+        );
         assert!(out.contains("## topics"), "falta a seção topics: {out}");
-        assert!(out.contains("+ topic:anime.registry"), "falta o sinal +: {out}");
+        assert!(
+            out.contains("+ topic:anime.registry"),
+            "falta o sinal +: {out}"
+        );
         // M1: caminho de remoção afirmado com um topic que existe no BEFORE e não no AFTER.
-        assert!(out.contains("- topic:anime.legacy"), "falta o sinal -: {out}");
+        assert!(
+            out.contains("- topic:anime.legacy"),
+            "falta o sinal -: {out}"
+        );
         // M2: negativa real — anime.legacy existe no BEFORE, some no AFTER e não pode ser adicionado.
         assert!(
             !out.contains("+ topic:anime.legacy"),
@@ -558,8 +575,7 @@ mod tests {
         assert!(removed_at < added_at, "ordem não determinística: {out}");
     }
 
-    const VALID: &str =
-        "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n";
+    const VALID: &str = "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n";
 
     #[test]
     fn validate_accepts_matching_namespace() {
@@ -570,7 +586,11 @@ mod tests {
     fn validate_rejects_namespace_mismatch_with_exit_code_3() {
         let err = validate_text(VALID, "outro").expect_err("namespace divergente deve falhar");
         assert_eq!(err.code, 3, "código de config inválida: {}", err.message);
-        assert!(err.message.contains("namespace mismatch"), "erro claro: {}", err.message);
+        assert!(
+            err.message.contains("namespace mismatch"),
+            "erro claro: {}",
+            err.message
+        );
     }
 
     #[test]
@@ -598,7 +618,9 @@ mod tests {
             .render_help()
             .to_string();
         let both = format!("{help}\n{config_help}");
-        for token in ["hub", "config", "plan", "apply", "rollback", "validate", "status"] {
+        for token in [
+            "hub", "config", "plan", "apply", "rollback", "validate", "status",
+        ] {
             assert!(both.contains(token), "--help não documenta {token}");
         }
     }
@@ -630,7 +652,11 @@ mod tests {
         // M3: repo_config::parse já prefixa; o CLI não pode repetir "invalid config:".
         let err = validate_text("{", "anime2").expect_err("JSON inválido deve falhar");
         assert_eq!(err.code, 3, "código de config inválida: {}", err.message);
-        assert!(err.message.starts_with("invalid config:"), "{}", err.message);
+        assert!(
+            err.message.starts_with("invalid config:"),
+            "{}",
+            err.message
+        );
         assert!(
             !err.message.contains("invalid config: invalid config:"),
             "prefixo duplicado: {}",
@@ -651,8 +677,14 @@ mod tests {
         assert_eq!(first, second, "mesma entrada deve gerar bytes idênticos");
         assert!(!first.contains("checked_at"), "timestamp vazou: {first}");
         assert!(!first.contains("last_event_at"), "timestamp vazou: {first}");
-        assert!(first.contains("attempts_total"), "campo estável removido: {first}");
-        assert!(first.find("\"a\"") < first.find("\"z\""), "chaves não ordenadas: {first}");
+        assert!(
+            first.contains("attempts_total"),
+            "campo estável removido: {first}"
+        );
+        assert!(
+            first.find("\"a\"") < first.find("\"z\""),
+            "chaves não ordenadas: {first}"
+        );
     }
 
     #[test]
@@ -699,16 +731,14 @@ mod tests {
 
     #[test]
     fn cli_debug_never_exposes_token() {
-        let cli = Cli::try_parse_from([
-            "nervature-cli",
-            "--token",
-            "TOKEN_SEGREDO",
-            "hub",
-            "status",
-        ])
-        .expect("cli válida");
+        let cli =
+            Cli::try_parse_from(["nervature-cli", "--token", "TOKEN_SEGREDO", "hub", "status"])
+                .expect("cli válida");
         let debug = format!("{cli:?}");
-        assert!(!debug.contains("TOKEN_SEGREDO"), "Debug vazou token: {debug}");
+        assert!(
+            !debug.contains("TOKEN_SEGREDO"),
+            "Debug vazou token: {debug}"
+        );
     }
 
     #[test]
@@ -716,16 +746,28 @@ mod tests {
         let report = serde_json::json!({"namespace": "anime2", "dry_run": true, "changed": false});
         let out = plan_output("anime2", BEFORE, AFTER, &report, false).expect("saída do plan");
         assert!(out.contains("# namespace: anime2"), "diff ausente: {out}");
-        assert!(out.contains("+ topic:anime.registry"), "adição ausente: {out}");
-        assert!(out.contains("- topic:anime.legacy"), "remoção ausente: {out}");
-        assert!(out.contains("\"dry_run\": true"), "relatório ausente: {out}");
+        assert!(
+            out.contains("+ topic:anime.registry"),
+            "adição ausente: {out}"
+        );
+        assert!(
+            out.contains("- topic:anime.legacy"),
+            "remoção ausente: {out}"
+        );
+        assert!(
+            out.contains("\"dry_run\": true"),
+            "relatório ausente: {out}"
+        );
     }
 
     #[test]
     fn plan_output_json_emits_structured_diff() {
         let report = serde_json::json!({"changed": false});
         let out = plan_output("anime2", BEFORE, AFTER, &report, true).expect("saída json");
-        assert!(out.contains("\"topics\""), "diff estruturado ausente: {out}");
+        assert!(
+            out.contains("\"topics\""),
+            "diff estruturado ausente: {out}"
+        );
         assert!(out.contains("\"added\""), "lista added ausente: {out}");
         assert!(out.contains("\"removed\""), "lista removed ausente: {out}");
     }
@@ -762,9 +804,15 @@ mod tests {
     fn volatile_allowlist_preserves_stable_keys() {
         let raw = serde_json::json!({"format": "yaml", "checked_at": "1", "uptime_s": 9});
         let out = format_json(&raw, true);
-        assert!(out.contains("\"format\":\"yaml\""), "chave estável removida: {out}");
+        assert!(
+            out.contains("\"format\":\"yaml\""),
+            "chave estável removida: {out}"
+        );
         assert!(!out.contains("checked_at"), "timestamp vazou: {out}");
-        assert!(!out.contains("uptime_s"), "uptime muda entre execuções: {out}");
+        assert!(
+            !out.contains("uptime_s"),
+            "uptime muda entre execuções: {out}"
+        );
     }
 
     #[test]
@@ -803,12 +851,42 @@ mod tests {
         for args in [
             vec!["nervature-cli", "h", "st"],
             vec!["nervature-cli", "cfg", "st"],
-            vec!["nervature-cli", "cfg", "p", "f.yml", "--namespace", "couple-finance"],
-            vec!["nervature-cli", "cfg", "a", "f.yml", "--namespace", "couple-finance"],
-            vec!["nervature-cli", "cfg", "rb", "--namespace", "couple-finance"],
-            vec!["nervature-cli", "cfg", "v", "f.yml", "--namespace", "couple-finance"],
+            vec![
+                "nervature-cli",
+                "cfg",
+                "p",
+                "f.yml",
+                "--namespace",
+                "couple-finance",
+            ],
+            vec![
+                "nervature-cli",
+                "cfg",
+                "a",
+                "f.yml",
+                "--namespace",
+                "couple-finance",
+            ],
+            vec![
+                "nervature-cli",
+                "cfg",
+                "rb",
+                "--namespace",
+                "couple-finance",
+            ],
+            vec![
+                "nervature-cli",
+                "cfg",
+                "v",
+                "f.yml",
+                "--namespace",
+                "couple-finance",
+            ],
         ] {
-            assert!(Cli::try_parse_from(args.clone()).is_ok(), "alias falhou: {args:?}");
+            assert!(
+                Cli::try_parse_from(args.clone()).is_ok(),
+                "alias falhou: {args:?}"
+            );
         }
     }
 }
