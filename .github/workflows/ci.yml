@@ -39,6 +39,11 @@ jobs:
       - name: Pack tarball
         working-directory: packages/npm
         run: npm pack
+      - name: Pack legacy npm alias
+        # release.yml publishes canonical @ravileal/nervature and the
+        # deprecated @ravileal/event-hub alias; keep the shim buildable.
+        working-directory: packages/npm-legacy
+        run: npm pack --dry-run
 
   sdk-python:
     name: SDK Python build and unit tests
@@ -54,6 +59,10 @@ jobs:
         run: pip install build
       - name: Build wheel and sdist
         run: python -m build --outdir packages/python/dist packages/python
+      - name: Build legacy Python alias wheel and sdist
+        # release.yml publishes canonical nervature and the deprecated
+        # full-event-hub alias; keep the shim buildable.
+        run: python -m build --outdir packages/python-legacy/dist packages/python-legacy
       - name: Install built wheel
         run: pip install packages/python/dist/*.whl
       - name: Unit tests from the installed package

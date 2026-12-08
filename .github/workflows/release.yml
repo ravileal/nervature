@@ -69,10 +69,12 @@ jobs:
         id: tags
         run: |
           V='${{ needs.release.outputs.version }}'
-          TAGS="ghcr.io/ravileal/event-hub:${V}"
+          # Canonical name first; event-hub is kept as a deprecated alias for at
+          # least one release so existing pull commands keep working.
+          TAGS="ghcr.io/ravileal/nervature:${V},ghcr.io/ravileal/event-hub:${V}"
           case "$V" in
             *-*) ;;   # pre-release: somente a versao exata
-            *)   TAGS="${TAGS},ghcr.io/ravileal/event-hub:${V%.*},ghcr.io/ravileal/event-hub:latest" ;;
+            *)   TAGS="${TAGS},ghcr.io/ravileal/nervature:${V%.*},ghcr.io/ravileal/nervature:latest,ghcr.io/ravileal/event-hub:${V%.*},ghcr.io/ravileal/event-hub:latest" ;;
           esac
           echo "tags=${TAGS}" >> $GITHUB_OUTPUT
       - name: Set up Buildx
@@ -113,7 +115,7 @@ jobs:
       - name: Start the published hub
         run: |
           docker run -d --name hub --network host \
-            ghcr.io/ravileal/event-hub:${{ needs.release.outputs.version }} \
+            ghcr.io/ravileal/nervature:${{ needs.release.outputs.version }} \
             --port 18095 --db /tmp/hub.db
       - name: Wait for the hub to be ready
         run: |
@@ -203,7 +205,7 @@ jobs:
         # keeps the shorter one).
         run: |
           V='${{ needs.release.outputs.version }}'
-          url="https://registry.npmjs.org/@ravileal%2fevent-hub/$V"
+          url="https://registry.npmjs.org/@ravileal%2fnervature/$V"
           for i in $(seq 1 40); do
             body=$(curl -s -w '\n%{http_code}' -H 'Cache-Control: no-cache' "$url?cb=$(date +%s)$RANDOM")
             status=$(printf '%s' "$body" | tail -n1)
@@ -218,18 +220,48 @@ jobs:
           done
           echo "npm: version $V never became available (last HTTP $status)"
           exit 1
+      - name: Inject release version into npm legacy alias
+        working-directory: packages/npm-legacy
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          V="$V" python3 - <<'PY'
+          import json, os
+          path = 'package.json'
+          with open(path) as f:
+              data = json.load(f)
+          # Pin the shim to the version just published; leaving ^0.0.0 would
+          # install a nonexistent dependency for legacy consumers.
+          data['version'] = os.environ['V']
+          data['dependencies']['@ravileal/nervature'] = os.environ['V']
+          with open(path, 'w') as f:
+              json.dump(data, f, indent=2)
+              f.write('\n')
+          PY
+      - name: Publish npm legacy alias
+        # OPERATOR: the `deprecated` field in package.json does NOT warn users on
+        # npmjs. After publishing this alias, run with publish credentials:
+        #   npm deprecate @ravileal/event-hub "Use @ravileal/nervature instead"
+        # The alias also needs its own OIDC trusted publisher (or NPMJS_TOKEN).
+        # This command is deliberately manual: do not skip it during release.
+        working-directory: packages/npm-legacy
+        env:
+          NPMJS_TOKEN: ${{ secrets.NPMJS_TOKEN }}
+          NPM_CONFIG_PROVENANCE: 'false'
+        run: |
+          if [ -n "${NPMJS_TOKEN:-}" ]; then export NODE_AUTH_TOKEN="$NPMJS_TOKEN"; fi
+          npm publish --access public
       - name: Pack npm tarball
         working-directory: packages/npm
         run: |
           V='${{ needs.release.outputs.version }}'
           npm pack --pack-destination "$RUNNER_TEMP"
-          mv "$RUNNER_TEMP"/*.tgz "$RUNNER_TEMP/event-hub-$V.tgz"
+          mv "$RUNNER_TEMP"/*.tgz "$RUNNER_TEMP/nervature-$V.tgz"
       - name: Upload npm tarball to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           V='${{ needs.release.outputs.version }}'
-          gh release upload "v$V" "$RUNNER_TEMP/event-hub-$V.tgz" --clobber
+          gh release upload "v$V" "$RUNNER_TEMP/nervature-$V.tgz" --clobber
 
   publish-pypi:
     name: Publish PyPI package
@@ -260,8 +292,9 @@ jobs:
       - name: Build wheel and sdist
         run: python -m build --outdir packages/python/dist packages/python
       # Trusted publishing: no username/password and no GitHub `environment:`.
-      # The PyPI pending publisher must be registered for owner `ravileal`,
-      # repository `event-hub`, workflow file `release.yml`.
+      # Pending publishers must be registered for BOTH PyPI projects
+      # (`nervature` and `full-event-hub`) for owner `ravileal`,
+      # repository `nervature`, workflow file `release.yml`.
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -269,7 +302,7 @@ jobs:
       - name: Verify PyPI version is consumable
         run: |
           V='${{ needs.release.outputs.version }}'
-          url="https://pypi.org/pypi/full-event-hub/$V/json"
+          url="https://pypi.org/pypi/nervature/$V/json"
           for i in $(seq 1 10); do
             body=$(curl -s -w '\n%{http_code}' -H 'Cache-Control: no-cache' "$url?cb=$(date +%s)$RANDOM")
             status=$(printf '%s' "$body" | tail -n1)
@@ -284,6 +317,19 @@ jobs:
           done
           echo "PyPI: version $V never became available (last HTTP $status)"
           exit 1
+      - name: Apply release version to PyPI legacy alias
+        run: |
+          n=$(grep -c '^version = ' packages/python-legacy/pyproject.toml)
+          if [ "$n" != "1" ]; then echo "expected exactly 1 '^version = ' line, found $n"; exit 1; fi
+          sed -i 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' packages/python-legacy/pyproject.toml
+          grep -m1 '^version = ' packages/python-legacy/pyproject.toml
+      - name: Build legacy wheel and sdist
+        run: python -m build --outdir packages/python-legacy/dist packages/python-legacy
+      - name: Publish PyPI legacy alias
+        # Trusted publisher for `full-event-hub` must be registered as noted above.
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/python-legacy/dist/
       - name: Upload Python wheel to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

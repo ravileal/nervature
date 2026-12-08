@@ -43,3 +43,12 @@
 - [x] Provar os quatro artefatos (`npm pack --dry-run` ×2 e `python3 -m build` ×2) e a API idêntica dos espelhos — prova: quatro comandos exit 0; `node -e "import('./packages/npm-legacy/index.js')..."` → `true` com 7 símbolos idênticos; Python `nervature.__all__` == `dir(nervature_legacy)` (9 símbolos); `python3 -m unittest discover -s packages/python/tests` 6/6 OK.
 - [x] Rodar `bash scripts/check-nervature-names.sh` — prova: exit 0, nenhuma linha `FALHA`.
 - [x] Commitar com paths explícitos e self-review do diff — prova: `git diff --check` limpo; diff revisado item a item; commit com `git add` de paths explícitos; `git status` limpo após o commit.
+
+## Rename Task 5 — workflows de release (branch docs/nervature-rename)
+
+- [x] Trocar tags GHCR para `ghcr.io/ravileal/nervature` mantendo `event-hub` como alias de versão exata, floating e `latest` — prova: `release.yml:74,77` com os dois nomes; expansão medida para `1.2.3` (6 tags) e `1.2.3-beta.1` (2 tags); E2E em `release.yml:118` usa o nome canônico.
+- [x] Publicar npm nos dois nomes — prova: URL de verificação `@ravileal%2fnervature`, tarball `nervature-$V.tgz` em `release.yml:208,258,264`; `packages/npm-legacy` publicado em `release.yml:246`; injeção de versão e dependência medida em cópia de `package.json` (`1.2.3` nos dois campos); aviso `npm deprecate @ravileal/event-hub` registrado como comentário para o operador.
+- [x] Publicar PyPI nos dois nomes — prova: URL `https://pypi.org/pypi/nervature/$V/json` em `release.yml:305`; `packages/python-legacy` versionado, buildado e publicado em `release.yml:322-333`; comentário exige pending publishers para `nervature` e `full-event-hub`.
+- [x] Verificar aliases no CI — prova: `ci.yml:42-46` (`npm pack --dry-run` no shim) e `ci.yml:62-65` (`python -m build` no wheel legado).
+- [x] Validar YAML e nomes — prova: `python3 -c "import yaml; [yaml.safe_load(open(f)) for f in ['.github/workflows/release.yml','.github/workflows/ci.yml']]"` exit 0; `grep -c nervature .github/workflows/release.yml` → 11; `grep -n 'packages/npm-legacy\|packages/python-legacy' .github/workflows/release.yml` → 8 linhas.
+- [x] Commitar com paths explícitos e self-review do diff — prova: `git diff --check` limpo; diff revisado item a item; `git add` somente dos paths alterados; nenhuma publicação executada.
