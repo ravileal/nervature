@@ -3,14 +3,14 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "full-event-hub"
+name = "nervature"
 version = "0.0.0"
-description = "Zero-dependency Python client for the event-hub webhook fan-out service"
+description = "Zero-dependency Python client for the Nervature webhook fan-out service"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "Ravi Leal", email = "ravi@example.com" }]
-keywords = ["event-hub", "webhooks", "hmac", "fan-out", "events", "sdk"]
+keywords = ["nervature", "webhooks", "hmac", "fan-out", "events", "sdk"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -35,12 +35,12 @@ dependencies = []
 test = []
 
 [project.urls]
-Homepage = "https://github.com/ravileal/event-hub"
-Repository = "https://github.com/ravileal/event-hub"
-Issues = "https://github.com/ravileal/event-hub/issues"
+Homepage = "https://github.com/ravileal/nervature"
+Repository = "https://github.com/ravileal/nervature"
+Issues = "https://github.com/ravileal/nervature/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-event_hub = ["py.typed"]
+nervature = ["py.typed"]

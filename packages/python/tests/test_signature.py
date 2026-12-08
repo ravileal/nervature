@@ -18,7 +18,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
-from event_hub import sign, verify_delivery_signature  # noqa: E402
+from nervature import sign, verify_delivery_signature  # noqa: E402
 
 SECRET = "shared-vector-secret"
 

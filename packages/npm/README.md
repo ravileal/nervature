@@ -1,26 +1,28 @@
-# @ravileal/event-hub
+# @ravileal/nervature
 
-TypeScript client for [event-hub](https://github.com/ravileal/event-hub) — the webhook
+TypeScript client for [Nervature](https://github.com/ravileal/nervature) — the webhook
 fan-out hub (topics → subscribers → events → retries/deliveries).
+
+The former `@ravileal/event-hub` package is deprecated and re-exports this exact API.
 
 - **Zero runtime dependencies** — native `fetch` (Node >= 18) and `node:crypto` only.
 - **ESM + CJS + type declarations**.
 - **Timing-safe HMAC delivery-signature verification**.
 
-The package version matches the hub/image version (`ghcr.io/ravileal/event-hub`).
+The package version matches the hub/image version (`ghcr.io/ravileal/nervature`).
 Because versions move together, the client sends the English `X-Idempotency`
 header that hubs since 1.1.0 read; a hub older than 1.1.0 ignores it.
 
 ## Install
 
 ```bash
-npm install @ravileal/event-hub
+npm install @ravileal/nervature
 ```
 
 ## Publish an event
 
 ```ts
-import { EventHubClient } from '@ravileal/event-hub';
+import { EventHubClient } from '@ravileal/nervature';
 
 const hub = new EventHubClient({ baseUrl: 'http://127.0.0.1:18295' });
 
@@ -46,7 +48,7 @@ Pass the **raw** body exactly as received; re-serializing parsed JSON changes th
 bytes and fails verification.
 
 ```ts
-import { verifyDeliverySignature, HEADERS } from '@ravileal/event-hub';
+import { verifyDeliverySignature, HEADERS } from '@ravileal/nervature';
 
 // Express-style; the raw bytes matter, so use express.raw({ type: '*/*' }).
 app.post('/hooks/orders', express.raw({ type: '*/*' }), (req, res) => {

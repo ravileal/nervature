@@ -32,3 +32,14 @@
 - [x] Rebuild do bundle: `cd front && pnpm install --frozen-lockfile && npm run build`; prova: build exit 0, `front/dist/dashboard.html` (306859 bytes) com 2× `Nervature`, `<title>Nervature — live graph</title>`, 0× `Event Hub`; `npm test` 124/124 e `npm run typecheck` exit 0.
 - [x] Gate adaptado (resolução 1): grep com exclusão de design doc/plano/node_modules/dist; restam apenas contratos (`X-Event-Hub-*`, `.event-hub.yml`, `event-hub.db`, serviço compose, `~/.config/event-hub/`, paths históricos) e falsos positivos de classe CSS (`hub-event hub-event--`). Gate original segue RED só em npm/PyPI (Task 4).
 - [x] Commitar com paths explícitos e self-review do diff — prova: `git diff --check` limpo; diff revisado item a item; commit com `git add README.md TODO.md docs front`.
+
+## Rename Task 4 — SDKs npm e PyPI com espelhos (branch docs/nervature-rename)
+
+- [x] Renomear pacote npm para `@ravileal/nervature` (descrição/keywords/URLs sem `event-hub`) e sincronizar `package-lock.json` — prova: `grep -n event-hub packages/npm/package.json` sem saída; `npm install --prefix packages/npm` exit 0 e lock com `@ravileal/nervature`.
+- [x] Criar espelho npm `@ravileal/event-hub` (`private: false`, `deprecated`, dependência do pacote novo, `export *`) — prova: `npm pack --dry-run` em `packages/npm-legacy` exit 0, tarball `@ravileal/event-hub 0.0.0` com `index.js` + `package.json`.
+- [x] Renomear pacote PyPI para `nervature` (descrição/keywords/URLs/package-data `nervature`) e o módulo importável `src/event_hub` → `src/nervature` — prova: wheel `nervature-0.0.0` contém `nervature/{__init__,client,signature}.py` + `nervature/py.typed`, nenhum `event_hub/`.
+- [x] Criar espelho PyPI `full-event-hub` com `nervature_legacy/__init__.py` (`from nervature import *`) — prova: `python3 -m build --outdir /tmp/opencode/nervature-dist-legacy packages/python-legacy` exit 0; wheel contém `nervature_legacy/__init__.py`.
+- [x] Atualizar READMEs publicados dos SDKs para os nomes novos — prova: install lines são `npm install @ravileal/nervature` e `pip install nervature`; só menções ao nome antigo são as notas de depreciação.
+- [x] Provar os quatro artefatos (`npm pack --dry-run` ×2 e `python3 -m build` ×2) e a API idêntica dos espelhos — prova: quatro comandos exit 0; `node -e "import('./packages/npm-legacy/index.js')..."` → `true` com 7 símbolos idênticos; Python `nervature.__all__` == `dir(nervature_legacy)` (9 símbolos); `python3 -m unittest discover -s packages/python/tests` 6/6 OK.
+- [x] Rodar `bash scripts/check-nervature-names.sh` — prova: exit 0, nenhuma linha `FALHA`.
+- [x] Commitar com paths explícitos e self-review do diff — prova: `git diff --check` limpo; diff revisado item a item; commit com `git add` de paths explícitos; `git status` limpo após o commit.

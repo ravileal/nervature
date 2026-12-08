@@ -1,24 +1,27 @@
-# full-event-hub (Python client)
+# nervature (Python client)
 
-Zero-dependency Python client for [event-hub](https://github.com/ravileal/event-hub) — a
+Zero-dependency Python client for [Nervature](https://github.com/ravileal/nervature) — a
 webhook fan-out service (ingest, fan-out to N subscribers, HMAC signing, retry/backoff,
 attempts, retention).
 
+The former `full-event-hub` distribution is deprecated and re-exports this exact API
+from `nervature_legacy`.
+
 Only the standard library is used (`urllib.request`, `json`, `hmac`, `hashlib`). The
-package version matches the hub/image version (`ghcr.io/ravileal/event-hub`); because
+package version matches the hub/image version (`ghcr.io/ravileal/nervature`); because
 they move together, the client sends the English `X-Idempotency` header that hubs
 since 1.1.0 read, while a hub older than 1.1.0 ignores it.
 
 ## Install
 
 ```bash
-pip install full-event-hub
+pip install nervature
 ```
 
 ## Publish an event
 
 ```python
-from event_hub import EventHubClient
+from nervature import EventHubClient
 
 hub = EventHubClient("http://127.0.0.1:18295")
 
@@ -37,11 +40,11 @@ reads since 1.1.0; it falls back to the legacy `X-Idempotencia`). Use
 
 ## Verify an incoming delivery
 
-event-hub signs every delivery with HMAC-SHA256 of the **raw** body using the
+Nervature signs every delivery with HMAC-SHA256 of the **raw** body using the
 subscriber secret. Pass the exact bytes received; re-serializing JSON breaks the HMAC.
 
 ```python
-from event_hub import verify_delivery_signature
+from nervature import verify_delivery_signature
 
 # in your webhook receiver:
 valid = verify_delivery_signature(

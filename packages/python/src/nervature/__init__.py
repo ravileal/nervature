@@ -1,6 +1,6 @@
-"""event-hub — zero-dependency Python client.
+"""Nervature — zero-dependency Python client.
 
-    from event_hub import EventHubClient, verify_delivery_signature
+    from nervature import EventHubClient, verify_delivery_signature
 
     hub = EventHubClient("http://localhost:18295")
     hub.create_topic("orders")

@@ -34,14 +34,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 
 try:
-    from event_hub import (
+    from nervature import (
         LEGACY_IDEMPOTENCY_HEADER,
         EventHubClient,
         verify_delivery_signature,
     )
 except ModuleNotFoundError:  # runnable straight from a checkout: python packages/python/e2e.py
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
-    from event_hub import (
+    from nervature import (
         LEGACY_IDEMPOTENCY_HEADER,
         EventHubClient,
         verify_delivery_signature,
