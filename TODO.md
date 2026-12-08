@@ -16,7 +16,9 @@ Histórico: `8e99fec` (store) e `1f3d6c6` (hub) permanecem. `234eed8` (HTTP), `e
    - Revisão `982f9431…`: env-only não chega ao loop spawnado porque `chat_config` é montado dos args com defaults do clap. Corrigir usando `AgentChatConfig::current()` no spawn.
    - RED medido ANTES da correção: `cargo test --test agent_chat_binary_flags env_only_retention_reaches_the_spawned_loop` → `0 passed; 1 failed` (env-only não chegava ao loop).
    - [done] GREEN: flags 5/0, `cargo test --lib` 127/0, suíte 531/0 (530 + 1). O spawn usa `AgentChatConfig::current()`, então env-only e flags explícitas chegam ao loop; as três flags seguem registradas no clap e nenhuma rota HTTP/SSE foi tocada.
-3. [pending] Task 3 — Regressão `/stream`/skill v1.0/`topics`/pipelines, E2E com dois WS, suíte verde, review, merge, `cargo clean` e remoção da lane. Sem push.
+3. [in progress] Task 3 — Regressão `/stream`/skill v1.0/`topics`/pipelines, E2E com dois WS, suíte verde, review, merge, `cargo clean` e remoção da lane. Sem push.
+   - [done] Verificação: regressão 3/0; skill 12/12 no host (seq 35); E2E WS dois peers no servidor TCP real 1/0; `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 534/0 (531 + 3). `rustfmt --check` passou nos arquivos da frente (`src/bin/nervature-cli.rs` e `tests/agent_chat_regression.rs`); drift pré-existente nos demais 68 arquivos não foi reformatado para evitar churn.
+   - Limitação: o hub em 8097 ainda roda binary antigo (`/agent-chat/e2e/ws` → 404), então o E2E do chat nativo foi feito em servidor TCP real local; a recipe 12/12 rodou no host.
 
 Revisão da Task 1 (`ee6a4d18…`): C3 ainda vácuo (history `[]`, loop não executa); semear mensagem antes do history e exigir exatamente as seis chaves. Opcional: `Lagged` deve afirmar `error:"limit_exceeded"`.
    - RED medido ANTES da correção: `cargo test --test agent_chat_transports ws_upgrade_delivers_contract_broadcast_and_pong` → `0 passed; 1 failed` (history vazio, `rows.len()` 0 vs 1).
