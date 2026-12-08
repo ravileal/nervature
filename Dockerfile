@@ -25,6 +25,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /app/target/release/nervature /usr/local/bin/nervature
+# Alias historico: permite `docker exec <hub> event-hub ...` dentro do container.
+COPY --from=build /app/target/release/event-hub /usr/local/bin/event-hub
 
 RUN mkdir -p /data
 

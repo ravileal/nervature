@@ -307,10 +307,18 @@ jobs:
           exit 1
       - name: Apply release version to PyPI legacy alias
         run: |
+          V='${{ needs.release.outputs.version }}'
           n=$(grep -c '^version = ' packages/python-legacy/pyproject.toml)
           if [ "$n" != "1" ]; then echo "expected exactly 1 '^version = ' line, found $n"; exit 1; fi
-          sed -i 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' packages/python-legacy/pyproject.toml
+          sed -i 's/^version = ".*"/version = "'"$V"'"/' packages/python-legacy/pyproject.toml
+          # Inject AND assert in the same step, like the npm legacy alias: no path
+          # to the wheel build can skip version/dependency lockstep.
+          n=$(grep -c '^dependencies = \["nervature[^"]*"\]$' packages/python-legacy/pyproject.toml)
+          if [ "$n" != "1" ]; then echo "expected exactly 1 nervature dependency line, found $n"; exit 1; fi
+          sed -i 's/^dependencies = \["nervature[^"]*"\]$/dependencies = ["nervature=='"$V"'"]/' packages/python-legacy/pyproject.toml
+          V="$V" python3 -c 'import os, sys, tomllib; d = tomllib.load(open("packages/python-legacy/pyproject.toml", "rb")); sys.exit(0 if d["project"]["version"] == os.environ["V"] and d["project"]["dependencies"] == ["nervature==" + os.environ["V"]] else 1)'
           grep -m1 '^version = ' packages/python-legacy/pyproject.toml
+          grep -m1 '^dependencies = ' packages/python-legacy/pyproject.toml
       - name: Build legacy wheel and sdist
         run: python -m build --outdir packages/python-legacy/dist packages/python-legacy
       - name: Upload legacy PyPI artifacts

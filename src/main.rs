@@ -667,7 +667,7 @@ async fn main() -> Result<()> {
 
     let endereco = format!("0.0.0.0:{}", args.port);
     let listener = tokio::net::TcpListener::bind(&endereco).await?;
-    tracing::info!("event-hub ouvindo in http://{}", endereco);
+    tracing::info!("nervature ouvindo in http://{}", endereco);
 
     // E4 — o proxy transparente sobe JUNTO (decisao do usuario: "sempre ligado"). Ele escuta
     // numa porta propria e e' o alvo dos nomes de servico que devem ser interceptados.
