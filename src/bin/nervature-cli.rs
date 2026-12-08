@@ -38,6 +38,9 @@ fn render_diff(namespace: &str, before: &str, after: &str) -> Result<String> {
 
 /// Converte um arquivo de config em linhas estáveis e ordenadas por seção.
 fn lines(text: &str) -> Result<BTreeSet<String>> {
+    if text.trim().is_empty() {
+        return Ok(BTreeSet::new());
+    }
     let cfg = nervature::repo_config::parse(text)?;
     let value = serde_json::to_value(cfg)?;
     let mut out = BTreeSet::new();
@@ -130,7 +133,7 @@ async fn request_json(
     if !status.is_success() {
         return Err(CliError {
             code: 4,
-            message: format!("HTTP {status}: {text}"),
+            message: http_error_message(status, &text, token),
         });
     }
     serde_json::from_str(&text).map_err(|err| CliError {
@@ -141,23 +144,39 @@ async fn request_json(
 
 const REDACTED: &str = "***REDACTED***";
 
+const SENSITIVE_KEYS: &[&str] = &[
+    "secret",
+    "token",
+    "password",
+    "api_key",
+    "apikey",
+    "secret_value",
+];
+
 /// Mesma regra de `repo_config`: campos sensíveis nunca saem em texto/JSON.
 fn is_sensitive(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "secret" | "token" | "password" | "api_key" | "apikey" | "secret_value"
-    )
+    let key = key.to_ascii_lowercase();
+    SENSITIVE_KEYS.iter().any(|sensitive| *sensitive == key.as_str())
 }
 
-/// Chaves voláteis observadas em /status e /config/status são removidas do `--json`.
+/// Lista explícita: sufixos genéricos (`*_at`, `*_time`, `*_date`) também
+/// descartariam campos estáveis como `format`; só chaves voláteis medidas em
+/// `/status` e `/config/status` entram aqui.
+const VOLATILE_KEYS: &[&str] = &[
+    "checked_at",
+    "started_at",
+    "last_run_at",
+    "next_run_at",
+    "last_event_at",
+    "created_at",
+    "updated_at",
+    "timestamp",
+    "uptime_s",
+];
+
 fn is_volatile(key: &str) -> bool {
     let key = key.to_ascii_lowercase();
-    key.ends_with("_at")
-        || key.ends_with("_time")
-        || key.contains("timestamp")
-        || key.contains("uptime")
-        || key == "date"
-        || key.ends_with("_date")
+    VOLATILE_KEYS.iter().any(|volatile| *volatile == key.as_str())
 }
 
 fn redact_json(value: &serde_json::Value) -> serde_json::Value {
@@ -166,7 +185,8 @@ fn redact_json(value: &serde_json::Value) -> serde_json::Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (key, item) in map {
-                let redacted = if is_sensitive(key) && item.is_string() {
+                // M6: qualquer tipo de valor sensível é substituído, não só strings.
+                let redacted = if is_sensitive(key) {
                     Value::String(REDACTED.to_string())
                 } else {
                     redact_json(item)
@@ -201,19 +221,41 @@ fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Redação em linhas `chave: valor`, usada no diff textual.
-fn redact_text(text: &str) -> String {
-    let mut out: String = text
-        .lines()
-        .map(|line| {
-            if let Some((key, value)) = line.split_once(':') {
-                let bare = key.trim().trim_start_matches(['+', '-', ' ']);
-                if is_sensitive(bare) && !value.trim().is_empty() {
-                    return format!("{key}: {REDACTED}");
+/// M5: redação também quando a chave sensível está embutida no nome
+/// (`topic:foo.secret=Bearer abc`) ou após sinais de diff.
+fn redact_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    for key in SENSITIVE_KEYS {
+        let mut from = 0;
+        while let Some(relative) = lower[from..].find(key) {
+            let index = from + relative;
+            let before_ok = index == 0
+                || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+            let after_index = index + key.len();
+            let after_ok = after_index >= bytes.len()
+                || matches!(bytes[after_index], b':' | b'=' | b' ' | b'\t' | b'/' | b'.' | b',');
+            if before_ok && after_ok {
+                let tail = &line[after_index..];
+                let value = tail.trim_start_matches(|c: char| {
+                    c == ':' || c == '=' || c == ' ' || c == '\t'
+                });
+                if !value.is_empty() {
+                    let lead = &tail[..tail.len() - value.len()];
+                    return format!("{}{}{}", &line[..after_index], lead, REDACTED);
                 }
             }
-            line.to_string()
-        })
+            from = index + 1;
+        }
+    }
+    line.to_string()
+}
+
+/// Redação em linhas, usada no diff textual e em mensagens de erro HTTP.
+fn redact_text(text: &str) -> String {
+    let mut out = text
+        .lines()
+        .map(redact_line)
         .collect::<Vec<_>>()
         .join("\n");
     if text.ends_with('\n') {
@@ -254,14 +296,58 @@ fn json_diff(namespace: &str, before: &str, after: &str) -> Result<serde_json::V
     Ok(serde_json::Value::Object(out))
 }
 
-fn print_json(value: &serde_json::Value, compact: bool) {
-    let mut value = redact_json(value);
+/// Formatação única usada por toda a saída: redige e canonicaliza `--json`.
+fn format_json(value: &serde_json::Value, compact: bool) -> String {
+    let value = redact_json(value);
     if compact {
-        value = canonical_json(&value);
-        println!("{}", serde_json::to_string(&value).unwrap_or_default());
+        serde_json::to_string(&canonical_json(&value)).unwrap_or_default()
     } else {
-        println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+        serde_json::to_string_pretty(&value).unwrap_or_default()
     }
+}
+
+/// Call site real de produção: `config plan` sempre emite diff + relatório.
+fn plan_output(
+    namespace: &str,
+    before: &str,
+    after: &str,
+    report: &serde_json::Value,
+    compact: bool,
+) -> Result<String> {
+    let diff_text = render_diff(namespace, before, after)?;
+    if compact {
+        let output = serde_json::json!({
+            "namespace": namespace,
+            "diff": json_diff(namespace, before, after)?,
+            "report": report,
+        });
+        Ok(format_json(&output, true))
+    } else {
+        Ok(format!("{diff_text}\n{}", format_json(report, false)))
+    }
+}
+
+/// M10: mensagem de erro HTTP expõe só o campo `error`, sanitizado.
+fn http_error_message(status: reqwest::StatusCode, text: &str, token: Option<&str>) -> String {
+    let mut reason = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => value
+            .get("error")
+            .and_then(|error| error.as_str())
+            .unwrap_or("request failed")
+            .to_string(),
+        Err(_) => "non-JSON response".to_string(),
+    };
+    reason = redact_text(&reason);
+    if let Some(secret) = token {
+        if !secret.is_empty() {
+            reason = reason.replace(secret, REDACTED);
+        }
+    }
+    format!("HTTP {status}: {reason}")
+}
+
+fn print_json(value: &serde_json::Value, compact: bool) {
+    println!("{}", format_json(value, compact));
 }
 
 #[derive(Parser)]
@@ -318,6 +404,9 @@ enum ConfigCommand {
         file: std::path::PathBuf,
         #[arg(long)]
         namespace: String,
+        /// Config atual para calcular o diff (se ausente, diff parte do vazio)
+        #[arg(long)]
+        baseline: Option<std::path::PathBuf>,
     },
     /// POST /config/apply
     Apply {
@@ -375,12 +464,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             ConfigCommand::Validate { file, namespace } => {
                 validate_text(&read_config(&file)?, &namespace)
             }
-            ConfigCommand::Plan { file, namespace } => {
+            ConfigCommand::Plan {
+                file,
+                namespace,
+                baseline,
+            } => {
                 let text = read_config(&file)?;
                 validate_text(&text, &namespace)?;
+                let before = match baseline {
+                    Some(path) => read_config(&path)?,
+                    None => String::new(),
+                };
                 let body = config_body(&namespace, &text, true);
                 let value = request_json(&base, "/config/plan", Some(body), token.as_deref()).await?;
-                print_json(&value, compact);
+                let output = plan_output(&namespace, &before, &text, &value, compact)
+                    .map_err(|err| CliError {
+                        code: 1,
+                        message: format!("diff error: {err}"),
+                    })?;
+                println!("{output}");
                 Ok(())
             }
             ConfigCommand::Apply { file, namespace } => {
@@ -599,5 +701,72 @@ mod tests {
         .expect("cli válida");
         let debug = format!("{cli:?}");
         assert!(!debug.contains("TOKEN_SEGREDO"), "Debug vazou token: {debug}");
+    }
+
+    #[test]
+    fn plan_output_emits_diff_in_production_path() {
+        let report = serde_json::json!({"namespace": "anime2", "dry_run": true, "changed": false});
+        let out = plan_output("anime2", BEFORE, AFTER, &report, false).expect("saída do plan");
+        assert!(out.contains("# namespace: anime2"), "diff ausente: {out}");
+        assert!(out.contains("+ topic:anime.registry"), "adição ausente: {out}");
+        assert!(out.contains("- topic:anime.legacy"), "remoção ausente: {out}");
+        assert!(out.contains("\"dry_run\": true"), "relatório ausente: {out}");
+    }
+
+    #[test]
+    fn plan_output_json_emits_structured_diff() {
+        let report = serde_json::json!({"changed": false});
+        let out = plan_output("anime2", BEFORE, AFTER, &report, true).expect("saída json");
+        assert!(out.contains("\"topics\""), "diff estruturado ausente: {out}");
+        assert!(out.contains("\"added\""), "lista added ausente: {out}");
+        assert!(out.contains("\"removed\""), "lista removed ausente: {out}");
+    }
+
+    #[test]
+    fn redact_text_covers_secrets_embedded_in_names() {
+        let out = redact_text("+ topic:foo.secret=Bearer abc\n- activity:token:abc123\n");
+        assert!(!out.contains("Bearer abc"), "secret embutido vazou: {out}");
+        assert!(!out.contains("abc123"), "token embutido vazou: {out}");
+        assert!(out.contains("REDACTED"), "sem redação: {out}");
+    }
+
+    #[test]
+    fn redact_json_redacts_non_string_values() {
+        let raw = serde_json::json!({"token": 12345, "secret": {"k": "v"}, "safe": 1});
+        let out = redact_json(&raw).to_string();
+        assert!(!out.contains("12345"), "número sensível vazou: {out}");
+        assert!(!out.contains("\"v\""), "objeto sensível vazou: {out}");
+        assert!(out.contains("\"safe\":1"), "campo seguro alterado: {out}");
+    }
+
+    #[test]
+    fn json_output_bytes_match_for_same_stable_keys() {
+        let first = serde_json::json!({"hub": {"checked_at": "1", "name": "host"}, "n": 1});
+        let second = serde_json::json!({"hub": {"checked_at": "2", "name": "host"}, "n": 1});
+        assert_eq!(
+            format_json(&first, true),
+            format_json(&second, true),
+            "--json real não foi determinístico"
+        );
+    }
+
+    #[test]
+    fn volatile_allowlist_preserves_stable_keys() {
+        let raw = serde_json::json!({"format": "yaml", "checked_at": "1", "uptime_s": 9});
+        let out = format_json(&raw, true);
+        assert!(out.contains("\"format\":\"yaml\""), "chave estável removida: {out}");
+        assert!(!out.contains("checked_at"), "timestamp vazou: {out}");
+        assert!(!out.contains("uptime_s"), "uptime muda entre execuções: {out}");
+    }
+
+    #[test]
+    fn http_error_sanitizes_token_in_body() {
+        let err = http_error_message(
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{\"error\":\"bad TOKEN_SEGREDO\"}",
+            Some("TOKEN_SEGREDO"),
+        );
+        assert!(!err.contains("TOKEN_SEGREDO"), "token vazou: {err}");
+        assert!(err.contains("***REDACTED***"), "sem redação: {err}");
     }
 }
