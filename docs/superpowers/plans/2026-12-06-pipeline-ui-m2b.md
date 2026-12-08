@@ -54,7 +54,7 @@
 - [ ] Step 1: adicionar `'pipelines'` ao `View`/`TABS`/`isView` e bloco condicional no `App` (fetch quando a aba ativa).
 - [ ] Step 2: typecheck + test + build.
 - [ ] Step 3: `pnpm -C front build` (inline) e verificar o HTML contém `Pipelines`.
-- [ ] Step 4: prova viva: rebuild `event-hub:local`, restart do hub, aba visível com dados coerentes (Playwright ou curl).
+- [ ] Step 4: prova viva: rebuild `nervature:local`, restart do hub, aba visível com dados coerentes (Playwright ou curl).
 - [ ] Step 5: commit `feat(ui): wire the Pipelines tab and ship the bundle`.
 
 ## Self-Review

@@ -1,6 +1,6 @@
 # Mesh mode (opt-in)
 
-Mesh lets multiple event-hub instances peer and sync signed, hash-chained config manifests per namespace.
+Mesh lets multiple nervature instances peer and sync signed, hash-chained config manifests per namespace.
 
 ## Flags
 
@@ -17,10 +17,10 @@ Mesh is enabled only when `--mesh-name` or `--mesh-token` is provided.
 
 ```bash
 # node A
-event-hub --port 8095 --db ./a.db --mesh-name node-a --mesh-namespace lab-a --mesh-token secret --mesh-public-url http://127.0.0.1:8095
+nervature --port 8095 --db ./a.db --mesh-name node-a --mesh-namespace lab-a --mesh-token secret --mesh-public-url http://127.0.0.1:8095
 
 # node B
-event-hub --port 8096 --db ./b.db --mesh-name node-b --mesh-namespace lab-b --mesh-token secret --mesh-public-url http://127.0.0.1:8096 --mesh-peer http://127.0.0.1:8095
+nervature --port 8096 --db ./b.db --mesh-name node-b --mesh-namespace lab-b --mesh-token secret --mesh-public-url http://127.0.0.1:8096 --mesh-peer http://127.0.0.1:8095
 ```
 
 ## API (when mesh enabled)
@@ -52,7 +52,7 @@ event-hub --port 8096 --db ./b.db --mesh-name node-b --mesh-namespace lab-b --me
 
 ## Host groups (leader + idle members)
 
-Opt-in mode for several event-hub instances on the same host (e.g. a host instance and an `anime2` container). One elected leader stays fully active; other members idle (no claim/execute) until woken by the leader. No `--mesh-host-group` means behavior is unchanged.
+Opt-in mode for several nervature instances on the same host (e.g. a host instance and an `anime2` container). One elected leader stays fully active; other members idle (no claim/execute) until woken by the leader. No `--mesh-host-group` means behavior is unchanged.
 
 ### Flags
 
@@ -82,12 +82,12 @@ While a topic owner has a pending config, group ingress (`/group/events`) accele
 
 ```bash
 # host (leader-capable, lower priority wins)
-event-hub --port 8080 --mesh-name host --mesh-namespace host \
+nervature --port 8080 --mesh-name host --mesh-namespace host \
   --mesh-token secret --mesh-public-url http://127.0.0.1:8080 \
   --mesh-host-group lab --mesh-group-priority 10
 
 # anime2 (same group, idles when not needed)
-event-hub --port 8081 --mesh-name anime2 --mesh-namespace anime2 \
+nervature --port 8081 --mesh-name anime2 --mesh-namespace anime2 \
   --mesh-token secret --mesh-public-url http://127.0.0.1:8081 \
   --mesh-peer http://127.0.0.1:8080 \
   --mesh-host-group lab --mesh-group-priority 100

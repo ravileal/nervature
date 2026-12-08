@@ -1,10 +1,10 @@
 # M2b — UI de pipelines no dashboard
 
-Data: 2026-12-06 · Repo: `event-hub` (front React + hub embedded)
+Data: 2026-12-06 · Repo: `nervature` (front React + hub embedded)
 
 ## Intenção
 
-A aba **Pipelines** no dashboard do event-hub para ver, sem abrir SQL/API na mão, quais
+A aba **Pipelines** no dashboard da Nervature para ver, sem abrir SQL/API na mão, quais
 pipelines existem e o histórico de runs/steps (status, tentativas, output, duração).
 Read-only no M2b; cancel/retry e SSE ficam para depois.
 

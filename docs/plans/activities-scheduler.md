@@ -1,4 +1,4 @@
-# Plano — Atividades agendadas no event-hub
+# Plano — Atividades agendadas na Nervature
 
 Status: contrato CONGELADO. Cada subagente executa **uma** task (T1…T9) e não altera esta
 seção de contrato. Dúvida que exija mudar o contrato = pare e reporte `BLOCKED: <motivo>`.

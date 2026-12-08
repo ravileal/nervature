@@ -1,6 +1,6 @@
 # M2e-c1 — aprovação manual de etapa
 
-Data: 2026-12-06 · Repo: `event-hub`
+Data: 2026-12-06 · Repo: `nervature`
 
 ## Intenção
 Permitir uma etapa de aprovação manual: o run pausa em `waiting` até alguém aprovar (ou rejeitar) pela API. Cobre o caso CircleCI "hold for approval".

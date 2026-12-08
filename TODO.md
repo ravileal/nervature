@@ -22,3 +22,13 @@
 - [x] Rodar `cargo test && cargo build --release` — resultado: `cargo test` FAIL (exit 101) por erro pré-existente `missing field limits` em 5 fixtures de teste, medido ANTES das edições; `cargo build --release` PASS (exit 0); `cargo test --lib` PASS (125/125).
 - [x] Provar wrapper: `./target/release/event-hub --version` — prova: stdout `nervature 1.1.0`, stderr `aviso: 'event-hub' foi renomeado para 'nervature'; use o novo comando`, exit 0.
 - [x] Commitar com paths explícitos e self-review do diff — prova: `git diff --check` limpo; `git status` limpo após o commit.
+
+## Rename Task 3 — repositório, README, docs e front (branch docs/nervature-rename)
+
+- [x] Renomear repo GitHub para `ravileal/nervature` e atualizar remote — prova: `gh repo rename nervature --yes` exit 0; `gh repo view --json name,nameWithOwner,url` → `nervature`, `ravileal/nervature`, `https://github.com/ravileal/nervature`; `git remote -v` → `https://github.com/ravileal/nervature.git`.
+- [x] Rebrand README (título, tagline exata na linha 2, badges, nomes de comando/imagem/pacotes) mantendo contratos (headers, env, `.event-hub.yml`, `event-hub.db`, serviço compose).
+- [x] Rebrand front: `index.html`, `package.json`, `front/README.md`, texto visível em `Shell.tsx` e placeholder de imagem em `MeshView.tsx`.
+- [x] Rebrand docs/`*.md` e docs/superpowers/**, exceto design doc e plano; contratos preservados (`.event-hub.yml`, `X-Event-Hub-*`, `~/.config/event-hub/`, paths históricos).
+- [x] Rebuild do bundle: `cd front && pnpm install --frozen-lockfile && npm run build`; prova: build exit 0, `front/dist/dashboard.html` (306859 bytes) com 2× `Nervature`, `<title>Nervature — live graph</title>`, 0× `Event Hub`; `npm test` 124/124 e `npm run typecheck` exit 0.
+- [x] Gate adaptado (resolução 1): grep com exclusão de design doc/plano/node_modules/dist; restam apenas contratos (`X-Event-Hub-*`, `.event-hub.yml`, `event-hub.db`, serviço compose, `~/.config/event-hub/`, paths históricos) e falsos positivos de classe CSS (`hub-event hub-event--`). Gate original segue RED só em npm/PyPI (Task 4).
+- [x] Commitar com paths explícitos e self-review do diff — prova: `git diff --check` limpo; diff revisado item a item; commit com `git add README.md TODO.md docs front`.

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add event-hub-native ephemeral service management: stop docker containers after inactivity and wake them on access, with access signals from both an HTTP gate (A) and hub usage (B), independent of Sablier.
+**Goal:** Add nervature-native ephemeral service management: stop docker containers after inactivity and wake them on access, with access signals from both an HTTP gate (A) and hub usage (B), independent of Sablier.
 
 **Architecture:** New `ephemeral_services` config section reconciled into a DB table. A runtime manager tracks `last_access_at` per service, starts/stops containers via bollard, and exposes state. A per-service axum gate listens on a configured port and reverse-proxies to `target_url` (signal A). Hub paths touch namespace access (signal B). A periodic reaper stops idle services.
 
