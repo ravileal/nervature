@@ -351,7 +351,7 @@ fn print_json(value: &serde_json::Value, compact: bool) {
 }
 
 #[derive(Parser)]
-#[command(name = "nervature-cli", version, about = "CLI fino sobre a API do Nervature")]
+#[command(name = env!("CARGO_BIN_NAME"), version, about = "CLI fino sobre a API do Nervature")]
 struct Cli {
     /// Base URL do hub (padrão: http://127.0.0.1:8097)
     #[arg(long, global = true)]
@@ -380,11 +380,13 @@ impl std::fmt::Debug for Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Operações do hub
+    #[command(visible_alias = "h")]
     Hub {
         #[command(subcommand)]
         command: HubCommand,
     },
     /// Operações de config versionada
+    #[command(visible_alias = "cfg")]
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -394,12 +396,14 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum HubCommand {
     /// GET /status (dashboard do hub)
+    #[command(visible_alias = "st")]
     Status,
 }
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// POST /config/plan — sempre dry-run, nunca prune
+    #[command(visible_alias = "p")]
     Plan {
         file: std::path::PathBuf,
         #[arg(long)]
@@ -409,19 +413,23 @@ enum ConfigCommand {
         baseline: Option<std::path::PathBuf>,
     },
     /// POST /config/apply
+    #[command(visible_alias = "a")]
     Apply {
         file: std::path::PathBuf,
         #[arg(long)]
         namespace: String,
     },
     /// POST /config/rollback
+    #[command(visible_alias = "rb")]
     Rollback {
         #[arg(long)]
         namespace: String,
     },
     /// GET /config/status
+    #[command(visible_alias = "st")]
     Status,
     /// Validação local (sem endpoint no hub)
+    #[command(visible_alias = "v")]
     Validate {
         file: std::path::PathBuf,
         #[arg(long)]
@@ -768,5 +776,39 @@ mod tests {
         );
         assert!(!err.contains("TOKEN_SEGREDO"), "token vazou: {err}");
         assert!(err.contains("***REDACTED***"), "sem redação: {err}");
+    }
+
+    #[test]
+    fn root_help_lists_short_hub_alias() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("[alias: h]"), "alias h->hub ausente: {help}");
+    }
+
+    #[test]
+    fn config_help_lists_all_short_aliases() {
+        let mut root = Cli::command();
+        let help = root
+            .find_subcommand_mut("config")
+            .expect("config é subcomando")
+            .render_help()
+            .to_string();
+        for alias in ["st", "p", "a", "rb", "v"] {
+            let expected = format!("[alias: {alias}]");
+            assert!(help.contains(&expected), "alias {alias} ausente: {help}");
+        }
+    }
+
+    #[test]
+    fn short_aliases_parse_to_the_same_commands_as_long_names() {
+        for args in [
+            vec!["nervature-cli", "h", "st"],
+            vec!["nervature-cli", "cfg", "st"],
+            vec!["nervature-cli", "cfg", "p", "f.yml", "--namespace", "couple-finance"],
+            vec!["nervature-cli", "cfg", "a", "f.yml", "--namespace", "couple-finance"],
+            vec!["nervature-cli", "cfg", "rb", "--namespace", "couple-finance"],
+            vec!["nervature-cli", "cfg", "v", "f.yml", "--namespace", "couple-finance"],
+        ] {
+            assert!(Cli::try_parse_from(args.clone()).is_ok(), "alias falhou: {args:?}");
+        }
     }
 }
