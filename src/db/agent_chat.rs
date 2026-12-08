@@ -1,0 +1,149 @@
+//! Persistência do chat nativo: id atômico por canal e histórico paginado.
+//! Nenhum campo de identidade/tempo vem do cliente — tudo é atribuído aqui ou pelo hub.
+
+use anyhow::{Context, Result};
+use sqlx::SqlitePool;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ChatMessage {
+    pub id: i64,
+    pub channel: String,
+    pub from_name: String,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub payload: String,
+    pub ts: String,
+}
+
+#[derive(Clone)]
+pub struct AgentChatStore {
+    pool: SqlitePool,
+    /// Serializa a atribuição de id; o INSERT também roda em transação.
+    insert_lock: Arc<Mutex<()>>,
+}
+
+impl AgentChatStore {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self {
+            pool,
+            insert_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Insere uma mensagem e devolve o id crescente dentro do canal.
+    /// O mutex + transação garantem que publicadores concorrentes não deixem buraco.
+    pub async fn insert_message(
+        &self,
+        channel: &str,
+        from_name: &str,
+        kind: &str,
+        payload: &str,
+        ts: &str,
+    ) -> Result<i64> {
+        let _guard = self.insert_lock.lock().await;
+        let mut tx = self.pool.begin().await.context("iniciando transação de chat")?;
+        let next: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM agent_chat_messages WHERE channel = ?",
+        )
+        .bind(channel)
+        .fetch_one(&mut *tx)
+        .await
+        .context("calculando próximo id do canal")?;
+
+        sqlx::query(
+            "INSERT INTO agent_chat_messages (id, channel, from_name, type, payload, ts)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(next)
+        .bind(channel)
+        .bind(from_name)
+        .bind(kind)
+        .bind(payload)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await
+        .context("inserindo mensagem de chat")?;
+
+        // Confirma que a linha foi escrita antes do commit; o id canônico é o per-canal.
+        let rowid: i64 = sqlx::query_scalar("SELECT last_insert_rowid()")
+            .fetch_one(&mut *tx)
+            .await
+            .context("lendo last_insert_rowid")?;
+        debug_assert!(rowid > 0, "insert não produziu rowid");
+
+        tx.commit().await.context("fazendo commit da mensagem")?;
+        Ok(next)
+    }
+
+    /// Histórico em ordem crescente. `before` é exclusivo; `limit` é teto por canal.
+    pub async fn history(
+        &self,
+        channel: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<ChatMessage>> {
+        let limit = limit.clamp(1, 200);
+        let mut rows: Vec<ChatMessage> = match before {
+            Some(before) => {
+                sqlx::query_as(
+                    "SELECT id, channel, from_name, type, payload, ts
+                       FROM agent_chat_messages
+                      WHERE channel = ? AND id < ?
+                      ORDER BY id DESC LIMIT ?",
+                )
+                .bind(channel)
+                .bind(before)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as(
+                    "SELECT id, channel, from_name, type, payload, ts
+                       FROM agent_chat_messages
+                      WHERE channel = ?
+                      ORDER BY id DESC LIMIT ?",
+                )
+                .bind(channel)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// Remove mensagens do canal mais antigas que `before_ts` (RFC3339 UTC).
+    pub async fn delete_before(&self, channel: &str, before_ts: &str) -> Result<u64> {
+        let result = sqlx::query(
+            "DELETE FROM agent_chat_messages WHERE channel = ? AND ts < ?",
+        )
+        .bind(channel)
+        .bind(before_ts)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Mantém no máximo `max` mensagens recentes do canal; outros canais intactos.
+    pub async fn delete_excess(&self, channel: &str, max: i64) -> Result<u64> {
+        let max = max.max(0);
+        let result = sqlx::query(
+            "DELETE FROM agent_chat_messages
+              WHERE channel = ?
+                AND id NOT IN (
+                    SELECT id FROM agent_chat_messages
+                     WHERE channel = ? ORDER BY id DESC LIMIT ?
+                )",
+        )
+        .bind(channel)
+        .bind(channel)
+        .bind(max)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+}

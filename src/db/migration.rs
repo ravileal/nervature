@@ -354,6 +354,20 @@ CREATE TABLE IF NOT EXISTS ephemeral_services (
 );
 CREATE INDEX IF NOT EXISTS idx_ephemeral_services_namespace
     ON ephemeral_services(namespace);
+
+-- Chat nativo: historico por canal, com id crescente dentro do canal. O id e
+-- atribuido em transacao (ver db::agent_chat::insert_message), nunca pelo cliente.
+CREATE TABLE IF NOT EXISTS agent_chat_messages (
+    id INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    from_name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    PRIMARY KEY (channel, id)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_chat_channel_id
+    ON agent_chat_messages(channel, id);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.

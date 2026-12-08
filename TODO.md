@@ -1,13 +1,16 @@
-# TODO — aliases curtos na CLI (lane `nervature-cli-aliases`, branch `feat/cli-aliases`)
+# TODO — Agent Chat Nativo (lane `nervature-agent-chat-native`, branch `feat/agent-chat-native`)
 
-Briefing: CID `ad9a3277-c565-4e86-a931-525caa92865a` no host hub 8097.
+Spec: `docs/superpowers/specs/2026-12-08-agent-chat-design.md` (v3). Plano: `docs/superpowers/plans/2026-12-08-agent-chat-native.md`.
 
-1. [done] Baseline pré-implementação: suíte `cargo test` 479 passed / 0 failed; recipe 12/12 no host 8097 (seq 360). `cargo` em `/home/ravi/.cargo/bin/cargo`.
-2. [done] Inventário: main em `3ed35f2`; apenas `event-hub-exec-limits` (não nossa); abrir lane `~/projects/.worktrees/nervature-cli-aliases` em `feat/cli-aliases`. Preservar `.env`, `docs/roadmap-next.md` e `docs/superpowers/specs/2026-12-08-agent-chat-design.md`.
-3. [in progress] TDD RED: aliases visíveis, `env!("CARGO_BIN_NAME")` no help/version e token fora de Debug/saída.
-   - RED medido ANTES da implementação: `cargo test --bin nervature-cli` → `FAILED. 22 passed; 3 failed` (help sem aliases e aliases não parseavam); `cargo test --test cli_integration` com token → `FAILED. 2 passed; 2 failed` (bin `nrv` ausente no Cargo.toml). Teste de Debug sem token permanece verde.
-4. [done] Implementado: `[[bin]] nrv` no Cargo.toml apontando ao mesmo source (e entrada explícita para `nervature-cli`), `visible_alias` para h/cfg/st/p/a/rb/v e `name = env!("CARGO_BIN_NAME")`. `src/main.rs` intacto.
-5. [done] GREEN: `--bin` 25 passed / 0 failed (testes compilados também para o bin `nrv`); `--lib` 127/0; suíte integral 509 passed / 0 failed (455 baseline + 25 + 25 + 4 integração, pois o mesmo source é compilado em dois bins); recipe 12/12 (seq 361). `./target/release/nrv --version` → `nrv 1.1.0`; `./target/debug/nervature-cli --version` → `nervature-cli 1.1.0`; `--help` raiz e `cfg` exibem `[alias: ...]`; integração real `nrv cfg p ... --namespace couple-finance --json` → exit 0, `dry_run:true`, `changed:false`, config status idêntico antes/depois, e nome longo `config plan` segue exit 0. Debug sem token permanece verde.
-6. [pending] Commit com paths explíticos e checkpoint no CID do briefing; aguardar review, merge na main com suíte verde, limpeza da lane. Sem push.
+0. [done] Baseline pré-implementação: `cargo test --no-fail-fast` 509 passed / 0 failed; recipe 12/12 no host 8097 (seq 386). Inventário: main em `b0fae5e`; só `event-hub-exec-limits` (não nossa). Preservar `.env`, `docs/roadmap-next.md` e `docs/superpowers/plans/2026-12-08-agent-chat.md`.
+
+1. [in progress] Task 1 — Persistência e contrato: migração `agent_chat_messages` + índice `(channel,id)` e `src/db/agent_chat.rs` com `insert_message` atômico (transação + `last_insert_rowid`), `history(channel,before,limit)`, `delete_before`, `delete_excess`. Prova: 20 inserts concorrentes no mesmo canal → ids 1..20 sem buraco; paginação `before` exclusiva; delete por canal não afeta outro.
+   - RED medido ANTES da implementação: `cargo test --test agent_chat_db` → `FAILED. 0 passed; 3 failed` (stubs em `src/db/agent_chat.rs` devolviam id 0, histórico vazio e delete 0).
+   - [done] GREEN: `cargo test --test agent_chat_db` → 3 passed / 0 failed (20 inserts concorrentes → ids 1..20 sem buraco; `before` exclusivo; retenção isolada por canal); `cargo test --lib` → 127/0; suíte `cargo test --no-fail-fast` → 512 passed / 0 failed (509 baseline + 3 novos). Tabela e índice criados em `src/db/migration.rs`; `src/main.rs`, `/stream`, `/topics` e pipelines intactos.
+2. [pending] Task 2 — Hub de canais e validação (`src/agent_chat.rs`): nomes/canal inválidos, 8 KiB, 21ª conexão, broadcast pós-commit.
+3. [pending] Task 3 — Rotas HTTP (POST msg, GET history) + auth `x-mesh-token` por header.
+4. [pending] Task 4 — SSE fallback e WebSocket opcional com mesmo contrato.
+5. [pending] Task 5 — Flags, retenção 500/7 via `retention.rs` e 20 conexões.
+6. [pending] Task 6 — Regressão (/stream, skill v1.0, /topics, pipelines), E2E no host, suíte 509+N, fmt, review, merge e limpeza da lane. Sem push.
 
 Atualizar status na mesma ação que produz a mudança; item `done` só com prova medida.

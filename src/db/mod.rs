@@ -3,6 +3,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 
 pub mod activities;
+pub mod agent_chat;
 pub mod config_sync;
 pub mod deliveries;
 pub mod ephemeral;
