@@ -126,7 +126,7 @@ impl StreamHub {
 
     /// Fecha o canal do journal no shutdown. As mensagens já enfileiradas continuam sendo drenadas
     /// pelo writer (`recv()` devolve o buffer antes de `None`); publicações posteriores não entram
-    /// no journal e passam a contar em `journal_dropped`.
+    /// no journal e são ignoradas (`journaled` e `journal_dropped` ficam em zero).
     pub fn close_journal(&self) {
         *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }

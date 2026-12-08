@@ -36,6 +36,22 @@ Flags:
 | `--backup-dir`    | —         | Diretório dos backups do SQLite (empty desliga)       |
 | `--backup-keep` | `7`       | Quantas cópias de backup keep na routeção            |
 | `--routes`         | —         | Table JSON de routes do `POST /ingest` (empty desliga) |
+| `--stream-journal-path` | —   | Arquivo JSONL do journal do `/stream` (empty desliga) |
+
+### Stream journal
+
+`--stream-journal-path <path>` grava uma linha JSONL por publicação bem-sucedida no canal
+ao vivo (`POST /stream/{topic}`), na ordem do `seq`:
+
+```json
+{"payload":{"i":1},"received_em":"2026-12-08T12:00:00.000Z","seq":1,"topic":"agent.chat"}
+```
+
+- `seq` é monotônico e define a ordem; não há replay nem endpoint de leitura.
+- Gravação é **best-effort**: o writer roda em task separada e, sob backpressure
+  (canal cheio), a linha é descartada e contabilizada em `journal_dropped` (retorno de
+  `publish`; o `/stream/stats` não expõe esse contador). Não é fila durável.
+- Path vazio (padrão) desliga o journal e nenhum arquivo é criado.
 
 Docker:
 

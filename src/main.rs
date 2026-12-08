@@ -817,7 +817,7 @@ async fn main() -> Result<()> {
 
     // Fecha o journal DEPOIS dos waits acima: dispatcher, pipeline e scheduler podem publicar
     // enquanto desligam, e essas mensagens precisam chegar ao arquivo. Com o canal fechado o
-    // writer drena o buffer e sai; publicações posteriores contam em `journal_dropped`.
+    // writer drena o buffer e sai; publicações posteriores são ignoradas (contadores em zero).
     if let Some(hub) = journal_close {
         hub.close_journal();
     }
