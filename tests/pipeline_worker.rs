@@ -12,16 +12,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::destinations::command::{self, Capture};
-use event_hub::destinations::{DeliveryContext, Executor, ExecutorConfig};
-use event_hub::fila::FilaAviso;
-use event_hub::outputs::OutputSink;
-use event_hub::pipelines::{self, PipelineWorker};
-use event_hub::provision;
-use event_hub::routes::EventsConfig;
-use event_hub::stream::StreamHub;
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::destinations::command::{self, Capture};
+use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
+use nervature::fila::FilaAviso;
+use nervature::outputs::OutputSink;
+use nervature::pipelines::{self, PipelineWorker};
+use nervature::provision;
+use nervature::routes::EventsConfig;
+use nervature::stream::StreamHub;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
@@ -112,7 +112,7 @@ async fn count(pool: &SqlitePool, sql: &str) -> i64 {
         .expect("count")
 }
 
-async fn event(pool: &SqlitePool, key: &str) -> Option<event_hub::models::Event> {
+async fn event(pool: &SqlitePool, key: &str) -> Option<nervature::models::Event> {
     db::event_por_key(pool, key).await.expect("event by key")
 }
 
@@ -1432,7 +1432,7 @@ async fn manual_stage_waits_for_approval_then_continues() {
     assert_eq!(waiting_status, "waiting");
     assert!(!out.exists(), "deploy must not run before approval");
 
-    let approved = event_hub::db::pipelines::approve_waiting_step(&pool, run_id).await.expect("approve");
+    let approved = nervature::db::pipelines::approve_waiting_step(&pool, run_id).await.expect("approve");
     assert!(approved);
 
     wait_for!("run to finish", status(&pool, run_id).await.2.is_some());

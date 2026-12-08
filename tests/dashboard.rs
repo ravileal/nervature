@@ -12,10 +12,10 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-use event_hub::api::{router, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::models::NewSubscriberRequest;
+use nervature::api::{router, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::models::NewSubscriberRequest;
 
 async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("criando diretorio temporario");
@@ -33,12 +33,12 @@ fn estado(pool: SqlitePool) -> AppState {
         recarga,
         hmac_secret: None,
         routes: None,
-        fila: event_hub::fila::FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("cliente de probe"),
+        fila: nervature::fila::FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         executor: None,
-        mesh: event_hub::mesh::MeshConfig::default(),
+        mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,

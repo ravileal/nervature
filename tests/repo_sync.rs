@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use event_hub::db;
-use event_hub::db::config_sync::{self, NewConfigRepoMapping};
-use event_hub::repo_sync::{self, ConfigFetcher, GithubPush};
+use nervature::db;
+use nervature::db::config_sync::{self, NewConfigRepoMapping};
+use nervature::repo_sync::{self, ConfigFetcher, GithubPush};
 use serde_json::json;
 
 async fn pool(name: &str) -> sqlx::SqlitePool {

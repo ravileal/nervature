@@ -6,10 +6,10 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-use event_hub::api::{self, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::mesh;
+use nervature::api::{self, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::mesh;
 
 fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
@@ -19,10 +19,10 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         recarga,
         hmac_secret: None,
         routes: None,
-        fila: event_hub::fila::FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("probe client"),
+        fila: nervature::fila::FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
         mesh: mesh_cfg,
@@ -46,17 +46,17 @@ fn group_cfg() -> mesh::MeshConfig {
 }
 
 fn app_with_group_gate(pool: SqlitePool, cfg: mesh::MeshConfig, identity: &mesh::NodeIdentity) -> Router {
-    let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+    let gate = Arc::new(nervature::mesh_group::GroupGate::new(
         cfg.group.clone(),
         identity.node_id.clone(),
         identity.namespace.clone(),
-        event_hub::mesh_group::PersistedGroupState::default(),
+        nervature::mesh_group::PersistedGroupState::default(),
     ));
     gate.set_self(identity.name.clone(), "http://127.0.0.1:8095".into());
     app_with_gate(pool, cfg, Some(gate))
 }
 
-fn app_with_gate(pool: SqlitePool, cfg: mesh::MeshConfig, gate: Option<Arc<event_hub::mesh_group::GroupGate>>) -> Router {
+fn app_with_gate(pool: SqlitePool, cfg: mesh::MeshConfig, gate: Option<Arc<nervature::mesh_group::GroupGate>>) -> Router {
     let mut state = base_state(pool, cfg);
     state.group_gate = gate;
     api::router(state)
@@ -500,7 +500,7 @@ async fn ingest_revision_classifies_and_stores() {
         default_topic: Some("t1".into()),
         topics: std::collections::BTreeMap::from([(
             "t1".to_string(),
-            event_hub::routes::TopicConfig {
+            nervature::routes::TopicConfig {
                 description: Some("demo".into()),
                 subscribers: vec![],
             },
@@ -1165,7 +1165,7 @@ async fn get_local_registry_returns_entries() {
     let reg_dir = tempfile::tempdir().expect("reg dir");
     let reg_path = reg_dir.path().join("mesh-registry.json");
 
-    let entry = event_hub::mesh_sync::LocalRegistryEntry {
+    let entry = nervature::mesh_sync::LocalRegistryEntry {
         node_id: "n1".into(),
         name: "node-a".into(),
         namespace: "lab".into(),
@@ -1174,7 +1174,7 @@ async fn get_local_registry_returns_entries() {
         started_at: "2026-01-01T00:00:00Z".into(),
         port: 8095,
     };
-    event_hub::mesh_sync::register_local_entry(&reg_path, entry.clone()).expect("register");
+    nervature::mesh_sync::register_local_entry(&reg_path, entry.clone()).expect("register");
 
     let app = app(
         pool,
@@ -1608,11 +1608,11 @@ async fn group_routes_404_when_group_off_and_identity_has_null_group() {
 async fn group_discovery_shape_and_settle_transition() {
     let (pool, _dir) = pool_temporario().await;
     let identity = seed_identity(&pool).await;
-    let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+    let gate = Arc::new(nervature::mesh_group::GroupGate::new(
         group_cfg().group.clone(),
         identity.node_id.clone(),
         identity.namespace.clone(),
-        event_hub::mesh_group::PersistedGroupState::default(),
+        nervature::mesh_group::PersistedGroupState::default(),
     ));
     gate.set_self(identity.name.clone(), "http://127.0.0.1:8095".into());
     let started = std::time::Instant::now();
@@ -1736,17 +1736,17 @@ fn group_cfg_priority(priority: i64) -> mesh::MeshConfig {
 }
 
 /// A gate settled as an idle member (epoch 3) under leader "leader-1".
-fn idle_gate(node_id: &str, priority: i64) -> Arc<event_hub::mesh_group::GroupGate> {
-    let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+fn idle_gate(node_id: &str, priority: i64) -> Arc<nervature::mesh_group::GroupGate> {
+    let gate = Arc::new(nervature::mesh_group::GroupGate::new(
         group_cfg_priority(priority).group.clone(),
         node_id.into(),
         format!("ns-{node_id}"),
-        event_hub::mesh_group::PersistedGroupState::default(),
+        nervature::mesh_group::PersistedGroupState::default(),
     ));
     gate.set_self(format!("name-{node_id}"), format!("http://127.0.0.1/{node_id}"));
     let now = std::time::Instant::now();
     gate.apply_heartbeat_at(
-        event_hub::mesh_group::Heartbeat {
+        nervature::mesh_group::Heartbeat {
             node_id: "leader-1".into(),
             name: "name-leader-1".into(),
             namespace: "ns-leader-1".into(),
@@ -1754,7 +1754,7 @@ fn idle_gate(node_id: &str, priority: i64) -> Arc<event_hub::mesh_group::GroupGa
             group_id: "host-1".into(),
             priority: 10,
             epoch: 3,
-            state: event_hub::mesh_group::GroupRuntime::Leader,
+            state: nervature::mesh_group::GroupRuntime::Leader,
             responsibilities: Default::default(),
             pending: vec![],
             preferred_leader_id: None,
@@ -1762,7 +1762,7 @@ fn idle_gate(node_id: &str, priority: i64) -> Arc<event_hub::mesh_group::GroupGa
         now,
     );
     gate.settle(now + std::time::Duration::from_secs(11));
-    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert_eq!(gate.state(), nervature::mesh_group::GroupRuntime::Idle);
     assert_eq!(gate.epoch(), 3);
     gate
 }
@@ -1782,7 +1782,7 @@ async fn group_wake_requires_token_epoch_and_is_idempotent() {
     // DURANTE: no token -> 401, still idle.
     let (status, _body) = send(&app, Method::POST, "/mesh/group/wake", Some(wake_body.clone()), None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert_eq!(gate.state(), nervature::mesh_group::GroupRuntime::Idle);
 
     // Wrong epoch -> 409 stale_epoch carrying the current epoch; still idle.
     let mut stale = wake_body.clone();
@@ -1791,7 +1791,7 @@ async fn group_wake_requires_token_epoch_and_is_idempotent() {
     assert_eq!(status, StatusCode::CONFLICT, "body={body}");
     assert_eq!(body["error"], "stale_epoch");
     assert_eq!(body["epoch"], 3);
-    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert_eq!(gate.state(), nervature::mesh_group::GroupRuntime::Idle);
 
     // Correct wake -> 200 ready; gate active; snapshot persisted.
     let (status, ack) = send(&app, Method::POST, "/mesh/group/wake", Some(wake_body.clone()), Some("secret")).await;
@@ -1799,7 +1799,7 @@ async fn group_wake_requires_token_epoch_and_is_idempotent() {
     assert_eq!(ack["status"], "ready");
     assert_eq!(ack["node_id"], "member-1");
     assert!(ack["state_until"].as_str().is_some_and(|s| !s.is_empty()));
-    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::ActiveTemp);
+    assert_eq!(gate.state(), nervature::mesh_group::GroupRuntime::ActiveTemp);
     assert!(gate.allows_execution());
     let persisted = db::mesh::load_group_state(&pool).await.expect("load").expect("snapshot");
     assert_eq!(persisted.state, "active_temp");
@@ -1819,8 +1819,8 @@ async fn group_sleep_running_work_conflict_then_ok() {
     let app = app_with_gate(pool.clone(), group_cfg_priority(200), Some(gate.clone()));
 
     gate.wake_at(
-        event_hub::mesh_group::WakeRequest {
-            reason: event_hub::mesh_group::WakeReason::Manual,
+        nervature::mesh_group::WakeRequest {
+            reason: nervature::mesh_group::WakeReason::Manual,
             responsibility: "topic:movies".into(),
             request_id: "req-1".into(),
             epoch: 3,
@@ -1842,7 +1842,7 @@ async fn group_sleep_running_work_conflict_then_ok() {
     assert_eq!(status, StatusCode::CONFLICT, "body={body}");
     assert_eq!(body["error"], "running_work");
     assert_eq!(body["running"], 1);
-    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::ActiveTemp);
+    assert_eq!(gate.state(), nervature::mesh_group::GroupRuntime::ActiveTemp);
 
     drop(guard);
     let (status, body) = send(
@@ -1855,7 +1855,7 @@ async fn group_sleep_running_work_conflict_then_ok() {
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
     assert_eq!(body["status"], "idle");
-    assert_eq!(gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert_eq!(gate.state(), nervature::mesh_group::GroupRuntime::Idle);
     assert!(!gate.allows_execution());
 }
 
@@ -1902,16 +1902,16 @@ async fn group_wake_node_via_leader_wakes_member_gate() {
     // Leader node (in-process app): gate learns the member via heartbeat, settles as leader.
     let (leader_pool, _leader_dir) = pool_temporario().await;
     let _leader_identity = seed_identity(&leader_pool).await;
-    let leader_gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+    let leader_gate = Arc::new(nervature::mesh_group::GroupGate::new(
         group_cfg_priority(10).group.clone(),
         "leader-1".into(),
         "ns-leader-1".into(),
-        event_hub::mesh_group::PersistedGroupState::default(),
+        nervature::mesh_group::PersistedGroupState::default(),
     ));
     leader_gate.set_self("name-leader-1".into(), "http://127.0.0.1/leader-1".into());
     let now = std::time::Instant::now();
     leader_gate.apply_heartbeat_at(
-        event_hub::mesh_group::Heartbeat {
+        nervature::mesh_group::Heartbeat {
             node_id: "member-1".into(),
             name: "name-member-1".into(),
             namespace: "ns-member-1".into(),
@@ -1919,7 +1919,7 @@ async fn group_wake_node_via_leader_wakes_member_gate() {
             group_id: "host-1".into(),
             priority: 100,
             epoch: 3,
-            state: event_hub::mesh_group::GroupRuntime::Idle,
+            state: nervature::mesh_group::GroupRuntime::Idle,
             responsibilities: Default::default(),
             pending: vec![],
             preferred_leader_id: None,
@@ -1927,13 +1927,13 @@ async fn group_wake_node_via_leader_wakes_member_gate() {
         now,
     );
     leader_gate.settle(now + std::time::Duration::from_secs(11));
-    assert_eq!(leader_gate.state(), event_hub::mesh_group::GroupRuntime::Leader);
+    assert_eq!(leader_gate.state(), nervature::mesh_group::GroupRuntime::Leader);
     let leader_epoch = leader_gate.epoch();
     assert_eq!(leader_epoch, 4, "leader bumps epoch to max-seen + 1");
 
     // Member learns the new epoch the way the heartbeat response does it.
     member_gate.apply_discovery_at(
-        vec![event_hub::mesh_group::MemberInfo {
+        vec![nervature::mesh_group::MemberInfo {
             node_id: "leader-1".into(),
             name: "name-leader-1".into(),
             namespace: "ns-leader-1".into(),
@@ -1963,7 +1963,7 @@ async fn group_wake_node_via_leader_wakes_member_gate() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(member_gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert_eq!(member_gate.state(), nervature::mesh_group::GroupRuntime::Idle);
 
     // DURANTE: wake-node without token -> 401, member untouched.
     let (status, _body) = send(
@@ -1975,7 +1975,7 @@ async fn group_wake_node_via_leader_wakes_member_gate() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(member_gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert_eq!(member_gate.state(), nervature::mesh_group::GroupRuntime::Idle);
 
     // DEPOIS: leader wakes the member over HTTP; member gate flips active.
     let (status, ack) = send(
@@ -1989,7 +1989,7 @@ async fn group_wake_node_via_leader_wakes_member_gate() {
     assert_eq!(status, StatusCode::OK, "ack={ack}");
     assert_eq!(ack["status"], "ready");
     assert_eq!(ack["node_id"], "member-1");
-    assert_eq!(member_gate.state(), event_hub::mesh_group::GroupRuntime::ActiveTemp);
+    assert_eq!(member_gate.state(), nervature::mesh_group::GroupRuntime::ActiveTemp);
     assert!(member_gate.allows_execution());
 
     // Duplicate leader retry (same request_id) -> same ack.
@@ -2014,7 +2014,7 @@ async fn group_wake_node_via_leader_wakes_member_gate() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body={body}");
-    assert_eq!(member_gate.state(), event_hub::mesh_group::GroupRuntime::Idle);
+    assert_eq!(member_gate.state(), nervature::mesh_group::GroupRuntime::Idle);
     assert!(!member_gate.allows_execution());
 
     // wake-node on a non-leader -> 409 not_leader.

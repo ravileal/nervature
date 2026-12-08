@@ -1,10 +1,10 @@
 //! M2d — per-subscriber environment variables.
-use event_hub::db;
-use event_hub::destinations::command::env_do_executor;
-use event_hub::destinations::ExecutorConfig;
-use event_hub::models;
-use event_hub::provision;
-use event_hub::routes::EventsConfig;
+use nervature::db;
+use nervature::destinations::command::env_do_executor;
+use nervature::destinations::ExecutorConfig;
+use nervature::models;
+use nervature::provision;
+use nervature::routes::EventsConfig;
 use sqlx::SqlitePool;
 
 async fn pool_test(name: &str) -> SqlitePool {

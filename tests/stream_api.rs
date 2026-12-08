@@ -18,14 +18,14 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tower::ServiceExt;
 
-use event_hub::api::{router, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::destinations::{DeliveryContext, Executor, ExecutorConfig};
-use event_hub::dispatcher;
-use event_hub::fila::FilaAviso;
-use event_hub::models::NewSubscriberRequest;
-use event_hub::stream::StreamHub;
+use nervature::api::{router, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
+use nervature::dispatcher;
+use nervature::fila::FilaAviso;
+use nervature::models::NewSubscriberRequest;
+use nervature::stream::StreamHub;
 
 async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("criando diretorio temporario");
@@ -44,11 +44,11 @@ fn estado(pool: SqlitePool, stream: StreamHub) -> AppState {
         hmac_secret: None,
         routes: None,
         fila: FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("cliente de probe"),
+        http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: Utc::now(),
         stream,
         executor: None,
-        mesh: event_hub::mesh::MeshConfig::default(),
+        mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,
@@ -291,7 +291,7 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
         .await;
     });
 
-    event_hub::service::ingest_event(
+    nervature::service::ingest_event(
         &pool,
         &cache,
         None,

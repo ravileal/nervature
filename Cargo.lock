@@ -555,32 +555,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "event-hub"
-version = "1.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "bollard",
- "chrono",
- "clap",
- "futures-util",
- "hex",
- "hmac",
- "reqwest",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2",
- "sqlx",
- "tempfile",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1310,6 +1284,32 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nervature"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bollard",
+ "chrono",
+ "clap",
+ "futures-util",
+ "hex",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

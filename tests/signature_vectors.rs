@@ -6,7 +6,7 @@
 //! The values were produced by running `signature::sign` itself, not hand-written.
 //! If any implementation drifts, one of the three suites fails.
 
-use event_hub::signature::{sign, verify_signature};
+use nervature::signature::{sign, verify_signature};
 
 const SECRET: &[u8] = b"shared-vector-secret";
 

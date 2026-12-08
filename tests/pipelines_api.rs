@@ -18,14 +18,14 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tower::ServiceExt;
 
-use event_hub::api::AppState;
-use event_hub::api_pipelines::router as pipelines_router;
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::fila::FilaAviso;
-use event_hub::provision;
-use event_hub::routes::EventsConfig;
-use event_hub::stream::StreamHub;
+use nervature::api::AppState;
+use nervature::api_pipelines::router as pipelines_router;
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::fila::FilaAviso;
+use nervature::provision;
+use nervature::routes::EventsConfig;
+use nervature::stream::StreamHub;
 
 // ---------------------------------------------------------------------------------------------
 // Harness.
@@ -50,11 +50,11 @@ fn app(pool: SqlitePool) -> Router {
         hmac_secret: None,
         routes: None,
         fila: FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("probe client"),
+        http: nervature::dashboard::probe_client().expect("probe client"),
         started: Utc::now(),
         stream: StreamHub::new(),
         executor: None,
-        mesh: event_hub::mesh::MeshConfig::default(),
+        mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,

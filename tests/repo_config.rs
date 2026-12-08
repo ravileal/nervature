@@ -1,5 +1,5 @@
-use event_hub::db;
-use event_hub::repo_config;
+use nervature::db;
+use nervature::repo_config;
 
 async fn pool(name: &str) -> sqlx::SqlitePool {
     let path = std::env::temp_dir().join(format!(

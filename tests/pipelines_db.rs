@@ -7,10 +7,10 @@
 //! state), always with the positive and the negative assertion — a status that must be gone is as
 //! important as the one that must be there.
 use chrono::{DateTime, Utc};
-use event_hub::db;
-use event_hub::outputs::OutputSink;
-use event_hub::provision;
-use event_hub::routes::EventsConfig;
+use nervature::db;
+use nervature::outputs::OutputSink;
+use nervature::provision;
+use nervature::routes::EventsConfig;
 use sqlx::SqlitePool;
 
 const CONFIG: &str = r#"{
@@ -428,8 +428,8 @@ async fn start_step_uses_the_persisted_stage_config() {
             topic: "pipeline.deployable".to_string(),
         }]
     );
-    assert_eq!(capture.max_attempts, event_hub::db::pipelines::DEFAULT_MAX_ATTEMPTS);
-    assert_eq!(capture.backoff_ms, event_hub::db::pipelines::DEFAULT_BACKOFF_MS);
+    assert_eq!(capture.max_attempts, nervature::db::pipelines::DEFAULT_MAX_ATTEMPTS);
+    assert_eq!(capture.backoff_ms, nervature::db::pipelines::DEFAULT_BACKOFF_MS);
 
     let deploy = db::pipelines::start_step(&pool, run.id, 1)
         .await

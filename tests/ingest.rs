@@ -6,10 +6,10 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-use event_hub::api::{router, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::routes::EventsConfig;
+use nervature::api::{router, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::routes::EventsConfig;
 
 /// Table of routes of the tests: paths conferidos contra the webhook real of the Sonarr
 /// v4 (`episodeFile` not tem `seasonNumber`; season/episode vem of `episodes`).
@@ -65,12 +65,12 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         recarga,
         hmac_secret: None,
         routes: routes.map(|text| Arc::new(serde_json::from_str::<EventsConfig>(text).expect("routes"))),
-        fila: event_hub::fila::FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("cliente de probe"),
+        fila: nervature::fila::FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         executor: None,
-        mesh: event_hub::mesh::MeshConfig::default(),
+        mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,

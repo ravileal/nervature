@@ -3,8 +3,8 @@
 //! O que estes testes protegem nao e' so' "junta os dois lados": e' que o trace NAO finja
 //! ligacao quando ela nao existe. Um trace que mistura por tempo daria um resultado plausivel
 //! e falso — pior que dizer "nao correlacionado".
-use event_hub::db;
-use event_hub::trace;
+use nervature::db;
+use nervature::trace;
 
 /// Cria um banco temporario com as tabelas reais (mesmo schema do hub).
 ///
@@ -364,7 +364,7 @@ async fn ancorar_pelo_hash_alcanca_a_transacao_ancorada_no_tvdb() {
 /// registros que nao tinham caminho operacional de reprocessamento. O retry por id existe, mas
 /// e' um-a-um. Estes testes fixam o comportamento do lote — inclusive os FILTROS, que sao o que
 /// evita reprocessar erros que nao fazem mais sentido.
-use event_hub::db::deliveries as dbd;
+use nervature::db::deliveries as dbd;
 
 async fn semear_falhas(pool: &sqlx::SqlitePool, quantas: usize, subscriber: &str) {
     sqlx::query("INSERT OR IGNORE INTO topics (id, name, description, created_at) VALUES (1, 'media.added', 'x', '2026-09-20T00:00:00Z')")

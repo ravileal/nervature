@@ -3,9 +3,9 @@
 //! O reconcile and **aditivo**: creates the that falta and atualiza the that divergiu. A poda
 //! (`prune=true`) so aposenta subscriber that not is in the file — never remove topic.
 use sqlx::SqlitePool;
-use event_hub::db;
-use event_hub::provision;
-use event_hub::routes::EventsConfig;
+use nervature::db;
+use nervature::provision;
+use nervature::routes::EventsConfig;
 
 const CONFIG: &str = r#"{
   "topics": {
@@ -243,7 +243,7 @@ async fn subscriber_no_banco(
     pool: &SqlitePool,
     topic: &str,
     nome: &str,
-) -> event_hub::models::SubscriberSummary {
+) -> nervature::models::SubscriberSummary {
     db::topics::list_topics(pool)
         .await
         .expect("list")
@@ -268,11 +268,11 @@ async fn outputs_do_arquivo_sao_reconciliados_e_idempotentes() {
         .find(|a| a.name == "import-progressivo")
         .expect("subscriber")
         .outputs = Some(vec![
-        event_hub::outputs::OutputSink {
+        nervature::outputs::OutputSink {
             kind: "event".to_string(),
             topic: "media.imported".to_string(),
         },
-        event_hub::outputs::OutputSink {
+        nervature::outputs::OutputSink {
             kind: "stream".to_string(),
             topic: "import.progress".to_string(),
         },
@@ -298,7 +298,7 @@ async fn boot_recusa_event_para_topico_inexistente() {
         .iter_mut()
         .find(|a| a.name == "import-progressivo")
         .expect("subscriber")
-        .outputs = Some(vec![event_hub::outputs::OutputSink {
+        .outputs = Some(vec![nervature::outputs::OutputSink {
         kind: "event".to_string(),
         topic: "nao.existe".to_string(),
     }]);
@@ -335,7 +335,7 @@ async fn boot_recusa_kind_invalido_e_as_duas_formas_juntas() {
         .iter_mut()
         .find(|a| a.name == "import-progressivo")
         .expect("subscriber");
-    alvo.outputs = Some(vec![event_hub::outputs::OutputSink {
+    alvo.outputs = Some(vec![nervature::outputs::OutputSink {
         kind: "queue".to_string(),
         topic: "media.imported".to_string(),
     }]);
@@ -353,7 +353,7 @@ async fn boot_recusa_kind_invalido_e_as_duas_formas_juntas() {
         .iter_mut()
         .find(|a| a.name == "import-progressivo")
         .expect("subscriber");
-    alvo.outputs = Some(vec![event_hub::outputs::OutputSink {
+    alvo.outputs = Some(vec![nervature::outputs::OutputSink {
         kind: "stream".to_string(),
         topic: "s".to_string(),
     }]);
@@ -385,7 +385,7 @@ async fn par_legado_do_arquivo_e_normalizado_para_outputs() {
     let salvo = subscriber_no_banco(&pool, "media.imported", "import-progressivo").await;
     assert_eq!(
         salvo.outputs,
-        vec![event_hub::outputs::OutputSink {
+        vec![nervature::outputs::OutputSink {
             kind: "stream".to_string(),
             topic: "import.progress".to_string(),
         }]

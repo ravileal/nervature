@@ -1,9 +1,9 @@
 //! Deterministic tests for the schedule engine (§2.4). Every date is fixed and UTC.
 
 use chrono::{DateTime, Duration, Utc};
-use event_hub::db::formatar;
-use event_hub::models::{Activity, ActivityPause, ActivitySchedule};
-use event_hub::schedule::{first_run, next_run, validate, validate_activity};
+use nervature::db::formatar;
+use nervature::models::{Activity, ActivityPause, ActivitySchedule};
+use nervature::schedule::{first_run, next_run, validate, validate_activity};
 
 fn ts(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text)

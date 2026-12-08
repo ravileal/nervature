@@ -7,12 +7,12 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-use event_hub::api::{router, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::dispatcher::backoff_ms;
-use event_hub::models::NewSubscriberRequest;
-use event_hub::service;
+use nervature::api::{router, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::dispatcher::backoff_ms;
+use nervature::models::NewSubscriberRequest;
+use nervature::service;
 
 const HOUR: u64 = 3_600_000;
 
@@ -24,12 +24,12 @@ fn app_state(pool: SqlitePool) -> AppState {
         recarga,
         hmac_secret: None,
         routes: None,
-        fila: event_hub::fila::FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("cliente de probe"),
+        fila: nervature::fila::FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         executor: None,
-        mesh: event_hub::mesh::MeshConfig::default(),
+        mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,
@@ -191,7 +191,7 @@ fn contar_backups(dir: &std::path::Path) -> usize {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.starts_with(event_hub::backup::PREFIXO) && name.ends_with(".db")
+            name.starts_with(nervature::backup::PREFIXO) && name.ends_with(".db")
         })
         .count()
 }
@@ -202,7 +202,7 @@ async fn backup_gera_file_readable_e_rotaciona() {
     semear_topic_com_event(&pool, "t").await;
 
     let destination = tempfile::tempdir().expect("criando dir of backup");
-    let (path, removed) = event_hub::backup::backup_uma_vez(&pool, destination.path(), 3)
+    let (path, removed) = nervature::backup::backup_uma_vez(&pool, destination.path(), 3)
         .await
         .expect("gerando backup");
     assert!(path.exists(), "backup deve existir in {}", path.display());
@@ -219,7 +219,7 @@ async fn backup_gera_file_readable_e_rotaciona() {
 
     for _ in 0..4 {
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        event_hub::backup::backup_uma_vez(&pool, destination.path(), 3)
+        nervature::backup::backup_uma_vez(&pool, destination.path(), 3)
             .await
             .expect("gerando backup");
     }
@@ -233,8 +233,8 @@ async fn backup_gera_file_readable_e_rotaciona() {
 
 #[test]
 fn backup_e_retention_nao_disparam_no_mesmo_instante() {
-    let backup = event_hub::backup::ATRASO_INICIAL;
-    let retention = event_hub::retention::ATRASO_INICIAL;
+    let backup = nervature::backup::ATRASO_INICIAL;
+    let retention = nervature::retention::ATRASO_INICIAL;
 
     assert!(
         backup > std::time::Duration::ZERO,
