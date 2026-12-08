@@ -10,8 +10,18 @@ check() {
     fail=1
   fi
 }
-check Cargo.toml '^name = "event-hub"$'
-check Cargo.toml '^name = "event_hub"$'
+check_package() {
+  local file="$1" pattern="$2"
+  [[ -f "$root/$file" ]] || { echo "FALHA: arquivo ausente: $file"; fail=1; return; }
+  local section
+  section="$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p' "$root/$file")"
+  if grep -qiE "$pattern" <<<"$section"; then
+    echo "FALHA: $file ([package]) ainda contém $pattern"
+    fail=1
+  fi
+}
+check_package Cargo.toml '^name = "event-hub"$'
+check_package Cargo.toml '^name = "event_hub"$'
 check packages/npm/package.json '"name": "@ravileal/event-hub"'
 check packages/python/pyproject.toml '^name = "full-event-hub"$'
 check front/index.html '<title>Event Hub'
