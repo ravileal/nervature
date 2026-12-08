@@ -10,7 +10,9 @@ Spec: `docs/superpowers/specs/2026-12-08-agent-chat-design.md` (v3). Plano: `doc
 2. [in progress] Task 2 — Hub de canais e validação (`src/agent_chat.rs`): nomes/canal inválidos, 8 KiB, 21ª conexão, broadcast pós-commit.
    - RED medido ANTES da implementação: `cargo test --test agent_chat_hub` → `FAILED. 0 passed; 5 failed` (stubs aceitavam nomes/canais inválidos, não limitavam conexões e não publicavam).
    - [done] GREEN: `cargo test --test agent_chat_hub` → 5 passed / 0 failed; `cargo test --lib` → 127/0; suíte `cargo test --no-fail-fast` → 517 passed / 0 failed (512 após a Task 1 + 5 novos). `src/main.rs`, rotas do hub, `/stream`, `/topics` e pipelines intactos.
-3. [pending] Task 3 — Rotas HTTP (POST msg, GET history) + auth `x-mesh-token` por header.
+3. [in progress] Task 3 — Rotas HTTP (POST msg, GET history) + auth `x-mesh-token` por header.
+   - RED medido ANTES da implementação: `cargo test --test agent_chat_api` → `FAILED. 0 passed; 5 failed` (router vazio devolvia 404 em todas as rotas).
+   - [done] GREEN: rotas HTTP 5 passed / 0 failed; `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 522 passed / 0 failed (517 após Task 2 + 5 novos). Código HTTP-only (POST msg + GET history + auth por header); WS/SSE ficam para a Task 4, conforme spec v3 (WS opcional, HTTP+SSE obrigatórios).
 4. [pending] Task 4 — SSE fallback e WebSocket opcional com mesmo contrato.
 5. [pending] Task 5 — Flags, retenção 500/7 via `retention.rs` e 20 conexões.
 6. [pending] Task 6 — Regressão (/stream, skill v1.0, /topics, pipelines), E2E no host, suíte 509+N, fmt, review, merge e limpeza da lane. Sem push.

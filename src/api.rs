@@ -122,7 +122,8 @@ pub fn router(state: AppState) -> Router {
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
         .merge(crate::api_activities::router())
-        .merge(crate::api_pipelines::router());
+        .merge(crate::api_pipelines::router())
+        .merge(crate::api_agent_chat::router());
 
     let app = if state.mesh.enabled() {
         app.merge(crate::api_mesh::router())
@@ -423,7 +424,10 @@ fn default_true() -> bool {
     true
 }
 
-fn require_mesh_token(state: &AppState, headers: &HeaderMap) -> Option<(StatusCode, Json<Value>)> {
+pub(crate) fn require_mesh_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(StatusCode, Json<Value>)> {
     if let Some(expected) = state
         .mesh
         .token

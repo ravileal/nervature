@@ -62,7 +62,7 @@ fn validate_name(name: &str) -> Result<(), ChatError> {
     }
 }
 
-fn validate_channel(channel: &str) -> Result<(), ChatError> {
+pub fn validate_channel(channel: &str) -> Result<(), ChatError> {
     if !valid_token(channel) {
         return Err(invalid(
             "invalid_channel",
