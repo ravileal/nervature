@@ -1,4 +1,5 @@
 pub mod agent_chat;
+pub mod agent_chat_config;
 pub mod api;
 pub mod api_activities;
 pub mod api_agent_chat;

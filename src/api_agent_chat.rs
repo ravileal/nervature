@@ -18,10 +18,10 @@ use std::time::Duration;
 use tracing::info;
 
 use crate::agent_chat::{validate_channel, AgentChatHub, ChatError};
+use crate::agent_chat_config::AgentChatConfig;
 use crate::api::{require_mesh_token, AppState};
 use crate::db::agent_chat::AgentChatStore;
 
-const MAX_CONNECTIONS: usize = 20;
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
@@ -45,7 +45,12 @@ fn hub(state: &AppState) -> AgentChatHub {
     let hubs = HUBS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut hubs = hubs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     hubs.entry(key)
-        .or_insert_with(|| AgentChatHub::new(AgentChatStore::new(state.pool.clone()), MAX_CONNECTIONS))
+        .or_insert_with(|| {
+            AgentChatHub::new_with_config(
+                AgentChatStore::new(state.pool.clone()),
+                *AgentChatConfig::current(),
+            )
+        })
         .clone()
 }
 

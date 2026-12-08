@@ -1,6 +1,7 @@
 //! Hub de canais do chat nativo: validação centralizada, conexões por canal e
 //! broadcast via `tokio::sync::broadcast`. A persistência é de `db::agent_chat`.
 
+use crate::agent_chat_config::AgentChatConfig;
 use crate::db::agent_chat::AgentChatStore;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -87,6 +88,7 @@ struct ChannelState {
 struct HubInner {
     store: AgentChatStore,
     max_connections: usize,
+    max_msgs_per_channel: i64,
     channels: Mutex<HashMap<String, ChannelState>>,
 }
 
@@ -96,14 +98,25 @@ pub struct AgentChatHub {
 }
 
 impl AgentChatHub {
-    pub fn new(store: AgentChatStore, max_connections: usize) -> Self {
+    pub fn new_with_config(store: AgentChatStore, config: AgentChatConfig) -> Self {
         Self {
             inner: Arc::new(HubInner {
                 store,
-                max_connections,
+                max_connections: config.max_connections_per_channel,
+                max_msgs_per_channel: config.max_msgs_per_channel,
                 channels: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    pub fn new(store: AgentChatStore, max_connections: usize) -> Self {
+        Self::new_with_config(
+            store,
+            AgentChatConfig {
+                max_connections_per_channel: max_connections,
+                ..AgentChatConfig::default()
+            },
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, ChannelState>> {
@@ -155,6 +168,12 @@ impl AgentChatHub {
                 format!("texto de {} bytes passa o limite de {MAX_TEXT_BYTES}", text.len()),
             ));
         }
+        // DELETE por canal ANTES de inserir quando o teto estourar; outros canais intactos.
+        self.inner
+            .store
+            .delete_excess(channel, self.inner.max_msgs_per_channel.saturating_sub(1))
+            .await
+            .map_err(|_| invalid("internal", "falha ao aplicar retenção"))?;
         let ts = crate::db::now();
         let payload = serde_json::json!({ "text": text });
         let id = self

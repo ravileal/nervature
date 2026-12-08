@@ -116,6 +116,27 @@ impl AgentChatStore {
         Ok(rows)
     }
 
+    /// Total de mensagens do canal.
+    pub async fn count_messages(&self, channel: &str) -> Result<i64> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_chat_messages WHERE channel = ?",
+        )
+        .bind(channel)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total)
+    }
+
+    /// Canais com histórico, em ordem estável (usado pela retenção).
+    pub async fn channels(&self) -> Result<Vec<String>> {
+        let channels: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT channel FROM agent_chat_messages ORDER BY channel",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(channels)
+    }
+
     /// Remove mensagens do canal mais antigas que `before_ts` (RFC3339 UTC).
     pub async fn delete_before(&self, channel: &str, before_ts: &str) -> Result<u64> {
         let result = sqlx::query(
