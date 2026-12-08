@@ -72,12 +72,15 @@ struct CliError {
 /// Validação local: não existe `/config/validate`, nada é enviado ao hub.
 /// O namespace alvo é passado por `--namespace`; falha vem antes de qualquer diff.
 fn validate_text(text: &str, namespace: &str) -> Result<(), CliError> {
-    let invalid = |err: anyhow::Error| CliError {
+    // O parse já prefixa com "invalid config:"; não duplicar.
+    let cfg = nervature::repo_config::parse(text).map_err(|err| CliError {
+        code: 3,
+        message: err.to_string(),
+    })?;
+    nervature::repo_config::validate(&cfg, namespace).map_err(|err| CliError {
         code: 3,
         message: format!("invalid config: {err}"),
-    };
-    let cfg = nervature::repo_config::parse(text).map_err(invalid)?;
-    nervature::repo_config::validate(&cfg, namespace).map_err(invalid)?;
+    })?;
     Ok(())
 }
 
@@ -179,5 +182,18 @@ mod tests {
         let err = validate_text("version: 2\nnamespace: anime2\n", "anime2")
             .expect_err("config com versão inválida deve falhar");
         assert_eq!(err.code, 3, "código de config inválida: {}", err.message);
+    }
+
+    #[test]
+    fn validate_does_not_double_prefix_parse_errors() {
+        // M3: repo_config::parse já prefixa; o CLI não pode repetir "invalid config:".
+        let err = validate_text("{", "anime2").expect_err("JSON inválido deve falhar");
+        assert_eq!(err.code, 3, "código de config inválida: {}", err.message);
+        assert!(err.message.starts_with("invalid config:"), "{}", err.message);
+        assert!(
+            !err.message.contains("invalid config: invalid config:"),
+            "prefixo duplicado: {}",
+            err.message
+        );
     }
 }
