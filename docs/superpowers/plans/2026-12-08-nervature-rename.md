@@ -4,7 +4,7 @@
 
 **Goal:** Renomear `event-hub` para `nervature` em todas as camadas (crate, binário, repositório, SDKs, imagem, deploy e docs) sem mudar comportamento nem quebrar consumidores.
 
-**Architecture:** A migração é uma troca de identidade em seis camadas, com aliases temporários na última: (1) crate + binário com wrapper `event-hub`; (2) repositório, README, docs e front; (3) SDKs npm/PyPI com pacotes-espelho; (4) workflows de release publicando nos dois nomes; (5) imagem, stacks, systemd e skill; (6) verificação E2E e merge. Cada camada é independentemente testável e committed.
+**Architecture:** A migração é uma troca de identidade em sete camadas, com aliases temporários na última: (1) crate + binário com wrapper `event-hub`; (2) repositório, README, docs e front; (3) SDKs npm/PyPI com pacotes-espelho; (4) workflows de release publicando nos dois nomes; (5) imagem, stacks, systemd e skill; (6) aviso cross-project aos agentes dos repos dependentes; (7) verificação E2E e merge. Cada camada é independentemente testável e committed.
 
 **Tech Stack:** Rust/Cargo, npm, PyPI, GitHub Actions, Docker/GHCR, systemd user, OpenCode skills, bash.
 
@@ -292,6 +292,50 @@ Expected: `{"ok":true,...}` nos dois; `GET /ephemeral/services` ainda lista `cou
 cd ~/projects/media-stack && git add docker-compose.hub.yml setup.sh
 git commit -m "chore: point hub templates at nervature image"
 ```
+
+### Task 6b: Avisar os agentes dos projetos dependentes
+
+**Files:**
+- Modify: `TODO.md` (registro das mensagens enviadas)
+- Create: nenhum arquivo de código; saída via `memory_message_send`
+- Test: `memory_message_list` com `box="outbox"`
+
+**Interfaces:**
+- Consumes: Tasks 3 e 6 (nome novo já público e deploy migrado).
+- Produces: mensagens na caixa de entrada dos projetos `ravileal-media-server-stack`, `ravileal-anime-tracker` e `ravileal-couple-finance` (workspace `default`).
+
+- [ ] **Step 1: Enviar para `default/ravileal-media-server-stack`**
+
+Chamar `memory_message_send` com `from_workspace: "default"`, `from_project: "ravileal-event-hub"`, `to_workspace: "default"`, `to_project: "ravileal-media-server-stack"` e corpo self-contained:
+
+```text
+O projeto event-hub foi renomeado para Nervature (repo ravileal/nervature, tagline "O sistema nervoso da sua infraestrutura"). Atualize referências em docker-compose.hub.yml, setup.sh, documentação e skills: HUB_IMAGE agora é nervature:local (alias event-hub:local mantido), serviço systemd nervature.service (event-hub-host.service é alias), imagem publicada ghcr.io/ravileal/nervature. Os namespaces e contratos de config não mudaram; o arquivo .event-hub.yml continua válido. Confirme que os pipelines de deploy e o trigger de pipeline ainda funcionam com o nome novo.
+```
+
+- [ ] **Step 2: Enviar para `default/ravileal-anime-tracker`**
+
+Mesmo remetente, corpo:
+
+```text
+O hub que consome os eventos do anime-tracker agora se chama Nervature (repo ravileal/nervature). O mapeamento GitHub do repo continua ravileal/anime-tracker -> namespace anime-tracker e o arquivo .event-hub.json não muda. Atualize menções a event-hub em docs/skills para nervature; os endpoints /events, /ingest e /config/sync/github seguem idênticos.
+```
+
+- [ ] **Step 3: Enviar para `default/ravileal-couple-finance`**
+
+Mesmo remetente, corpo:
+
+```text
+O hub que aplica a config do couple-finance agora se chama Nervature (repo ravileal/nervature). O namespace couple-finance, o .event-hub.yml, o cron dos dias 1-6 e o serviço efêmero couple-finance-api não mudaram. Atualize menções a event-hub em docs/skills para nervature; o gate efêmero e os endpoints /config/* seguem idênticos.
+```
+
+- [ ] **Step 4: Provar envio**
+
+Run: `memory_message_list` com `box="outbox"` e `workspace="default"`, `project="ravileal-event-hub"`.
+Expected: três mensagens pendentes, uma para cada destinatário acima.
+
+- [ ] **Step 5: Registrar no TODO**
+
+Append: `- [x] Avisar agentes dos projetos dependentes — 3 mensagens enviadas (media-server-stack, anime-tracker, couple-finance) via memory_message_send; prova: outbox com 3 itens.`Commitar `TODO.md`.
 
 ### Task 7: Verificação final e merge
 
