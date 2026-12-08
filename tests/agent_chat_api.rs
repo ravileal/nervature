@@ -176,6 +176,26 @@ async fn invalid_channel_and_oversized_text_are_rejected_but_route_stays_alive()
 }
 
 #[tokio::test]
+async fn malformed_body_is_structured_invalid_message() {
+    let (app, _pool, _dir) = setup().await;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/agent-chat/geral/msg")
+        .header("x-mesh-token", TOKEN)
+        .header("x-agent-chat-name", "agent")
+        .header("content-type", "application/json")
+        .body(Body::from("{"))
+        .unwrap();
+    let response = app.oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "R1: rejection cru do axum");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).expect("erro estruturado");
+    assert_eq!(error_code(&body), "invalid_message");
+}
+
+#[tokio::test]
 async fn history_requires_token_uses_exclusive_before_and_caps_limit() {
     let (app, pool, _dir) = setup().await;
     let store = AgentChatStore::new(pool);

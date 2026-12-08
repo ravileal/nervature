@@ -203,6 +203,11 @@ impl fmt::Debug for Connection {
 }
 
 impl Connection {
+    /// Novo receiver para SSE/WS sem encerrar a conexão (e sem derrubar o contador).
+    pub fn receiver(&mut self) -> broadcast::Receiver<AgentChatMessage> {
+        self.rx.resubscribe()
+    }
+
     pub async fn recv(&mut self) -> Option<AgentChatMessage> {
         self.rx.recv().await.ok()
     }

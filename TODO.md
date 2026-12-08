@@ -13,7 +13,9 @@ Spec: `docs/superpowers/specs/2026-12-08-agent-chat-design.md` (v3). Plano: `doc
 3. [in progress] Task 3 — Rotas HTTP (POST msg, GET history) + auth `x-mesh-token` por header.
    - RED medido ANTES da implementação: `cargo test --test agent_chat_api` → `FAILED. 0 passed; 5 failed` (router vazio devolvia 404 em todas as rotas).
    - [done] GREEN: rotas HTTP 5 passed / 0 failed; `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 522 passed / 0 failed (517 após Task 2 + 5 novos). Código HTTP-only (POST msg + GET history + auth por header); WS/SSE ficam para a Task 4, conforme spec v3 (WS opcional, HTTP+SSE obrigatórios).
-4. [pending] Task 4 — SSE fallback e WebSocket opcional com mesmo contrato.
+4. [in progress] Task 4 — SSE fallback e WebSocket opcional com mesmo contrato; inclui R1/R2/R3 do review da Task 3.
+   - RED medido ANTES da implementação: `cargo test --test agent_chat_transports` → `0 passed; 3 failed` (rotas SSE/WS ausentes, 404); `cargo test --test agent_chat_api malformed_body_is_structured_invalid_message` → `0 passed; 1 failed` (422 em texto cru do axum).
+   - [done] GREEN: transports 3 passed / 0 failed; API 6 passed / 0 failed (inclui R1); `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 526 passed / 0 failed (522 + 4 novos). R2 log sem `count`; R3 erro interno sanitizado; `cargo clean` da lane liberou o disco (14,8 GiB) antes da recompilação. Spec v3 mantida: WS opcional, HTTP+SSE obrigatórios. `src/main.rs`, `/stream`, `/topics` e pipelines intactos.
 5. [pending] Task 5 — Flags, retenção 500/7 via `retention.rs` e 20 conexões.
 6. [pending] Task 6 — Regressão (/stream, skill v1.0, /topics, pipelines), E2E no host, suíte 509+N, fmt, review, merge e limpeza da lane. Sem push.
 
