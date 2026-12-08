@@ -26,4 +26,8 @@ Repository = "https://github.com/ravileal/nervature"
 Issues = "https://github.com/ravileal/nervature/issues"
 
 [tool.setuptools]
-packages = ["nervature_legacy"]
+packages = ["event_hub", "nervature_legacy"]
+
+[tool.setuptools.package-data]
+event_hub = ["py.typed"]
+nervature_legacy = ["py.typed"]
