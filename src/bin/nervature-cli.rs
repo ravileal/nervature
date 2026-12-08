@@ -33,7 +33,7 @@ fn render_diff(namespace: &str, before: &str, after: &str) -> Result<String> {
             out.push_str(&format!("+ {line}\n"));
         }
     }
-    Ok(out)
+    Ok(redact_text(&out))
 }
 
 /// Converte um arquivo de config em linhas estáveis e ordenadas por seção.
@@ -139,15 +139,132 @@ async fn request_json(
     })
 }
 
-fn print_json(value: &serde_json::Value, compact: bool) {
-    if compact {
-        println!("{}", serde_json::to_string(value).unwrap_or_default());
-    } else {
-        println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+const REDACTED: &str = "***REDACTED***";
+
+/// Mesma regra de `repo_config`: campos sensíveis nunca saem em texto/JSON.
+fn is_sensitive(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "secret" | "token" | "password" | "api_key" | "apikey" | "secret_value"
+    )
+}
+
+/// Chaves voláteis observadas em /status e /config/status são removidas do `--json`.
+fn is_volatile(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.ends_with("_at")
+        || key.ends_with("_time")
+        || key.contains("timestamp")
+        || key.contains("uptime")
+        || key == "date"
+        || key.ends_with("_date")
+}
+
+fn redact_json(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                let redacted = if is_sensitive(key) && item.is_string() {
+                    Value::String(REDACTED.to_string())
+                } else {
+                    redact_json(item)
+                };
+                out.insert(key.clone(), redacted);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_json).collect()),
+        _ => value.clone(),
     }
 }
 
-#[derive(Debug, Parser)]
+/// Ordena chaves e remove timestamps para que a mesma entrada produza bytes idênticos.
+fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                if is_volatile(key) {
+                    continue;
+                }
+                out.insert(key.clone(), canonical_json(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// Redação em linhas `chave: valor`, usada no diff textual.
+fn redact_text(text: &str) -> String {
+    let mut out: String = text
+        .lines()
+        .map(|line| {
+            if let Some((key, value)) = line.split_once(':') {
+                let bare = key.trim().trim_start_matches(['+', '-', ' ']);
+                if is_sensitive(bare) && !value.trim().is_empty() {
+                    return format!("{key}: {REDACTED}");
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Versão estruturada e determinística do diff.
+fn json_diff(namespace: &str, before: &str, after: &str) -> Result<serde_json::Value> {
+    let old = lines(before)?;
+    let new = lines(after)?;
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "namespace".to_string(),
+        serde_json::Value::String(namespace.to_string()),
+    );
+    for (section, prefix) in [
+        ("topics", "topic:"),
+        ("activities", "activity:"),
+        ("pipelines", "pipeline:"),
+    ] {
+        let added: Vec<_> = new
+            .iter()
+            .filter(|line| line.starts_with(prefix) && !old.contains(*line))
+            .cloned()
+            .collect();
+        let removed: Vec<_> = old
+            .iter()
+            .filter(|line| line.starts_with(prefix) && !new.contains(*line))
+            .cloned()
+            .collect();
+        out.insert(
+            section.to_string(),
+            serde_json::json!({ "added": added, "removed": removed }),
+        );
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn print_json(value: &serde_json::Value, compact: bool) {
+    let mut value = redact_json(value);
+    if compact {
+        value = canonical_json(&value);
+        println!("{}", serde_json::to_string(&value).unwrap_or_default());
+    } else {
+        println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+    }
+}
+
+#[derive(Parser)]
 #[command(name = "nervature-cli", version, about = "CLI fino sobre a API do Nervature")]
 struct Cli {
     /// Base URL do hub (padrão: http://127.0.0.1:8097)
@@ -161,6 +278,17 @@ struct Cli {
     json: bool,
     #[command(subcommand)]
     command: Command,
+}
+
+/// Debug manual: `token` nunca entra em saída de diagnóstico.
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("base_url", &self.base_url)
+            .field("json", &self.json)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -398,5 +526,78 @@ mod tests {
             "prefixo duplicado: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn json_output_is_deterministic_and_drops_volatile_keys() {
+        let raw = serde_json::json!({
+            "hub": {"checked_at": "2026-12-08T18:00:00Z", "name": "host"},
+            "stats": {"attempts_total": 7, "last_event_at": "2026-12-08T18:01:00Z"},
+            "z": 1,
+            "a": 2
+        });
+        let first = serde_json::to_string(&canonical_json(&redact_json(&raw))).unwrap();
+        let second = serde_json::to_string(&canonical_json(&redact_json(&raw))).unwrap();
+        assert_eq!(first, second, "mesma entrada deve gerar bytes idênticos");
+        assert!(!first.contains("checked_at"), "timestamp vazou: {first}");
+        assert!(!first.contains("last_event_at"), "timestamp vazou: {first}");
+        assert!(first.contains("attempts_total"), "campo estável removido: {first}");
+        assert!(first.find("\"a\"") < first.find("\"z\""), "chaves não ordenadas: {first}");
+    }
+
+    #[test]
+    fn secret_is_redacted_in_json() {
+        let raw = serde_json::json!({
+            "secret": "Bearer abc",
+            "nested": {"token": "abc123", "safe": "ok"}
+        });
+        let out = redact_json(&raw).to_string();
+        assert!(!out.contains("Bearer abc"), "secret vazou: {out}");
+        assert!(!out.contains("abc123"), "token vazou: {out}");
+        assert!(out.contains("REDACTED"), "sem marcação de redação: {out}");
+    }
+
+    #[test]
+    fn secret_is_redacted_in_diff_text() {
+        let out = redact_text("secret: Bearer abc\ntoken: abc123\n");
+        assert!(!out.contains("Bearer abc"), "secret vazou: {out}");
+        assert!(!out.contains("abc123"), "token vazou: {out}");
+        assert!(out.contains("REDACTED"), "sem marcação de redação: {out}");
+    }
+
+    #[test]
+    fn json_diff_has_stable_keys_and_is_repeatable() {
+        let first = json_diff("anime2", BEFORE, AFTER).expect("json diff");
+        let second = json_diff("anime2", BEFORE, AFTER).expect("json diff");
+        assert_eq!(first.to_string(), second.to_string());
+        assert_eq!(first["namespace"], "anime2");
+        for key in ["topics", "activities", "pipelines"] {
+            assert!(first.get(key).is_some(), "falta a chave {key}");
+        }
+    }
+
+    #[test]
+    fn plan_and_apply_bodies_are_not_interchangeable() {
+        let plan = config_body("anime2", "version: 1\n", true);
+        let apply = config_body("anime2", "version: 1\n", false);
+        assert_ne!(plan, apply, "plan e apply não podem ser o mesmo pedido");
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(apply["dry_run"], false);
+        assert_eq!(plan["prune"], false);
+        assert_eq!(apply["prune"], false);
+    }
+
+    #[test]
+    fn cli_debug_never_exposes_token() {
+        let cli = Cli::try_parse_from([
+            "nervature-cli",
+            "--token",
+            "TOKEN_SEGREDO",
+            "hub",
+            "status",
+        ])
+        .expect("cli válida");
+        let debug = format!("{cli:?}");
+        assert!(!debug.contains("TOKEN_SEGREDO"), "Debug vazou token: {debug}");
     }
 }
