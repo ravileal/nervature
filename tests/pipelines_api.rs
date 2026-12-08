@@ -58,6 +58,7 @@ fn app(pool: SqlitePool) -> Router {
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,
+        agent_chat: std::sync::Arc::new(nervature::agent_chat::ChatHub::new()),
     };
     Router::new().merge(pipelines_router()).with_state(state)
 }

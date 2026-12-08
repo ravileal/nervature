@@ -3,6 +3,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::SqlitePool;
 
 pub mod activities;
+pub mod agent_chat;
 pub mod config_sync;
 pub mod deliveries;
 pub mod ephemeral;
@@ -16,6 +17,7 @@ pub mod subscribers;
 pub mod topics;
 
 pub use activities::*;
+pub use agent_chat::AgentChatMessage;
 pub use deliveries::*;
 pub use events::*;
 pub use migration::*;

@@ -25,6 +25,7 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
+        agent_chat: std::sync::Arc::new(nervature::agent_chat::ChatHub::new()),
         mesh: mesh_cfg,
         group_gate: None,
         ephemeral: None,
