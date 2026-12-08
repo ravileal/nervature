@@ -1,101 +1,67 @@
-# Agent Chat Nativo — Implementation Plan
+# Agent Chat Nativo (WS-only) — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development. Steps use checkbox (`- [ ]`) syntax.
 
-**Goal:** implementar o canal de chat nativo `agent-chat/<channel>` no hub, com contrato único de mensagem, três transportes (WS opcional, SSE, HTTP), retenção configurável e regressão explícita da skill v1.0.
+**Goal:** converter a frente de agent-chat para **WS-only**, removendo as rotas HTTP/SSE já commitadas e mantendo store, hub e WebSocket com o contrato único de seis chaves.
 
-**Architecture:** módulo novo `src/agent_chat.rs` concentra validação, broadcast por canal e persistência SQLite. Rotas HTTP/SSE/WS convergem para o mesmo.handler de mensagem e o mesmo contrato. `/stream`, `/topics`, pipelines e `src/main.rs` não mudam.
+**Architecture:** `src/agent_chat.rs` (store + hub) e o handler WS em `src/api_agent_chat.rs` são o único transporte. Nenhuma rota HTTP/SSE de `agent-chat` permanece no router. `/stream`, `/topics`, pipelines e `src/main.rs` intactos.
 
-**Tech Stack:** Rust, axum 0.8, tokio broadcast, sqlx/SQLite, clap, serde_json.
+**Tech Stack:** Rust, axum (WS), tokio broadcast, sqlx/SQLite, clap.
 
-**Spec:** `docs/superpowers/specs/2026-12-08-agent-chat-design.md` (v3, consenso).
+**Spec:** `docs/superpowers/specs/2026-12-08-agent-chat-design.md` (v4, WS-only — autoridade).
 
 ## Global Constraints
 
-- Nomes de canal `[a-z0-9._-]`, máx. 120; nunca `agent.req.*`/`agent.reply.*`.
-- `id` (crescente por canal), `ts` (RFC3339 UTC) e `from` (nome declarado) são **sempre do servidor**; cliente nunca envia.
-- Só `msg` e `system` são persistidos; `hello`/`history`/`error`/`pong` são transporte.
-- `x-mesh-token` por **header** em todos os caminhos, inclusive upgrade WS/SSE, quando configurado. Token nunca em query, log ou stdout.
-- Texto ~8 KiB; `--agent-chat-max-connections-per-channel` default 20; `history` default 50, máx. 200.
-- `--agent-chat-max-msgs-por-canal` default 500; `--agent-chat-retention-days` default 7.
-- Não tocar `src/main.rs`, `/stream`, `/topics` ou pipelines. Skill v1.0 intacta.
-- Commits com paths explícitos; sem push.
+- Único transporte: `GET /agent-chat/:channel/ws?name=<agente>&limit=<n>`.
+- `id`/`ts`/`from` sempre do servidor; contrato de seis chaves em **todas** as mensagens WS, inclusive `hello`/`error`.
+- `x-mesh-token` por header no upgrade; token em query (inclusive `%74oken`) → 401.
+- Só `msg`/`system` persistidos; `hello`/`history`/`error`/`pong` são transporte.
+- 8 KiB de texto; 20 conexões por canal; 500 mensagens/canal; 7 dias de retenção.
+- Não tocar `src/main.rs`, `/stream`, `/topics`, pipelines ou skill v1.0.
+- Commits com paths explícitos; `cargo clean` e remoção da worktree ao terminar; sem push.
 
 ## Review Focus
 
-- Id atômico sob publicadores concorrentes e broadcast só após commit.
-- Auth no upgrade WS/SSE (não só no POST).
-- Nenhum token em query/stdout/logs; `name` inválido não derruba conexão.
-- Retenção não apaga mensagens de outros canais.
-- Regressão: `/stream` e a skill v1.0 continuam com os mesmos contratos.
+- Nenhuma rota HTTP/SSE de `agent-chat` sobrar no router nem nos testes.
+- `hello`/`error` com seis chaves; sem `err.to_string()` cru.
+- Auth no upgrade WS por header; query codificada rejeitada.
+- Retenção isolada por canal; `cargo clean` no fim.
 
 ---
 
-### Task 1: Persistência e contrato
+### Task 1: Remover HTTP/SSE e consolidar WS
 
-**Files:** `src/db/migration.rs`, `src/db/agent_chat.rs` (novo), `src/db/mod.rs`, `tests/agent_chat_db.rs` (novo)
+**Files:** `src/api.rs`, `src/api_agent_chat.rs`, `src/agent_chat.rs`, `tests/agent_chat_api.rs`, `tests/agent_chat_transports.rs`, `TODO.md`
 
-- [ ] **Step 1:** escrever teste que falha: insert atômico de 20 mensagens concorrentes no mesmo canal produz ids 1..20 sem buraco; paginação `before` exclusiva; delete por canal não afeta outro canal.
-- [ ] **Step 2:** rodar e confirmar RED.
-- [ ] **Step 3:** criar tabela `agent_chat_messages (id INTEGER, channel TEXT, from_name TEXT, type TEXT, payload TEXT, ts TEXT, PRIMARY KEY (channel,id))` com índice `(channel,id)`; funções `insert_message` (transação + `last_insert_rowid`), `history(channel,before,limit)`, `delete_before(channel,ts)`, `delete_excess(channel,max)`.
-- [ ] **Step 4:** rodar teste até GREEN; `cargo test --lib`.
-- [ ] **Step 5:** commit com paths explícitos.
-
-**Interfaces:** produz `AgentChatStore` usado pelas Tasks 2–4.
-
-### Task 2: Hub de canais e validação
-
-**Files:** `src/agent_chat.rs` (novo), `src/lib.rs`, `tests/agent_chat_hub.rs` (novo)
-
-- [ ] **Step 1:** teste que falha: `name`/`channel` inválidos retornam `invalid_name`/`invalid_channel`; texto > 8 KiB retorna `invalid_message`; 21ª conexão no mesmo canal retorna `limit_exceeded` e as 20 primeiras seguem vivas.
+- [ ] **Step 1:** escrever teste que falha: `GET /agent-chat/:channel/stream`, `POST /agent-chat/:channel/msg` e `GET /agent-chat/:channel/history` respondem 404/405 (rotas removidas); WS com `hello`/`error` tem exatamente as seis chaves; `ping` com espaço retorna `pong`.
 - [ ] **Step 2:** confirmar RED.
-- [ ] **Step 3:** implementar `AgentChatHub`: `connect(channel,name) -> Result<Connection>`, `publish(channel,from,text) -> Result<Message>` (persiste → broadcast pós-commit → retorna mensagem), `broadcast` por canal com `tokio::sync::broadcast`, contador de conexões por canal, validação centralizada.
-- [ ] **Step 4:** GREEN; `cargo test --lib`.
-- [ ] **Step 5:** commit.
+- [ ] **Step 3:** remover as rotas HTTP/SSE do router e os testes correspondentes; manter e ajustar o handler WS (auth por header, `hello`+`history` no contrato, broadcast ao remetente, ping/pong por parse JSON, `error` estruturado, percent-decode na checagem de token na query).
+- [ ] **Step 4:** GREEN; `cargo test --lib` e suíte.
+- [ ] **Step 5:** commit `refactor(chat): drop http/sse and keep websocket only`.
 
-**Interfaces:** consome `AgentChatStore`; produz `AgentChatHub`, `Connection`, `Message`.
+**Interfaces:** produz o router WS-only usado pelas Tasks 2–3.
 
-### Task 3: Rotas HTTP (POST msg, GET history) + auth
-
-**Files:** `src/api.rs`, `src/api_agent_chat.rs` (novo), `tests/agent_chat_api.rs` (novo)
-
-- [ ] **Step 1:** teste que falha: POST sem `x-mesh-token` → 401 quando token configurado; POST com `name` ausente → `invalid_name`; POST válido → 200 com `{id,channel,from,ts,type,payload}`; GET history com `before` exclusivo e `limit` teto 200.
-- [ ] **Step 2:** confirmar RED.
-- [ ] **Step 3:** rotas `POST /agent-chat/:channel/msg`, `GET /agent-chat/:channel/history`; reutilizar `require_mesh_token` de `api.rs`; erros estruturados; logs só `channel/id/type/from`.
-- [ ] **Step 4:** GREEN; `cargo test --lib`.
-- [ ] **Step 5:** commit.
-
-### Task 4: SSE fallback e WebSocket opcional
-
-**Files:** `src/api_agent_chat.rs`, `tests/agent_chat_transports.rs` (novo)
-
-- [ ] **Step 1:** teste que falha: SSE em `/agent-chat/:channel/stream` emite `hello`, `history`, `msg` com o mesmo contrato; WS em `/agent-chat/:channel/ws` autentica por header (query com token é rejeitado); broadcast chega ao remetente.
-- [ ] **Step 2:** confirmar RED.
-- [ ] **Step 3:** implementar SSE (eventos nomeados, ignorar handshake) e WS (upgrade com checagem de header); ambos usam `AgentChatHub::connect`; `hello`+`history` no ingresso; `ping`/`pong`.
-- [ ] **Step 4:** GREEN; `cargo test --lib`.
-- [ ] **Step 5:** commit.
-
-### Task 5: Flags, retenção e integração com retention.rs
+### Task 2: Flags de retenção e conexões
 
 **Files:** `src/agent_chat.rs`, `src/retention.rs`, `src/api.rs`, `tests/agent_chat_retention.rs` (novo)
 
-- [ ] **Step 1:** teste que falha: ao estourar 500 mensagens no canal A, só A é podado; retenção por dias remove só mensagens antigas; flags com defaults 500/7 e 20 conexões.
+- [ ] **Step 1:** teste que falha: estourar 500 no canal A poda só A; retenção por dias remove só antigas; defaults 500/7/20 e flags customizadas.
 - [ ] **Step 2:** confirmar RED.
-- [ ] **Step 3:** ligar as flags ao `AppState`/hub; chamar `delete_excess` no publish e `delete_before` no loop de retenção existente.
-- [ ] **Step 4:** GREEN; `cargo test --lib`.
-- [ ] **Step 5:** commit.
+- [ ] **Step 3:** ligar `--agent-chat-max-msgs-por-canal`, `--agent-chat-retention-days` e `--agent-chat-max-connections-per-channel` ao hub/AppState; limpeza via `retention.rs`.
+- [ ] **Step 4:** GREEN; suíte.
+- [ ] **Step 5:** commit `feat(chat): wire retention and connection flags`.
 
-### Task 6: Regressão e verificação final
+### Task 3: Regressão, E2E e fechamento
 
 **Files:** `tests/agent_chat_regression.rs` (novo), `TODO.md`
 
-- [ ] **Step 1:** teste de regressão: `/stream` publica com o mesmo envelope `{"payload":...}`; skill v1.0 (health, listener, publish, unwrap, dedupe, ignore-self, ack≠reply, journal, timeout, retry mesmo CID, version mismatch) segue 12/12; `/topics` e pipelines inalterados.
-- [ ] **Step 2:** E2E real no host 8097: conectar WS, SSE e HTTP no mesmo canal, enviar por cada um, conferir broadcast ao remetente, paginação e auth.
-- [ ] **Step 3:** suíte final `509+N` verde; `cargo fmt --check`.
-- [ ] **Step 4:** commit; abrir review mútuo; corrigir achados; merge na `main` com suíte verde; limpar a lane; **sem push**.
+- [ ] **Step 1:** teste de regressão: `/stream` com envelope `{"payload":...}`, skill v1.0 12/12, `/topics` e pipelines inalterados, nenhuma rota HTTP/SSE de `agent-chat`.
+- [ ] **Step 2:** E2E no host 8097: dois WS no mesmo canal, envio de um, ambos receberem; `hello`/`history`/`pong` verificados.
+- [ ] **Step 3:** suíte verde; reviewer mútuo; merge na `main`.
+- [ ] **Step 4:** `cargo clean`, remover worktree e branch, `git status` sem alterações das lanes. **Sem push.**
 
 ## Notas
 
 - Worktree: `~/projects/.worktrees/nervature-agent-chat-native`, branch `feat/agent-chat-native`.
 - `cargo` em `/home/ravi/.cargo/bin/cargo`.
-- Preservar `.env` e `docs/roadmap-next.md` (operador) e não tocar `event-hub-exec-limits`.
+- Preservar `.env`, `docs/roadmap-next.md` e `event-hub-exec-limits`.
