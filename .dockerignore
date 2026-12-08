@@ -1,0 +1,9 @@
+.git
+target
+front/node_modules
+front/dist
+packages/*/node_modules
+node_modules
+*.db
+*.db-wal
+*.db-shm
