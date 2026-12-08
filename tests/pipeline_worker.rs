@@ -49,6 +49,9 @@ fn ctx(stream: StreamHub) -> Arc<DeliveryContext> {
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 5_000,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                nervature::destinations::ExecutorLimits::default(),
+            )),
         },
         stream,
         group: None,
@@ -1272,6 +1275,9 @@ async fn stage_sees_event_hub_event_id_equal_to_the_run_id() {
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 5_000,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                nervature::destinations::ExecutorLimits::default(),
+            )),
         },
         &command,
         &[],

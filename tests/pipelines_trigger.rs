@@ -62,6 +62,9 @@ fn ctx_local() -> Arc<DeliveryContext> {
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 5_000,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                nervature::destinations::ExecutorLimits::default(),
+            )),
         },
         stream: StreamHub::new(),
         group: None,

@@ -112,6 +112,9 @@ async fn missing_env_name_does_not_fail_delivery() {
         scripts: String::new(),
         stack_dir: String::new(),
         run_timeout_max_ms: 60_000,
+        limits: std::sync::Arc::new(std::sync::RwLock::new(
+            nervature::destinations::ExecutorLimits::default(),
+        )),
     };
     let out = env_do_executor(&cfg, &[missing_name.clone()]);
     assert!(
@@ -142,6 +145,9 @@ fn global_env_forwarded_alongside_subscriber_env() {
         scripts: String::new(),
         stack_dir: String::new(),
         run_timeout_max_ms: 60_000,
+        limits: std::sync::Arc::new(std::sync::RwLock::new(
+            nervature::destinations::ExecutorLimits::default(),
+        )),
     };
     let out = env_do_executor(&cfg, &[sub_name.clone()]);
     assert!(out.iter().any(|(k, v)| k == &global_name && v == "gval"));

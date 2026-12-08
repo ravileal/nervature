@@ -267,6 +267,9 @@ async fn stdout_de_command_com_output_stream_chega_ao_topico_declarado() {
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 60_000,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                nervature::destinations::ExecutorLimits::default(),
+            )),
         },
         stream: stream.clone(),
         group: None,
