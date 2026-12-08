@@ -1,7 +1,7 @@
 //! CLI fino sobre a API do Nervature. Ver spec `docs/superpowers/specs/2026-12-08-cli-fino-design.md`.
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::collections::BTreeSet;
 
 /// Renderiza o diff determinístico entre duas versões do arquivo de config.
@@ -84,15 +84,93 @@ fn validate_text(text: &str, namespace: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Base padrão é o hub host; nunca 8095 (porta do binário hub).
+fn default_base_url() -> String {
+    "http://127.0.0.1:8097".to_string()
+}
+
+/// Corpo enviado a /config/plan e /config/apply. Plan usa dry_run=true; prune é sempre false.
+fn config_body(namespace: &str, config: &str, dry_run: bool) -> serde_json::Value {
+    serde_json::json!({
+        "namespace": namespace,
+        "config": config,
+        "dry_run": dry_run,
+        "prune": false,
+    })
+}
+
+/// GET ou POST JSON com timeout; falha de rede/HTTP vira código 4. Token nunca entra na mensagem.
+async fn request_json(
+    base_url: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+    token: Option<&str>,
+) -> Result<serde_json::Value, CliError> {
+    let url = format!("{}{path}", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|err| CliError {
+            code: 4,
+            message: format!("network error: {err}"),
+        })?;
+    let mut request = match body {
+        Some(value) => client.post(&url).json(&value),
+        None => client.get(&url),
+    };
+    if let Some(secret) = token {
+        request = request.header("x-mesh-token", secret);
+    }
+    let response = request.send().await.map_err(|err| CliError {
+        code: 4,
+        message: format!("network error: {err}"),
+    })?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CliError {
+            code: 4,
+            message: format!("HTTP {status}: {text}"),
+        });
+    }
+    serde_json::from_str(&text).map_err(|err| CliError {
+        code: 1,
+        message: format!("invalid JSON response: {err}"),
+    })
+}
+
+fn print_json(value: &serde_json::Value, compact: bool) {
+    if compact {
+        println!("{}", serde_json::to_string(value).unwrap_or_default());
+    } else {
+        println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "nervature-cli", version, about = "CLI fino sobre a API do Nervature")]
 struct Cli {
+    /// Base URL do hub (padrão: http://127.0.0.1:8097)
+    #[arg(long, global = true)]
+    base_url: Option<String>,
+    /// Token de mesh (preferência: NERVATURE_TOKEN)
+    #[arg(long, global = true)]
+    token: Option<String>,
+    /// Saída JSON compacta
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Operações do hub
+    Hub {
+        #[command(subcommand)]
+        command: HubCommand,
+    },
+    /// Operações de config versionada
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
@@ -100,7 +178,33 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum HubCommand {
+    /// GET /status (dashboard do hub)
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
 enum ConfigCommand {
+    /// POST /config/plan — sempre dry-run, nunca prune
+    Plan {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        namespace: String,
+    },
+    /// POST /config/apply
+    Apply {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        namespace: String,
+    },
+    /// POST /config/rollback
+    Rollback {
+        #[arg(long)]
+        namespace: String,
+    },
+    /// GET /config/status
+    Status,
+    /// Validação local (sem endpoint no hub)
     Validate {
         file: std::path::PathBuf,
         #[arg(long)]
@@ -108,22 +212,76 @@ enum ConfigCommand {
     },
 }
 
-fn run(cli: Cli) -> Result<(), CliError> {
+fn resolve_base_url(cli: &Cli) -> String {
+    cli.base_url
+        .clone()
+        .or_else(|| std::env::var("NERVATURE_URL").ok())
+        .unwrap_or_else(default_base_url)
+}
+
+/// NERVATURE_TOKEN (preferido) ou --token; nunca impresso em stdout/stderr.
+fn resolve_token(cli: &Cli) -> Option<String> {
+    std::env::var("NERVATURE_TOKEN").ok().or_else(|| cli.token.clone())
+}
+
+fn read_config(file: &std::path::Path) -> Result<String, CliError> {
+    std::fs::read_to_string(file).map_err(|err| CliError {
+        code: 1,
+        message: format!("cannot read {}: {err}", file.display()),
+    })
+}
+
+async fn run(cli: Cli) -> Result<(), CliError> {
+    let base = resolve_base_url(&cli);
+    let token = resolve_token(&cli);
+    let compact = cli.json;
     match cli.command {
+        Command::Hub { command } => match command {
+            HubCommand::Status => {
+                let value = request_json(&base, "/status", None, token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
+            }
+        },
         Command::Config { command } => match command {
             ConfigCommand::Validate { file, namespace } => {
-                let text = std::fs::read_to_string(&file).map_err(|err| CliError {
-                    code: 1,
-                    message: format!("cannot read {}: {err}", file.display()),
-                })?;
-                validate_text(&text, &namespace)
+                validate_text(&read_config(&file)?, &namespace)
+            }
+            ConfigCommand::Plan { file, namespace } => {
+                let text = read_config(&file)?;
+                validate_text(&text, &namespace)?;
+                let body = config_body(&namespace, &text, true);
+                let value = request_json(&base, "/config/plan", Some(body), token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
+            }
+            ConfigCommand::Apply { file, namespace } => {
+                let text = read_config(&file)?;
+                validate_text(&text, &namespace)?;
+                let body = config_body(&namespace, &text, false);
+                let value = request_json(&base, "/config/apply", Some(body), token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
+            }
+            ConfigCommand::Rollback { namespace } => {
+                let body = serde_json::json!({ "namespace": namespace });
+                let value =
+                    request_json(&base, "/config/rollback", Some(body), token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
+            }
+            ConfigCommand::Status => {
+                let value = request_json(&base, "/config/status", None, token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
             }
         },
     }
 }
 
-fn main() {
-    if let Err(err) = run(Cli::parse()) {
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run(Cli::parse()).await {
         eprintln!("{}", err.message);
         std::process::exit(err.code);
     }
@@ -182,6 +340,51 @@ mod tests {
         let err = validate_text("version: 2\nnamespace: anime2\n", "anime2")
             .expect_err("config com versão inválida deve falhar");
         assert_eq!(err.code, 3, "código de config inválida: {}", err.message);
+    }
+
+    #[test]
+    fn usage_error_is_rejected_with_clap_code_2() {
+        let err = Cli::try_parse_from(["nervature-cli", "config", "bogus"])
+            .expect_err("subcomando inexistente deve falhar");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        assert!(err.use_stderr(), "erro de uso deve ir para stderr");
+    }
+
+    #[test]
+    fn help_describes_every_command() {
+        let help = Cli::command().render_help().to_string();
+        let mut root = Cli::command();
+        let config_help = root
+            .find_subcommand_mut("config")
+            .expect("config é subcomando")
+            .render_help()
+            .to_string();
+        let both = format!("{help}\n{config_help}");
+        for token in ["hub", "config", "plan", "apply", "rollback", "validate", "status"] {
+            assert!(both.contains(token), "--help não documenta {token}");
+        }
+    }
+
+    #[test]
+    fn plan_body_is_always_dry_run_and_never_prunes() {
+        let body = config_body("anime2", "version: 1\n", true);
+        assert_eq!(body["namespace"], "anime2");
+        assert_eq!(body["config"], "version: 1\n");
+        assert_eq!(body["dry_run"], true, "/config/plan é sempre dry-run");
+        assert_eq!(body["prune"], false, "/config/plan nunca prune");
+    }
+
+    #[tokio::test]
+    async fn invalid_base_url_maps_to_network_code_4_without_leaking_token() {
+        let err = request_json("not a url", "/status", None, Some("TOKEN_SEGREDO"))
+            .await
+            .expect_err("base URL inválida deve falhar");
+        assert_eq!(err.code, 4, "código de rede/HTTP: {}", err.message);
+        assert!(
+            !err.message.contains("TOKEN_SEGREDO"),
+            "token vazou na mensagem: {}",
+            err.message
+        );
     }
 
     #[test]
