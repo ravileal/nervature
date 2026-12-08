@@ -207,7 +207,6 @@ fn app_state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState 
         mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
-        agent_chat: std::sync::Arc::new(nervature::agent_chat::ChatHub::new()),
         pipeline_worker: worker,
     }
 }

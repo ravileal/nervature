@@ -615,7 +615,6 @@ async fn main() -> Result<()> {
         pipeline_worker: Some(pipeline_worker_api),
         group_gate: group_gate.clone(),
         ephemeral: ephemeral_mgr,
-        agent_chat: Arc::new(nervature::agent_chat::ChatHub::new()),
     };
 
     let app = api::router(estado);

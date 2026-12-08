@@ -17,7 +17,6 @@ pub mod subscribers;
 pub mod topics;
 
 pub use activities::*;
-pub use agent_chat::AgentChatMessage;
 pub use deliveries::*;
 pub use events::*;
 pub use migration::*;

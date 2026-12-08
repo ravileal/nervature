@@ -68,7 +68,6 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,
-        agent_chat: std::sync::Arc::new(nervature::agent_chat::ChatHub::new()),
     })
 }
 

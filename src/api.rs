@@ -60,8 +60,6 @@ pub struct AppState {
     pub group_gate: Option<Arc<crate::mesh_group::GroupGate>>,
     /// Ephemeral service manager (optional).
     pub ephemeral: Option<Arc<crate::ephemeral::EphemeralManager>>,
-    /// Chat entre agentes (WS-only): hub em memória por canal.
-    pub agent_chat: Arc<crate::agent_chat::ChatHub>,
 }
 
 impl AppState {
