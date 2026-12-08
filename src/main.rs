@@ -159,6 +159,10 @@ struct Args {
     /// Seconds a woken member stays active before returning to idle.
     #[arg(long = "mesh-group-idle-timeout-secs", default_value_t = nervature::mesh::DEFAULT_GROUP_IDLE_TIMEOUT_SECS)]
     mesh_group_idle_timeout_secs: u64,
+
+    /// Caminho do journal JSONL do stream ao vivo (vazio = desligado, nenhum arquivo criado)
+    #[arg(long = "stream-journal-path", default_value = "")]
+    stream_journal_path: String,
 }
 
 #[tokio::main]
@@ -438,7 +442,15 @@ async fn main() -> Result<()> {
 
     // Um único canal ao vivo para o processo: o dispatcher publica o stdout de comandos com
     // output declarado e o `AppState` serve o SSE. Nada passa pelo banco.
-    let stream = nervature::stream::StreamHub::new();
+    let stream = if args.stream_journal_path.trim().is_empty() {
+        nervature::stream::StreamHub::new()
+    } else {
+        let path = PathBuf::from(&args.stream_journal_path);
+        info!(path = %path.display(), "stream journal enabled");
+        let (hub, writer) = nervature::stream::StreamHub::with_journal(path);
+        tokio::spawn(writer.run());
+        hub
+    };
 
     let ctx = Arc::new(DeliveryContext {
         http: reqwest::Client::builder()

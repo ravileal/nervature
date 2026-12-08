@@ -12,12 +12,16 @@
 //!   alimenta o tópico. Ver `docs/OUTPUTS.md`.
 
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::Utc;
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
+use tracing::warn;
 
 /// Teto do canal de cada assinante. Estourado, o assinante lento recebe `lag` (com a contagem do
 /// que perdeu) e continua vivo: o stream nunca bloqueia quem publica nem derruba quem lê devagar.
@@ -26,6 +30,10 @@ pub const CAPACITY: usize = 1024;
 /// Corte do stdout que vira mensagem de stream (o `OUTPUT_LIMIT` de 2 KiB é para o histórico da
 /// tentativa, não para o payload).
 pub const STDOUT_LIMIT: usize = 262_144;
+
+/// Teto do canal do journal. Cheio, a escrita é descartada (o publish nunca bloqueia) e o
+/// descarte é contabilizado em `Publication::journal_dropped`.
+const JOURNAL_CAPACITY: usize = 4096;
 
 /// Mensagem como viaja até o assinante.
 #[derive(Debug, Clone)]
@@ -54,6 +62,10 @@ pub struct Publication {
     pub published: u64,
     pub receivers: usize,
     pub dropped: u64,
+    /// Linhas efetivamente entregues ao writer do journal.
+    pub journaled: u64,
+    /// Escritas descartadas porque o canal do journal estava cheio (ou fechado).
+    pub journal_dropped: u64,
 }
 
 #[derive(Default)]
@@ -70,6 +82,8 @@ pub struct StreamHub {
     tx: broadcast::Sender<Arc<StreamMessage>>,
     seq: Arc<AtomicU64>,
     state: Arc<Mutex<Estado>>,
+    /// `None` = sem journal; `try_send` sob o mutex mantém a ordem de `seq`.
+    journal: Option<mpsc::Sender<Arc<StreamMessage>>>,
 }
 
 impl Default for StreamHub {
@@ -85,7 +99,28 @@ impl StreamHub {
             tx,
             seq: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(Estado::default())),
+            journal: None,
         }
+    }
+
+    /// Hub com journal JSONL. O writer devolvido deve rodar em task própria: nenhuma escrita em
+    /// disco acontece em `publish()`.
+    pub fn with_journal(path: PathBuf) -> (Self, JournalWriter) {
+        let (tx, _rx) = broadcast::channel(CAPACITY);
+        let (journal_tx, journal_rx) = mpsc::channel(JOURNAL_CAPACITY);
+        let hub = Self {
+            tx,
+            seq: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(Mutex::new(Estado::default())),
+            journal: Some(journal_tx),
+        };
+        (
+            hub,
+            JournalWriter {
+                rx: journal_rx,
+                path,
+            },
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, Estado> {
@@ -116,25 +151,35 @@ impl StreamHub {
     /// Publica uma mensagem. Fire-and-forget: sem assinante interessado ela é descartada e
     /// contabilizada — não existe caminho de retry aqui.
     pub fn publish(&self, topic: &str, payload: Value) -> Publication {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let message = Arc::new(StreamMessage {
-            topic: topic.to_string(),
-            seq,
-            received_em: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            payload,
-        });
-
-        let receivers = {
+        // `seq`, broadcast e journal são atribuídos/enviados dentro do MESMO mutex: publicadores
+        // concorrentes podem disputar o lock, mas o journal sempre recebe na ordem de `seq`.
+        let (receivers, journaled, journal_dropped) = {
             let estado = self.lock();
-            estado
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let message = Arc::new(StreamMessage {
+                topic: topic.to_string(),
+                seq,
+                received_em: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                payload,
+            });
+            let receivers = estado
                 .connections
                 .values()
                 .filter(|topicos| receives(topicos, topic))
-                .count()
-        };
+                .count();
 
-        // `send` falha quando não há NENHUM receptor vivo; isso não é erro do produto.
-        let _ = self.tx.send(message);
+            // `send` falha quando não há NENHUM receptor vivo; isso não é erro do produto.
+            let _ = self.tx.send(message.clone());
+
+            match &self.journal {
+                Some(tx) => match tx.try_send(message) {
+                    Ok(()) => (receivers, 1, 0),
+                    // Canal cheio (ou writer morto): descarta a escrita, nunca bloqueia o publish.
+                    Err(_) => (receivers, 0, 1),
+                },
+                None => (receivers, 0, 0),
+            }
+        };
 
         let dropped = u64::from(receivers == 0);
         {
@@ -147,6 +192,8 @@ impl StreamHub {
             published: 1,
             receivers,
             dropped,
+            journaled,
+            journal_dropped,
         }
     }
 
@@ -161,6 +208,8 @@ impl StreamHub {
             total.published += one.published;
             total.receivers = total.receivers.max(one.receivers);
             total.dropped += one.dropped;
+            total.journaled += one.journaled;
+            total.journal_dropped += one.journal_dropped;
         }
         total
     }
@@ -186,6 +235,46 @@ impl StreamHub {
             published: estado.published,
             dropped: estado.dropped,
             topics: by_topic,
+        }
+    }
+}
+
+/// Writer do journal: uma task separada transforma cada mensagem recebida numa linha JSONL.
+///
+/// Usa `to_json()` — mesma forma do payload entregue ao SSE — e faz `flush` por linha para que a
+/// persistência seja observável sem esperar o buffer do sistema operacional.
+pub struct JournalWriter {
+    rx: mpsc::Receiver<Arc<StreamMessage>>,
+    path: PathBuf,
+}
+
+impl JournalWriter {
+    pub async fn run(mut self) {
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                warn!(error = %e, path = %parent.display(), "journal: falha ao criar diretório");
+                return;
+            }
+        }
+
+        let mut arquivo = match OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&self.path)
+        {
+            Ok(arquivo) => arquivo,
+            Err(e) => {
+                warn!(error = %e, path = %self.path.display(), "journal: falha ao abrir arquivo");
+                return;
+            }
+        };
+
+        while let Some(message) = self.rx.recv().await {
+            let linha = serde_json::to_string(&message.to_json())
+                .expect("to_json de StreamMessage é serializável");
+            if let Err(e) = writeln!(arquivo, "{linha}").and_then(|_| arquivo.flush()) {
+                warn!(error = %e, path = %self.path.display(), "journal: falha ao escrever linha");
+            }
         }
     }
 }
