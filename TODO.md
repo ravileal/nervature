@@ -13,6 +13,9 @@ Histórico: `8e99fec` (store) e `1f3d6c6` (hub) permanecem. `234eed8` (HTTP), `e
    - Revisão (`05f0b780…`): K1 `run_agent_chat` sem chamador no binário; K2 clap rígido rejeita as flags; K3 doc de `parse_args` não truthful. RULING: autorizado tocar `src/main.rs` no mínimo necessário — 3 flags + spawn do loop, nada mais no hub.
    - RED medido ANTES da correção: `cargo test --test agent_chat_binary_flags` → `0 passed; 3 failed` (help sem as flags, flag rejeitada, spawn ausente).
    - [done] GREEN: flags no binário 4/0, retenção 4/0, `cargo test --lib` 127/0, suíte 530/0 (525 + 5). `src/main.rs` recebeu somente as 3 flags no `Args` e o spawn/abort de `spawn_agent_chat_retention`; K3 corrigido com `parse_args` partindo do ambiente, preservando valores não informados. Nenhuma rota HTTP/SSE, `/stream`, `/topics`, pipelines ou skill v1.0 alterados.
+   - Revisão `982f9431…`: env-only não chega ao loop spawnado porque `chat_config` é montado dos args com defaults do clap. Corrigir usando `AgentChatConfig::current()` no spawn.
+   - RED medido ANTES da correção: `cargo test --test agent_chat_binary_flags env_only_retention_reaches_the_spawned_loop` → `0 passed; 1 failed` (env-only não chegava ao loop).
+   - [done] GREEN: flags 5/0, `cargo test --lib` 127/0, suíte 531/0 (530 + 1). O spawn usa `AgentChatConfig::current()`, então env-only e flags explícitas chegam ao loop; as três flags seguem registradas no clap e nenhuma rota HTTP/SSE foi tocada.
 3. [pending] Task 3 — Regressão `/stream`/skill v1.0/`topics`/pipelines, E2E com dois WS, suíte verde, review, merge, `cargo clean` e remoção da lane. Sem push.
 
 Revisão da Task 1 (`ee6a4d18…`): C3 ainda vácuo (history `[]`, loop não executa); semear mensagem antes do history e exigir exatamente as seis chaves. Opcional: `Lagged` deve afirmar `error:"limit_exceeded"`.

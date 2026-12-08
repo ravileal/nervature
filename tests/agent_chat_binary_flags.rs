@@ -50,6 +50,24 @@ fn explicit_flags_preserve_environment_values() {
 }
 
 #[test]
+fn env_only_retention_reaches_the_spawned_loop() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let db = dir.path().join("hub.db");
+    let output = Command::new("timeout")
+        .arg("3")
+        .arg(env!("CARGO_BIN_EXE_nervature"))
+        .args(["--db", db.to_str().unwrap(), "--port", "0"])
+        .env("NERVATURE_AGENT_CHAT_RETENTION_DAYS", "0")
+        .output()
+        .expect("executar hub com env-only");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("agent-chat retention desligada"),
+        "env-only não chegou ao loop; stdout: {stdout}"
+    );
+}
+
+#[test]
 fn binary_spawns_agent_chat_retention_loop() {
     let source = include_str!("../src/main.rs");
     assert!(

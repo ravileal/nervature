@@ -555,13 +555,9 @@ async fn main() -> Result<()> {
         retention::run(pool_retention, days).await;
     });
 
-    let chat_config = agent_chat_config::AgentChatConfig {
-        max_msgs_per_channel: args.agent_chat_max_msgs_por_canal,
-        retention_days: args.agent_chat_retention_days,
-        max_connections_per_channel: args.agent_chat_max_connections_per_channel,
-    };
+    // Env-only também precisa chegar ao loop: `current` mescla ambiente e flags.
     let chat_retention_task =
-        retention::spawn_agent_chat_retention(pool.clone(), chat_config);
+        retention::spawn_agent_chat_retention(pool.clone(), *agent_chat_config::AgentChatConfig::current());
 
     let backup_task = if args.backup_dir.is_empty() {
         None
