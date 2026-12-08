@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use nervature::api::{self, AppState};
 use nervature::api_agent_chat::set_lag_delay_for_tests;
 use nervature::cache::SubscriberCache;
-use nervature::db;
+use nervature::db::{self, agent_chat::AgentChatStore};
 use nervature::mesh;
 
 const TOKEN: &str = "secret";
@@ -44,17 +44,28 @@ fn base_state(pool: SqlitePool) -> AppState {
     }
 }
 
-async fn setup() -> (Router, tempfile::TempDir) {
+async fn setup_with_pool() -> (Router, tempfile::TempDir, SqlitePool) {
     let dir = tempfile::tempdir().expect("tmpdir");
     let path = dir.path().join("ws-only.sqlite");
     let pool = db::init(path.to_str().unwrap()).await.expect("init db");
-    (api::router(base_state(pool)), dir)
+    (api::router(base_state(pool.clone())), dir, pool)
+}
+
+async fn setup() -> (Router, tempfile::TempDir) {
+    let (app, dir, _pool) = setup_with_pool().await;
+    (app, dir)
 }
 
 fn assert_contract(value: &Value, label: &str) {
     for key in KEYS {
         assert!(value.get(key).is_some(), "{label} fora do contrato ({key}): {value}");
     }
+}
+
+fn assert_exact_contract(value: &Value, label: &str) {
+    let object = value.as_object().expect("objeto de contrato");
+    assert_eq!(object.len(), KEYS.len(), "{label} com chaves extras: {value}");
+    assert_contract(value, label);
 }
 
 async fn read_upgrade_response(stream: &mut TcpStream) -> String {
@@ -187,7 +198,12 @@ async fn ws_rejects_token_in_query_including_encoded_form() {
 
 #[tokio::test]
 async fn ws_upgrade_delivers_contract_broadcast_and_pong() {
-    let (app, _dir) = setup().await;
+    let (app, _dir, pool) = setup_with_pool().await;
+    let store = AgentChatStore::new(pool);
+    store
+        .insert_message("geral", "seed", "msg", r#"{"text":"seed"}"#, "2026-12-08T18:00:00Z")
+        .await
+        .expect("seed history");
     let mut stream = connect_ws(&app).await;
 
     let (_, hello_text) = read_ws_frame(&mut stream).await;
@@ -198,9 +214,10 @@ async fn ws_upgrade_delivers_contract_broadcast_and_pong() {
 
     let (_, history_text) = read_ws_frame(&mut stream).await;
     let history: Value = serde_json::from_str(&history_text).expect("history JSON");
-    assert!(history.is_array());
-    for row in history.as_array().expect("array") {
-        assert_contract(row, "history");
+    let rows = history.as_array().expect("array");
+    assert_eq!(rows.len(), 1, "history precisa ter a mensagem semeada: {history}");
+    for row in rows {
+        assert_exact_contract(row, "history");
     }
 
     // C2: segundo socket no MESMO canal; o broadcast precisa chegar aos dois.
@@ -279,7 +296,11 @@ async fn lagged_subscriber_gets_structured_error_message() {
             Err(_) => continue,
         };
         if value["type"].as_str() == Some("error") {
-            assert_contract(&value, "Lagged error");
+            assert_exact_contract(&value, "Lagged error");
+            assert_eq!(
+                value["payload"]["error"], "limit_exceeded",
+                "erro de publish não pode satisfazer o teste"
+            );
             found = true;
             break;
         }

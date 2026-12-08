@@ -10,7 +10,9 @@ Histórico: `8e99fec` (store) e `1f3d6c6` (hub) permanecem. `234eed8` (HTTP), `e
 2. [pending] Task 2 — Flags de retenção e conexões (500/7/20), isoladas por canal via `retention.rs`.
 3. [pending] Task 3 — Regressão `/stream`/skill v1.0/`topics`/pipelines, E2E com dois WS, suíte verde, review, merge, `cargo clean` e remoção da lane. Sem push.
 
-Revisão da Task 1 (`45e40cfe…`): C1 provar `Lagged`, C2 broadcast para dois peers, C3 history com seis chaves por linha e remover import `json` não usado.
+Revisão da Task 1 (`ee6a4d18…`): C3 ainda vácuo (history `[]`, loop não executa); semear mensagem antes do history e exigir exatamente as seis chaves. Opcional: `Lagged` deve afirmar `error:"limit_exceeded"`.
+   - RED medido ANTES da correção: `cargo test --test agent_chat_transports ws_upgrade_delivers_contract_broadcast_and_pong` → `0 passed; 1 failed` (history vazio, `rows.len()` 0 vs 1).
+   - [done] GREEN: transports 5 passed / 0 failed; `cargo test --lib` 127/0; suíte 522/0. History agora é semeado antes do connect e cada linha é checada com exatamente as seis chaves (sem extras); `Lagged` também afere `payload.error == limit_exceeded`.
    - RED medido ANTES da implementação: `cargo test --test agent_chat_transports` → `4 passed; 1 failed` (C1: ramo `Lagged` não executado mesmo com 1000 mensagens; C2 e C3 passaram).
    - [done] GREEN: transports 5 passed / 0 failed; `cargo test --lib` 127/0; suíte `cargo test --no-fail-fast` 522 passed / 0 failed. C1: atraso injetado apenas no canal `lagtest` via `set_lag_delay_for_tests` executa o ramo `Lagged` e afere `type:error` com seis chaves. C2: dois WS no mesmo canal recebem o mesmo `id`. C3: cada linha de `history` tem as seis chaves e o import `json` não usado foi removido.
 
