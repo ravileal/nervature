@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::Utc;
@@ -85,6 +85,10 @@ pub struct StreamHub {
     /// `None` = sem journal (ou canal fechado no shutdown); `try_send` sob o mutex mantém a ordem
     /// de `seq`. O `Mutex` permite fechar o canal por qualquer clone do hub.
     journal: Arc<Mutex<Option<mpsc::Sender<Arc<StreamMessage>>>>>,
+    /// Transição de journal saudável para descartado: um aviso por incidente, nunca por mensagem.
+    journal_healthy: Arc<AtomicBool>,
+    /// Total de escritas descartadas desde o boot, incluído no aviso (não exposto via HTTP).
+    journal_dropped_total: Arc<AtomicU64>,
 }
 
 impl Default for StreamHub {
@@ -101,6 +105,8 @@ impl StreamHub {
             seq: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(Estado::default())),
             journal: Arc::new(Mutex::new(None)),
+            journal_healthy: Arc::new(AtomicBool::new(true)),
+            journal_dropped_total: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -114,6 +120,8 @@ impl StreamHub {
             seq: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(Estado::default())),
             journal: Arc::new(Mutex::new(Some(journal_tx))),
+            journal_healthy: Arc::new(AtomicBool::new(true)),
+            journal_dropped_total: Arc::new(AtomicU64::new(0)),
         };
         (
             hub,
@@ -161,7 +169,7 @@ impl StreamHub {
     pub fn publish(&self, topic: &str, payload: Value) -> Publication {
         // `seq`, broadcast e journal são atribuídos/enviados dentro do MESMO mutex: publicadores
         // concorrentes podem disputar o lock, mas o journal sempre recebe na ordem de `seq`.
-        let (receivers, journaled, journal_dropped) = {
+        let (receivers, journaled, journal_dropped, aviso) = {
             let estado = self.lock();
             let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
             let message = Arc::new(StreamMessage {
@@ -180,15 +188,28 @@ impl StreamHub {
             let _ = self.tx.send(message.clone());
 
             let journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
-            match journal.as_ref() {
+            let (journaled, journal_dropped) = match journal.as_ref() {
                 Some(tx) => match tx.try_send(message) {
-                    Ok(()) => (receivers, 1, 0),
+                    Ok(()) => (1, 0),
                     // Canal cheio (ou writer morto): descarta a escrita, nunca bloqueia o publish.
-                    Err(_) => (receivers, 0, 1),
+                    Err(_) => (0, 1),
                 },
-                None => (receivers, 0, 0),
-            }
+                None => (0, 0),
+            };
+            (
+                receivers,
+                journaled,
+                journal_dropped,
+                self.journal_drop_warning(journal_dropped),
+            )
         };
+
+        if let Some(total) = aviso {
+            warn!(
+                journal_dropped = total,
+                "journal: escritas descartadas (canal cheio ou writer morto)"
+            );
+        }
 
         let dropped = u64::from(receivers == 0);
         {
@@ -204,6 +225,26 @@ impl StreamHub {
             journaled,
             journal_dropped,
         }
+    }
+
+    /// Devolve o total acumulado de descartes SOMENTE na transição saudável → descartado.
+    ///
+    /// Um writer morto (create/open falhou em `JournalWriter::run`) fecha o receptor: o próximo
+    /// `try_send` falha e este aviso torna o descarte observável no log. Sem isso, o publish
+    /// continuaria contando `journal_dropped` em memória sem nenhum sinal externo.
+    fn journal_drop_warning(&self, journal_dropped: u64) -> Option<u64> {
+        if journal_dropped == 0 {
+            self.journal_healthy.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let total = self
+            .journal_dropped_total
+            .fetch_add(journal_dropped, Ordering::Relaxed)
+            + journal_dropped;
+        // `swap` devolve o estado anterior: só o primeiro descarte de cada incidente avisa.
+        self.journal_healthy
+            .swap(false, Ordering::Relaxed)
+            .then_some(total)
     }
 
     /// Publica um lote na ordem recebida (batch de um command, por exemplo).
@@ -459,5 +500,139 @@ mod tests {
         assert!(!valid_topic(""));
         assert!(!valid_topic("a/b"));
         assert!(!valid_topic("a b"));
+    }
+
+    /// Captura os avisos de `tracing` sem depender de subscriber global (isolado por teste).
+    #[derive(Clone, Default)]
+    struct CapturaLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturaLogs {
+        type Writer = EscritorCaptura;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            EscritorCaptura(self.0.clone())
+        }
+    }
+
+    struct EscritorCaptura(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for EscritorCaptura {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn avisos(captura: &CapturaLogs) -> Vec<String> {
+        let bytes = captura.0.lock().unwrap().clone();
+        String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn capturando(captura: &CapturaLogs) -> impl tracing::Subscriber + Send + Sync + 'static {
+        tracing_subscriber::fmt()
+            .with_writer(captura.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .finish()
+    }
+
+    #[test]
+    fn writer_morto_avia_descarte_uma_vez_com_total() {
+        let captura = CapturaLogs::default();
+        let subscriber = capturando(&captura);
+        let (hub, writer) = StreamHub::with_journal(PathBuf::from("nao-usado.jsonl"));
+        // Simula `JournalWriter::run` tendo falhado em create/open: o receptor foi descartado.
+        drop(writer);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let primeiro = hub.publish("agent.chat", json!({"fase": "durante"}));
+            assert_eq!(primeiro.journaled, 0);
+            assert_eq!(primeiro.journal_dropped, 1);
+
+            let registro = avisos(&captura);
+            assert_eq!(registro.len(), 1, "avisos: {registro:?}");
+            assert!(registro[0].contains("journal"), "avisos: {registro:?}");
+            assert!(
+                registro[0].contains("journal_dropped=1"),
+                "aviso deve incluir a contagem: {:?}",
+                registro
+            );
+
+            // DEPOIS: descarte contínuo não vira log por mensagem.
+            for i in 0..50 {
+                assert_eq!(
+                    hub.publish("agent.chat", json!({"i": i})).journal_dropped,
+                    1
+                );
+            }
+            let registro = avisos(&captura);
+            assert_eq!(registro.len(), 1, "avisos: {registro:?}");
+        });
+    }
+
+    #[test]
+    fn aviso_de_descarte_volta_apos_recuperacao_do_journal() {
+        let captura = CapturaLogs::default();
+        let subscriber = capturando(&captura);
+        let (hub, mut writer) = StreamHub::with_journal(PathBuf::from("nao-usado.jsonl"));
+
+        tracing::subscriber::with_default(subscriber, || {
+            // ANTES: journal saudável, nenhum aviso.
+            let antes = hub.publish("agent.chat", json!({"fase": "antes"}));
+            assert_eq!(antes.journaled, 1);
+            assert_eq!(antes.journal_dropped, 0);
+            assert!(avisos(&captura).is_empty(), "antes não deve avisar");
+
+            // Enche o canal sem writer ativo drenando: ainda não há descarte.
+            for _ in 1..JOURNAL_CAPACITY {
+                assert_eq!(hub.publish("agent.chat", json!({})).journaled, 1);
+            }
+            assert!(
+                avisos(&captura).is_empty(),
+                "canal cheio ainda não descartou"
+            );
+
+            // DURANTE: primeira queda avisa uma vez e acumula o total.
+            assert_eq!(hub.publish("agent.chat", json!({})).journal_dropped, 1);
+            for _ in 0..3 {
+                assert_eq!(hub.publish("agent.chat", json!({})).journal_dropped, 1);
+            }
+            let registro = avisos(&captura);
+            assert_eq!(registro.len(), 1, "avisos: {registro:?}");
+            assert!(
+                registro[0].contains("journal_dropped=1"),
+                "avisos: {registro:?}"
+            );
+
+            // DEPOIS: vaga livre recupera a saúde; nova queda avisa de novo com o total acumulado.
+            writer.rx.try_recv().expect("writer drenou uma mensagem");
+            let recuperado = hub.publish("agent.chat", json!({"fase": "recuperado"}));
+            assert_eq!(recuperado.journaled, 1);
+            assert_eq!(recuperado.journal_dropped, 0);
+            assert_eq!(avisos(&captura).len(), 1, "recuperação não avisa");
+
+            drop(writer);
+            assert_eq!(hub.publish("agent.chat", json!({})).journal_dropped, 1);
+            let registro = avisos(&captura);
+            assert_eq!(
+                registro.len(),
+                2,
+                "nova transição deve avisar: {registro:?}"
+            );
+            // Total acumulado desde o boot: 4 descartes do incidente anterior + 1 deste.
+            assert!(
+                registro[1].contains("journal_dropped=5"),
+                "avisos: {registro:?}"
+            );
+        });
     }
 }
