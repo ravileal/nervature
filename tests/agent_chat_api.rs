@@ -10,6 +10,7 @@ use tower::ServiceExt;
 
 use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
+use nervature::agent_chat::AgentChatHub;
 use nervature::db::{self, agent_chat::AgentChatStore};
 use nervature::mesh;
 
@@ -173,6 +174,21 @@ async fn invalid_channel_and_oversized_text_are_rejected_but_route_stays_alive()
     )
     .await;
     assert_eq!(status, StatusCode::OK, "rota deve sobreviver: {body}");
+}
+
+#[tokio::test]
+async fn internal_publish_error_is_sanitized() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let path = dir.path().join("closed.sqlite");
+    let pool = db::init(path.to_str().unwrap()).await.expect("init db");
+    let hub = AgentChatHub::new(AgentChatStore::new(pool.clone()), 20);
+    pool.close().await;
+    let err = hub
+        .publish("geral", "agent", "ola")
+        .await
+        .expect_err("pool fechado deve falhar");
+    assert_eq!(err.code, "internal");
+    assert_eq!(err.message, "falha ao persistir mensagem", "erro cru vazou");
 }
 
 #[tokio::test]

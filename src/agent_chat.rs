@@ -162,7 +162,8 @@ impl AgentChatHub {
             .store
             .insert_message(channel, from, "msg", &payload.to_string(), &ts)
             .await
-            .map_err(|err| invalid("internal", err.to_string()))?;
+            // B1: detalhe do sqlx nunca entra em ChatError nem na resposta HTTP.
+            .map_err(|_| invalid("internal", "falha ao persistir mensagem"))?;
         let message = AgentChatMessage {
             id,
             channel: channel.to_string(),

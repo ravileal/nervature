@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::broadcast;
 use tracing::info;
 
 use crate::agent_chat::{validate_channel, AgentChatHub, ChatError};
@@ -56,6 +57,25 @@ struct HistoryQuery {
     limit: Option<i64>,
 }
 
+/// M4: decodifica `%74oken` para `token` antes de aplicar a proibição.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(decoded) = u8::from_str_radix(&input[index + 1..index + 3], 16) {
+                out.push(decoded);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 /// Extrator anterior ao `WebSocketUpgrade`: garante que auth e a proibição de
 /// token em query rodem antes da tentativa de upgrade.
 struct WsAuth;
@@ -72,9 +92,9 @@ where
         state: &S,
     ) -> Result<Self, Self::Rejection> {
         let has_query_token = parts.uri.query().is_some_and(|query| {
-            query
-                .split('&')
-                .any(|pair| pair.split('=').next() == Some("token"))
+            query.split('&').any(|pair| {
+                percent_decode(pair.split('=').next().unwrap_or("")) == "token"
+            })
         });
         if has_query_token {
             return Err((
@@ -117,10 +137,14 @@ fn chat_error(err: ChatError) -> (StatusCode, Json<Value>) {
         "limit_exceeded" => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::BAD_REQUEST,
     };
-    (
-        status,
-        Json(json!({ "error": err.code, "message": err.message })),
-    )
+    // B1: mesmo que algum chamador construa ChatError com detalhe cru, o cliente
+    // nunca recebe a mensagem interna.
+    let message = if err.code == "internal" {
+        "erro interno".to_string()
+    } else {
+        err.message
+    };
+    (status, Json(json!({ "error": err.code, "message": message })))
 }
 
 fn name_from(headers: &HeaderMap, query: Option<String>) -> Option<String> {
@@ -143,6 +167,18 @@ fn stored_value(message: ChatMessage) -> Value {
         "ts": message.ts,
         "type": message.kind,
         "payload": payload,
+    })
+}
+
+/// M5: `hello` também obeys o contrato único de mensagem.
+fn hello_value(channel: &str, from: &str, last_id: i64) -> Value {
+    json!({
+        "id": last_id,
+        "channel": channel,
+        "from": from,
+        "ts": crate::db::now(),
+        "type": "hello",
+        "payload": { "last_id": last_id },
     })
 }
 
@@ -251,11 +287,12 @@ async fn get_stream(
         Ok(rows) => Value::Array(rows.into_iter().map(stored_value).collect()),
         Err(_) => return Err(error("internal", "falha ao consultar histórico")),
     };
-    let hello = json!({
-        "type": "hello", "channel": channel, "from": name,
-        "last_id": history.as_array().and_then(|rows| rows.last())
-            .and_then(|row| row["id"].as_i64()).unwrap_or(0)
-    });
+    let last_id = history
+        .as_array()
+        .and_then(|rows| rows.last())
+        .and_then(|row| row["id"].as_i64())
+        .unwrap_or(0);
+    let hello = hello_value(&channel, &name, last_id);
     let ready = futures_util::stream::iter(vec![
         Ok::<Event, Infallible>(sse_event("ready", &json!({}))),
         Ok(sse_event("hello", &hello)),
@@ -277,7 +314,15 @@ async fn get_stream(
                     (connection, rx),
                 ))
             }
-            Err(_) => None,
+            // B2: atraso do assinante vira evento nomeado, não fim silencioso.
+            Err(broadcast::error::RecvError::Lagged(_)) => Some((
+                Ok::<Event, Infallible>(sse_event(
+                    "error",
+                    &json!({ "error": "limit_exceeded", "message": "assinante atrasado" }),
+                )),
+                (connection, rx),
+            )),
+            Err(broadcast::error::RecvError::Closed) => None,
         }
     });
     Ok(Sse::new(ready.chain(tail))
@@ -311,16 +356,20 @@ async fn get_ws(
         .await
     {
         Ok(rows) => Value::Array(rows.into_iter().map(stored_value).collect()),
-        Err(_) => Value::Array(vec![]),
+        // M5: falha de DB no WS é erro estruturado, não history vazia silenciosa.
+        Err(_) => {
+            return error("internal", "falha ao consultar histórico").into_response()
+        }
     };
     ws.on_upgrade(move |socket| async move {
         let _connection = connection;
         let (mut sink, mut source) = socket.split();
-        let hello = json!({
-            "type": "hello", "channel": channel, "from": name,
-            "last_id": history.as_array().and_then(|rows| rows.last())
-                .and_then(|row| row["id"].as_i64()).unwrap_or(0)
-        });
+        let last_id = history
+            .as_array()
+            .and_then(|rows| rows.last())
+            .and_then(|row| row["id"].as_i64())
+            .unwrap_or(0);
+        let hello = hello_value(&channel, &name, last_id);
         for event in [&hello, &history] {
             let _ = sink
                 .send(Message::Text(serde_json::to_string(event).unwrap_or_default().into()))
@@ -330,8 +379,13 @@ async fn get_ws(
             tokio::select! {
                 incoming = source.next() => match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let text = text.as_str();
-                        if text.contains("\"type\":\"ping\"") {
+                        // M3: parse JSON — `{"type": "ping"}` com espaço também responde.
+                        let is_ping = serde_json::from_str::<Value>(text.as_str())
+                            .ok()
+                            .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_string))
+                            .as_deref()
+                            == Some("ping");
+                        if is_ping {
                             let _ = sink.send(Message::Text(r#"{"type":"pong"}"#.into())).await;
                         }
                     }
