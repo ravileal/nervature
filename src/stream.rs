@@ -82,8 +82,9 @@ pub struct StreamHub {
     tx: broadcast::Sender<Arc<StreamMessage>>,
     seq: Arc<AtomicU64>,
     state: Arc<Mutex<Estado>>,
-    /// `None` = sem journal; `try_send` sob o mutex mantém a ordem de `seq`.
-    journal: Option<mpsc::Sender<Arc<StreamMessage>>>,
+    /// `None` = sem journal (ou canal fechado no shutdown); `try_send` sob o mutex mantém a ordem
+    /// de `seq`. O `Mutex` permite fechar o canal por qualquer clone do hub.
+    journal: Arc<Mutex<Option<mpsc::Sender<Arc<StreamMessage>>>>>,
 }
 
 impl Default for StreamHub {
@@ -99,7 +100,7 @@ impl StreamHub {
             tx,
             seq: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(Estado::default())),
-            journal: None,
+            journal: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -112,7 +113,7 @@ impl StreamHub {
             tx,
             seq: Arc::new(AtomicU64::new(0)),
             state: Arc::new(Mutex::new(Estado::default())),
-            journal: Some(journal_tx),
+            journal: Arc::new(Mutex::new(Some(journal_tx))),
         };
         (
             hub,
@@ -121,6 +122,13 @@ impl StreamHub {
                 path,
             },
         )
+    }
+
+    /// Fecha o canal do journal no shutdown. As mensagens já enfileiradas continuam sendo drenadas
+    /// pelo writer (`recv()` devolve o buffer antes de `None`); publicações posteriores não entram
+    /// no journal e passam a contar em `journal_dropped`.
+    pub fn close_journal(&self) {
+        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn lock(&self) -> MutexGuard<'_, Estado> {
@@ -171,7 +179,8 @@ impl StreamHub {
             // `send` falha quando não há NENHUM receptor vivo; isso não é erro do produto.
             let _ = self.tx.send(message.clone());
 
-            match &self.journal {
+            let journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+            match journal.as_ref() {
                 Some(tx) => match tx.try_send(message) {
                     Ok(()) => (receivers, 1, 0),
                     // Canal cheio (ou writer morto): descarta a escrita, nunca bloqueia o publish.

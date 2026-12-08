@@ -105,3 +105,53 @@ async fn lote_usa_to_json_e_mantem_envelope() {
         "envelope continua {{topic, seq, received_em, payload}}"
     );
 }
+
+#[tokio::test]
+async fn publicadores_concorrentes_gravam_80_seq_em_ordem() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("concorrente.jsonl");
+    let (hub, writer) = StreamHub::with_journal(path.clone());
+    let task = tokio::spawn(async move { writer.run().await });
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let hub = hub.clone();
+            scope.spawn(move || {
+                for _ in 0..20 {
+                    let out = hub.publish("agent.chat", json!({"concorrente": true}));
+                    assert_eq!(out.journaled, 1);
+                    assert_eq!(out.journal_dropped, 0);
+                }
+            });
+        }
+    });
+
+    // Polling com deadline: o writer roda no mesmo runtime e precisa ceder para drenar o canal.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let escritas = std::fs::read_to_string(&path)
+            .map(|texto| texto.lines().count())
+            .unwrap_or(0);
+        if escritas == 80 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "writer não gravou 80 linhas antes do deadline (vistas: {escritas})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Fechar o canal drena o que ficou na fila e encerra o writer sem sleep fixo.
+    hub.close_journal();
+    task.await.expect("writer encerra após close_journal");
+
+    let lines = journal_lines(&path);
+    assert_eq!(lines.len(), 80);
+    let seqs: Vec<u64> = lines
+        .iter()
+        .map(|l| l["seq"].as_u64().expect("seq numérico"))
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "seqs: {seqs:?}");
+    assert_eq!(seqs, (1..=80).collect::<Vec<u64>>());
+}

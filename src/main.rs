@@ -442,14 +442,16 @@ async fn main() -> Result<()> {
 
     // Um único canal ao vivo para o processo: o dispatcher publica o stdout de comandos com
     // output declarado e o `AppState` serve o SSE. Nada passa pelo banco.
-    let stream = if args.stream_journal_path.trim().is_empty() {
-        nervature::stream::StreamHub::new()
+    let (stream, journal_task, journal_close) = if args.stream_journal_path.trim().is_empty() {
+        (nervature::stream::StreamHub::new(), None, None)
     } else {
         let path = PathBuf::from(&args.stream_journal_path);
         info!(path = %path.display(), "stream journal enabled");
         let (hub, writer) = nervature::stream::StreamHub::with_journal(path);
-        tokio::spawn(writer.run());
-        hub
+        // Clone usada só para fechar o canal no shutdown; o writer drena o que já está na fila.
+        let journal_close = hub.clone();
+        let journal_task = tokio::spawn(writer.run());
+        (hub, Some(journal_task), Some(journal_close))
     };
 
     let ctx = Arc::new(DeliveryContext {
@@ -807,6 +809,23 @@ async fn main() -> Result<()> {
             Ok(_) => info!("mesh host group encerrado"),
             Err(_) => {
                 warn!("timeout aguardando mesh host group; abortando");
+                tarefa.abort();
+                let _ = tarefa.await;
+            }
+        }
+    }
+
+    // Fecha o journal DEPOIS dos waits acima: dispatcher, pipeline e scheduler podem publicar
+    // enquanto desligam, e essas mensagens precisam chegar ao arquivo. Com o canal fechado o
+    // writer drena o buffer e sai; publicações posteriores contam em `journal_dropped`.
+    if let Some(hub) = journal_close {
+        hub.close_journal();
+    }
+    if let Some(mut tarefa) = journal_task {
+        match tokio::time::timeout(Duration::from_secs(5), &mut tarefa).await {
+            Ok(_) => info!("stream journal writer encerrado"),
+            Err(_) => {
+                warn!("timeout aguardando stream journal writer; abortando");
                 tarefa.abort();
                 let _ = tarefa.await;
             }
