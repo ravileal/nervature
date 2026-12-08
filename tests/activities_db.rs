@@ -7,8 +7,8 @@ use chrono::{Duration, Utc};
 use serde_json::json;
 use sqlx::SqlitePool;
 
-use event_hub::db;
-use event_hub::models::{ActivityFilter, ActivityPause, ActivitySchedule, NewActivityRequest};
+use nervature::db;
+use nervature::models::{ActivityFilter, ActivityPause, ActivitySchedule, NewActivityRequest};
 
 async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("criando diretorio temporario");

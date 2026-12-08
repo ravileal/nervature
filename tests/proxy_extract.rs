@@ -3,8 +3,8 @@
 //! O caso central e' o que a medicao revelou: no JSON do Sonarr o `tvdbId` esta' no **offset
 //! 4134**, e o teto de 4096 corta ANTES dele. Estes testes fixam a regra que resolve isso:
 //! **extrair do corpo completo, depois truncar**.
-use event_hub::extract::{extrair, CampoExtrair};
-use event_hub::proxy::{ProxyConfig, RegraExtracao};
+use nervature::extract::{extrair, CampoExtrair};
+use nervature::proxy::{ProxyConfig, RegraExtracao};
 
 fn campos() -> Vec<CampoExtrair> {
     vec![

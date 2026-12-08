@@ -1,7 +1,7 @@
 # Mesh Network — Design Spec
 
 ## Goal
-Allow multiple event-hub instances to form a mesh: each node keeps its own local config/namespace, can discover and see other nodes, share/sync config manifests safely, and be controlled from one dashboard. Multiple instances can run on the same PC.
+Allow multiple nervature instances to form a mesh: each node keeps its own local config/namespace, can discover and see other nodes, share/sync config manifests safely, and be controlled from one dashboard. Multiple instances can run on the same PC.
 
 ## Non-goals
 - Replicating events, deliveries, attempts, or queue state across nodes.
@@ -16,7 +16,7 @@ Allow multiple event-hub instances to form a mesh: each node keeps its own local
 - Isolation: namespace boundary. A node applies only its own namespace or namespaces explicitly subscribed as `apply`.
 
 ## Concepts
-- **Node**: one event-hub process (one port, one db, one identity). Identity persisted in DB: `node_id` (UUID v4), `name`, `namespace`, `public_key`, `private_key` (ed25519), `app_version`, `schema_version`.
+- **Node**: one nervature process (one port, one db, one identity). Identity persisted in DB: `node_id` (UUID v4), `name`, `namespace`, `public_key`, `private_key` (ed25519), `app_version`, `schema_version`.
 - **Namespace**: config scope/owner label. Default namespace = node name/namespace. Local changes create revisions in the local namespace.
 - **Peer**: another node with `base_url`, public key, trust state (`pending|trusted|blocked`).
 - **Revision**: immutable config manifest revision: `revision_id = sha256(body_hash + prev_hash + namespace + author_node_id + created_at)`, signed by author ed25519 key. `prev_hash` links to previous head of that namespace (hash chain).

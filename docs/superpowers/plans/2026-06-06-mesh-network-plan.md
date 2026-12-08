@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Add an opt-in mesh mode so multiple event-hub instances can peer, sync signed hash-chained config manifests per namespace, and be viewed/controlled from the dashboard.
+**Goal:** Add an opt-in mesh mode so multiple nervature instances can peer, sync signed hash-chained config manifests per namespace, and be viewed/controlled from the dashboard.
 
 **Architecture:** Add a `mesh` module (identity, DB, revision chain, sync, API handlers) plus small hooks in `main.rs`/`api.rs`/dashboard. SQLite stores identity/peers/revisions/subscriptions/sync state. Revisions are canonical JSON manifests hashed with SHA-256 and signed with HMAC-SHA256 using the mesh token (v1 pragmatic: shared-trust token; signatures prove membership + tamper evidence, hash chain proves lineage). Sync is HTTP pull/push anti-entropy. UI adds a Mesh panel.
 

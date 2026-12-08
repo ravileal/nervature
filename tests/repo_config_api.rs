@@ -6,10 +6,10 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-use event_hub::api::{self, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::mesh;
+use nervature::api::{self, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::mesh;
 
 fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
@@ -19,10 +19,10 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         recarga,
         hmac_secret: None,
         routes: None,
-        fila: event_hub::fila::FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("probe client"),
+        fila: nervature::fila::FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
         mesh: mesh_cfg,
@@ -401,7 +401,7 @@ async fn github_sync_applied_run_is_rollbackable() {
     struct F {
         files: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     }
-    impl event_hub::repo_sync::ConfigFetcher for F {
+    impl nervature::repo_sync::ConfigFetcher for F {
         async fn fetch_config(&self, repo: &str, path: &str, sha: &str) -> anyhow::Result<Option<String>> {
             Ok(self.files.lock().unwrap().get(&format!("{repo}\0{path}\0{sha}")).cloned())
         }
@@ -417,7 +417,7 @@ async fn github_sync_applied_run_is_rollbackable() {
         "after": "sha1",
         "repository": { "full_name": "acme/anime2" }
     });
-    let out = event_hub::repo_sync::sync_github_push(&pool, &fetcher, &payload).await.unwrap();
+    let out = nervature::repo_sync::sync_github_push(&pool, &fetcher, &payload).await.unwrap();
     assert_eq!(out.status, "applied");
 
     // Rollback endpoint should find the stored body.

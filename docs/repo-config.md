@@ -1,4 +1,4 @@
-# Repo Config (`.event-hub.yml`)
+# Repo Config (Nervature)
 
 Versioned, repo-owned config that the hub applies into a **namespace**. The file declares only that repo/namespace scope (topics, subscribers, activities, pipelines). Secrets stay in hub env/vars — never inline in the file.
 

@@ -1,15 +1,19 @@
 [package]
-name = "event-hub"
+name = "nervature"
 version = "1.1.0"
 edition = "2021"
 
 [lib]
-name = "event_hub"
+name = "nervature"
 path = "src/lib.rs"
 
 [[bin]]
-name = "event-hub"
+name = "nervature"
 path = "src/main.rs"
+
+[[bin]]
+name = "event-hub"
+path = "src/bin/event-hub.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

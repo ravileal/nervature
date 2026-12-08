@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use event_hub::fila::FilaAviso;
+use nervature::fila::FilaAviso;
 
 #[test]
 fn aviso_acorda_quem_espera() {

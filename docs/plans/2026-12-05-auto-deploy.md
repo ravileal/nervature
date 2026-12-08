@@ -1,6 +1,6 @@
 # Auto-deploy da imagem publicada (poll no hub)
 
-Data: 2026-12-05 · Repos: `event-hub` (Rust) + `media-stack` (compose/setup/executor)
+Data: 2026-12-05 · Repos: `nervature` (Rust) + `media-stack` (compose/setup/executor)
 
 ## Objetivo
 
@@ -24,7 +24,7 @@ sem serviço residente novo.
 
 ## Mudanças
 
-### event-hub (Rust)
+### nervature (Rust)
 
 - `SubscriberConfig`, `Subscriber`, `NewSubscriberRequest`, `SubscriberSummary`, `CachedSubscriber`:
   novo campo `docker: bool` (default false), coluna `docker INTEGER NOT NULL DEFAULT 0`.

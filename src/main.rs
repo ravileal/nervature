@@ -8,17 +8,17 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use event_hub::api::{self, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::destinations::{DeliveryContext, Executor, ExecutorConfig};
-use event_hub::fila;
-use event_hub::routes::EventsConfig;
-use event_hub::{
+use nervature::api::{self, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
+use nervature::fila;
+use nervature::routes::EventsConfig;
+use nervature::{
     backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server, retention,
     scheduler,
 };
 #[derive(Debug, Parser)]
-#[command(name = "event-hub", version, about = "Hub of events by webhook")]
+#[command(name = "nervature", version, about = "Hub of events by webhook")]
 struct Args {
     /// Port HTTP
     #[arg(long, default_value_t = 8095)]
@@ -153,11 +153,11 @@ struct Args {
     mesh_host_group: String,
 
     /// Election priority inside the host group (lower wins).
-    #[arg(long = "mesh-group-priority", default_value_t = event_hub::mesh::DEFAULT_GROUP_PRIORITY)]
+    #[arg(long = "mesh-group-priority", default_value_t = nervature::mesh::DEFAULT_GROUP_PRIORITY)]
     mesh_group_priority: i64,
 
     /// Seconds a woken member stays active before returning to idle.
-    #[arg(long = "mesh-group-idle-timeout-secs", default_value_t = event_hub::mesh::DEFAULT_GROUP_IDLE_TIMEOUT_SECS)]
+    #[arg(long = "mesh-group-idle-timeout-secs", default_value_t = nervature::mesh::DEFAULT_GROUP_IDLE_TIMEOUT_SECS)]
     mesh_group_idle_timeout_secs: u64,
 }
 
@@ -189,7 +189,7 @@ async fn main() -> Result<()> {
 
     let pool = db::init(&args.db).await?;
 
-    let mesh_config = event_hub::mesh::MeshConfig {
+    let mesh_config = nervature::mesh::MeshConfig {
         name: (!args.mesh_name.trim().is_empty()).then(|| args.mesh_name.trim().to_string()),
         namespace: (!args.mesh_namespace.trim().is_empty())
             .then(|| args.mesh_namespace.trim().to_string()),
@@ -204,12 +204,12 @@ async fn main() -> Result<()> {
             .then(|| args.mesh_public_url.trim().to_string()),
         registry_path: (!args.mesh_registry.trim().is_empty())
             .then(|| args.mesh_registry.trim().to_string()),
-        group: event_hub::mesh::MeshGroupConfig {
+        group: nervature::mesh::MeshGroupConfig {
             group_id: (!args.mesh_host_group.trim().is_empty())
                 .then(|| args.mesh_host_group.trim().to_string()),
             priority: args.mesh_group_priority,
             idle_timeout_secs: args.mesh_group_idle_timeout_secs,
-            ..event_hub::mesh::MeshGroupConfig::default()
+            ..nervature::mesh::MeshGroupConfig::default()
         },
     };
     let mesh_identity = if mesh_config.enabled() {
@@ -220,7 +220,7 @@ async fn main() -> Result<()> {
         let namespace = mesh_config
             .namespace
             .clone()
-            .unwrap_or_else(|| event_hub::mesh::default_namespace(&name));
+            .unwrap_or_else(|| nervature::mesh::default_namespace(&name));
         let identity =
             db::mesh::ensure_node_identity(&pool, &name, &namespace, env!("CARGO_PKG_VERSION"))
                 .await?;
@@ -244,7 +244,7 @@ async fn main() -> Result<()> {
         .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", args.port));
-    let group_gate: Option<Arc<event_hub::mesh_group::GroupGate>> = if mesh_config.group.enabled() {
+    let group_gate: Option<Arc<nervature::mesh_group::GroupGate>> = if mesh_config.group.enabled() {
         match &mesh_identity {
             Some(identity) => {
                 let persisted = db::mesh::load_group_state(&pool)
@@ -252,18 +252,18 @@ async fn main() -> Result<()> {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-                let gate = Arc::new(event_hub::mesh_group::GroupGate::new(
+                let gate = Arc::new(nervature::mesh_group::GroupGate::new(
                     mesh_config.group.clone(),
                     identity.node_id.clone(),
                     identity.namespace.clone(),
                     persisted,
                 ));
                 gate.set_self(identity.name.clone(), mesh_self_public_url.clone());
-                match event_hub::db::mesh::list_pending(&pool).await {
+                match nervature::db::mesh::list_pending(&pool).await {
                     Ok(rows) => {
                         let keys = rows
                             .into_iter()
-                            .map(|r| event_hub::mesh_group::PendingKey {
+                            .map(|r| nervature::mesh_group::PendingKey {
                                 namespace: r.namespace,
                                 revision_id: r.revision_id,
                                 owner_node_id: r.owner_node_id,
@@ -416,7 +416,7 @@ async fn main() -> Result<()> {
                 } else {
                     info!(
                         "executor: scripts dir '{executor_scripts}' (path do host) montado em {}",
-                        event_hub::destinations::EXECUTOR_SCRIPTS_TARGET
+                        nervature::destinations::EXECUTOR_SCRIPTS_TARGET
                     );
                 }
             } else {
@@ -438,7 +438,7 @@ async fn main() -> Result<()> {
 
     // Um único canal ao vivo para o processo: o dispatcher publica o stdout de comandos com
     // output declarado e o `AppState` serve o SSE. Nada passa pelo banco.
-    let stream = event_hub::stream::StreamHub::new();
+    let stream = nervature::stream::StreamHub::new();
 
     let ctx = Arc::new(DeliveryContext {
         http: reqwest::Client::builder()
@@ -455,7 +455,7 @@ async fn main() -> Result<()> {
             stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
-                event_hub::destinations::ExecutorLimits {
+                nervature::destinations::ExecutorLimits {
                     memory_mb: (args.executor_memory_mb > 0).then_some(args.executor_memory_mb),
                     cpus: (args.executor_cpus > 0.0).then_some(args.executor_cpus),
                 },
@@ -554,7 +554,7 @@ async fn main() -> Result<()> {
                 None
             }
         };
-        let mgr = std::sync::Arc::new(event_hub::ephemeral::EphemeralManager::new(
+        let mgr = std::sync::Arc::new(nervature::ephemeral::EphemeralManager::new(
             pool.clone(),
             docker,
         ));
@@ -577,7 +577,7 @@ async fn main() -> Result<()> {
         hmac_secret: args.hmac_secret.map(Arc::new),
         routes,
         fila,
-        http: event_hub::dashboard::probe_client()?,
+        http: nervature::dashboard::probe_client()?,
         started: chrono::Utc::now(),
         stream,
         executor: Some(ctx_run),
@@ -591,7 +591,7 @@ async fn main() -> Result<()> {
 
     // Mesh: registro local (same-PC) + tarefa de sync em background.
     let mesh_registry_path = if mesh_config.enabled() {
-        Some(event_hub::mesh_sync::registry_path(&mesh_config))
+        Some(nervature::mesh_sync::registry_path(&mesh_config))
     } else {
         None
     };
@@ -603,16 +603,16 @@ async fn main() -> Result<()> {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("http://127.0.0.1:{}", args.port));
-        let entry = event_hub::mesh_sync::LocalRegistryEntry {
+        let entry = nervature::mesh_sync::LocalRegistryEntry {
             node_id: identity.node_id.clone(),
             name: identity.name.clone(),
             namespace: identity.namespace.clone(),
             base_url,
             pid: mesh_registry_pid,
-            started_at: event_hub::mesh::now_rfc3339(),
+            started_at: nervature::mesh::now_rfc3339(),
             port: args.port,
         };
-        if let Err(e) = event_hub::mesh_sync::register_local_entry(path, entry) {
+        if let Err(e) = nervature::mesh_sync::register_local_entry(path, entry) {
             warn!(error = %e, path = %path.display(), "mesh: falha ao registrar no registry local");
         } else {
             info!(path = %path.display(), "mesh: registrado no registry local");
@@ -620,7 +620,7 @@ async fn main() -> Result<()> {
     }
 
     let mut mesh_sync_task = if mesh_config.enabled() {
-        let ctx = event_hub::mesh_sync::SyncContext {
+        let ctx = nervature::mesh_sync::SyncContext {
             pool: pool.clone(),
             mesh: mesh_config.clone(),
             routes: mesh_routes.clone(),
@@ -628,11 +628,11 @@ async fn main() -> Result<()> {
         };
         let rx = encerrar_rx_mesh;
         info!(
-            interval_secs = event_hub::mesh_sync::DEFAULT_INTERVAL_SECS,
+            interval_secs = nervature::mesh_sync::DEFAULT_INTERVAL_SECS,
             "mesh sync background enabled"
         );
         Some(tokio::spawn(async move {
-            event_hub::mesh_sync::run_background(ctx, rx).await;
+            nervature::mesh_sync::run_background(ctx, rx).await;
         }))
     } else {
         drop(encerrar_rx_mesh);
@@ -642,9 +642,9 @@ async fn main() -> Result<()> {
     // Host-group background (settle probe + 5s heartbeat to the leader).
     // Shadow mode in Task 1: maintains election/directory only.
     let mut group_task = if let Some(gate) = group_gate.clone() {
-        let http = event_hub::mesh_sync::build_http_client(Duration::from_secs(5))
+        let http = nervature::mesh_sync::build_http_client(Duration::from_secs(5))
             .unwrap_or_else(|_| reqwest::Client::new());
-        let gctx = event_hub::mesh_group::GroupBackgroundContext {
+        let gctx = nervature::mesh_group::GroupBackgroundContext {
             pool: pool.clone(),
             mesh: mesh_config.clone(),
             gate,
@@ -653,12 +653,12 @@ async fn main() -> Result<()> {
             shutdown: encerrar_rx_group,
         };
         info!(
-            settle_secs = event_hub::mesh_group::SETTLE_WINDOW.as_secs(),
-            heartbeat_secs = event_hub::mesh_group::HEARTBEAT_INTERVAL.as_secs(),
+            settle_secs = nervature::mesh_group::SETTLE_WINDOW.as_secs(),
+            heartbeat_secs = nervature::mesh_group::HEARTBEAT_INTERVAL.as_secs(),
             "mesh host group background enabled"
         );
         Some(tokio::spawn(async move {
-            event_hub::mesh_group::run_group_background(gctx).await;
+            nervature::mesh_group::run_group_background(gctx).await;
         }))
     } else {
         drop(encerrar_rx_group);
@@ -667,7 +667,7 @@ async fn main() -> Result<()> {
 
     let endereco = format!("0.0.0.0:{}", args.port);
     let listener = tokio::net::TcpListener::bind(&endereco).await?;
-    tracing::info!("event-hub ouvindo in http://{}", endereco);
+    tracing::info!("nervature ouvindo in http://{}", endereco);
 
     // E4 — o proxy transparente sobe JUNTO (decisao do usuario: "sempre ligado"). Ele escuta
     // numa porta propria e e' o alvo dos nomes de servico que devem ser interceptados.
@@ -805,7 +805,7 @@ async fn main() -> Result<()> {
         (mesh_registry_path.as_ref(), mesh_registry_node_id.as_ref())
     {
         if let Err(e) =
-            event_hub::mesh_sync::unregister_local_entry(path, node_id, mesh_registry_pid)
+            nervature::mesh_sync::unregister_local_entry(path, node_id, mesh_registry_pid)
         {
             warn!(error = %e, path = %path.display(), "mesh: falha ao remover registro local");
         } else {

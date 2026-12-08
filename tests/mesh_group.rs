@@ -1,10 +1,10 @@
 use axum::Router;
 use chrono::Utc;
-use event_hub::api::AppState;
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::mesh::MeshGroupConfig;
-use event_hub::mesh_group::{GroupBackgroundContext, GroupGate, PersistedGroupState};
+use nervature::api::AppState;
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::mesh::MeshGroupConfig;
+use nervature::mesh_group::{GroupBackgroundContext, GroupGate, PersistedGroupState};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ async fn make_state(
     // create identity row so /mesh/identity works for probes
     let ident = db::mesh::ensure_node_identity(&pool, name, name, "test").await.unwrap();
     let node_id = ident.node_id;
-    let cfg = event_hub::mesh::MeshConfig {
+    let cfg = nervature::mesh::MeshConfig {
         name: Some(name.into()),
         namespace: Some(name.into()),
         token: Some("secret".into()),
@@ -57,10 +57,10 @@ async fn make_state(
         recarga: watch::channel(0u64).0,
         hmac_secret: None,
         routes: None,
-        fila: event_hub::fila::FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().unwrap(),
+        fila: nervature::fila::FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().unwrap(),
         started: Utc::now(),
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         executor: None,
         mesh: cfg,
         pipeline_worker: None,
@@ -91,7 +91,7 @@ async fn wait_leader(gate: &GroupGate, expected: &str) {
 
 async fn wait_idle(gate: &GroupGate) {
     for _ in 0..120 {
-        if !gate.allows_execution() && gate.state() == event_hub::mesh_group::GroupRuntime::Idle {
+        if !gate.allows_execution() && gate.state() == nervature::mesh_group::GroupRuntime::Idle {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -109,7 +109,7 @@ async fn wait_active(gate: &GroupGate) {
 
 async fn insert_webhook_subscriber(pool: &SqlitePool, topic: &str, name: &str) {
     let t = db::create_topic(pool, topic, None).await.unwrap();
-    let req = event_hub::models::NewSubscriberRequest {
+    let req = nervature::models::NewSubscriberRequest {
         name: name.into(),
         url: Some("http://127.0.0.1:9/hook".into()),
         secret: Some("s".into()),
@@ -143,8 +143,8 @@ async fn group_event_wakes_owner_delivers_once_and_owner_sleeps() {
     let (mut member_state, member_gate, member_id) = make_state(member_pool.clone(), "member", "g1", 100, String::new(), 1, vec![]).await;
 
     // Build routers and serve
-    let leader_app = event_hub::api::router(leader_state.clone());
-    let member_app = event_hub::api::router(member_state.clone());
+    let leader_app = nervature::api::router(leader_state.clone());
+    let member_app = nervature::api::router(member_state.clone());
     let (leader_url, _lh) = serve(leader_app).await;
     let (member_url, _mh) = serve(member_app).await;
 
@@ -159,8 +159,8 @@ async fn group_event_wakes_owner_delivers_once_and_owner_sleeps() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let lctx = GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() };
     let mctx = GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() };
-    tokio::spawn(event_hub::mesh_group::run_group_background(lctx));
-    tokio::spawn(event_hub::mesh_group::run_group_background(mctx));
+    tokio::spawn(nervature::mesh_group::run_group_background(lctx));
+    tokio::spawn(nervature::mesh_group::run_group_background(mctx));
 
     wait_leader(&leader_gate, &leader_id).await;
     wait_leader(&member_gate, &leader_id).await;
@@ -203,8 +203,8 @@ async fn group_event_retry_same_idempotency_key_ingests_once() {
 
     let (mut leader_state, leader_gate, leader_id) = make_state(leader_pool.clone(), "leader", "g2", 10, String::new(), 120, vec![]).await;
     let (mut member_state, member_gate, member_id) = make_state(member_pool.clone(), "member", "g2", 100, String::new(), 30, vec![]).await;
-    let leader_app = event_hub::api::router(leader_state.clone());
-    let member_app = event_hub::api::router(member_state.clone());
+    let leader_app = nervature::api::router(leader_state.clone());
+    let member_app = nervature::api::router(member_state.clone());
     let (leader_url, _lh) = serve(leader_app).await;
     let (member_url, _mh) = serve(member_app).await;
     leader_gate.set_self("leader".into(), leader_url.clone());
@@ -212,8 +212,8 @@ async fn group_event_retry_same_idempotency_key_ingests_once() {
     leader_state.mesh.peers = vec![member_url.clone()]; leader_state.mesh.public_url = Some(leader_url.clone());
     member_state.mesh.peers = vec![leader_url.clone()]; member_state.mesh.public_url = Some(member_url.clone());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(event_hub::mesh_group::run_group_background(GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() }));
-    tokio::spawn(event_hub::mesh_group::run_group_background(GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() }));
+    tokio::spawn(nervature::mesh_group::run_group_background(GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() }));
+    tokio::spawn(nervature::mesh_group::run_group_background(GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() }));
     wait_leader(&leader_gate, &leader_id).await;
     wait_idle(&member_gate).await;
     for _ in 0..60 { let has = leader_gate.directory().iter().any(|m| m.node_id==member_id && m.responsibilities.topics.iter().any(|t| t=="movies.scan")); if has { break; } tokio::time::sleep(Duration::from_millis(100)).await; }
@@ -242,8 +242,8 @@ async fn direct_event_to_idle_member_is_proxied_to_leader() {
 
     let (mut leader_state, leader_gate, leader_id) = make_state(leader_pool.clone(), "leader", "g3", 10, String::new(), 120, vec![]).await;
     let (mut member_state, member_gate, _member_id) = make_state(member_pool.clone(), "member", "g3", 100, String::new(), 30, vec![]).await;
-    let leader_app = event_hub::api::router(leader_state.clone());
-    let member_app = event_hub::api::router(member_state.clone());
+    let leader_app = nervature::api::router(leader_state.clone());
+    let member_app = nervature::api::router(member_state.clone());
     let (leader_url, _lh) = serve(leader_app).await;
     let (member_url, _mh) = serve(member_app).await;
     leader_gate.set_self("leader".into(), leader_url.clone());
@@ -251,8 +251,8 @@ async fn direct_event_to_idle_member_is_proxied_to_leader() {
     leader_state.mesh.peers = vec![member_url.clone()]; leader_state.mesh.public_url = Some(leader_url.clone());
     member_state.mesh.peers = vec![leader_url.clone()]; member_state.mesh.public_url = Some(member_url.clone());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(event_hub::mesh_group::run_group_background(GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() }));
-    tokio::spawn(event_hub::mesh_group::run_group_background(GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() }));
+    tokio::spawn(nervature::mesh_group::run_group_background(GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() }));
+    tokio::spawn(nervature::mesh_group::run_group_background(GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() }));
     wait_leader(&member_gate, &leader_id).await;
     wait_idle(&member_gate).await;
 
@@ -278,8 +278,8 @@ async fn group_event_partial_when_one_owner_unreachable() {
     // We'll inject a fake member into leader directory by heartbeat.
     let (mut leader_state, leader_gate, leader_id) = make_state(leader_pool.clone(), "leader", "g4", 10, String::new(), 120, vec![]).await;
     let (mut member_state, member_gate, member_id) = make_state(member_pool.clone(), "member", "g4", 100, String::new(), 30, vec![]).await;
-    let leader_app = event_hub::api::router(leader_state.clone());
-    let member_app = event_hub::api::router(member_state.clone());
+    let leader_app = nervature::api::router(leader_state.clone());
+    let member_app = nervature::api::router(member_state.clone());
     let (leader_url, _lh) = serve(leader_app).await;
     let (member_url, _mh) = serve(member_app).await;
     leader_gate.set_self("leader".into(), leader_url.clone());
@@ -287,8 +287,8 @@ async fn group_event_partial_when_one_owner_unreachable() {
     leader_state.mesh.peers = vec![member_url.clone()]; leader_state.mesh.public_url = Some(leader_url.clone());
     member_state.mesh.peers = vec![leader_url.clone()]; member_state.mesh.public_url = Some(member_url.clone());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(event_hub::mesh_group::run_group_background(GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() }));
-    tokio::spawn(event_hub::mesh_group::run_group_background(GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() }));
+    tokio::spawn(nervature::mesh_group::run_group_background(GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() }));
+    tokio::spawn(nervature::mesh_group::run_group_background(GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() }));
     wait_leader(&leader_gate, &leader_id).await;
     wait_idle(&member_gate).await;
     for _ in 0..80 {
@@ -297,7 +297,7 @@ async fn group_event_partial_when_one_owner_unreachable() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // inject fake dead owner claiming same topic
-    leader_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+    leader_gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
         node_id: "node-dead".into(),
         name: "dead".into(),
         namespace: "dead".into(),
@@ -305,8 +305,8 @@ async fn group_event_partial_when_one_owner_unreachable() {
         group_id: "g4".into(),
         priority: 200,
         epoch: 1,
-        state: event_hub::mesh_group::GroupRuntime::Idle,
-        responsibilities: event_hub::mesh_group::Responsibilities { topics: vec!["movies.scan".into()], activities: vec![], pipelines: vec![] },
+        state: nervature::mesh_group::GroupRuntime::Idle,
+        responsibilities: nervature::mesh_group::Responsibilities { topics: vec!["movies.scan".into()], activities: vec![], pipelines: vec![] },
         pending: vec![],
         preferred_leader_id: None,
     });
@@ -343,8 +343,8 @@ async fn schedule_wake_wakes_idle_member_for_due_activity() {
 
     let (mut leader_state, leader_gate, leader_id) = make_state(leader_pool.clone(), "leader", "g5", 10, String::new(), 120, vec![]).await;
     let (mut member_state, member_gate, member_id) = make_state(member_pool.clone(), "member", "g5", 100, String::new(), 60, vec![]).await;
-    let leader_app = event_hub::api::router(leader_state.clone());
-    let member_app = event_hub::api::router(member_state.clone());
+    let leader_app = nervature::api::router(leader_state.clone());
+    let member_app = nervature::api::router(member_state.clone());
     let (leader_url, _lh) = serve(leader_app).await;
     let (member_url, _mh) = serve(member_app).await;
     leader_gate.set_self("leader".into(), leader_url.clone());
@@ -352,8 +352,8 @@ async fn schedule_wake_wakes_idle_member_for_due_activity() {
     leader_state.mesh.peers = vec![member_url.clone()]; leader_state.mesh.public_url = Some(leader_url.clone());
     member_state.mesh.peers = vec![leader_url.clone()]; member_state.mesh.public_url = Some(member_url.clone());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(event_hub::mesh_group::run_group_background(GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() }));
-    tokio::spawn(event_hub::mesh_group::run_group_background(GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() }));
+    tokio::spawn(nervature::mesh_group::run_group_background(GroupBackgroundContext { pool: leader_pool.clone(), mesh: leader_state.mesh.clone(), gate: leader_gate.clone(), http: leader_state.http.clone(), self_public_url: leader_url.clone(), shutdown: shutdown_rx.clone() }));
+    tokio::spawn(nervature::mesh_group::run_group_background(GroupBackgroundContext { pool: member_pool.clone(), mesh: member_state.mesh.clone(), gate: member_gate.clone(), http: member_state.http.clone(), self_public_url: member_url.clone(), shutdown: shutdown_rx.clone() }));
 
     wait_leader(&leader_gate, &leader_id).await;
     wait_idle(&member_gate).await;
@@ -367,7 +367,7 @@ async fn schedule_wake_wakes_idle_member_for_due_activity() {
     // schedule wake should make member active (no external call)
     wait_active(&member_gate).await;
 
-    let fired = event_hub::scheduler::tick_once_gated(&member_pool, None, Some(&member_gate)).await.unwrap();
+    let fired = nervature::scheduler::tick_once_gated(&member_pool, None, Some(&member_gate)).await.unwrap();
     assert!(fired >= 1, "fired={fired}");
 
     let runs: i64 = sqlx::query_scalar("SELECT runs_count FROM activities WHERE slug='scan'").fetch_one(&member_pool).await.unwrap();
@@ -380,13 +380,13 @@ fn signed_revision(
     author: &str,
     prev_hash: &str,
     token: &str,
-    manifest: event_hub::mesh::ConfigManifest,
+    manifest: nervature::mesh::ConfigManifest,
 ) -> (String, String, String, String, String) {
     let body_json = serde_json::to_string(&manifest).unwrap();
-    let body_hash = event_hub::mesh::body_hash(&manifest).unwrap();
+    let body_hash = nervature::mesh::body_hash(&manifest).unwrap();
     let created_at = Utc::now().to_rfc3339();
-    let revision_id = event_hub::mesh::revision_id_for(&body_hash, prev_hash, namespace, author, &created_at);
-    let signature = event_hub::mesh::sign_hmac(token, &revision_id, &body_hash, prev_hash, namespace, author);
+    let revision_id = nervature::mesh::revision_id_for(&body_hash, prev_hash, namespace, author, &created_at);
+    let signature = nervature::mesh::sign_hmac(token, &revision_id, &body_hash, prev_hash, namespace, author);
     (revision_id, body_hash, body_json, created_at, signature)
 }
 
@@ -404,9 +404,9 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         member_pool.clone(), "member", "g1", 100, String::new(), 120, vec![],
     ).await;
 
-    let leader_app = event_hub::api::router(leader_state.clone());
+    let leader_app = nervature::api::router(leader_state.clone());
     let (leader_url, _lh) = serve(leader_app).await;
-    let member_app = event_hub::api::router(member_state.clone());
+    let member_app = nervature::api::router(member_state.clone());
     let (member_url, _mh) = serve(member_app).await;
 
     // patch public_url in gate and state so they can talk
@@ -415,7 +415,7 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
     leader_state.mesh.public_url = Some(leader_url.clone());
     member_state.mesh.public_url = Some(member_url.clone());
     // tell leader about member
-    leader_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+    leader_gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
         node_id: member_id.clone(),
         name: "member".into(),
         namespace: "member".into(),
@@ -423,13 +423,13 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         group_id: "g1".into(),
         priority: 100,
         epoch: 0,
-        state: event_hub::mesh_group::GroupRuntime::Idle,
-        responsibilities: event_hub::mesh_group::Responsibilities::default(),
+        state: nervature::mesh_group::GroupRuntime::Idle,
+        responsibilities: nervature::mesh_group::Responsibilities::default(),
         pending: vec![],
         preferred_leader_id: None,
     });
     // tell member about leader
-    member_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+    member_gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
         node_id: leader_id.clone(),
         name: "leader".into(),
         namespace: "leader".into(),
@@ -437,8 +437,8 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         group_id: "g1".into(),
         priority: 10,
         epoch: 1,
-        state: event_hub::mesh_group::GroupRuntime::Leader,
-        responsibilities: event_hub::mesh_group::Responsibilities::default(),
+        state: nervature::mesh_group::GroupRuntime::Leader,
+        responsibilities: nervature::mesh_group::Responsibilities::default(),
         pending: vec![],
         preferred_leader_id: None,
     });
@@ -446,16 +446,16 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
     leader_gate.settle(std::time::Instant::now());
     let epoch = leader_gate.epoch();
     // align member gate epoch so config wake (sent with leader epoch) is accepted
-    member_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+    member_gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
         node_id: leader_id.clone(), name: "leader".into(), namespace: "leader".into(), public_url: leader_url.clone(),
         group_id: "g1".into(), priority: 10, epoch,
-        state: event_hub::mesh_group::GroupRuntime::Leader,
-        responsibilities: event_hub::mesh_group::Responsibilities::default(), pending: vec![],
+        state: nervature::mesh_group::GroupRuntime::Leader,
+        responsibilities: nervature::mesh_group::Responsibilities::default(), pending: vec![],
         preferred_leader_id: None,
     });
 
     // craft a revision for the MEMBER's namespace (foreign to leader)
-    let manifest = event_hub::mesh::ConfigManifest {
+    let manifest = nervature::mesh::ConfigManifest {
         namespace: "member".into(),
         schema_version: 1,
         producers: Default::default(),
@@ -463,6 +463,7 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         topics: Default::default(),
         activities: vec![],
         pipelines: vec![],
+        ephemeral_services: vec![],
     };
     let (revision_id, body_hash, body_json, created_at, signature) =
         signed_revision("member", &member_id, "", "secret", manifest);
@@ -512,14 +513,14 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
     assert!(owner_head.is_some(), "owner should have applied the revision");
 
     // run finalize on leader context
-    let ctx = event_hub::mesh_sync::SyncContext {
+    let ctx = nervature::mesh_sync::SyncContext {
         pool: leader_pool.clone(),
         mesh: leader_state.mesh.clone(),
         routes: None,
         gate: Some(leader_gate.clone()),
     };
     let http = reqwest::Client::new();
-    event_hub::mesh_sync::run_pending_finalize_round(&ctx, &http).await;
+    nervature::mesh_sync::run_pending_finalize_round(&ctx, &http).await;
 
     let leader_head_after = db::mesh::get_namespace_head(&leader_pool, "member").await.unwrap();
     assert!(leader_head_after.is_some(), "leader should finalize after owner ack");
@@ -535,7 +536,7 @@ async fn pending_owner_ack_persists_across_restart_and_appears_in_status() {
         leader_pool.clone(), "leader", "g1", 10, "http://127.0.0.1:9999".into(), 120, vec![],
     ).await;
     // insert a pending row directly (simulates pending recorded before restart)
-    let key = event_hub::mesh_group::PendingKey {
+    let key = nervature::mesh_group::PendingKey {
         namespace: "member".into(),
         revision_id: "rev-dead-owner".into(),
         owner_node_id: "dead-owner".into(),
@@ -545,7 +546,7 @@ async fn pending_owner_ack_persists_across_restart_and_appears_in_status() {
 
     // Simulate restart: no wired gate in state => resolve_group_gate loads from DB (including pending).
     leader_state.group_gate = None;
-    let app = event_hub::api::router(leader_state);
+    let app = nervature::api::router(leader_state);
     let (url, _h) = serve(app).await;
 
     let client = reqwest::Client::new();
@@ -568,9 +569,9 @@ async fn leader_kill_elects_next_with_epoch_bump_and_rejects_stale_epoch_wake() 
     let (mut b_state, b_gate, b_id) = make_state(b_pool.clone(), "b", "g1", 20, String::new(), 120, vec![]).await;
     let (mut c_state, c_gate, c_id) = make_state(c_pool.clone(), "c", "g1", 30, String::new(), 120, vec![]).await;
 
-    let b_app = event_hub::api::router(b_state.clone());
+    let b_app = nervature::api::router(b_state.clone());
     let (b_url, _bh) = serve(b_app).await;
-    let c_app = event_hub::api::router(c_state.clone());
+    let c_app = nervature::api::router(c_state.clone());
     let (c_url, _ch) = serve(c_app).await;
     b_gate.set_self("b".into(), b_url.clone());
     c_gate.set_self("c".into(), c_url.clone());
@@ -579,21 +580,21 @@ async fn leader_kill_elects_next_with_epoch_bump_and_rejects_stale_epoch_wake() 
 
     // Simulate that A was leader at epoch 5, then disappears. B and C see A as leader but A is dead.
     for gate in [&b_gate, &c_gate] {
-        gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
             node_id: a_id.clone(), name: "a".into(), namespace: "a".into(), public_url: "http://127.0.0.1:1".into(),
-            group_id: "g1".into(), priority: 10, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Leader,
+            group_id: "g1".into(), priority: 10, epoch: 5, state: nervature::mesh_group::GroupRuntime::Leader,
             responsibilities: Default::default(), pending: vec![],
             preferred_leader_id: None,
         });
-        gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
             node_id: b_id.clone(), name: "b".into(), namespace: "b".into(), public_url: b_url.clone(),
-            group_id: "g1".into(), priority: 20, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
+            group_id: "g1".into(), priority: 20, epoch: 5, state: nervature::mesh_group::GroupRuntime::Idle,
             responsibilities: Default::default(), pending: vec![],
             preferred_leader_id: None,
         });
-        gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+        gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
             node_id: c_id.clone(), name: "c".into(), namespace: "c".into(), public_url: c_url.clone(),
-            group_id: "g1".into(), priority: 30, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
+            group_id: "g1".into(), priority: 30, epoch: 5, state: nervature::mesh_group::GroupRuntime::Idle,
             responsibilities: Default::default(), pending: vec![],
             preferred_leader_id: None,
         });
@@ -607,9 +608,9 @@ async fn leader_kill_elects_next_with_epoch_bump_and_rejects_stale_epoch_wake() 
         PersistedGroupState { node_id: b_id.clone(), group_id: "g1".into(), role: "member".into(), leader_node_id: Some(a_id.clone()), preferred_leader_id: None, epoch: 5, state: "idle".into(), idle_deadline: None, updated_at: Utc::now().to_rfc3339() },
     ));
     b_gate2.set_self("b".into(), b_url.clone());
-    b_gate2.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+    b_gate2.apply_heartbeat(nervature::mesh_group::Heartbeat {
         node_id: c_id.clone(), name: "c".into(), namespace: "c".into(), public_url: c_url.clone(),
-        group_id: "g1".into(), priority: 30, epoch: 5, state: event_hub::mesh_group::GroupRuntime::Idle,
+        group_id: "g1".into(), priority: 30, epoch: 5, state: nervature::mesh_group::GroupRuntime::Idle,
         responsibilities: Default::default(), pending: vec![],
         preferred_leader_id: None,
     });
@@ -620,8 +621,8 @@ async fn leader_kill_elects_next_with_epoch_bump_and_rejects_stale_epoch_wake() 
     assert!(b_gate2.epoch() >= 6, "epoch must bump (was 5), got {}", b_gate2.epoch());
 
     // stale epoch wake rejected by member C gate (which knows epoch 5 context) -> use C gate with epoch 5
-    let stale = c_gate.wake(event_hub::mesh_group::WakeRequest {
-        reason: event_hub::mesh_group::WakeReason::Manual,
+    let stale = c_gate.wake(nervature::mesh_group::WakeRequest {
+        reason: nervature::mesh_group::WakeReason::Manual,
         responsibility: "x".into(),
         request_id: "r1".into(),
         epoch: 1, // stale
@@ -643,9 +644,9 @@ async fn group_event_during_pending_without_ack_returns_rules_pending() {
         member_pool.clone(), "member", "g1", 100, String::new(), 120, vec![],
     ).await;
 
-    let leader_app = event_hub::api::router(leader_state.clone());
+    let leader_app = nervature::api::router(leader_state.clone());
     let (leader_url, _lh) = serve(leader_app).await;
-    let member_app = event_hub::api::router(member_state.clone());
+    let member_app = nervature::api::router(member_state.clone());
     let (member_url, _mh) = serve(member_app).await;
     leader_gate.set_self("leader".into(), leader_url.clone());
     member_gate.set_self("member".into(), member_url.clone());
@@ -653,32 +654,32 @@ async fn group_event_during_pending_without_ack_returns_rules_pending() {
     member_state.mesh.public_url = Some(member_url.clone());
 
     // register member as topic owner in leader directory
-    leader_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+    leader_gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
         node_id: member_id.clone(), name: "member".into(), namespace: "member".into(), public_url: member_url.clone(),
-        group_id: "g1".into(), priority: 100, epoch: 0, state: event_hub::mesh_group::GroupRuntime::Idle,
-        responsibilities: event_hub::mesh_group::Responsibilities { topics: vec!["movies.scan".into()], activities: vec![], pipelines: vec![] },
+        group_id: "g1".into(), priority: 100, epoch: 0, state: nervature::mesh_group::GroupRuntime::Idle,
+        responsibilities: nervature::mesh_group::Responsibilities { topics: vec!["movies.scan".into()], activities: vec![], pipelines: vec![] },
         pending: vec![],
         preferred_leader_id: None,
     });
     // make leader the leader
-    leader_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+    leader_gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
         node_id: leader_id.clone(), name: "leader".into(), namespace: "leader".into(), public_url: leader_url.clone(),
-        group_id: "g1".into(), priority: 10, epoch: 1, state: event_hub::mesh_group::GroupRuntime::Leader,
+        group_id: "g1".into(), priority: 10, epoch: 1, state: nervature::mesh_group::GroupRuntime::Leader,
         responsibilities: Default::default(), pending: vec![],
         preferred_leader_id: None,
     });
     leader_gate.begin_settle(std::time::Instant::now() - Duration::from_secs(20));
     leader_gate.settle(std::time::Instant::now());
     let epoch = leader_gate.epoch();
-    member_gate.apply_heartbeat(event_hub::mesh_group::Heartbeat {
+    member_gate.apply_heartbeat(nervature::mesh_group::Heartbeat {
         node_id: leader_id.clone(), name: "leader".into(), namespace: "leader".into(), public_url: leader_url.clone(),
-        group_id: "g1".into(), priority: 10, epoch, state: event_hub::mesh_group::GroupRuntime::Leader,
+        group_id: "g1".into(), priority: 10, epoch, state: nervature::mesh_group::GroupRuntime::Leader,
         responsibilities: Default::default(), pending: vec![],
         preferred_leader_id: None,
     });
 
     // create a pending key for the member's owner node
-    let key = event_hub::mesh_group::PendingKey {
+    let key = nervature::mesh_group::PendingKey {
         namespace: "member".into(),
         revision_id: "rev-pending-1".into(),
         owner_node_id: member_id.clone(),

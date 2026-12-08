@@ -1,10 +1,10 @@
-# Ephemeral Services (event-hub) — Design
+# Ephemeral Services (nervature) — Design
 
 ## Intent
-Allow event-hub to manage ephemeral docker services that sleep when unused and wake on access, independent of Sablier.
+Allow nervature to manage ephemeral docker services that sleep when unused and wake on access, independent of Sablier.
 
 ## Access signals (both)
-- **A (HTTP):** user HTTP request arrives at an event-hub gate port for the service. The gate records access, wakes the container if needed, proxies the request to `target_url`, and returns the response.
+- **A (HTTP):** user HTTP request arrives at a nervature gate port for the service. The gate records access, wakes the container if needed, proxies the request to `target_url`, and returns the response.
 - **B (hub usage):** hub activity in the service namespace (ingest, activity/pipeline triggers, config apply) records access and resets the idle timer; if idle it wakes the container.
 
 ## Idle action

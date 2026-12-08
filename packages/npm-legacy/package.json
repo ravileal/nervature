@@ -1,0 +1,38 @@
+{
+  "name": "@ravileal/event-hub",
+  "version": "0.0.0",
+  "description": "Deprecated: use @ravileal/nervature. Backward-compatible alias that re-exports the Nervature client.",
+  "private": false,
+  "deprecated": "use @ravileal/nervature",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ravileal/nervature.git",
+    "directory": "packages/npm-legacy"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "dependencies": {
+    "@ravileal/nervature": "^0.0.0"
+  }
+}

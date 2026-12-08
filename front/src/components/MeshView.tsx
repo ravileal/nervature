@@ -558,7 +558,7 @@ export default function MeshView() {
             </label>
             <label className="mesh-field">
               <span className="mesh-label">image (optional)</span>
-              <input className="input" value={releaseForm.image} onChange={(e) => setReleaseForm((p) => ({ ...p, image: e.target.value }))} placeholder="ghcr.io/ravileal/event-hub:..." />
+              <input className="input" value={releaseForm.image} onChange={(e) => setReleaseForm((p) => ({ ...p, image: e.target.value }))} placeholder="ghcr.io/ravileal/nervature:..." />
             </label>
             <label className="mesh-field">
               <span className="mesh-label">notes (optional)</span>

@@ -24,6 +24,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=build /app/target/release/nervature /usr/local/bin/nervature
+# Alias historico: permite `docker exec <hub> event-hub ...` dentro do container.
 COPY --from=build /app/target/release/event-hub /usr/local/bin/event-hub
 
 RUN mkdir -p /data
@@ -31,5 +33,5 @@ RUN mkdir -p /data
 ENV RUST_LOG=info
 EXPOSE 8095
 
-ENTRYPOINT ["event-hub"]
-CMD ["--port", "8095", "--db", "/data/event-hub.db"]
+ENTRYPOINT ["nervature"]
+CMD ["--port", "8095", "--db", "/data/nervature.db"]

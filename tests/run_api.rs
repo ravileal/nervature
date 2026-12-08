@@ -17,10 +17,10 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tower::ServiceExt;
 
-use event_hub::api::{router, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::destinations::{DeliveryContext, Executor, ExecutorConfig};
+use nervature::api::{router, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
 
 async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("criando diretorio temporario");
@@ -45,8 +45,11 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                nervature::destinations::ExecutorLimits::default(),
+            )),
         },
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         group: None,
     });
 
@@ -56,12 +59,12 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
         recarga,
         hmac_secret: None,
         routes: None,
-        fila: event_hub::fila::FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("cliente de probe"),
+        fila: nervature::fila::FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: Utc::now(),
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         executor: Some(ctx),
-        mesh: event_hub::mesh::MeshConfig::default(),
+        mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,
@@ -90,6 +93,9 @@ async fn run_returns_stdout_and_exit_code_of_the_command() {
     let app = app_local(pool.clone(), 20_000, 60_000);
 
     // `env` sem argumentos imprime o ambiente e sai 0. O env do child é exatamente o da entrega.
+    // O PATH do processo de teste é fixado para que um wrapper `env` do operador (ex.:
+    // ~/.local/bin/env) não seja resolvido no lugar de /usr/bin/env.
+    std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin");
     let (status, body) = post_run(app, r#"{"command":"env","event":{"a":1}}"#).await;
 
     assert_eq!(status, StatusCode::OK, "corpo: {body}");

@@ -39,6 +39,15 @@ jobs:
       - name: Pack tarball
         working-directory: packages/npm
         run: npm pack
+      - name: Pack legacy npm alias with resolved version
+        # release.yml injects the release version inside the publishing step;
+        # run the same injection here so CI cannot pass with a ^0.0.0 alias.
+        working-directory: packages/npm-legacy
+        run: |
+          V='9.9.9'
+          npm pkg set "version=$V" "dependencies.@ravileal/nervature=$V"
+          V="$V" python3 -c 'import json, os, sys; d = json.load(open("package.json")); sys.exit(0 if d["version"] == os.environ["V"] and d["dependencies"]["@ravileal/nervature"] == os.environ["V"] else 1)'
+          npm pack --dry-run
 
   sdk-python:
     name: SDK Python build and unit tests
@@ -54,6 +63,10 @@ jobs:
         run: pip install build
       - name: Build wheel and sdist
         run: python -m build --outdir packages/python/dist packages/python
+      - name: Build legacy Python alias wheel and sdist
+        # release.yml publishes canonical nervature and the deprecated
+        # full-event-hub alias; keep the shim buildable.
+        run: python -m build --outdir packages/python-legacy/dist packages/python-legacy
       - name: Install built wheel
         run: pip install packages/python/dist/*.whl
       - name: Unit tests from the installed package

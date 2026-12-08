@@ -1,6 +1,6 @@
 # M2e-a — detalhes da pipeline (diagrama + histórico rico)
 
-Data: 2026-12-06 · Repo: `event-hub` (front React)
+Data: 2026-12-06 · Repo: `nervature` (front React)
 
 ## Intenção
 

@@ -1,15 +1,18 @@
-# event-hub
+# Nervature
+O sistema nervoso da sua infraestrutura.
 
-[![npm version](https://img.shields.io/npm/v/@ravileal/event-hub)](https://www.npmjs.com/package/@ravileal/event-hub)
-[![PyPI version](https://img.shields.io/pypi/v/full-event-hub)](https://pypi.org/project/full-event-hub/)
-[![Python versions](https://img.shields.io/pypi/pyversions/full-event-hub)](https://pypi.org/project/full-event-hub/)
-[![CI](https://github.com/ravileal/event-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/ravileal/event-hub/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/ravileal/event-hub)
-![ghcr.io/event-hub](https://img.shields.io/badge/ghcr.io-event--hub-blue?logo=docker)
+[![npm version](https://img.shields.io/npm/v/@ravileal/nervature)](https://www.npmjs.com/package/@ravileal/nervature)
+[![PyPI version](https://img.shields.io/pypi/v/nervature)](https://pypi.org/project/nervature/)
+[![Python versions](https://img.shields.io/pypi/pyversions/nervature)](https://pypi.org/project/nervature/)
+[![CI](https://github.com/ravileal/nervature/actions/workflows/ci.yml/badge.svg)](https://github.com/ravileal/nervature/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/ravileal/nervature)
+![ghcr.io/nervature](https://img.shields.io/badge/ghcr.io-nervature-blue?logo=docker)
 
-POC de um hub de events por webhook em Rust + SQLite. Receives events, faz
-fan-out para N subscribers, delivery por HTTP com retry/backoff configurável por
-subscriber, registra attempts, e applies retenção com cleanup periódica.
+Nervature é um plano de controle distribuído em Rust + SQLite. Recebe sinais
+(eventos) por webhook, faz fan-out para subscribers, entrega por HTTP com
+retry/backoff configurável por subscriber, registra tentativas, agenda
+atividades, executa pipelines de deploy e sincroniza config declarativa entre
+nós.
 
 ## Stack
 
@@ -19,7 +22,7 @@ tracing, hmac/sha2/hex, chrono.
 ## Rodando
 
 ```bash
-cargo run --release -- --port 8095 --db ./event-hub.db
+cargo run --release --bin nervature -- --port 8095 --db ./event-hub.db
 ```
 
 Flags:
@@ -37,8 +40,8 @@ Flags:
 Docker:
 
 ```bash
-docker build -t event-hub .
-docker run --rm -p 8095:8095 -v "$PWD/data:/data" event-hub
+docker build -t nervature .
+docker run --rm -p 8095:8095 -v "$PWD/data:/data" nervature
 ```
 
 ## Endpoints
@@ -425,7 +428,7 @@ cada 6 h, no mesmo tick da retenção. Ligue com `--backup-dir` (disabled por
 padrão) e ajuste quantas cópias keep com `--backup-keep` (padrão 7):
 
 ```bash
-cargo run --release -- --db ./event-hub.db --backup-dir ./backups --backup-keep 7
+cargo run --release --bin nervature -- --db ./event-hub.db --backup-dir ./backups --backup-keep 7
 # backup: ./backups/event-hub-20260915-101530.db (128K)
 ```
 
@@ -476,22 +479,25 @@ A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
 
 ## Pacotes cliente
 
-Dois clientes finos para a API do hub (publicar um event, chamadas de admin) e
-para verificar a assinatura de delivery que os consumidores recebem
+Dois clientes finos para a API da Nervature (publicar um event, chamadas de
+admin) e para verificar a assinatura de delivery que os consumidores recebem
 (`X-Event-Hub-Signature` = HMAC-SHA256 do body cru, comparação em tempo
 constante). Ambos são publicados nos registries públicos pelo pipeline de
 release:
 
 ```bash
-npm install @ravileal/event-hub   # TypeScript, packages/npm
-pip install full-event-hub        # Python, packages/python
+npm install @ravileal/nervature   # TypeScript, packages/npm
+pip install nervature             # Python, packages/python
 ```
 
-A idempotência é enviada no header `X-Idempotency` (o hub ainda aceita a grafia
-legada `X-Idempotencia` para produtores antigos).
+Os nomes antigos dos dois pacotes são mantidos como aliases descontinuados por
+pelo menos uma release; a API exportada é a mesma.
 
-Os pacotes são releaseados com a **mesma versão** do hub/imagem: `event-hub==X.Y.Z`
-e `@ravileal/event-hub@X.Y.Z` significam o hub `X.Y.Z`.
+A idempotência é enviada no header `X-Idempotency` (a Nervature ainda aceita a
+grafia legada `X-Idempotencia` para produtores antigos).
+
+Os pacotes são releaseados com a **mesma versão** do binário/imagem:
+`nervature==X.Y.Z` e `@ravileal/nervature@X.Y.Z` significam a versão `X.Y.Z`.
 
 ## Tests
 

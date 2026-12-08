@@ -15,9 +15,9 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::json;
 
-use event_hub::db;
-use event_hub::proxy::{Bypass, CampoExtrair, ProxyConfig, RegraCaptura, RegraExtracao};
-use event_hub::proxy_server::{self, ProxyState};
+use nervature::db;
+use nervature::proxy::{Bypass, CampoExtrair, ProxyConfig, RegraCaptura, RegraExtracao};
+use nervature::proxy_server::{self, ProxyState};
 
 /// Banco temporario com o schema real. Nome unico por teste (threads no mesmo processo).
 async fn banco() -> sqlx::SqlitePool {

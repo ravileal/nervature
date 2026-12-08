@@ -5,7 +5,7 @@
 //!   2. a captura e' por rota, nao global
 //!   3. o TETO trunca — e o hash continua sendo o do corpo COMPLETO (senao nao serviria de prova)
 //!   4. corpo binario nao quebra (cai para base64)
-use event_hub::proxy::{ProxyConfig, RegraCaptura};
+use nervature::proxy::{ProxyConfig, RegraCaptura};
 
 fn cfg() -> ProxyConfig {
     ProxyConfig {

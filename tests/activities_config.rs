@@ -4,10 +4,10 @@
 //! declares, rewrites only what diverged, never touches `runs_count`/`next_run_at`/`last_run_at`/
 //! `status`, writes nothing on `dry_run` and, with `prune`, pauses (never deletes) the activity
 //! that left the file.
-use event_hub::db;
-use event_hub::models::ActivityFilter;
-use event_hub::provision;
-use event_hub::routes::EventsConfig;
+use nervature::db;
+use nervature::models::ActivityFilter;
+use nervature::provision;
+use nervature::routes::EventsConfig;
 use serde_json::json;
 use sqlx::SqlitePool;
 
@@ -65,14 +65,14 @@ fn filtro() -> ActivityFilter {
     }
 }
 
-async fn atividades(pool: &SqlitePool) -> Vec<event_hub::models::Activity> {
+async fn atividades(pool: &SqlitePool) -> Vec<nervature::models::Activity> {
     db::list_activities(pool, &filtro())
         .await
         .expect("list")
         .0
 }
 
-async fn atividade(pool: &SqlitePool, slug: &str) -> event_hub::models::Activity {
+async fn atividade(pool: &SqlitePool, slug: &str) -> nervature::models::Activity {
     atividades(pool)
         .await
         .into_iter()

@@ -1,9 +1,9 @@
 {
-  "name": "event-hub-front",
+  "name": "nervature-front",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "React front for the event hub dashboard. Builds to one self-contained HTML file (front/dist/dashboard.html).",
+  "description": "React front for the Nervature control plane dashboard. Builds to one self-contained HTML file (front/dist/dashboard.html).",
   "scripts": {
     "dev": "vite",
     "build": "vite build && node scripts/inline.mjs",

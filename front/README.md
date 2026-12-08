@@ -1,4 +1,4 @@
-# front — the event hub dashboard as a React app
+# front — the Nervature control plane dashboard as a React app
 
 The page that `src/dashboard.rs` embeds today is still `static/dashboard.html`
 (vanilla). This package is the replacement: React 18 + `@ravileal/ui`, built by

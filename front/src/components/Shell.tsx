@@ -56,7 +56,7 @@ export default function Shell({ hub, stats, error, view, onView, children }: She
               halo
               title={hub ? (hub.ok ? 'hub ok' : 'hub down') : 'hub not read yet'}
             />
-            <span className="hub-brand-name">Event Hub</span>
+            <span className="hub-brand-name">Nervature</span>
             {hub?.version ? (
               <Badge variant="outline" tone="neutral">
                 {`v${hub.version}`}

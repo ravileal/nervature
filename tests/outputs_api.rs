@@ -20,13 +20,13 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tower::ServiceExt;
 
-use event_hub::api::{router, AppState};
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::destinations::{DeliveryContext, Executor, ExecutorConfig};
-use event_hub::dispatcher;
-use event_hub::fila::FilaAviso;
-use event_hub::stream::StreamHub;
+use nervature::api::{router, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
+use nervature::dispatcher;
+use nervature::fila::FilaAviso;
+use nervature::stream::StreamHub;
 
 async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("criando diretorio temporario");
@@ -45,11 +45,11 @@ fn estado(pool: SqlitePool, stream: StreamHub) -> AppState {
         hmac_secret: None,
         routes: None,
         fila: FilaAviso::nova(),
-        http: event_hub::dashboard::probe_client().expect("cliente de probe"),
+        http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: Utc::now(),
         stream,
         executor: None,
-        mesh: event_hub::mesh::MeshConfig::default(),
+        mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,
@@ -117,6 +117,9 @@ fn ctx(stream: &StreamHub) -> Arc<DeliveryContext> {
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 60_000,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                nervature::destinations::ExecutorLimits::default(),
+            )),
         },
         stream: stream.clone(),
         group: None,
@@ -180,7 +183,7 @@ async fn ingerir(
     topic: &str,
     body: &str,
 ) -> i64 {
-    event_hub::service::ingest_event(pool, cache, None, topic, body.as_bytes(), None, None, "")
+    nervature::service::ingest_event(pool, cache, None, topic, body.as_bytes(), None, None, "")
         .await
         .expect("ingerindo event de origem")
         .id
@@ -521,7 +524,7 @@ async fn idempotency_key_impede_duplicata_no_replay() {
 
     // Mesmo event de origem e mesmo índice: a chave é a mesma, então um segundo ingest com ela
     // (o que um retry da entrega faria) devolve `duplicado` e não cria linha nova.
-    let aceito = event_hub::service::ingest_event(
+    let aceito = nervature::service::ingest_event(
         &pool,
         &SubscriberCache::new(),
         None,

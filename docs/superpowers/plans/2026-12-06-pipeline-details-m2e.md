@@ -42,7 +42,7 @@
 - [ ] Step 1: adicionar toggle Lista/Diagrama e painel de detalhe no modo diagrama.
 - [ ] Step 2: typecheck + test + build.
 - [ ] Step 3: verificar HTML contém `Pipelines` e marcadores do diagrama.
-- [ ] Step 4: prova viva: rebuild `event-hub:local`, restart do hub, aba visível com dados.
+- [ ] Step 4: prova viva: rebuild `nervature:local`, restart do hub, aba visível com dados.
 - [ ] Step 5: commit `feat(ui): ship the pipeline diagram`.
 
 ## Self-Review

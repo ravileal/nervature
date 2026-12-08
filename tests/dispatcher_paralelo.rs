@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use sqlx::SqlitePool;
 use std::time::Duration;
 
-use event_hub::db;
+use nervature::db;
 
 /// Banco temporario com o SCHEMA REAL (via `db::init`, que e' o mesmo caminho do hub).
 ///
@@ -89,7 +89,7 @@ async fn n_workers_nunca_pegam_a_mesma_entrega() {
         let acc = pegos.clone();
         tarefas.push(tokio::spawn(async move {
             loop {
-                let lote = event_hub::db::fetch_lote_deliveries(&p).await.unwrap();
+                let lote = nervature::db::fetch_lote_deliveries(&p).await.unwrap();
                 if lote.is_empty() {
                     break;
                 }

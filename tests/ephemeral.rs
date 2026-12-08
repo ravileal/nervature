@@ -1,6 +1,6 @@
-use event_hub::db;
-use event_hub::ephemeral::EphemeralManager;
-use event_hub::routes::{EphemeralServiceConfig, EventsConfig};
+use nervature::db;
+use nervature::ephemeral::EphemeralManager;
+use nervature::routes::{EphemeralServiceConfig, EventsConfig};
 
 async fn pool(name: &str) -> sqlx::SqlitePool {
     let path =

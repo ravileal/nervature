@@ -6,7 +6,7 @@
 //! ou passa a ser saida de rede. Os tres estao na lista de riscos do estudo.
 
 use std::collections::BTreeMap;
-use event_hub::proxy::{Bypass, ProxyConfig};
+use nervature::proxy::{Bypass, ProxyConfig};
 
 fn config() -> ProxyConfig {
     let mut destinations = BTreeMap::new();

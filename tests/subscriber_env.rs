@@ -1,10 +1,10 @@
 //! M2d — per-subscriber environment variables.
-use event_hub::db;
-use event_hub::destinations::command::env_do_executor;
-use event_hub::destinations::ExecutorConfig;
-use event_hub::models;
-use event_hub::provision;
-use event_hub::routes::EventsConfig;
+use nervature::db;
+use nervature::destinations::command::env_do_executor;
+use nervature::destinations::ExecutorConfig;
+use nervature::models;
+use nervature::provision;
+use nervature::routes::EventsConfig;
 use sqlx::SqlitePool;
 
 async fn pool_test(name: &str) -> SqlitePool {
@@ -112,6 +112,9 @@ async fn missing_env_name_does_not_fail_delivery() {
         scripts: String::new(),
         stack_dir: String::new(),
         run_timeout_max_ms: 60_000,
+        limits: std::sync::Arc::new(std::sync::RwLock::new(
+            nervature::destinations::ExecutorLimits::default(),
+        )),
     };
     let out = env_do_executor(&cfg, &[missing_name.clone()]);
     assert!(
@@ -142,6 +145,9 @@ fn global_env_forwarded_alongside_subscriber_env() {
         scripts: String::new(),
         stack_dir: String::new(),
         run_timeout_max_ms: 60_000,
+        limits: std::sync::Arc::new(std::sync::RwLock::new(
+            nervature::destinations::ExecutorLimits::default(),
+        )),
     };
     let out = env_do_executor(&cfg, &[sub_name.clone()]);
     assert!(out.iter().any(|(k, v)| k == &global_name && v == "gval"));

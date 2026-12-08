@@ -4,9 +4,9 @@
 //! `aplicar` upserts each pipeline by `slug`, re-enables the ones that come back, and disables
 //! (never deletes) the ones that left the file so the runs survive. A second boot with the same
 //! file must write nothing.
-use event_hub::db;
-use event_hub::provision;
-use event_hub::routes::EventsConfig;
+use nervature::db;
+use nervature::provision;
+use nervature::routes::EventsConfig;
 use sqlx::SqlitePool;
 
 const CONFIG: &str = r#"{
@@ -109,7 +109,7 @@ async fn primeira_passada_cria_e_a_segunda_nao_mexe() {
     assert!(!capture.docker);
     assert_eq!(
         capture.outputs,
-        vec![event_hub::outputs::OutputSink {
+        vec![nervature::outputs::OutputSink {
             kind: "event".to_string(),
             topic: "pipeline.deployable".to_string(),
         }]

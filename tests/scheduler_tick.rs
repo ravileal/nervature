@@ -15,13 +15,13 @@ use std::time::{Duration as StdDuration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use event_hub::cache::SubscriberCache;
-use event_hub::db;
-use event_hub::destinations::{DeliveryContext, Executor, ExecutorConfig};
-use event_hub::dispatcher;
-use event_hub::fila::FilaAviso;
-use event_hub::models::{ActivitySchedule, NewActivityRequest, NewSubscriberRequest};
-use event_hub::scheduler;
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
+use nervature::dispatcher;
+use nervature::fila::FilaAviso;
+use nervature::models::{ActivitySchedule, NewActivityRequest, NewSubscriberRequest};
+use nervature::scheduler;
 
 // ---------------------------------------------------------------------------------------------
 // Harness.
@@ -198,8 +198,11 @@ fn spawn_dispatcher(pool: &SqlitePool, fila: FilaAviso) {
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 60_000,
+            limits: std::sync::Arc::new(std::sync::RwLock::new(
+                nervature::destinations::ExecutorLimits::default(),
+            )),
         },
-        stream: event_hub::stream::StreamHub::new(),
+        stream: nervature::stream::StreamHub::new(),
         group: None,
     });
 
@@ -523,7 +526,7 @@ async fn tick_with_nothing_due_returns_zero_and_touches_nothing() -> Result<()> 
 
 #[tokio::test]
 async fn gated_tick_holds_slots_while_idle_fires_after_wake_and_sleeps_after_timeout() -> Result<()> {
-    use event_hub::mesh_group::{GroupGate, GroupRuntime, Heartbeat, WakeReason, WakeRequest};
+    use nervature::mesh_group::{GroupGate, GroupRuntime, Heartbeat, WakeReason, WakeRequest};
 
     let (pool, _dir) = pool_temporario().await;
     db::create_topic(&pool, "anime.scan", None).await?;
@@ -531,11 +534,11 @@ async fn gated_tick_holds_slots_while_idle_fires_after_wake_and_sleeps_after_tim
     // Idle member gate (priority 200) under a leader at epoch 3, timeout 30s.
     let t0 = Instant::now();
     let gate = GroupGate::new(
-        event_hub::mesh::MeshGroupConfig {
+        nervature::mesh::MeshGroupConfig {
             group_id: Some("host-1".into()),
             priority: 200,
             idle_timeout_secs: 30,
-            ..event_hub::mesh::MeshGroupConfig::default()
+            ..nervature::mesh::MeshGroupConfig::default()
         },
         "member-1".into(),
         "ns-member-1".into(),
