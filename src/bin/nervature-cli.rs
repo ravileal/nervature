@@ -1,0 +1,772 @@
+//! CLI fino sobre a API do Nervature. Ver spec `docs/superpowers/specs/2026-12-08-cli-fino-design.md`.
+
+use anyhow::Result;
+use clap::{CommandFactory, Parser, Subcommand};
+use std::collections::BTreeSet;
+
+/// Renderiza o diff determinístico entre duas versões do arquivo de config.
+fn render_diff(namespace: &str, before: &str, after: &str) -> Result<String> {
+    let old = lines(before)?;
+    let new = lines(after)?;
+    let mut out = format!("# namespace: {namespace}\n");
+    for (section, prefix) in [
+        ("topics", "topic:"),
+        ("activities", "activity:"),
+        ("pipelines", "pipeline:"),
+    ] {
+        let removed: Vec<_> = old
+            .iter()
+            .filter(|line| line.starts_with(&prefix) && !new.contains(*line))
+            .collect();
+        let added: Vec<_> = new
+            .iter()
+            .filter(|line| line.starts_with(&prefix) && !old.contains(*line))
+            .collect();
+        if removed.is_empty() && added.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("## {section}\n"));
+        for line in removed {
+            out.push_str(&format!("- {line}\n"));
+        }
+        for line in added {
+            out.push_str(&format!("+ {line}\n"));
+        }
+    }
+    Ok(redact_text(&out))
+}
+
+/// Converte um arquivo de config em linhas estáveis e ordenadas por seção.
+fn lines(text: &str) -> Result<BTreeSet<String>> {
+    if text.trim().is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let cfg = nervature::repo_config::parse(text)?;
+    let value = serde_json::to_value(cfg)?;
+    let mut out = BTreeSet::new();
+    if let Some(topics) = value.get("topics").and_then(|v| v.as_object()) {
+        for name in topics.keys() {
+            out.insert(format!("topic:{name}"));
+        }
+    }
+    for section in ["activities", "pipelines"] {
+        if let Some(items) = value.get(section).and_then(|v| v.as_array()) {
+            for (index, item) in items.iter().enumerate() {
+                let name = item
+                    .get("name")
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("#{index}"));
+                out.insert(format!("{section}:{name}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Erro de CLI com código de saída explícito (0 ok, 1 geral, 2 uso, 3 config inválida, 4 rede).
+#[derive(Debug)]
+struct CliError {
+    code: i32,
+    message: String,
+}
+
+/// Validação local: não existe `/config/validate`, nada é enviado ao hub.
+/// O namespace alvo é passado por `--namespace`; falha vem antes de qualquer diff.
+fn validate_text(text: &str, namespace: &str) -> Result<(), CliError> {
+    // O parse já prefixa com "invalid config:"; não duplicar.
+    let cfg = nervature::repo_config::parse(text).map_err(|err| CliError {
+        code: 3,
+        message: err.to_string(),
+    })?;
+    nervature::repo_config::validate(&cfg, namespace).map_err(|err| CliError {
+        code: 3,
+        message: format!("invalid config: {err}"),
+    })?;
+    Ok(())
+}
+
+/// Base padrão é o hub host; nunca 8095 (porta do binário hub).
+fn default_base_url() -> String {
+    "http://127.0.0.1:8097".to_string()
+}
+
+/// Corpo enviado a /config/plan e /config/apply. Plan usa dry_run=true; prune é sempre false.
+fn config_body(namespace: &str, config: &str, dry_run: bool) -> serde_json::Value {
+    serde_json::json!({
+        "namespace": namespace,
+        "config": config,
+        "dry_run": dry_run,
+        "prune": false,
+    })
+}
+
+/// GET ou POST JSON com timeout; falha de rede/HTTP vira código 4. Token nunca entra na mensagem.
+async fn request_json(
+    base_url: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+    token: Option<&str>,
+) -> Result<serde_json::Value, CliError> {
+    let url = format!("{}{path}", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|err| CliError {
+            code: 4,
+            message: format!("network error: {err}"),
+        })?;
+    let mut request = match body {
+        Some(value) => client.post(&url).json(&value),
+        None => client.get(&url),
+    };
+    if let Some(secret) = token {
+        request = request.header("x-mesh-token", secret);
+    }
+    let response = request.send().await.map_err(|err| CliError {
+        code: 4,
+        message: format!("network error: {err}"),
+    })?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CliError {
+            code: 4,
+            message: http_error_message(status, &text, token),
+        });
+    }
+    serde_json::from_str(&text).map_err(|err| CliError {
+        code: 1,
+        message: format!("invalid JSON response: {err}"),
+    })
+}
+
+const REDACTED: &str = "***REDACTED***";
+
+const SENSITIVE_KEYS: &[&str] = &[
+    "secret",
+    "token",
+    "password",
+    "api_key",
+    "apikey",
+    "secret_value",
+];
+
+/// Mesma regra de `repo_config`: campos sensíveis nunca saem em texto/JSON.
+fn is_sensitive(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    SENSITIVE_KEYS.iter().any(|sensitive| *sensitive == key.as_str())
+}
+
+/// Lista explícita: sufixos genéricos (`*_at`, `*_time`, `*_date`) também
+/// descartariam campos estáveis como `format`; só chaves voláteis medidas em
+/// `/status` e `/config/status` entram aqui.
+const VOLATILE_KEYS: &[&str] = &[
+    "checked_at",
+    "started_at",
+    "last_run_at",
+    "next_run_at",
+    "last_event_at",
+    "created_at",
+    "updated_at",
+    "timestamp",
+    "uptime_s",
+];
+
+fn is_volatile(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    VOLATILE_KEYS.iter().any(|volatile| *volatile == key.as_str())
+}
+
+fn redact_json(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, item) in map {
+                // M6: qualquer tipo de valor sensível é substituído, não só strings.
+                let redacted = if is_sensitive(key) {
+                    Value::String(REDACTED.to_string())
+                } else {
+                    redact_json(item)
+                };
+                out.insert(key.clone(), redacted);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// Ordena chaves e remove timestamps para que a mesma entrada produza bytes idênticos.
+fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                if is_volatile(key) {
+                    continue;
+                }
+                out.insert(key.clone(), canonical_json(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// M5: redação também quando a chave sensível está embutida no nome
+/// (`topic:foo.secret=Bearer abc`) ou após sinais de diff.
+fn redact_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    for key in SENSITIVE_KEYS {
+        let mut from = 0;
+        while let Some(relative) = lower[from..].find(key) {
+            let index = from + relative;
+            let before_ok = index == 0
+                || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+            let after_index = index + key.len();
+            let after_ok = after_index >= bytes.len()
+                || matches!(bytes[after_index], b':' | b'=' | b' ' | b'\t' | b'/' | b'.' | b',');
+            if before_ok && after_ok {
+                let tail = &line[after_index..];
+                let value = tail.trim_start_matches(|c: char| {
+                    c == ':' || c == '=' || c == ' ' || c == '\t'
+                });
+                if !value.is_empty() {
+                    let lead = &tail[..tail.len() - value.len()];
+                    return format!("{}{}{}", &line[..after_index], lead, REDACTED);
+                }
+            }
+            from = index + 1;
+        }
+    }
+    line.to_string()
+}
+
+/// Redação em linhas, usada no diff textual e em mensagens de erro HTTP.
+fn redact_text(text: &str) -> String {
+    let mut out = text
+        .lines()
+        .map(redact_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Versão estruturada e determinística do diff.
+fn json_diff(namespace: &str, before: &str, after: &str) -> Result<serde_json::Value> {
+    let old = lines(before)?;
+    let new = lines(after)?;
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "namespace".to_string(),
+        serde_json::Value::String(namespace.to_string()),
+    );
+    for (section, prefix) in [
+        ("topics", "topic:"),
+        ("activities", "activity:"),
+        ("pipelines", "pipeline:"),
+    ] {
+        let added: Vec<_> = new
+            .iter()
+            .filter(|line| line.starts_with(prefix) && !old.contains(*line))
+            .cloned()
+            .collect();
+        let removed: Vec<_> = old
+            .iter()
+            .filter(|line| line.starts_with(prefix) && !new.contains(*line))
+            .cloned()
+            .collect();
+        out.insert(
+            section.to_string(),
+            serde_json::json!({ "added": added, "removed": removed }),
+        );
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// Formatação única usada por toda a saída: redige e canonicaliza `--json`.
+fn format_json(value: &serde_json::Value, compact: bool) -> String {
+    let value = redact_json(value);
+    if compact {
+        serde_json::to_string(&canonical_json(&value)).unwrap_or_default()
+    } else {
+        serde_json::to_string_pretty(&value).unwrap_or_default()
+    }
+}
+
+/// Call site real de produção: `config plan` sempre emite diff + relatório.
+fn plan_output(
+    namespace: &str,
+    before: &str,
+    after: &str,
+    report: &serde_json::Value,
+    compact: bool,
+) -> Result<String> {
+    let diff_text = render_diff(namespace, before, after)?;
+    if compact {
+        let output = serde_json::json!({
+            "namespace": namespace,
+            "diff": json_diff(namespace, before, after)?,
+            "report": report,
+        });
+        Ok(format_json(&output, true))
+    } else {
+        Ok(format!("{diff_text}\n{}", format_json(report, false)))
+    }
+}
+
+/// M10: mensagem de erro HTTP expõe só o campo `error`, sanitizado.
+fn http_error_message(status: reqwest::StatusCode, text: &str, token: Option<&str>) -> String {
+    let mut reason = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => value
+            .get("error")
+            .and_then(|error| error.as_str())
+            .unwrap_or("request failed")
+            .to_string(),
+        Err(_) => "non-JSON response".to_string(),
+    };
+    reason = redact_text(&reason);
+    if let Some(secret) = token {
+        if !secret.is_empty() {
+            reason = reason.replace(secret, REDACTED);
+        }
+    }
+    format!("HTTP {status}: {reason}")
+}
+
+fn print_json(value: &serde_json::Value, compact: bool) {
+    println!("{}", format_json(value, compact));
+}
+
+#[derive(Parser)]
+#[command(name = "nervature-cli", version, about = "CLI fino sobre a API do Nervature")]
+struct Cli {
+    /// Base URL do hub (padrão: http://127.0.0.1:8097)
+    #[arg(long, global = true)]
+    base_url: Option<String>,
+    /// Token de mesh (preferência: NERVATURE_TOKEN)
+    #[arg(long, global = true)]
+    token: Option<String>,
+    /// Saída JSON compacta
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// Debug manual: `token` nunca entra em saída de diagnóstico.
+impl std::fmt::Debug for Cli {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cli")
+            .field("base_url", &self.base_url)
+            .field("json", &self.json)
+            .field("command", &self.command)
+            .finish()
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Operações do hub
+    Hub {
+        #[command(subcommand)]
+        command: HubCommand,
+    },
+    /// Operações de config versionada
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HubCommand {
+    /// GET /status (dashboard do hub)
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// POST /config/plan — sempre dry-run, nunca prune
+    Plan {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        namespace: String,
+        /// Config atual para calcular o diff (se ausente, diff parte do vazio)
+        #[arg(long)]
+        baseline: Option<std::path::PathBuf>,
+    },
+    /// POST /config/apply
+    Apply {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        namespace: String,
+    },
+    /// POST /config/rollback
+    Rollback {
+        #[arg(long)]
+        namespace: String,
+    },
+    /// GET /config/status
+    Status,
+    /// Validação local (sem endpoint no hub)
+    Validate {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        namespace: String,
+    },
+}
+
+fn resolve_base_url(cli: &Cli) -> String {
+    cli.base_url
+        .clone()
+        .or_else(|| std::env::var("NERVATURE_URL").ok())
+        .unwrap_or_else(default_base_url)
+}
+
+/// NERVATURE_TOKEN (preferido) ou --token; nunca impresso em stdout/stderr.
+fn resolve_token(cli: &Cli) -> Option<String> {
+    std::env::var("NERVATURE_TOKEN").ok().or_else(|| cli.token.clone())
+}
+
+fn read_config(file: &std::path::Path) -> Result<String, CliError> {
+    std::fs::read_to_string(file).map_err(|err| CliError {
+        code: 1,
+        message: format!("cannot read {}: {err}", file.display()),
+    })
+}
+
+async fn run(cli: Cli) -> Result<(), CliError> {
+    let base = resolve_base_url(&cli);
+    let token = resolve_token(&cli);
+    let compact = cli.json;
+    match cli.command {
+        Command::Hub { command } => match command {
+            HubCommand::Status => {
+                let value = request_json(&base, "/status", None, token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
+            }
+        },
+        Command::Config { command } => match command {
+            ConfigCommand::Validate { file, namespace } => {
+                validate_text(&read_config(&file)?, &namespace)
+            }
+            ConfigCommand::Plan {
+                file,
+                namespace,
+                baseline,
+            } => {
+                let text = read_config(&file)?;
+                validate_text(&text, &namespace)?;
+                let before = match baseline {
+                    Some(path) => read_config(&path)?,
+                    None => String::new(),
+                };
+                let body = config_body(&namespace, &text, true);
+                let value = request_json(&base, "/config/plan", Some(body), token.as_deref()).await?;
+                let output = plan_output(&namespace, &before, &text, &value, compact)
+                    .map_err(|err| CliError {
+                        code: 1,
+                        message: format!("diff error: {err}"),
+                    })?;
+                println!("{output}");
+                Ok(())
+            }
+            ConfigCommand::Apply { file, namespace } => {
+                let text = read_config(&file)?;
+                validate_text(&text, &namespace)?;
+                let body = config_body(&namespace, &text, false);
+                let value = request_json(&base, "/config/apply", Some(body), token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
+            }
+            ConfigCommand::Rollback { namespace } => {
+                let body = serde_json::json!({ "namespace": namespace });
+                let value =
+                    request_json(&base, "/config/rollback", Some(body), token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
+            }
+            ConfigCommand::Status => {
+                let value = request_json(&base, "/config/status", None, token.as_deref()).await?;
+                print_json(&value, compact);
+                Ok(())
+            }
+        },
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run(Cli::parse()).await {
+        eprintln!("{}", err.message);
+        std::process::exit(err.code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BEFORE: &str =
+        "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n  anime.legacy: {}\n";
+    const AFTER: &str =
+        "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n  anime.registry: {}\n";
+
+    #[test]
+    fn diff_renderer_shows_namespace_sections_and_signals() {
+        let out = render_diff("anime2", BEFORE, AFTER).expect("diff");
+        assert!(out.contains("# namespace: anime2"), "falta o namespace: {out}");
+        assert!(out.contains("## topics"), "falta a seção topics: {out}");
+        assert!(out.contains("+ topic:anime.registry"), "falta o sinal +: {out}");
+        // M1: caminho de remoção afirmado com um topic que existe no BEFORE e não no AFTER.
+        assert!(out.contains("- topic:anime.legacy"), "falta o sinal -: {out}");
+        // M2: negativa real — anime.legacy existe no BEFORE, some no AFTER e não pode ser adicionado.
+        assert!(
+            !out.contains("+ topic:anime.legacy"),
+            "tópico removido não pode aparecer como adicionado: {out}"
+        );
+        // Inalterado não entra no diff em nenhum sinal.
+        assert!(
+            !out.contains("topic:anime.downloaded"),
+            "tópico inalterado não pode aparecer: {out}"
+        );
+        // Determinismo: remoções vêm antes das adições dentro da seção.
+        let removed_at = out.find("- topic:anime.legacy").expect("linha -");
+        let added_at = out.find("+ topic:anime.registry").expect("linha +");
+        assert!(removed_at < added_at, "ordem não determinística: {out}");
+    }
+
+    const VALID: &str =
+        "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n";
+
+    #[test]
+    fn validate_accepts_matching_namespace() {
+        assert!(validate_text(VALID, "anime2").is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_namespace_mismatch_with_exit_code_3() {
+        let err = validate_text(VALID, "outro").expect_err("namespace divergente deve falhar");
+        assert_eq!(err.code, 3, "código de config inválida: {}", err.message);
+        assert!(err.message.contains("namespace mismatch"), "erro claro: {}", err.message);
+    }
+
+    #[test]
+    fn validate_rejects_invalid_config_with_exit_code_3() {
+        let err = validate_text("version: 2\nnamespace: anime2\n", "anime2")
+            .expect_err("config com versão inválida deve falhar");
+        assert_eq!(err.code, 3, "código de config inválida: {}", err.message);
+    }
+
+    #[test]
+    fn usage_error_is_rejected_with_clap_code_2() {
+        let err = Cli::try_parse_from(["nervature-cli", "config", "bogus"])
+            .expect_err("subcomando inexistente deve falhar");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        assert!(err.use_stderr(), "erro de uso deve ir para stderr");
+    }
+
+    #[test]
+    fn help_describes_every_command() {
+        let help = Cli::command().render_help().to_string();
+        let mut root = Cli::command();
+        let config_help = root
+            .find_subcommand_mut("config")
+            .expect("config é subcomando")
+            .render_help()
+            .to_string();
+        let both = format!("{help}\n{config_help}");
+        for token in ["hub", "config", "plan", "apply", "rollback", "validate", "status"] {
+            assert!(both.contains(token), "--help não documenta {token}");
+        }
+    }
+
+    #[test]
+    fn plan_body_is_always_dry_run_and_never_prunes() {
+        let body = config_body("anime2", "version: 1\n", true);
+        assert_eq!(body["namespace"], "anime2");
+        assert_eq!(body["config"], "version: 1\n");
+        assert_eq!(body["dry_run"], true, "/config/plan é sempre dry-run");
+        assert_eq!(body["prune"], false, "/config/plan nunca prune");
+    }
+
+    #[tokio::test]
+    async fn invalid_base_url_maps_to_network_code_4_without_leaking_token() {
+        let err = request_json("not a url", "/status", None, Some("TOKEN_SEGREDO"))
+            .await
+            .expect_err("base URL inválida deve falhar");
+        assert_eq!(err.code, 4, "código de rede/HTTP: {}", err.message);
+        assert!(
+            !err.message.contains("TOKEN_SEGREDO"),
+            "token vazou na mensagem: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn validate_does_not_double_prefix_parse_errors() {
+        // M3: repo_config::parse já prefixa; o CLI não pode repetir "invalid config:".
+        let err = validate_text("{", "anime2").expect_err("JSON inválido deve falhar");
+        assert_eq!(err.code, 3, "código de config inválida: {}", err.message);
+        assert!(err.message.starts_with("invalid config:"), "{}", err.message);
+        assert!(
+            !err.message.contains("invalid config: invalid config:"),
+            "prefixo duplicado: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn json_output_is_deterministic_and_drops_volatile_keys() {
+        let raw = serde_json::json!({
+            "hub": {"checked_at": "2026-12-08T18:00:00Z", "name": "host"},
+            "stats": {"attempts_total": 7, "last_event_at": "2026-12-08T18:01:00Z"},
+            "z": 1,
+            "a": 2
+        });
+        let first = serde_json::to_string(&canonical_json(&redact_json(&raw))).unwrap();
+        let second = serde_json::to_string(&canonical_json(&redact_json(&raw))).unwrap();
+        assert_eq!(first, second, "mesma entrada deve gerar bytes idênticos");
+        assert!(!first.contains("checked_at"), "timestamp vazou: {first}");
+        assert!(!first.contains("last_event_at"), "timestamp vazou: {first}");
+        assert!(first.contains("attempts_total"), "campo estável removido: {first}");
+        assert!(first.find("\"a\"") < first.find("\"z\""), "chaves não ordenadas: {first}");
+    }
+
+    #[test]
+    fn secret_is_redacted_in_json() {
+        let raw = serde_json::json!({
+            "secret": "Bearer abc",
+            "nested": {"token": "abc123", "safe": "ok"}
+        });
+        let out = redact_json(&raw).to_string();
+        assert!(!out.contains("Bearer abc"), "secret vazou: {out}");
+        assert!(!out.contains("abc123"), "token vazou: {out}");
+        assert!(out.contains("REDACTED"), "sem marcação de redação: {out}");
+    }
+
+    #[test]
+    fn secret_is_redacted_in_diff_text() {
+        let out = redact_text("secret: Bearer abc\ntoken: abc123\n");
+        assert!(!out.contains("Bearer abc"), "secret vazou: {out}");
+        assert!(!out.contains("abc123"), "token vazou: {out}");
+        assert!(out.contains("REDACTED"), "sem marcação de redação: {out}");
+    }
+
+    #[test]
+    fn json_diff_has_stable_keys_and_is_repeatable() {
+        let first = json_diff("anime2", BEFORE, AFTER).expect("json diff");
+        let second = json_diff("anime2", BEFORE, AFTER).expect("json diff");
+        assert_eq!(first.to_string(), second.to_string());
+        assert_eq!(first["namespace"], "anime2");
+        for key in ["topics", "activities", "pipelines"] {
+            assert!(first.get(key).is_some(), "falta a chave {key}");
+        }
+    }
+
+    #[test]
+    fn plan_and_apply_bodies_are_not_interchangeable() {
+        let plan = config_body("anime2", "version: 1\n", true);
+        let apply = config_body("anime2", "version: 1\n", false);
+        assert_ne!(plan, apply, "plan e apply não podem ser o mesmo pedido");
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(apply["dry_run"], false);
+        assert_eq!(plan["prune"], false);
+        assert_eq!(apply["prune"], false);
+    }
+
+    #[test]
+    fn cli_debug_never_exposes_token() {
+        let cli = Cli::try_parse_from([
+            "nervature-cli",
+            "--token",
+            "TOKEN_SEGREDO",
+            "hub",
+            "status",
+        ])
+        .expect("cli válida");
+        let debug = format!("{cli:?}");
+        assert!(!debug.contains("TOKEN_SEGREDO"), "Debug vazou token: {debug}");
+    }
+
+    #[test]
+    fn plan_output_emits_diff_in_production_path() {
+        let report = serde_json::json!({"namespace": "anime2", "dry_run": true, "changed": false});
+        let out = plan_output("anime2", BEFORE, AFTER, &report, false).expect("saída do plan");
+        assert!(out.contains("# namespace: anime2"), "diff ausente: {out}");
+        assert!(out.contains("+ topic:anime.registry"), "adição ausente: {out}");
+        assert!(out.contains("- topic:anime.legacy"), "remoção ausente: {out}");
+        assert!(out.contains("\"dry_run\": true"), "relatório ausente: {out}");
+    }
+
+    #[test]
+    fn plan_output_json_emits_structured_diff() {
+        let report = serde_json::json!({"changed": false});
+        let out = plan_output("anime2", BEFORE, AFTER, &report, true).expect("saída json");
+        assert!(out.contains("\"topics\""), "diff estruturado ausente: {out}");
+        assert!(out.contains("\"added\""), "lista added ausente: {out}");
+        assert!(out.contains("\"removed\""), "lista removed ausente: {out}");
+    }
+
+    #[test]
+    fn redact_text_covers_secrets_embedded_in_names() {
+        let out = redact_text("+ topic:foo.secret=Bearer abc\n- activity:token:abc123\n");
+        assert!(!out.contains("Bearer abc"), "secret embutido vazou: {out}");
+        assert!(!out.contains("abc123"), "token embutido vazou: {out}");
+        assert!(out.contains("REDACTED"), "sem redação: {out}");
+    }
+
+    #[test]
+    fn redact_json_redacts_non_string_values() {
+        let raw = serde_json::json!({"token": 12345, "secret": {"k": "v"}, "safe": 1});
+        let out = redact_json(&raw).to_string();
+        assert!(!out.contains("12345"), "número sensível vazou: {out}");
+        assert!(!out.contains("\"v\""), "objeto sensível vazou: {out}");
+        assert!(out.contains("\"safe\":1"), "campo seguro alterado: {out}");
+    }
+
+    #[test]
+    fn json_output_bytes_match_for_same_stable_keys() {
+        let first = serde_json::json!({"hub": {"checked_at": "1", "name": "host"}, "n": 1});
+        let second = serde_json::json!({"hub": {"checked_at": "2", "name": "host"}, "n": 1});
+        assert_eq!(
+            format_json(&first, true),
+            format_json(&second, true),
+            "--json real não foi determinístico"
+        );
+    }
+
+    #[test]
+    fn volatile_allowlist_preserves_stable_keys() {
+        let raw = serde_json::json!({"format": "yaml", "checked_at": "1", "uptime_s": 9});
+        let out = format_json(&raw, true);
+        assert!(out.contains("\"format\":\"yaml\""), "chave estável removida: {out}");
+        assert!(!out.contains("checked_at"), "timestamp vazou: {out}");
+        assert!(!out.contains("uptime_s"), "uptime muda entre execuções: {out}");
+    }
+
+    #[test]
+    fn http_error_sanitizes_token_in_body() {
+        let err = http_error_message(
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{\"error\":\"bad TOKEN_SEGREDO\"}",
+            Some("TOKEN_SEGREDO"),
+        );
+        assert!(!err.contains("TOKEN_SEGREDO"), "token vazou: {err}");
+        assert!(err.contains("***REDACTED***"), "sem redação: {err}");
+    }
+}
