@@ -3,7 +3,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
-use serde_json::{json, Value};
+use serde_json::Value;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 
 use nervature::api::{self, AppState};
+use nervature::api_agent_chat::set_lag_delay_for_tests;
 use nervature::cache::SubscriberCache;
 use nervature::db;
 use nervature::mesh;
@@ -96,13 +97,22 @@ async fn read_ws_frame(stream: &mut TcpStream) -> (u8, String) {
 async fn send_ws_text(stream: &mut TcpStream, text: &str) {
     let payload = text.as_bytes();
     let mask = [1u8, 2u8, 3u8, 4u8];
-    let mut frame = vec![0x81u8, 0x80 | payload.len() as u8];
+    let mut frame = vec![0x81u8];
+    if payload.len() < 126 {
+        frame.push(0x80 | payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
     frame.extend_from_slice(&mask);
     frame.extend(payload.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
     stream.write_all(&frame).await.expect("texto enviado");
 }
 
-async fn connect_ws(app: &Router) -> TcpStream {
+async fn connect_ws_on(app: &Router, channel: &str) -> TcpStream {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server_app = app.clone();
@@ -111,7 +121,7 @@ async fn connect_ws(app: &Router) -> TcpStream {
     });
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let request = format!(
-        "GET /agent-chat/geral/ws?name=agent&limit=50 HTTP/1.1\r\n\
+        "GET /agent-chat/{channel}/ws?name=agent&limit=50 HTTP/1.1\r\n\
          Host: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
          x-mesh-token: {TOKEN}\r\n\r\n"
@@ -120,6 +130,10 @@ async fn connect_ws(app: &Router) -> TcpStream {
     let handshake = read_upgrade_response(&mut stream).await;
     assert!(handshake.starts_with("HTTP/1.1 101"), "handshake: {handshake}");
     stream
+}
+
+async fn connect_ws(app: &Router) -> TcpStream {
+    connect_ws_on(app, "geral").await
 }
 
 #[tokio::test]
@@ -183,8 +197,19 @@ async fn ws_upgrade_delivers_contract_broadcast_and_pong() {
     assert!(hello["payload"].get("last_id").is_some(), "last_id dentro de payload");
 
     let (_, history_text) = read_ws_frame(&mut stream).await;
-    assert!(serde_json::from_str::<Value>(&history_text)
-        .expect("history JSON")
+    let history: Value = serde_json::from_str(&history_text).expect("history JSON");
+    assert!(history.is_array());
+    for row in history.as_array().expect("array") {
+        assert_contract(row, "history");
+    }
+
+    // C2: segundo socket no MESMO canal; o broadcast precisa chegar aos dois.
+    let mut peer = connect_ws(&app).await;
+    let (_, peer_hello) = read_ws_frame(&mut peer).await;
+    assert_contract(&serde_json::from_str::<Value>(&peer_hello).expect("peer hello"), "peer hello");
+    let (_, peer_history) = read_ws_frame(&mut peer).await;
+    assert!(serde_json::from_str::<Value>(&peer_history)
+        .expect("peer history")
         .is_array());
 
     send_ws_text(&mut stream, r#"{"type": "ping"}"#).await;
@@ -193,14 +218,18 @@ async fn ws_upgrade_delivers_contract_broadcast_and_pong() {
     assert_contract(&pong, "pong");
     assert_eq!(pong["type"], "pong", "ping com espaço gerou pong: {pong_text}");
 
-    // broadcast ao próprio remetente, com o contrato completo
     send_ws_text(&mut stream, r#"{"type": "msg", "text": "ola"}"#).await;
-    let (_, broadcast_text) = read_ws_frame(&mut stream).await;
-    let broadcast: Value = serde_json::from_str(&broadcast_text).expect("broadcast JSON");
-    assert_contract(&broadcast, "broadcast");
-    assert_eq!(broadcast["type"], "msg");
-    assert_eq!(broadcast["from"], "agent");
-    assert!(broadcast["id"].as_i64().is_some_and(|id| id > 0));
+    let mut ids = Vec::new();
+    for (label, receiver) in [("remetente", &mut stream), ("par", &mut peer)] {
+        let (_, broadcast_text) = read_ws_frame(receiver).await;
+        let broadcast: Value = serde_json::from_str(&broadcast_text).expect("broadcast JSON");
+        assert_contract(&broadcast, label);
+        assert_eq!(broadcast["type"], "msg", "{label}: {broadcast_text}");
+        assert_eq!(broadcast["from"], "agent");
+        assert!(broadcast["id"].as_i64().is_some_and(|id| id > 0));
+        ids.push(broadcast["id"].as_i64().expect("id"));
+    }
+    assert_eq!(ids[0], ids[1], "remetente e par devem ver o mesmo id");
 }
 
 #[tokio::test]
@@ -225,4 +254,36 @@ async fn ws_db_failure_is_structured_error_message() {
     assert_contract(&value, "error");
     assert_eq!(value["type"], "error");
     assert!(!text.to_ascii_lowercase().contains("sqlite"), "detalhe cru: {text}");
+}
+
+#[tokio::test]
+async fn lagged_subscriber_gets_structured_error_message() {
+    let (app, _dir) = setup().await;
+    // Atraso injetado só no canal `lagtest`: o loop consome o broadcast devagar
+    // e o receiver do broadcast fica Lagged.
+    set_lag_delay_for_tests(50);
+    let mut stream = connect_ws_on(&app, "lagtest").await;
+    let (_, hello_text) = read_ws_frame(&mut stream).await;
+    assert_contract(&serde_json::from_str::<Value>(&hello_text).expect("hello"), "hello");
+    let (_, _history_text) = read_ws_frame(&mut stream).await;
+
+    for id in 0..300 {
+        send_ws_text(&mut stream, &format!(r#"{{"type":"msg","text":"m{id}"}}"#)).await;
+    }
+    let mut found = false;
+    for _ in 0..1000 {
+        let result = tokio::time::timeout(Duration::from_secs(2), read_ws_frame(&mut stream)).await;
+        let Ok((_, text)) = result else { break };
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if value["type"].as_str() == Some("error") {
+            assert_contract(&value, "Lagged error");
+            found = true;
+            break;
+        }
+    }
+    set_lag_delay_for_tests(0);
+    assert!(found, "Lagged não gerou type:error estruturado");
 }

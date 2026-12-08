@@ -12,7 +12,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use tracing::info;
 
 use crate::agent_chat::{validate_channel, AgentChatHub, ChatError};
@@ -22,6 +24,13 @@ use crate::db::agent_chat::AgentChatStore;
 const MAX_CONNECTIONS: usize = 20;
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
+
+/// Atraso injetado ONLY no canal `lagtest` para provar o ramo `Lagged` em teste.
+static LAG_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_lag_delay_for_tests(milliseconds: u64) {
+    LAG_DELAY_MS.store(milliseconds, Ordering::SeqCst);
+}
 
 /// Um hub por banco, compartilhado entre os sockets do mesmo canal.
 static HUBS: OnceLock<Mutex<HashMap<String, AgentChatHub>>> = OnceLock::new();
@@ -211,6 +220,11 @@ async fn get_ws(
                 .send(Message::Text(value.to_string().into()))
                 .await;
         }
+        let lag_delay_ms = if channel == "lagtest" {
+            LAG_DELAY_MS.load(Ordering::SeqCst)
+        } else {
+            0
+        };
         loop {
             tokio::select! {
                 incoming = source.next() => match incoming {
@@ -243,7 +257,12 @@ async fn get_ws(
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => {}
                 },
-                incoming = rx.recv() => match incoming {
+                incoming = async {
+                    if lag_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(lag_delay_ms)).await;
+                    }
+                    rx.recv().await
+                } => match incoming {
                     Ok(message) => {
                         let value = serde_json::to_value(&message).unwrap_or_default();
                         info!(
