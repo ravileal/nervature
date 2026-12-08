@@ -67,8 +67,10 @@ fn main() {}
 mod tests {
     use super::*;
 
-    const BEFORE: &str = "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n";
-    const AFTER: &str = "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n  anime.registry: {}\n";
+    const BEFORE: &str =
+        "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n  anime.legacy: {}\n";
+    const AFTER: &str =
+        "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n  anime.registry: {}\n";
 
     #[test]
     fn diff_renderer_shows_namespace_sections_and_signals() {
@@ -76,7 +78,21 @@ mod tests {
         assert!(out.contains("# namespace: anime2"), "falta o namespace: {out}");
         assert!(out.contains("## topics"), "falta a seção topics: {out}");
         assert!(out.contains("+ topic:anime.registry"), "falta o sinal +: {out}");
-        assert!(!out.contains("- topic:anime.downloaded"), "tópico inalterado não pode ser removido: {out}");
-        assert!(!out.contains("anime.removed"), "tópico ausente não pode aparecer: {out}");
+        // M1: caminho de remoção afirmado com um topic que existe no BEFORE e não no AFTER.
+        assert!(out.contains("- topic:anime.legacy"), "falta o sinal -: {out}");
+        // M2: negativa real — anime.legacy existe no BEFORE, some no AFTER e não pode ser adicionado.
+        assert!(
+            !out.contains("+ topic:anime.legacy"),
+            "tópico removido não pode aparecer como adicionado: {out}"
+        );
+        // Inalterado não entra no diff em nenhum sinal.
+        assert!(
+            !out.contains("topic:anime.downloaded"),
+            "tópico inalterado não pode aparecer: {out}"
+        );
+        // Determinismo: remoções vêm antes das adições dentro da seção.
+        let removed_at = out.find("- topic:anime.legacy").expect("linha -");
+        let added_at = out.find("+ topic:anime.registry").expect("linha +");
+        assert!(removed_at < added_at, "ordem não determinística: {out}");
     }
 }
