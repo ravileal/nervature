@@ -115,3 +115,76 @@ fn real_plan_emits_diff_and_does_not_mutate_hub() {
         .expect("executar cli");
     assert_eq!(before, after.stdout, "plan mutou o hub");
 }
+
+#[test]
+fn nrv_version_and_help_reflect_the_invoked_bin_name() {
+    let nrv = option_env!("CARGO_BIN_EXE_nrv").expect("bin nrv deve estar declarado no Cargo.toml");
+
+    let version = Command::new(nrv).arg("--version").output().expect("executar nrv");
+    assert!(version.status.success());
+    let text = String::from_utf8_lossy(&version.stdout);
+    assert!(text.contains("nrv"), "--version não diz nrv: {text}");
+    assert!(!text.contains("nervature-cli"), "--version mente sobre o bin: {text}");
+
+    let help = Command::new(nrv).arg("--help").output().expect("executar nrv");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("nrv"), "--help não diz nrv: {help_text}");
+
+    let long = Command::new(env!("CARGO_BIN_EXE_nervature-cli"))
+        .arg("--version")
+        .output()
+        .expect("executar nervature-cli");
+    assert!(
+        String::from_utf8_lossy(&long.stdout).contains("nervature-cli"),
+        "nome longo deixou de funcionar"
+    );
+}
+
+#[test]
+fn short_alias_plan_and_long_name_are_both_dry_run() {
+    let token = match std::env::var("NERVATURE_TOKEN") {
+        Ok(token) => token,
+        Err(_) => {
+            eprintln!("skip: NERVATURE_TOKEN ausente");
+            return;
+        }
+    };
+    let desired = temp_file(
+        "alias.yml",
+        "version: 1\nnamespace: couple-finance\ntopics: {}\n",
+    );
+    let before = cli()
+        .env("NERVATURE_TOKEN", &token)
+        .args(["config", "status", "--json"])
+        .output()
+        .expect("executar cli");
+
+    let nrv = option_env!("CARGO_BIN_EXE_nrv").expect("bin nrv deve estar declarado no Cargo.toml");
+    let short = Command::new(nrv)
+        .env("NERVATURE_TOKEN", &token)
+        .args(["cfg", "p"])
+        .arg(&desired)
+        .args(["--namespace", "couple-finance", "--json"])
+        .output()
+        .expect("executar nrv cfg p");
+    let out = String::from_utf8_lossy(&short.stdout);
+    assert_eq!(short.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&short.stderr));
+    assert!(out.contains("\"dry_run\":true"), "não é dry-run: {out}");
+    assert!(out.contains("\"changed\":false"), "houve mudança: {out}");
+
+    let long = cli()
+        .env("NERVATURE_TOKEN", &token)
+        .args(["config", "plan"])
+        .arg(&desired)
+        .args(["--namespace", "couple-finance", "--json"])
+        .output()
+        .expect("executar nome longo");
+    assert_eq!(long.status.code(), Some(0), "nome longo quebrou");
+
+    let after = cli()
+        .env("NERVATURE_TOKEN", &token)
+        .args(["config", "status", "--json"])
+        .output()
+        .expect("executar cli");
+    assert_eq!(before.stdout, after.stdout, "plan curto/longo mutou o hub");
+}

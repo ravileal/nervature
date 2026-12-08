@@ -15,6 +15,14 @@ path = "src/main.rs"
 name = "event-hub"
 path = "src/bin/event-hub.rs"
 
+[[bin]]
+name = "nervature-cli"
+path = "src/bin/nervature-cli.rs"
+
+[[bin]]
+name = "nrv"
+path = "src/bin/nervature-cli.rs"
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
