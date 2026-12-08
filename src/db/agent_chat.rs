@@ -44,13 +44,17 @@ pub async fn list_messages(
     before: Option<i64>,
     limit: i64,
 ) -> Result<Vec<AgentChatMessage>> {
-    let rows = match before {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut rows = match before {
         Some(before_id) => {
             sqlx::query_as::<_, AgentChatMessage>(
                 "SELECT id, channel, from_name, kind, text, ts \
                  FROM agent_chat_messages \
                  WHERE channel = ? AND id < ? \
-                 ORDER BY id ASC \
+                 ORDER BY id DESC \
                  LIMIT ?",
             )
             .bind(channel)
@@ -65,7 +69,7 @@ pub async fn list_messages(
                 "SELECT id, channel, from_name, kind, text, ts \
                  FROM agent_chat_messages \
                  WHERE channel = ? \
-                 ORDER BY id ASC \
+                 ORDER BY id DESC \
                  LIMIT ?",
             )
             .bind(channel)
@@ -76,5 +80,6 @@ pub async fn list_messages(
         }
     };
 
+    rows.reverse();
     Ok(rows)
 }

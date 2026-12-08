@@ -42,6 +42,7 @@ fn estado(pool: SqlitePool) -> AppState {
         group_gate: None,
         ephemeral: None,
         pipeline_worker: None,
+        agent_chat: std::sync::Arc::new(nervature::agent_chat::ChatHub::new()),
     }
 }
 

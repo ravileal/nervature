@@ -52,13 +52,63 @@ async fn db_persists_and_lists_messages_in_order() {
     assert_eq!(before[0].id, m1.id);
     assert_eq!(before[1].id, m2.id);
 
-    // limit
+    // limit: returns the LAST N messages, in asc order
     let limited = db::agent_chat::list_messages(&pool, "geral", None, 2)
         .await
         .expect("list limited");
     assert_eq!(limited.len(), 2);
-    assert_eq!(limited[0].id, m1.id);
-    assert_eq!(limited[1].id, m2.id);
+    assert_eq!(limited[0].id, m2.id);
+    assert_eq!(limited[1].id, m3.id);
+}
+
+#[tokio::test]
+async fn db_lists_last_n_messages_with_before_and_zero_limit() {
+    let pool = test_pool().await;
+
+    let m1 = db::agent_chat::insert_message(&pool, "geral", "alice", "msg", "m1")
+        .await
+        .unwrap();
+    let m2 = db::agent_chat::insert_message(&pool, "geral", "alice", "msg", "m2")
+        .await
+        .unwrap();
+    let m3 = db::agent_chat::insert_message(&pool, "geral", "alice", "msg", "m3")
+        .await
+        .unwrap();
+    let m4 = db::agent_chat::insert_message(&pool, "geral", "alice", "msg", "m4")
+        .await
+        .unwrap();
+    let m5 = db::agent_chat::insert_message(&pool, "geral", "alice", "msg", "m5")
+        .await
+        .unwrap();
+    let _ = (m1.id, m2.id);
+
+    // no before, limit=2 => last 2 (m4,m5) in asc order
+    let last2 = db::agent_chat::list_messages(&pool, "geral", None, 2)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = last2.iter().map(|m| m.id).collect();
+    assert_eq!(ids, vec![m4.id, m5.id]);
+    assert_eq!(last2[0].text, "m4");
+    assert_eq!(last2[1].text, "m5");
+
+    // before=m5, limit=2 => (m3,m4)
+    let before_m5 = db::agent_chat::list_messages(&pool, "geral", Some(m5.id), 2)
+        .await
+        .unwrap();
+    let ids: Vec<i64> = before_m5.iter().map(|m| m.id).collect();
+    assert_eq!(ids, vec![m3.id, m4.id]);
+
+    // limit=0 => empty
+    let zero = db::agent_chat::list_messages(&pool, "geral", None, 0)
+        .await
+        .unwrap();
+    assert!(zero.is_empty(), "limit=0 should return empty");
+
+    // negative limit => empty (defensive)
+    let neg = db::agent_chat::list_messages(&pool, "geral", None, -1)
+        .await
+        .unwrap();
+    assert!(neg.is_empty(), "negative limit should return empty");
 }
 
 #[test]
@@ -188,4 +238,184 @@ fn serde_shapes_match_spec() {
 
     let pong = serde_json::to_value(&ServerMsg::Pong).unwrap();
     assert_eq!(pong["type"], "pong");
+}
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use nervature::api::{router, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::fila::FilaAviso;
+use nervature::stream::StreamHub;
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+
+async fn app_state(pool: sqlx::SqlitePool) -> AppState {
+    let (recarga, _rx) = tokio::sync::watch::channel(0u64);
+    AppState {
+        pool,
+        cache: Arc::new(SubscriberCache::new()),
+        recarga,
+        hmac_secret: None,
+        routes: None,
+        fila: FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().expect("probe client"),
+        started: chrono::Utc::now(),
+        stream: StreamHub::new(),
+        executor: None,
+        mesh: nervature::mesh::MeshConfig::default(),
+        group_gate: None,
+        ephemeral: None,
+        pipeline_worker: None,
+        agent_chat: Arc::new(nervature::agent_chat::ChatHub::new()),
+    }
+}
+
+async fn serve(app: Router) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    addr
+}
+
+async fn ws_connect(
+    addr: SocketAddr,
+    channel: &str,
+    name: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let url = format!("ws://{addr}/agent-chat/{channel}/ws?name={name}");
+    let (ws, _resp) = tokio_tungstenite::connect_async(url).await.expect("ws connect");
+    ws
+}
+
+fn msg_json(text: &str) -> String {
+    serde_json::json!({"type":"msg","text":text}).to_string()
+}
+
+async fn recv_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> serde_json::Value {
+    loop {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .expect("timeout waiting ws msg")
+            .expect("ws stream ended")
+            .expect("ws msg error");
+        match msg {
+            Message::Text(t) => return serde_json::from_str(&t).expect("json"),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("unexpected ws message: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn ws_chat_two_agents_exchange_and_receive_history() {
+    let pool = test_pool().await;
+    let app = router(app_state(pool).await);
+    let addr = serve(app).await;
+
+    let mut alice = ws_connect(addr, "geral", "alice").await;
+    // hello
+    let hello = recv_json(&mut alice).await;
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["channel"], "geral");
+    assert_eq!(hello["name"], "alice");
+    assert!(hello.get("last_id").is_some());
+    // history (empty)
+    let hist = recv_json(&mut alice).await;
+    assert_eq!(hist["type"], "history");
+    assert_eq!(hist["messages"].as_array().unwrap().len(), 0);
+
+    let mut bob = ws_connect(addr, "geral", "bob").await;
+    let hello_b = recv_json(&mut bob).await;
+    assert_eq!(hello_b["type"], "hello");
+    assert_eq!(hello_b["name"], "bob");
+    let hist_b = recv_json(&mut bob).await;
+    assert_eq!(hist_b["type"], "history");
+    assert_eq!(hist_b["messages"].as_array().unwrap().len(), 0);
+
+    // alice sends message
+    alice
+        .send(Message::Text(msg_json("oi bob").into()))
+        .await
+        .expect("send");
+
+    // both receive server-stamped msg
+    let got_alice = recv_json(&mut alice).await;
+    let got_bob = recv_json(&mut bob).await;
+    for got in [&got_alice, &got_bob] {
+        assert_eq!(got["type"], "msg");
+        assert_eq!(got["channel"], "geral");
+        assert_eq!(got["from"], "alice");
+        assert_eq!(got["text"], "oi bob");
+        assert!(got["id"].as_i64().unwrap() > 0);
+        assert!(!got["ts"].as_str().unwrap().is_empty());
+        assert_eq!(got["kind"], "msg");
+        assert!(got.get("from_name").is_none());
+    }
+    assert_eq!(got_alice["id"], got_bob["id"]);
+    assert_eq!(got_alice["ts"], got_bob["ts"]);
+
+    // third connects and receives history containing msg
+    let mut carol = ws_connect(addr, "geral", "carol").await;
+    let _hello_c = recv_json(&mut carol).await;
+    let hist_c = recv_json(&mut carol).await;
+    assert_eq!(hist_c["type"], "history");
+    let msgs = hist_c["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["text"], "oi bob");
+    assert_eq!(msgs[0]["from"], "alice");
+    assert_eq!(msgs[0]["id"], got_alice["id"]);
+
+    // cleanup
+    let _ = alice.close(None).await;
+    let _ = bob.close(None).await;
+    let _ = carol.close(None).await;
+}
+
+#[tokio::test]
+async fn ws_rejects_invalid_name() {
+    let pool = test_pool().await;
+    let app = router(app_state(pool).await);
+    let addr = serve(app).await;
+
+    let url = format!("ws://{addr}/agent-chat/geral/ws?name=Bad%20Name");
+    let err = tokio_tungstenite::connect_async(url).await;
+    assert!(err.is_err(), "invalid name must be rejected");
+}
+
+#[tokio::test]
+async fn ws_rejects_empty_message() {
+    let pool = test_pool().await;
+    let app = router(app_state(pool).await);
+    let addr = serve(app).await;
+
+    let mut alice = ws_connect(addr, "geral", "alice").await;
+    let _hello = recv_json(&mut alice).await;
+    let _hist = recv_json(&mut alice).await;
+
+    // send empty message
+    alice
+        .send(Message::Text(r#"{"type":"msg","text":""}"#.into()))
+        .await
+        .expect("send");
+
+    let err = recv_json(&mut alice).await;
+    assert_eq!(err["type"], "error");
+    // connection must remain usable
+    alice
+        .send(Message::Text(msg_json("depois do erro").into()))
+        .await
+        .expect("send after error");
+    let got = recv_json(&mut alice).await;
+    assert_eq!(got["type"], "msg");
+    assert_eq!(got["text"], "depois do erro");
+    let _ = alice.close(None).await;
 }

@@ -60,6 +60,8 @@ pub struct AppState {
     pub group_gate: Option<Arc<crate::mesh_group::GroupGate>>,
     /// Ephemeral service manager (optional).
     pub ephemeral: Option<Arc<crate::ephemeral::EphemeralManager>>,
+    /// Chat entre agentes (WS-only): hub em memória por canal.
+    pub agent_chat: Arc<crate::agent_chat::ChatHub>,
 }
 
 impl AppState {
@@ -122,7 +124,8 @@ pub fn router(state: AppState) -> Router {
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
         .merge(crate::api_activities::router())
-        .merge(crate::api_pipelines::router());
+        .merge(crate::api_pipelines::router())
+        .merge(crate::api_agent_chat::router());
 
     let app = if state.mesh.enabled() {
         app.merge(crate::api_mesh::router())

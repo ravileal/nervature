@@ -64,6 +64,7 @@ async fn make_state(
         executor: None,
         mesh: cfg,
         pipeline_worker: None,
+        agent_chat: std::sync::Arc::new(nervature::agent_chat::ChatHub::new()),
         group_gate: Some(gate.clone()),
         ephemeral: None,
     };
