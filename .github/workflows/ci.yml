@@ -39,11 +39,15 @@ jobs:
       - name: Pack tarball
         working-directory: packages/npm
         run: npm pack
-      - name: Pack legacy npm alias
-        # release.yml publishes canonical @ravileal/nervature and the
-        # deprecated @ravileal/event-hub alias; keep the shim buildable.
+      - name: Pack legacy npm alias with resolved version
+        # release.yml injects the release version inside the publishing step;
+        # run the same injection here so CI cannot pass with a ^0.0.0 alias.
         working-directory: packages/npm-legacy
-        run: npm pack --dry-run
+        run: |
+          V='9.9.9'
+          npm pkg set "version=$V" "dependencies.@ravileal/nervature=$V"
+          V="$V" python3 -c 'import json, os, sys; d = json.load(open("package.json")); sys.exit(0 if d["version"] == os.environ["V"] and d["dependencies"]["@ravileal/nervature"] == os.environ["V"] else 1)'
+          npm pack --dry-run
 
   sdk-python:
     name: SDK Python build and unit tests

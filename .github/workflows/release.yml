@@ -220,23 +220,6 @@ jobs:
           done
           echo "npm: version $V never became available (last HTTP $status)"
           exit 1
-      - name: Inject release version into npm legacy alias
-        working-directory: packages/npm-legacy
-        run: |
-          V='${{ needs.release.outputs.version }}'
-          V="$V" python3 - <<'PY'
-          import json, os
-          path = 'package.json'
-          with open(path) as f:
-              data = json.load(f)
-          # Pin the shim to the version just published; leaving ^0.0.0 would
-          # install a nonexistent dependency for legacy consumers.
-          data['version'] = os.environ['V']
-          data['dependencies']['@ravileal/nervature'] = os.environ['V']
-          with open(path, 'w') as f:
-              json.dump(data, f, indent=2)
-              f.write('\n')
-          PY
       - name: Publish npm legacy alias
         # OPERATOR: the `deprecated` field in package.json does NOT warn users on
         # npmjs. After publishing this alias, run with publish credentials:
@@ -248,6 +231,11 @@ jobs:
           NPMJS_TOKEN: ${{ secrets.NPMJS_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'false'
         run: |
+          V='${{ needs.release.outputs.version }}'
+          # Inject AND assert inside the publishing step: no path to
+          # `npm publish` can skip version/dependency alignment and ship ^0.0.0.
+          npm pkg set "version=$V" "dependencies.@ravileal/nervature=$V"
+          V="$V" python3 -c 'import json, os, sys; d = json.load(open("package.json")); sys.exit(0 if d["version"] == os.environ["V"] and d["dependencies"]["@ravileal/nervature"] == os.environ["V"] else 1)'
           if [ -n "${NPMJS_TOKEN:-}" ]; then export NODE_AUTH_TOKEN="$NPMJS_TOKEN"; fi
           npm publish --access public
       - name: Pack npm tarball
@@ -325,14 +313,39 @@ jobs:
           grep -m1 '^version = ' packages/python-legacy/pyproject.toml
       - name: Build legacy wheel and sdist
         run: python -m build --outdir packages/python-legacy/dist packages/python-legacy
-      - name: Publish PyPI legacy alias
-        # Trusted publisher for `full-event-hub` must be registered as noted above.
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Upload legacy PyPI artifacts
+        # pypa/gh-action-pypi-publish does not support a second invocation in
+        # the same job; publish-pypi-legacy consumes these artifacts.
+        uses: actions/upload-artifact@v4
         with:
-          packages-dir: packages/python-legacy/dist/
+          name: python-legacy-dist
+          path: packages/python-legacy/dist/
+          if-no-files-found: error
       - name: Upload Python wheel to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           V='${{ needs.release.outputs.version }}'
           gh release upload "v$V" packages/python/dist/*.whl --clobber
+
+  publish-pypi-legacy:
+    name: Publish PyPI legacy alias
+    needs: [release, publish-pypi]
+    # One pypa/gh-action-pypi-publish invocation per job: the upstream action
+    # explicitly does not support being called twice in the same job.
+    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PYPI == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Download legacy PyPI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-legacy-dist
+          path: packages/python-legacy/dist
+      - name: Publish full-event-hub to PyPI
+        # Trusted publisher for `full-event-hub` must be registered for owner
+        # `ravileal`, repository `nervature`, workflow file `release.yml`.
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/python-legacy/dist/
