@@ -1,3 +1,4 @@
+pub mod agent_chat;
 pub mod api;
 pub mod api_activities;
 pub mod api_mesh;
