@@ -354,6 +354,18 @@ CREATE TABLE IF NOT EXISTS ephemeral_services (
 );
 CREATE INDEX IF NOT EXISTS idx_ephemeral_services_namespace
     ON ephemeral_services(namespace);
+
+-- Agent chat (WS-only): persisted channel messages. Transport-only messages (hello/history/error/pong)
+-- are never stored. Retention/cleanup is handled by the chat module, not here.
+CREATE TABLE IF NOT EXISTS agent_chat_messages (
+    id INTEGER PRIMARY KEY,
+    channel TEXT NOT NULL,
+    from_name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    text TEXT NOT NULL,
+    ts TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_chat_messages_channel_id ON agent_chat_messages(channel, id);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.
