@@ -20,6 +20,7 @@ pub mod mesh;
 pub mod mesh_group;
 pub mod mesh_sync;
 pub mod models;
+pub mod nrv_chat;
 pub mod outputs;
 pub mod pipelines;
 pub mod provision;
