@@ -2,6 +2,14 @@
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
+5. [done] Task 2 (expansão traceparent) — E2E `off|A|C`, custo computacional e relatório. Sem merge/deploy/push/produção.
+   - Provas: `bash -n` ok; `POC=off|A|C` todos exit 0 com 9 requests por modo; suíte serial `585/0`; tabela off/A/C e lista do que ficou sem prova no relatório público.
+   - [x] Step 1: modos `off|A|C` no script, proxy apontando para o mock, `trap` limpando hub/mock/Jaeger/tempdir. Prontidão do proxy por TCP para não criar span extra.
+   - [x] Step 2: asserções por modo (off sem header/spans; A com 9 client spans e header válido sem child; C com 9 child spans, `trace_id` igual e `parent_id == span_id do client` via `references` CHILD_OF). Medido: off 0/0 spans, A 9/0, C 9/9.
+   - [x] Step 3: p50/p99, RSS/CPU ANTES/DURANTE/DEPOIS e duração do client span medidos; inject/extract em µs declarados como estimativa derivada das diferenças de p50, sem instrumentação direta.
+   - [x] Step 4: commit `feat(otel-poc): measure traceparent cost across three modes` com paths explícitos.
+   - RED medido ANTES do GREEN: `POC=C bash scripts/otel-poc-e2e.sh` → exit 1: `AssertionError: ('nervature.get_trace', 0, 7)` (o script tratava C como o modo `on` antigo, sem proxy nem mock).
+
 4. [done] Fix round 1/5 (traceparent) — remover `traceparent`/`tracestate` inbound do repasse quando o POC propaga, deixando a injeção como única cópia. Sem merge/deploy/push/produção.
    - Provas: `cargo test --lib inbound_trace_headers` → 2/0; `cargo test --test otel_poc` → 8/0; `cargo test --bin otel-poc-mock` → 1/0; suíte serial 585/0; verificação manual com traceparent inbound mostrou `/echo` devolvendo o trace_id injetado e não o inbound; fmt sem diffs novos em `src/proxy_server.rs`.
    - RED medido ANTES do fix: `cargo test --lib inbound_trace_headers` → `1 passed; 1 failed`: `o traceparent inbound não pode sobreviver ao repasse` (`get_all("traceparent").iter().count() == 1`, esperado 0).
