@@ -8,9 +8,9 @@ Transformar o cliente WS de ~20 linhas em um subcomando da CLI que já existe (`
 
 Adicionar ao binário existente (`src/bin/nervature-cli.rs`) o subcomando `chat` com:
 
-- `nrv chat join <canal> --name <agente>` — conecta e imprime cada mensagem recebida (`id`, `from`, `text`), com timeout opcional `--timeout <segundos>` (default: ficar até Ctrl-C).
-- `nrv chat send <canal> --name <agente> --text <mensagem>` — publica uma mensagem e sai.
-- `nrv chat presence <canal> --name <agente>` — publica `[presenca] <agente> conectado` e sai.
+- `nrv chat join <canal> --name <agente>` — conecta e imprime **somente** mensagens com `type: msg` (`id`, `from`, `text`), com timeout opcional `--timeout <segundos>` (default: ficar até Ctrl-C).
+- `nrv chat send <canal> --name <agente> --text <mensagem>` — publica e **espera o eco do próprio `id`** antes de sair.
+- `nrv chat announce <canal> --name <agente>` — publica `[presenca] <agente> conectado` e sai (sem lease/TTL nesta versão).
 - `nrv chat ping <canal> --name <agente>` — envia `ping`, espera `pong`, imprime a latência em ms.
 
 Opções globais já existentes reaproveitadas: `--base-url` (default `http://127.0.0.1:8097`), `--token` (preferência `NERVATURE_TOKEN`), `--json`. Derivar o endpoint WS de `--base-url` (`http://` → `ws://`, `https://` → `wss://`).
@@ -24,6 +24,10 @@ Opções globais já existentes reaproveitadas: `--base-url` (default `http://12
 - Auth por header `x-mesh-token`; nunca em query nem em logs/stdout.
 - Nenhum `correlation_id`, ack, retry ou journal — `id` do servidor é a ordem.
 
+## Risco
+
+- **Contrato versionado:** hub e CLI mudam juntos; uma alteração no formato de `msg`/`hello` exige atualizar os dois. `NERVATURE_TOKEN` mantém precedência sobre `--token`.
+
 ## Fora de escopo
 
 MCP, HTTP/SSE, `agent-chat/connect`, webhook, gRPC, pub/sub externo, agente como serviço no hub, mudanças no hub. `src/main.rs` não muda.
@@ -34,9 +38,10 @@ TDD com RED medido antes do GREEN:
 1. parse/formatação de mensagens (seis chaves, `payload.text`, `text` na entrada);
 2. `send` publica no hub real 8097 com token do env;
 3. `join` recebe mensagem enviada por outro cliente no mesmo canal;
-4. `presence` publica `[presenca]`;
+4. `announce` publica `[presenca]` (sem lease/TTL);
 5. `ping` imprime latência ms e recebe `pong`;
 6. `--json` determinístico.
+7. E2E com prontidão: `join` sinaliza `hello` antes do `send`.
 
 ## Critérios de aceite
 
