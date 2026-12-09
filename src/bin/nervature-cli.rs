@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use axum::http::HeaderValue;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use futures_util::{SinkExt, Stream, StreamExt};
 use nervature::nrv_chat::{
     channel_endpoint, first_object, message_input, parse_message as parse_chat_message, url_encode,
