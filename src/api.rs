@@ -1,7 +1,7 @@
 use crate::trace;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{HeaderValue, CACHE_CONTROL};
+use axum::http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -75,6 +75,7 @@ pub fn router(state: AppState) -> Router {
         .route("/status", get(status))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
+        .route("/metrics/prometheus", get(metrics_prometheus))
         .route("/executor/config", get(get_executor_config).put(put_executor_config))
         .route("/topics", post(create_topic).get(list_topics))
         .route("/topics/{topic}/subscribers", post(create_subscriber))
@@ -691,6 +692,26 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         Err(e) => {
             error!("failure to coletar metrics: {}", e);
             error_internal(&e)
+        }
+    }
+}
+
+/// Text exposition Prometheus 0.0.4. Reaproveita `coletar_metrics`: nenhuma query nova,
+/// nenhuma mudança no `/metrics` JSON. Formatação pura em `metrics_prometheus`.
+async fn metrics_prometheus(State(state): State<AppState>) -> Response {
+    match coletar_metrics(&state.pool).await {
+        Ok(value) => (
+            StatusCode::OK,
+            [(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            )],
+            crate::metrics_prometheus::to_prometheus(&value),
+        )
+            .into_response(),
+        Err(e) => {
+            error!("failure to coletar metrics for prometheus: {}", e);
+            error_internal(&e).into_response()
         }
     }
 }

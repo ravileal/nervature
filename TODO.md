@@ -1,16 +1,30 @@
-# TODO — `nrv chat` (lane `nervature-cli-chat`, branch `feat/nrv-chat`)
+# TODO — `prometheus` (lane `nervature-prometheus`, branch `feat/prometheus-metrics`)
 
-Spec: `docs/superpowers/specs/2026-12-08-nrv-chat-design.md` (contrato WS nativo, sem MCP/HTTP-SSE/endpoint novo). Plano: `docs/superpowers/plans/2026-12-08-nrv-chat.md`.
+Spec: `docs/superpowers/specs/2026-12-09-prometheus-design.md`.
+Plano: `docs/superpowers/plans/2026-12-09-prometheus.md`.
+Base: branch criada em `663dbc8` + commit de docs `74d018a`. Controller faz reviewer e merge; **sem push, sem merge**.
 
-1. [done] Task 1 — Dependência `tokio-tungstenite` e helpers de contrato. GREEN: contrato 4/0, lib 127/0, suíte 538/0. Commit 3003f06.
-2. [done] Task 2 — Subcomandos `join`/`send`/`announce`/`ping` + fixes de review M1/M2/B1/B2. GREEN: contrato 4/0, e2e 6/0, lib 127/0. Commits 95dd852, 66f0200.
-3. [done] Task 3 — E2E real 8097 ok (join/send mesmo id, announce, ping). `nrv` instalado em `~/.opencode/bin/nrv` (smoke ping ok). Suíte completa 0 failed. Sem push.
+Decisão de cardinalidade: `destination` em `proxied_requests` é arbitrário (host:porta/URL vindos do proxy), então o label `destino` é **omitido** — expor cada destino criaria uma série por URL. O total sai como `nervature_proxied_requests_total` sem label (alias de `nervature_proxied_total`, preservando os dois nomes do contrato). `status` de `deliveries` é conjunto fechado: label mantido, escapado e ordenado. `topics`/`subscribers` são gauges (entidade atual), não contadores monotônicos.
 
-4. [done] Task 1 — `nrv chat wait <canal> --name <agente> --since <id> [--timeout <s>] [--json] [--allow-empty]`: filtro `id > since`, seen-set, gap/`last_id < since`, códigos 0/3/4/5, `--json` estrutural, token por header. Commit 559da82.
-5. [in progress] Task 2 — E2E real 8097: done (seed id=1, nova id=2, wait --since 1 imprimiu só a nova; exatamente 1 linha com o id novo). Script endurecido com `--base-url http://127.0.0.1:8097` explícito e `bash -n` ok.
-   - Números: suíte `cargo test --no-fail-fast` 551/0; `rustfmt --check` ok nos arquivos da frente.
-   - Pendente — controller: merge na main, instalação do `nrv` no PATH, `cargo clean` e remoção da worktree/branch. Sem push.
-   - RED medido ANTES da implementação: `cargo test --test nrv_chat_wait` → `0 passed; 7 failed` (subcomando `wait` inexistente e helper `should_emit` ainda stub). Baseline 544/0.
-   - [done] GREEN: `nrv_chat_wait` 7/0; `cargo test --lib` 127/0; suíte 551/0 (544 + 7); `rustfmt --check` ok. Cobertos `since` exclusivo, seen-set, mensagens ao vivo, `--json` estrutural, token por env sem vazamento, timeout vazio (5) com `--allow-empty` (0), gap/`last_id < since` (4). Hub/protocolo/`src/main.rs`/MCP/HTTP-SSE intactos.
+1. [done] Step 1 — formatter puro `src/metrics_prometheus.rs` + 7 testes (prefixo/valores idênticos, `# TYPE` counter vs gauge, escape de `"`/`\`/newline/CR, ordem determinística, ausência de `destino=`,resiliência a JSON inválido).
+   - RED medido com stub: `cargo test --lib metrics_prometheus` → `1 passed; 6 failed; 127 filtered out`. Testes vacuos reforçados com asserção positiva antes do RED final.
+   - GREEN: `cargo test --lib metrics_prometheus` → `7 passed; 0 failed; 127 filtered out`.
+2. [done] Step 2 — rota `GET /metrics/prometheus` em `src/api.rs` + 4 testes de integração em `tests/prometheus_metrics.rs`.
+   - RED medido: `cargo test --test prometheus_metrics` → `1 passed; 3 failed` (404 na rota nova; golden do `/metrics` já passava e fixou os bytes baseline).
+   - GREEN: `cargo test --test prometheus_metrics` → `4 passed; 0 failed`.
+   - Golden byte-idêntico: `{"attempts_total":0,"deliveries":{"pending":1},"events_total":1,"proxied":{"http://example.invalid:8080":1},"proxied_total":1,"subscribers":1,"topics":1}`.
+3. [done] Step 3 — E2E local, suíte completa, fmt, commit `feat(metrics): expose prometheus text endpoint` com paths explíticos (gerado junto com esta atualização; ver `git log -1`).
+   - Baseline medido neste HEAD (`74d018a`): `cargo test --no-fail-fast` → `551 passed; 0 failed` (52 binários, 0 ignored). Controller: `main` atual já está em `562/0`; as contagens abaixo são as desta lane (551 + 11 novos testes).
+   - Suíte final: `cargo test --no-fail-fast` → `562 passed; 0 failed`.
+   - fmt: `rustfmt --edition 2021 --check src/metrics_prometheus.rs tests/prometheus_metrics.rs` → OK. `cargo fmt --check` global **falha em arquivos pré-existentes não tocados** com rustfmt `1.9.0-stable` (ex.: `src/trace.rs` do HEAD tem 9 diffs); nenhum diff de formatação foi introduzido nas linhas novas de `src/api.rs`/`src/lib.rs`.
+   - E2E: ver detalhe na seção abaixo, executada com `target/debug/nervature --port <livre> --db <temp>`.
 
-Regras: não tocar `src/main.rs`, hub, `/stream`, `/topics`, pipelines ou skill v1.0.
+## E2E local (hub real)
+
+Comandos: build `cargo build --bin nervature`; subir `./target/debug/nervature --port 18095 --db /tmp/opencode/nervature-prometheus-e2e/hub.db`; aguardar `GET /health`; `curl -D ... -o ... http://127.0.0.1:18095/metrics` e `.../metrics/prometheus`; `POST /topics {"name":"orders"}`; repetir GETs; `kill` + `wait` com `trap` de limpeza.
+
+Medido ANTES do seed: `/metrics` = `{"attempts_total":0,"deliveries":{},"events_total":0,"proxied":{},"proxied_total":0,"subscribers":0,"topics":0}` (byte-idêntico ao golden de DB zerada); `/metrics/prometheus` → 200, `content-type: text/plain; version=0.0.4; charset=utf-8`, contadores `nervature_{events_total,attempts_total,proxied_total,proxied_requests_total} 0` e gauges `nervature_{topics,subscribers} 0`, sem `destino=` e sem `example.invalid`.
+
+Medido DEPOIS do `POST /topics`: `/metrics` → `"topics":1`; `/metrics/prometheus` → `nervature_topics 1`, demais contadores inalterados. Shutdown: PID morto e `wait` concluído, sem processo órfão.
+
+Regras desta lane: um escritor por worktree; nenhuma query SQL nova; nenhuma dependência nova; `/metrics` JSON inalterado; sem OTel; sem mudança de DB; sem push/merge/cargo clean/remoção de worktree.
