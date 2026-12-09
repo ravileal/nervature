@@ -1,0 +1,309 @@
+//! Task 1 — SpanStore (SQLite), exporter assíncrono e wide event derivado.
+//!
+//! Cada teste mede ANTES / DURANTE / DEPOIS com asserção positiva e negativa:
+//! o que deve existir e o que não pode existir em cada ponto.
+
+use nervature::db;
+use nervature::otel::{
+    configure, enabled, spans_writer_active, spawn_sqlite_writer, SqliteSpanExporter,
+    QUEUE_CAPACITY,
+};
+use nervature::spanstore::{is_valid_trace_id, SpanRow, SpanStore};
+use opentelemetry_sdk::trace::SpanExporter as _;
+use sqlx::{Row, SqlitePool};
+use std::sync::Mutex;
+use std::time::Duration;
+
+const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const SPAN_A: &str = "00f067aa0ba902b7";
+const SPAN_B: &str = "b7ad6b7169203331";
+const SPAN_C: &str = "aabbccddeeff0011";
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+// Serializa o observável global do writer com o teste que exige inércia.
+static WRITER_LOCK: Mutex<()> = Mutex::new(());
+
+fn row(span_id: &str, start_ns: i64, name: &str, status: &str, attributes_json: &str) -> SpanRow {
+    SpanRow {
+        trace_id: TRACE.to_string(),
+        span_id: span_id.to_string(),
+        parent_span_id: None,
+        name: name.to_string(),
+        start_ns,
+        duration_ns: 10_000_000,
+        status: status.to_string(),
+        attributes_json: attributes_json.to_string(),
+        service: "nervature".to_string(),
+        created_at: "2026-12-09T00:00:00Z".to_string(),
+    }
+}
+
+async fn fresh_pool(dir: &tempfile::TempDir, name: &str) -> SqlitePool {
+    let path = dir.path().join(name);
+    db::init(path.to_str().expect("path UTF-8"))
+        .await
+        .expect("pool de teste")
+}
+
+async fn object_count(pool: &SqlitePool, kind: &str, name: &str) -> i64 {
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?")
+        .bind(kind)
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .expect("consulta sqlite_master")
+}
+
+#[tokio::test]
+async fn spans_schema_has_ten_columns_and_trace_index() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "schema.db").await;
+
+    // ANTES: tabela ainda não existe (a migration comum não cria spans).
+    assert_eq!(object_count(&pool, "table", "spans").await, 0);
+    assert_eq!(object_count(&pool, "table", "wide_events").await, 0);
+
+    let store = SpanStore::new(pool.clone());
+    store
+        .insert_batch(vec![row(SPAN_A, 1_000, "nervature.get_trace", "ok", "{}")])
+        .await
+        .expect("insert");
+
+    // DEPOIS: tabela, índice e exatamente as 10 colunas do contrato.
+    assert_eq!(object_count(&pool, "table", "spans").await, 1);
+    assert_eq!(object_count(&pool, "index", "idx_spans_trace_id").await, 1);
+    assert_eq!(object_count(&pool, "table", "wide_events").await, 0);
+
+    let mut columns: Vec<String> = sqlx::query("PRAGMA table_info(spans)")
+        .fetch_all(&pool)
+        .await
+        .expect("pragma")
+        .iter()
+        .map(|r| r.get::<String, _>("name"))
+        .collect();
+    columns.sort();
+    let mut expected: Vec<String> = [
+        "attributes_json",
+        "created_at",
+        "duration_ns",
+        "name",
+        "parent_span_id",
+        "service",
+        "span_id",
+        "start_ns",
+        "status",
+        "trace_id",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    expected.sort();
+    assert_eq!(columns, expected, "schema de spans divergente do contrato");
+}
+
+#[tokio::test]
+async fn insert_batch_is_ordered_by_start_ns_and_idempotent() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "batch.db").await;
+    let store = SpanStore::new(pool.clone());
+
+    let mut batch = vec![
+        row(SPAN_B, 300, "nervature.proxy.client", "ok", "{}"),
+        row(SPAN_C, 200, "nervature.executor.task", "ok", "{}"),
+        row(SPAN_A, 100, "nervature.get_trace", "ok", r#"{"root":true}"#),
+    ];
+    // DURANTE: retry com a mesma PK não pode criar linha nova nem sobrescrever.
+    batch.push(row(SPAN_A, 100, "nervature.get_trace", "ok", "{}"));
+    store.insert_batch(batch).await.expect("insert em lote");
+
+    let found = store.by_trace_id(TRACE).await.expect("leitura");
+    assert_eq!(found.len(), 3, "retry duplicou linha");
+    assert_eq!(
+        found.iter().map(|r| r.span_id.as_str()).collect::<Vec<_>>(),
+        vec![SPAN_A, SPAN_C, SPAN_B],
+        "ordenação canônica é start_ns, não ordem de inserção"
+    );
+    assert_eq!(found[0].attributes_json, r#"{"root":true}"#);
+
+    // DEPOIS: nenhum outro trace aparece e a coluna de status é preservada.
+    assert!(store
+        .by_trace_id("00000000000000000000000000000000")
+        .await
+        .expect("leitura vazia")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn by_trace_id_rejects_invalid_ids_without_touching_the_table() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "invalid.db").await;
+    let store = SpanStore::new(pool.clone());
+    store
+        .insert_batch(vec![row(SPAN_A, 1_000, "nervature.get_trace", "ok", "{}")])
+        .await
+        .expect("insert");
+
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+
+    for invalid in [
+        "",
+        "short",
+        &TRACE.to_uppercase(),
+        &format!("{}x", &TRACE[1..]),
+        &TRACE[1..],
+    ] {
+        assert!(!is_valid_trace_id(invalid), "id inválido aceito: {invalid}");
+        let empty = store.by_trace_id(invalid).await.expect("leitura inválida");
+        assert!(
+            empty.is_empty(),
+            "trace_id inválido retornou linhas: {invalid}"
+        );
+    }
+
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(before, after, "leitura inválida não pode tocar no DB");
+    assert!(is_valid_trace_id(TRACE));
+    assert_eq!(
+        store
+            .by_trace_id(TRACE)
+            .await
+            .expect("leitura válida")
+            .len(),
+        1,
+        "trace_id válido deve retornar a linha"
+    );
+}
+
+#[test]
+fn disabled_otel_creates_no_spans_table_no_channel_and_no_db_file() {
+    let _writer_lock = WRITER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let db_path = dir.path().join("disabled.db");
+    let previous = std::env::var_os("NERVATURE_SPAN_DB");
+    std::env::set_var("NERVATURE_SPAN_DB", &db_path);
+
+    let guard = configure(false, None, 1.0).expect("configure desligado");
+    assert!(guard.is_none(), "desligado não pode devolver guard");
+    assert!(!enabled(), "desligado não pode marcar o módulo como ativo");
+    assert!(
+        !db_path.exists(),
+        "desligado não pode abrir/criar arquivo de DB"
+    );
+    assert!(
+        !spans_writer_active(),
+        "desligado não pode criar canal/task de spans"
+    );
+
+    match previous {
+        Some(value) => std::env::set_var("NERVATURE_SPAN_DB", value),
+        None => std::env::remove_var("NERVATURE_SPAN_DB"),
+    }
+}
+
+// flush/shutdown bloqueiam por ACK síncrono (contrato do SDK 0.33): o writer
+// precisa de outro worker para responder enquanto a thread de teste espera.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_exporter_drains_rows_and_reports_drop_without_writer() {
+    let _writer_lock = WRITER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "exporter.db").await;
+    let store = SpanStore::new(pool.clone());
+    let (exporter, writer) = spawn_sqlite_writer(store.clone());
+    // O writer é um task: esperar ele escalar antes de exigir o ACK do flush.
+    for _ in 0..200 {
+        if spans_writer_active() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(spans_writer_active(), "writer não escalou");
+
+    for (span_id, start) in [(SPAN_A, 100), (SPAN_B, 300), (SPAN_C, 200)] {
+        assert!(
+            exporter.enqueue_row(row(span_id, start, "nervature.get_trace", "ok", "{}")),
+            "fila deve aceitar abaixo da capacidade"
+        );
+    }
+    // DEPOIS do flush: as três linhas chegaram ao SQLite pelo writer único.
+    exporter.force_flush().expect("flush");
+    assert_eq!(store.by_trace_id(TRACE).await.expect("leitura").len(), 3);
+    assert_eq!(exporter.dropped(), 0, "nenhum descarte esperado");
+    let _ = exporter.shutdown();
+    writer.await.expect("writer encerra");
+
+    // ANTES/DURANTE: sem writer, todo envio é descartado e contado.
+    let inert = SqliteSpanExporter::inert();
+    assert!(!inert.enqueue_row(row(SPAN_A, 1, "nervature.get_trace", "ok", "{}")));
+    assert_eq!(inert.dropped(), 1, "descarte precisa de contador");
+    assert!(QUEUE_CAPACITY > 0);
+}
+
+#[tokio::test]
+async fn wide_event_is_a_single_derived_projection_of_spans() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "wide.db").await;
+    let store = SpanStore::new(pool.clone());
+
+    let mut root = row(
+        SPAN_A,
+        1_000_000_000,
+        "nervature.get_trace",
+        "ok",
+        r#"{"topic":"pai"}"#,
+    );
+    root.duration_ns = 500_000_000;
+    let mut proxy = row(
+        SPAN_B,
+        1_100_000_000,
+        "nervature.proxy.client",
+        "error",
+        r#"{"topic":"filho","error.message":"boom"}"#,
+    );
+    proxy.parent_span_id = Some(SPAN_A.to_string());
+    proxy.duration_ns = 200_000_000;
+    let mut executor = row(
+        SPAN_C,
+        1_200_000_000,
+        "nervature.executor.task",
+        "ok",
+        r#"{"executor.image":"hub:local"}"#,
+    );
+    executor.parent_span_id = Some(SPAN_A.to_string());
+    executor.duration_ns = 100_000_000;
+
+    store
+        .insert_batch(vec![proxy, executor, root])
+        .await
+        .expect("insert");
+
+    let wide = store.wide(TRACE).await.expect("wide");
+    assert_eq!(wide.trace_id, TRACE);
+    assert_eq!(wide.span_count, 3);
+    assert_eq!(wide.status, "error");
+    assert_eq!(wide.error.as_deref(), Some("boom"));
+    assert!((wide.duration_ms - 500.0).abs() < f64::EPSILON);
+    assert!((wide.phases_ms["hub"].as_f64().expect("hub") - 500.0).abs() < f64::EPSILON);
+    assert!((wide.phases_ms["proxy"].as_f64().expect("proxy") - 200.0).abs() < f64::EPSILON);
+    assert!((wide.phases_ms["executor"].as_f64().expect("executor") - 100.0).abs() < f64::EPSILON);
+    assert_eq!(wide.attributes["topic"], "filho", "filho vence na colisão");
+    assert_eq!(wide.attributes["executor.image"], "hub:local");
+    assert_eq!(wide.attributes.len(), 3, "sem chave duplicada");
+    assert!(wide.started_at.starts_with("1970-01-01T00:00:01"));
+    assert_eq!(wide.spans, format!("/trace/{TRACE}/spans"));
+
+    // Negação: wide não cria segunda fonte de verdade.
+    assert_eq!(object_count(&pool, "table", "wide_events").await, 0);
+}

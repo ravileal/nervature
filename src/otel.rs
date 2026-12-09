@@ -1,22 +1,45 @@
-//! OpenTelemetry do hub — feature opt-in, provider OTLP gRPC e propagação W3C.
+//! OpenTelemetry do hub — feature opt-in, exporter SQLite e propagação W3C.
 //!
-//! Elevado do spike `otel_poc`: a decisão de habilitar vem de `--otel-enabled` ou
-//! `NERVATURE_OTEL_POC=1`; endpoint e sampler são resolvidos aqui com precedência
-//! flag > env, e o estado global fica num `AtomicBool` preservado pelo `OtelGuard`.
+//! A decisão de habilitar vem de `--otel-enabled` ou `NERVATURE_OTEL_POC=1`;
+//! sampler é resolvido aqui com precedência flag > env. O exporter substituiu o
+//! OTLP/gRPC: `export` só faz `try_send` O(1) num canal limitado e um único task
+//! agrupa e grava via `SpanStore`. `NERVATURE_SPAN_DB` aponta o DB (default
+//! `./event-hub.db`, o mesmo default de `--db` do hub).
 
+use crate::spanstore::{span_to_row, SpanRow, SpanStore};
 use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
 use opentelemetry::Key;
-use opentelemetry_otlp::{SpanExporter, WithExportConfig};
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanData};
 use opentelemetry_sdk::Resource;
-use std::sync::atomic::{AtomicBool, Ordering};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::SqlitePool;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
 use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer as _};
 
 pub const DEFAULT_SAMPLE: f64 = 0.01;
 pub const SERVICE_NAME: &str = "nervature";
+pub const QUEUE_CAPACITY: usize = 1024;
+pub const BATCH_SIZE: usize = 256;
+pub const SPAN_DB_ENV: &str = "NERVATURE_SPAN_DB";
+
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITER_TICK: Duration = Duration::from_millis(100);
+const WARN_INTERVAL_MS: u64 = 60_000;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static WRITER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_DROP_WARN_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Observável da inércia: desligado, nenhum canal/task de spans é criado.
+pub fn spans_writer_active() -> bool {
+    WRITER_ACTIVE.load(Ordering::Relaxed)
+}
 
 /// Estado efetivo depois de `configure` (flag/env já resolvidos pelo chamador).
 pub fn enabled() -> bool {
@@ -145,15 +168,252 @@ pub fn ingest_event_span() -> Option<tracing::Span> {
     enabled().then(|| tracing::info_span!("nervature.ingest_event"))
 }
 
+#[derive(Debug)]
+enum Control {
+    Flush(std_mpsc::Sender<()>),
+    Shutdown(std_mpsc::Sender<()>),
+}
+
+/// Mesmo arquivo do hub: `NERVATURE_SPAN_DB` > `--db` > default do clap.
+fn span_db_path() -> String {
+    if let Ok(path) = std::env::var(SPAN_DB_ENV) {
+        if !path.trim().is_empty() {
+            return path;
+        }
+    }
+    let args: Vec<String> = std::env::args().collect();
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--db" {
+            if let Some(path) = args.get(index + 1) {
+                return path.clone();
+            }
+        }
+        if let Some(path) = arg.strip_prefix("--db=") {
+            return path.to_string();
+        }
+    }
+    "./event-hub.db".to_string()
+}
+
+/// Pool do hub: `connect_lazy` garante que nenhum arquivo seja aberto sem opt-in.
+fn span_pool() -> anyhow::Result<SqlitePool> {
+    let path = span_db_path();
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(FLUSH_TIMEOUT);
+    Ok(SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_lazy_with(options))
+}
+
+fn warn_drop_once(dropped: u64) {
+    use std::time::UNIX_EPOCH;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let previous = LAST_DROP_WARN_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(previous) >= WARN_INTERVAL_MS
+        && LAST_DROP_WARN_MS
+            .compare_exchange(previous, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(dropped, "span descartado: fila do exporter cheia");
+    }
+}
+
+fn drain_rows(rx: &mut tokio::sync::mpsc::Receiver<SpanRow>, batch: &mut Vec<SpanRow>) {
+    while batch.len() < BATCH_SIZE {
+        match rx.try_recv() {
+            Ok(row) => batch.push(row),
+            Err(_) => break,
+        }
+    }
+}
+
+async fn flush_batch(store: &SpanStore, batch: &mut Vec<SpanRow>, dropped: &AtomicU64) {
+    if batch.is_empty() {
+        return;
+    }
+    let count = batch.len() as u64;
+    let rows = std::mem::take(batch);
+    if let Err(error) = store.insert_batch(rows).await {
+        dropped.fetch_add(count, Ordering::Relaxed);
+        tracing::warn!(error = %error, "lote de spans não persistido");
+    }
+}
+
+/// Exporter SQLite: `export` nunca faz I/O — só `try_send` O(1) no canal limitado.
+#[derive(Debug, Clone)]
+pub struct SqliteSpanExporter {
+    rows: Option<tokio::sync::mpsc::Sender<SpanRow>>,
+    control: Option<std_mpsc::Sender<Control>>,
+    dropped: Arc<AtomicU64>,
+    service: Arc<RwLock<String>>,
+}
+
+impl SqliteSpanExporter {
+    /// Exporter sem consumidor: toda linha é descartada e contada (modo inerte).
+    pub fn inert() -> Self {
+        Self {
+            rows: None,
+            control: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+            service: Arc::new(RwLock::new(SERVICE_NAME.to_string())),
+        }
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Único ponto de enfileiramento: fila cheia descarta sem retry e sem bloquear.
+    pub fn enqueue_row(&self, row: SpanRow) -> bool {
+        match &self.rows {
+            Some(sender) => match sender.try_send(row) {
+                Ok(()) => true,
+                Err(_) => {
+                    let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                    warn_drop_once(dropped);
+                    false
+                }
+            },
+            None => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn signal(&self, shutdown: bool, timeout: Duration) -> OTelSdkResult {
+        let Some(sender) = &self.control else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = std_mpsc::channel();
+        let control = if shutdown {
+            Control::Shutdown(ack_tx)
+        } else {
+            Control::Flush(ack_tx)
+        };
+        sender
+            .send(control)
+            .map_err(|_| OTelSdkError::InternalFailure("span writer offline".into()))?;
+        ack_rx
+            .recv_timeout(timeout)
+            .map_err(|_| OTelSdkError::Timeout(timeout))
+    }
+}
+
+impl opentelemetry_sdk::trace::SpanExporter for SqliteSpanExporter {
+    fn export(&self, batch: Vec<SpanData>) -> impl Future<Output = OTelSdkResult> + Send {
+        let service = self
+            .service
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| SERVICE_NAME.to_string());
+        for span in &batch {
+            self.enqueue_row(span_to_row(span, &service));
+        }
+        // Telemetria é best-effort: descarte não pode falhar a request.
+        async { Ok(()) }
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.signal(false, FLUSH_TIMEOUT)
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.signal(true, timeout)
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        if let Some(name) = resource.get(&Key::new("service.name")) {
+            if let Ok(mut guard) = self.service.write() {
+                *guard = name.to_string();
+            }
+        }
+    }
+}
+
+/// Cria o canal limitado e o único task que agrupa e grava lotes no SQLite.
+pub fn spawn_sqlite_writer(store: SpanStore) -> (SqliteSpanExporter, tokio::task::JoinHandle<()>) {
+    let (row_tx, mut row_rx) = tokio::sync::mpsc::channel::<SpanRow>(QUEUE_CAPACITY);
+    let (control_tx, control_rx) = std_mpsc::channel::<Control>();
+    let dropped = Arc::new(AtomicU64::new(0));
+    let writer_dropped = Arc::clone(&dropped);
+
+    let writer = tokio::spawn(async move {
+        WRITER_ACTIVE.store(true, Ordering::Relaxed);
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        loop {
+            match control_rx.try_recv() {
+                Ok(Control::Flush(ack)) => {
+                    drain_rows(&mut row_rx, &mut batch);
+                    flush_batch(&store, &mut batch, &writer_dropped).await;
+                    let _ = ack.send(());
+                    continue;
+                }
+                Ok(Control::Shutdown(ack)) => {
+                    drain_rows(&mut row_rx, &mut batch);
+                    flush_batch(&store, &mut batch, &writer_dropped).await;
+                    let _ = ack.send(());
+                    break;
+                }
+                Err(std_mpsc::TryRecvError::Disconnected) => {
+                    flush_batch(&store, &mut batch, &writer_dropped).await;
+                    break;
+                }
+                Err(std_mpsc::TryRecvError::Empty) => {}
+            }
+
+            match tokio::time::timeout(WRITER_TICK, row_rx.recv()).await {
+                Ok(Some(row)) => batch.push(row),
+                Ok(None) => {
+                    flush_batch(&store, &mut batch, &writer_dropped).await;
+                    break;
+                }
+                Err(_) => {}
+            }
+            drain_rows(&mut row_rx, &mut batch);
+            if batch.len() >= BATCH_SIZE {
+                flush_batch(&store, &mut batch, &writer_dropped).await;
+            }
+        }
+        WRITER_ACTIVE.store(false, Ordering::Relaxed);
+    });
+
+    (
+        SqliteSpanExporter {
+            rows: Some(row_tx),
+            control: Some(control_tx),
+            dropped,
+            service: Arc::new(RwLock::new(SERVICE_NAME.to_string())),
+        },
+        writer,
+    )
+}
+
 /// Guarda o provider; no `Drop` flusha e devolve o propagator global para noop.
 pub struct OtelGuard {
     provider: SdkTracerProvider,
+    writer: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl OtelGuard {
-    fn shutdown(&self) {
-        if let Err(err) = self.provider.shutdown() {
-            tracing::warn!(error = %err, "otel shutdown failed");
+    fn shutdown(&mut self) {
+        // Runtime não acionado (ex.: teste que só entrou no runtime): o writer
+        // nunca escalou, então não há ACK possível e shutdown bloquearia à toa.
+        if spans_writer_active() {
+            if let Err(err) = self.provider.shutdown() {
+                tracing::warn!(error = %err, "otel shutdown failed");
+            }
+        }
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
         }
     }
 }
@@ -172,7 +432,7 @@ impl Drop for OtelGuard {
 /// não toca em nada e devolve `None`.
 pub fn configure(
     enabled: bool,
-    endpoint: Option<String>,
+    _endpoint: Option<String>,
     sample: f64,
 ) -> anyhow::Result<Option<OtelGuard>> {
     if !enabled {
@@ -190,22 +450,23 @@ pub fn configure(
         opentelemetry_sdk::propagation::TraceContextPropagator::new(),
     );
 
-    let build = || -> anyhow::Result<SdkTracerProvider> {
-        let mut builder = SpanExporter::builder().with_tonic();
-        if let Some(endpoint) = non_empty(endpoint) {
-            builder = builder.with_endpoint(endpoint);
-        }
-        Ok(SdkTracerProvider::builder()
-            .with_resource(resource())
-            .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
-                sample,
-            ))))
-            .with_batch_exporter(builder.build()?)
-            .build())
+    let build = || -> anyhow::Result<(SdkTracerProvider, tokio::task::JoinHandle<()>)> {
+        let store = SpanStore::new(span_pool()?);
+        let (exporter, writer) = spawn_sqlite_writer(store);
+        Ok((
+            SdkTracerProvider::builder()
+                .with_resource(resource())
+                .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
+                    sample,
+                ))))
+                .with_batch_exporter(exporter)
+                .build(),
+            writer,
+        ))
     };
 
-    let provider = match build() {
-        Ok(provider) => provider,
+    let (provider, writer) = match build() {
+        Ok(pair) => pair,
         Err(err) => {
             opentelemetry::global::set_text_map_propagator(
                 opentelemetry::trace::noop::NoopTextMapPropagator::new(),
@@ -221,8 +482,10 @@ pub fn configure(
         .try_init()
         .is_err()
     {
-        if let Err(err) = provider.shutdown() {
-            tracing::warn!(error = %err, "otel shutdown after install failure failed");
+        if spans_writer_active() {
+            if let Err(err) = provider.shutdown() {
+                tracing::warn!(error = %err, "otel shutdown after install failure failed");
+            }
         }
         opentelemetry::global::set_text_map_propagator(
             opentelemetry::trace::noop::NoopTextMapPropagator::new(),
@@ -233,7 +496,10 @@ pub fn configure(
         );
     }
     ENABLED.store(true, Ordering::Relaxed);
-    Ok(Some(OtelGuard { provider }))
+    Ok(Some(OtelGuard {
+        provider,
+        writer: Some(writer),
+    }))
 }
 
 #[cfg(test)]

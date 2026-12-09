@@ -1,0 +1,393 @@
+//! Dono único do mapeamento span → linha, da escrita em lote e da leitura de spans.
+//!
+//! A tabela `spans` e o índice por `trace_id` são criados aqui, de forma preguiçosa,
+//! na primeira escrita: com `--otel-enabled` desligado o módulo é inerte e nenhuma
+//! tabela/fila/task existe. O wide event é projeção derivada desta mesma fonte —
+//! não há tabela `wide_events` nem segunda escrita.
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use opentelemetry::trace::{SpanId, Status as OTelStatus};
+use opentelemetry_sdk::trace::SpanData;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, SqlitePool};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const MAX_ATTRIBUTES: usize = 32;
+pub const MAX_ATTRIBUTE_VALUE_BYTES: usize = 4096;
+
+const SPANS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS spans (
+  trace_id       TEXT    NOT NULL,
+  span_id        TEXT    NOT NULL,
+  parent_span_id TEXT,
+  name           TEXT    NOT NULL,
+  start_ns       INTEGER NOT NULL,
+  duration_ns    INTEGER NOT NULL,
+  status         TEXT    NOT NULL,
+  attributes_json TEXT  NOT NULL,
+  service        TEXT    NOT NULL,
+  created_at     TEXT    NOT NULL,
+  PRIMARY KEY (trace_id, span_id)
+);
+CREATE INDEX IF NOT EXISTS idx_spans_trace_id ON spans(trace_id, start_ns, span_id);
+"#;
+
+/// Única decisão sobre como um span vira linha. 10 campos, na ordem do contrato.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpanRow {
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: Option<String>,
+    pub name: String,
+    pub start_ns: i64,
+    pub duration_ns: i64,
+    pub status: String,
+    pub attributes_json: String,
+    pub service: String,
+    pub created_at: String,
+}
+
+impl<'r> sqlx::FromRow<'r, SqliteRow> for SpanRow {
+    fn from_row(row: &'r SqliteRow) -> std::result::Result<Self, sqlx::Error> {
+        Ok(Self {
+            trace_id: row.try_get("trace_id")?,
+            span_id: row.try_get("span_id")?,
+            parent_span_id: row.try_get("parent_span_id")?,
+            name: row.try_get("name")?,
+            start_ns: row.try_get("start_ns")?,
+            duration_ns: row.try_get("duration_ns")?,
+            status: row.try_get("status")?,
+            attributes_json: row.try_get("attributes_json")?,
+            service: row.try_get("service")?,
+            created_at: row.try_get("created_at")?,
+        })
+    }
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// W3C: 32 hex minúsculos. Nunca ecoar o valor em erro.
+pub fn is_valid_trace_id(value: &str) -> bool {
+    is_lower_hex(value, 32)
+}
+
+/// W3C: 16 hex minúsculos.
+pub fn is_valid_span_id(value: &str) -> bool {
+    is_lower_hex(value, 16)
+}
+
+fn validate(row: &SpanRow) -> Result<()> {
+    if !is_valid_trace_id(&row.trace_id) {
+        bail!("invalid_trace_id");
+    }
+    if !is_valid_span_id(&row.span_id) {
+        bail!("invalid_span_id");
+    }
+    if row
+        .parent_span_id
+        .as_deref()
+        .is_some_and(|id| !is_valid_span_id(id))
+    {
+        bail!("invalid_parent_span_id");
+    }
+    if row.duration_ns < 0 {
+        bail!("invalid_duration_ns");
+    }
+    if !matches!(row.status.as_str(), "unset" | "ok" | "error") {
+        bail!("invalid_status");
+    }
+    if !matches!(
+        serde_json::from_str::<Value>(&row.attributes_json),
+        Ok(Value::Object(_))
+    ) {
+        bail!("invalid_attributes_json");
+    }
+    Ok(())
+}
+
+fn system_time_ns(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
+        Err(error) => i64::try_from(error.duration().as_nanos())
+            .map(|nanos| -nanos)
+            .unwrap_or(i64::MIN),
+    }
+}
+
+fn otel_value_to_json(value: &opentelemetry::Value) -> Value {
+    use opentelemetry::Value as V;
+    match value {
+        V::Bool(value) => Value::Bool(*value),
+        V::I64(value) => Value::Number((*value).into()),
+        V::F64(value) => number(*value),
+        V::String(value) => Value::String(value.to_string()),
+        _ => Value::Null,
+    }
+}
+
+fn number(value: f64) -> Value {
+    serde_json::Number::from_f64(value)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
+/// Conversão canônica usada pelo exporter. `created_at` vem de `db::formatar`.
+pub fn span_to_row(span: &SpanData, service: &str) -> SpanRow {
+    let mut attributes = Map::new();
+    for kv in &span.attributes {
+        if attributes.len() >= MAX_ATTRIBUTES {
+            break;
+        }
+        let key = kv.key.as_str();
+        if key.len() > 128 {
+            continue;
+        }
+        let value = otel_value_to_json(&kv.value);
+        if value.to_string().len() > MAX_ATTRIBUTE_VALUE_BYTES {
+            continue;
+        }
+        attributes.insert(key.to_string(), value);
+    }
+
+    let parent_span_id =
+        (span.parent_span_id != SpanId::INVALID).then(|| span.parent_span_id.to_string());
+    let duration_ns = span
+        .end_time
+        .duration_since(span.start_time)
+        .unwrap_or_default()
+        .as_nanos();
+
+    SpanRow {
+        trace_id: span.span_context.trace_id().to_string(),
+        span_id: span.span_context.span_id().to_string(),
+        parent_span_id,
+        name: span.name.to_string(),
+        start_ns: system_time_ns(span.start_time),
+        duration_ns: i64::try_from(duration_ns).unwrap_or(i64::MAX),
+        status: match &span.status {
+            OTelStatus::Error { .. } => "error",
+            OTelStatus::Ok => "ok",
+            OTelStatus::Unset => "unset",
+        }
+        .to_string(),
+        attributes_json: Value::Object(attributes).to_string(),
+        service: service.to_string(),
+        created_at: crate::db::now(),
+    }
+}
+
+/// Único escritor. Lote validado por completo antes da transação: sem escrita parcial.
+#[derive(Clone, Debug)]
+pub struct SpanStore {
+    pool: SqlitePool,
+}
+
+impl SpanStore {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// DDL idempotente. Só é chamado quando há spans para gravar (módulo ligado).
+    pub async fn ensure_schema(&self) -> Result<()> {
+        sqlx::raw_sql(SPANS_DDL)
+            .execute(&self.pool)
+            .await
+            .context("schema de spans")?;
+        Ok(())
+    }
+
+    pub async fn insert_batch(&self, rows: Vec<SpanRow>) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for row in &rows {
+            validate(row)?;
+        }
+        self.ensure_schema().await?;
+
+        let mut tx = self.pool.begin().await.context("transação de spans")?;
+        for row in rows {
+            sqlx::query(
+                "INSERT INTO spans \
+                 (trace_id, span_id, parent_span_id, name, start_ns, duration_ns, \
+                  status, attributes_json, service, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(trace_id, span_id) DO NOTHING",
+            )
+            .bind(row.trace_id)
+            .bind(row.span_id)
+            .bind(row.parent_span_id)
+            .bind(row.name)
+            .bind(row.start_ns)
+            .bind(row.duration_ns)
+            .bind(row.status)
+            .bind(row.attributes_json)
+            .bind(row.service)
+            .bind(row.created_at)
+            .execute(&mut *tx)
+            .await
+            .context("insert de span")?;
+        }
+        tx.commit().await.context("commit de spans")?;
+        Ok(())
+    }
+
+    /// Ordem canônica: `start_ns`, nunca `created_at`. `trace_id` inválido não toca no DB.
+    pub async fn by_trace_id(&self, trace_id: &str) -> Result<Vec<SpanRow>> {
+        if !is_valid_trace_id(trace_id) {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, SpanRow>(
+            "SELECT trace_id, span_id, parent_span_id, name, start_ns, duration_ns, \
+             status, attributes_json, service, created_at \
+             FROM spans WHERE trace_id = ? ORDER BY start_ns ASC, span_id ASC",
+        )
+        .bind(trace_id)
+        .fetch_all(&self.pool)
+        .await
+        .context("leitura de spans")
+    }
+
+    /// Wide event derivado na leitura, sem tabela própria.
+    pub async fn wide(&self, trace_id: &str) -> Result<WideEvent> {
+        Ok(derive_wide(trace_id, &self.by_trace_id(trace_id).await?))
+    }
+}
+
+/// Projeção derivada: um objeto por `trace_id`, mesmo identificador da URL.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct WideEvent {
+    pub trace_id: String,
+    pub started_at: String,
+    pub duration_ms: f64,
+    pub status: String,
+    pub error: Option<String>,
+    pub span_count: usize,
+    /// Soma das durações por fase — spans concorrentes somam mais que o elapsed.
+    pub phases_ms: Map<String, Value>,
+    pub attributes: Map<String, Value>,
+    pub spans: String,
+}
+
+fn format_instant(start_ns: i64) -> String {
+    let secs = start_ns.div_euclid(1_000_000_000);
+    let nanos = start_ns.rem_euclid(1_000_000_000) as u32;
+    match DateTime::<Utc>::from_timestamp(secs, nanos) {
+        Some(instant) => crate::db::formatar(instant),
+        None => crate::db::now(),
+    }
+}
+
+fn add_ms(phases: &mut Map<String, Value>, key: &str, millis: f64) {
+    let current = phases.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+    phases.insert(key.to_string(), number(current + millis));
+}
+
+fn phase_for(name: &str) -> Option<&'static str> {
+    if name.starts_with("nervature.get_trace") || name.starts_with("ingest_event") {
+        Some("hub")
+    } else if name.starts_with("nervature.proxy.client") {
+        Some("proxy")
+    } else if name.starts_with("nervature.executor.") {
+        Some("executor")
+    } else {
+        None
+    }
+}
+
+fn first_error_message(row: &SpanRow) -> Option<String> {
+    let attributes = serde_json::from_str::<Value>(&row.attributes_json).ok()?;
+    for key in ["error.message", "error", "error_message"] {
+        if let Some(message) = attributes.get(key).and_then(Value::as_str) {
+            if !message.is_empty() {
+                return Some(message.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn derive_wide(trace_id: &str, rows: &[SpanRow]) -> WideEvent {
+    let mut ordered: Vec<&SpanRow> = rows.iter().collect();
+    ordered.sort_by(|a, b| (a.start_ns, &a.span_id).cmp(&(b.start_ns, &b.span_id)));
+
+    let started_ns = ordered.first().map_or(0, |row| row.start_ns);
+    let latest_end = rows
+        .iter()
+        .map(|row| row.start_ns.saturating_add(row.duration_ns))
+        .max()
+        .unwrap_or(started_ns);
+    let duration_ns = ordered
+        .iter()
+        .find(|row| row.parent_span_id.is_none())
+        .map_or_else(
+            || latest_end.saturating_sub(started_ns).max(0),
+            |root| root.duration_ns.max(0),
+        );
+
+    let mut phases = Map::new();
+    for key in ["hub", "proxy", "executor"] {
+        phases.insert(key.to_string(), number(0.0));
+    }
+    for row in &ordered {
+        if let Some(phase) = phase_for(&row.name) {
+            add_ms(
+                &mut phases,
+                phase,
+                row.duration_ns.max(0) as f64 / 1_000_000.0,
+            );
+        }
+    }
+
+    let mut status = "ok";
+    let mut error = None;
+    for row in &ordered {
+        if row.status == "error" {
+            status = "error";
+            if error.is_none() {
+                error = first_error_message(row);
+            }
+        }
+    }
+
+    // Ordem por start_ns; em colisão o span filho (posterior) prevalece sobre o pai.
+    let mut attributes = Map::new();
+    for row in &ordered {
+        let Ok(Value::Object(source)) = serde_json::from_str::<Value>(&row.attributes_json) else {
+            continue;
+        };
+        for (key, value) in source {
+            if key.len() > 128 || value.to_string().len() > MAX_ATTRIBUTE_VALUE_BYTES {
+                continue;
+            }
+            if attributes.len() >= MAX_ATTRIBUTES && !attributes.contains_key(&key) {
+                continue;
+            }
+            attributes.insert(key, value);
+        }
+    }
+
+    WideEvent {
+        trace_id: trace_id.to_string(),
+        started_at: format_instant(started_ns),
+        duration_ms: duration_ns as f64 / 1_000_000.0,
+        status: status.to_string(),
+        error,
+        span_count: rows.len(),
+        phases_ms: phases,
+        attributes,
+        spans: format!("/trace/{trace_id}/spans"),
+    }
+}

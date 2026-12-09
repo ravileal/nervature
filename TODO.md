@@ -1,5 +1,16 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Task 1 (lane `feat/spanstore-impl`, base `c79085b`)
+
+T1. [in progress] Entregar `SpanRow`, `SpanStore`, `wide` e o exporter SQLite assíncrono, com TDD e suíte verde.
+   - BAN-LIST: `/opt/stacks`, `main`, produção, deploy, push, merge, subagentes, `static/dashboard.html`. Fase 1 só JSON.
+   - Contrato: `SpanRow` com 10 campos; `insert_batch`, `by_trace_id`, `WideEvent`, `wide`; tabela `spans` + índice `idx_spans_trace_id`; **nenhuma** tabela `wide_events`; OTLP removido; W3C/flags mantidos; canal tokio limitado.
+   - [x] Step 0 (done): ler brief, spec, plano e `AGENTS-DEVELOPMENT.md` na íntegra; confirmar baseline 591/0 (592/0 com `otel-mock`) e árvore limpa em `c79085b`.
+   - [x] Step 1 (done): RED — `tests/spanstore.rs` com 6 testes cobrindo schema/índice (10 colunas, índice, ausência de `wide_events`), `insert_batch` ordenado e idempotente, `by_trace_id` inválido sem tocar no DB, `enabled=false` sem tabela/fila/arquivo, exporter com flush/drop e `wide` derivado. ANTES/DURANTE/DEPOIS com asserção positiva e negativa em cada teste.
+   - [x] Step 2 (done): RED medido com `PATH=/home/ravi/.cargo/bin:$PATH cargo test --test spanstore` → `EXIT=101`, `error[E0432]` em 2 pontos (`nervature::spanstore` inexistente; `spawn_sqlite_writer`, `spans_writer_active`, `SqliteSpanExporter`, `QUEUE_CAPACITY` ausentes em `nervature::otel`). 6/6 testes não compilam antes da implementação. Registrado na mesma ação da medição.
+   - [x] Step 3 (done): `src/spanstore.rs` com `SpanRow` (10 campos), validação antes da transação, PK composta com `DO NOTHING`, `by_trace_id` ordenado por `start_ns` e `wide` derivado; `src/lib.rs` exporta o módulo; `src/otel.rs` troca OTLP por `SqliteSpanExporter` com canal tokio de 1024, writer único de lotes 256, ACK de flush/shutdown e contador de descarte; `Cargo.toml`/`Cargo.lock` sem `opentelemetry-otlp`. Prova: `cargo test --test spanstore --test otel --test otel_configure_failure` → 6/0, 9/0, 1/0.
+   - [x] Step 4 (done): GREEN focado 6/0; suíte completa 597/0 e 598/0 com `--features otel-mock` (baseline 591/0 e 592/0 + 6 novos); `rustfmt --check` dos paths da task e `git diff --check` com exit 0; commit `343f1fb feat(spanstore): add sqlite span store and async exporter` com 7 paths explícitos; self-review sem path banido/`wide_events`/dependência OTLP; relatório em `.superpowers/sdd/2026-12-09-hub-span-store/task-1-report.md`; checkpoint `nrv-build-t1` id 13 no canal `spanstore-design`. Sem merge/deploy/push.
+
 ## Correções pós-review OTel anime2 (lane integração `feat/anime2-otel`)
 
 9. [in progress] Nova manager `nrv-fin-manager` (sessão anterior cancelada). Reverificar as duas frentes no canal `anime2-otel-final` e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push.
