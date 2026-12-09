@@ -1092,13 +1092,26 @@ fn executor_run_status(run: &command::ExecRun) -> &'static str {
 }
 
 /// W3C `traceparent` para o env do container; `None` sem opt-in/contexto válido.
-fn traceparent_env(pair: Option<(String, String)>) -> Option<(String, String)> {
-    pair.map(|(trace_id, span_id)| {
-        (
+fn traceparent_env(pair: Option<(String, String)>, flags: Option<u8>) -> Option<(String, String)> {
+    match (pair, flags) {
+        (Some((trace_id, span_id)), Some(flags)) => Some((
             "TRACEPARENT".to_string(),
-            format!("00-{trace_id}-{span_id}-01"),
-        )
-    })
+            format!("00-{trace_id}-{span_id}-{flags:02x}"),
+        )),
+        _ => None,
+    }
+}
+
+/// Preencha os campos do span depois do `execute`, sem mudar o contrato de `command::execute`.
+fn record_executor_run(span: Option<&tracing::Span>, run: &command::ExecRun) {
+    let Some(span) = span else {
+        return;
+    };
+    let status = executor_run_status(run);
+    span.record("status", status);
+    if status == "error" {
+        span.record("error.message", run.error.as_deref().unwrap_or(&run.detail));
+    }
 }
 
 async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -1158,7 +1171,9 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
     if let Some(span) = &executor_span {
         span.record("executor.image", ctx.config.image.as_str());
         let entered = span.enter();
-        if let Some(env_pair) = traceparent_env(crate::otel::traceparent_pair()) {
+        let pair = crate::otel::traceparent_pair();
+        let flags = crate::otel::traceparent_flags();
+        if let Some(env_pair) = traceparent_env(pair, flags) {
             env.push(env_pair);
         }
         drop(entered);
@@ -1179,13 +1194,7 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
     .instrument(executor_span.clone().unwrap_or_else(tracing::Span::none))
     .await;
 
-    if let Some(span) = &executor_span {
-        let status = executor_run_status(&run);
-        span.record("status", status);
-        if status == "error" {
-            span.record("error.message", run.error.as_deref().unwrap_or(&run.detail));
-        }
-    }
+    record_executor_run(executor_span.as_ref(), &run);
 
     tracing::info!(
         command = %validado.command,
@@ -1226,6 +1235,8 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
 mod otel_tests {
     use super::*;
     use crate::destinations::command::ExecRun;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
 
     fn run(code: Option<i32>, timed_out: bool, error: Option<&str>) -> ExecRun {
         ExecRun {
@@ -1252,13 +1263,166 @@ mod otel_tests {
 
     #[test]
     fn traceparent_env_is_w3c_and_absent_without_pair() {
-        assert!(traceparent_env(None).is_none());
+        assert!(traceparent_env(None, None).is_none());
         let trace_id = "a".repeat(32);
         let span_id = "b".repeat(16);
-        let (key, value) =
-            traceparent_env(Some((trace_id.clone(), span_id.clone()))).expect("env W3C");
+        assert!(traceparent_env(Some((trace_id.clone(), span_id.clone())), None).is_none());
+        let (key, value) = traceparent_env(Some((trace_id.clone(), span_id.clone())), Some(1))
+            .expect("env W3C amostrado");
         assert_eq!(key, "TRACEPARENT");
         assert_eq!(value, format!("00-{trace_id}-{span_id}-01"));
+        let (_, value) =
+            traceparent_env(Some((trace_id, span_id)), Some(0)).expect("env não amostrado");
+        assert!(
+            value.ends_with("-00"),
+            "flags reais não foram propagados: {value}"
+        );
+    }
+
+    #[derive(Clone, Debug)]
+    struct Captured {
+        event: &'static str,
+        at: std::time::Instant,
+        fields: Vec<(String, String)>,
+    }
+
+    #[derive(Default)]
+    struct FieldVisitor(Vec<(String, String)>);
+
+    impl tracing::field::Visit for FieldVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push((field.name().to_string(), value.to_string()));
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .push((field.name().to_string(), format!("{value:?}")));
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct SpanCapture(Arc<Mutex<Vec<Captured>>>);
+
+    impl tracing_subscriber::Layer<tracing_subscriber::Registry> for SpanCapture {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+        ) {
+            let mut visitor = FieldVisitor::default();
+            attrs.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Captured {
+                    event: "new",
+                    at: std::time::Instant::now(),
+                    fields: visitor.0,
+                });
+        }
+
+        fn on_record(
+            &self,
+            _id: &tracing::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+        ) {
+            let mut visitor = FieldVisitor::default();
+            values.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Captured {
+                    event: "record",
+                    at: std::time::Instant::now(),
+                    fields: visitor.0,
+                });
+        }
+
+        fn on_close(
+            &self,
+            _id: tracing::Id,
+            _ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+        ) {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(Captured {
+                    event: "close",
+                    at: std::time::Instant::now(),
+                    fields: Vec::new(),
+                });
+        }
+    }
+
+    fn capture_recorded(run: ExecRun) -> Vec<Captured> {
+        let capture = SpanCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "nervature.executor.run",
+                "executor.command" = "cmd",
+                "executor.image" = tracing::field::Empty,
+                "status" = tracing::field::Empty,
+                "error.message" = tracing::field::Empty,
+            );
+            record_executor_run(Some(&span), &run);
+            drop(span);
+        });
+        let events = capture.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        events
+    }
+
+    fn assert_status(events: &[Captured], status: &str, message: Option<&str>) {
+        let opened = events
+            .iter()
+            .find(|event| event.event == "new")
+            .expect("span aberto");
+        let closed = events
+            .iter()
+            .find(|event| event.event == "close")
+            .expect("span fechado");
+        assert!(closed.at > opened.at, "close anterior ao open");
+        let recorded: Vec<&(String, String)> = events
+            .iter()
+            .filter(|event| event.event == "record")
+            .flat_map(|event| event.fields.iter())
+            .collect();
+        assert!(
+            recorded
+                .iter()
+                .any(|(name, value)| name == "status" && value == status),
+            "status {status} ausente: {recorded:?}"
+        );
+        match message {
+            Some(expected) => assert!(
+                recorded
+                    .iter()
+                    .any(|(name, value)| name == "error.message" && value == expected),
+                "error.message ausente: {recorded:?}"
+            ),
+            None => assert!(
+                !recorded.iter().any(|(name, _)| name == "error.message"),
+                "error.message não deveria existir: {recorded:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn executor_span_records_status_and_error_outcomes() {
+        assert_status(&capture_recorded(run(Some(0), false, None)), "ok", None);
+        assert_status(
+            &capture_recorded(run(Some(2), false, None)),
+            "error",
+            Some(""),
+        );
+        assert_status(&capture_recorded(run(None, true, None)), "error", Some(""));
+        assert_status(
+            &capture_recorded(run(None, false, Some("docker create falhou"))),
+            "error",
+            Some("docker create falhou"),
+        );
     }
 }
 

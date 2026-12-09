@@ -2,6 +2,10 @@
 
 ## Integração OTel (branch `feat/otel-integration`)
 
+4. [done] Fix round 1/5 (Task 2) — flags W3C reais no `TRACEPARENT` e teste do span do executor com status/erro. Sem backend/container/deploy/push/produção.
+   - Provas: `cargo test --test otel` 9/0; `cargo test --lib otel_tests` 3/0; suíte sem feature 591/0 e com feature 592/0; fmt sem diffs novos em `api.rs` (mantém os 2 pré-existentes).
+   - RED medido ANTES do fix: `cargo test --test otel` → `error[E0432]: unresolved import nervature::otel::traceparent_flags`; `cargo test --lib otel_tests` → `error[E0061]: traceparent_env takes 1 argument but 2 were supplied` e `error[E0425]: cannot find function record_executor_run`.
+
 3. [done] Task 2 — span `nervature.executor.run` e env `TRACEPARENT` no container. Sem backend/container/deploy/push/produção.
    - Provas pré-commit: `cargo test --test otel` 9/0, `cargo test --lib otel_tests` 2/0, suíte sem feature 590/0 e com feature 590/0 em três execuções consecutivas; fmt ok sem diffs novos.
    - [x] Step 1: RED — sem opt-in `traceparent_pair()`/`executor_span()` retornam `None`; com opt-in par válido e span com duração/atributos; status de erro vem de `run.code`/`run.timed_out`/`run.error`.

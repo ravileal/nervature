@@ -8,7 +8,8 @@ use nervature::db;
 use nervature::mesh;
 use nervature::otel::{
     configure, enabled, endpoint, executor_span, inject_current, resolve_enabled, resolve_endpoint,
-    resolve_sample, resource_service_name, sampler_ratio, service_name, traceparent_pair,
+    resolve_sample, resource_service_name, sampler_ratio, service_name, traceparent_flags,
+    traceparent_pair,
 };
 use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
@@ -415,8 +416,20 @@ fn otel_on_spans_and_traceparent() {
         let own_context = own_span.span_context();
         assert_eq!(trace_id, own_context.trace_id().to_string());
         assert_eq!(span_id, own_context.span_id().to_string());
+        assert_eq!(traceparent_flags(), Some(1), "sampler 1.0 deve marcar 01");
     }
     drop(executor);
+
+    // Sampler AlwaysOff: IDs válidos, mas flags 00 — o container não pode ser dito "sampled".
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOff)
+        .build();
+    let layer = OpenTelemetryLayer::new(provider.tracer("unsampled-test"));
+    with_default(Registry::default().with(layer), || {
+        let span = tracing::info_span!("nervature.executor.run");
+        let _entered = span.enter();
+        assert_eq!(traceparent_flags(), Some(0), "não amostrado deve marcar 00");
+    });
 
     let events = captured_events();
     assert_full_duration(&events, "nervature.get_trace");

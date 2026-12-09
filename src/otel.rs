@@ -105,6 +105,21 @@ pub fn traceparent_pair() -> Option<(String, String)> {
     }
 }
 
+/// Flags W3C reais do `SpanContext` atual (`01` amostrado, `00` não amostrado).
+pub fn traceparent_flags() -> Option<u8> {
+    if !enabled() {
+        return None;
+    }
+    let context = tracing::Span::current().context();
+    let span = context.span();
+    let span_context = span.span_context();
+    if span_context.is_valid() {
+        Some(span_context.trace_flags().to_u8())
+    } else {
+        None
+    }
+}
+
 pub fn proxy_client_span() -> Option<tracing::Span> {
     enabled().then(|| tracing::info_span!("nervature.proxy.client"))
 }
