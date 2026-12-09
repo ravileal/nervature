@@ -24,4 +24,6 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 ## Deploy Prometheus (autorizado)
 
 - Host 8097: binário novo instalado com os 18 argumentos preservados e backup `nervature-bin.bak`; `/health` 200, `/metrics/prometheus` 200, `nrv chat ping` 0 ms, mesh sync ok.
-- Containers `hub` e `anime2-hub`: dependem do rebuild de `nervature:local`; verificação pendente.
+- Imagem `nervature:local` rebuildada; `hub` e `anime2-hub` recriados um de cada vez com `--no-deps --force-recreate`, ambos `healthy` e com `/metrics/prometheus` 200.
+- Verificado nos três: `/health` 200 e `/metrics/prometheus` 200; `nrv chat ping` 0 ms no host; mesh sync `ok=true peers=1 namespaces=2` após o recreate.
+- Rollback disponível: `nervature-bin.bak` no host e imagem anterior identificada por digest no log do build. Sem push.
