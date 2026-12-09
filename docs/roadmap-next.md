@@ -63,3 +63,22 @@ Contexto: **Nervature** (repo `ravileal/nervature`, diretório `/home/ravi/proje
 - **Backend central (B) não foi criado:** não há Tempo/Jaeger/OTLP collector persistente, nenhum container novo e nenhum compose de produção alterado. Sem esse backend, os spans exportados pelo hub e pelo executor de referência não têm destino durável — as medições de custo permanecem no spike anterior.
 - Antes de qualquer rollout: decidir o backend, definir retenção/cardinalidade e validar o custo com `--otel-sample` em produção (o spike usou `1.0`; o padrão é `0.01`).
 - O merge na `main` é do controller, após o review; esta lane não faz merge, deploy nem push.
+
+## Hub Span Store — Fase 1 (somente JSON, lane `feat/spanstore-impl`)
+
+Estado entregue nesta frente (Tasks 1–4; ver `git log` da lane para os commits):
+
+- `src/spanstore.rs`: `SpanRow`/`SpanStore` com `insert_batch`, `by_trace_id`/`by_trace_id_limited` (`LIMIT ?` no SQL) e `wide` derivado na leitura. Tabela `spans` com 10 colunas e índice por `trace_id`; nenhuma tabela `wide_events`.
+- Retenção: 7 dias por `created_at` (`NERVATURE_SPAN_RETENTION_DAYS`, `<=0` desliga) e teto de bytes vivos estimados por `SUM(length(...))` (`NERVATURE_SPAN_DB_MAX_BYTES`, default 536870912), evicção dos mais antigos até 90% do teto, contadores `spans_evicted_total`/`spans_dropped_total`. **Ruling do controller:** `page_count*page_size` não serve como critério de progresso (não encolhe após DELETE); a estimativa por `length()` é monotonicamente verificável e superou a spec §3.4.
+- Rotas: `GET /trace/{trace_id}/spans` e `GET /trace/{trace_id}/wide` com `x-mesh-token`, 400 para `trace_id` inválido e estado "desligado" 200 sem tocar no DB; `POST /trace/spans/ingest` com limites de corpo/lote/atributos e conversão `u64→i64` checked.
+- Child span do executor criado pelo **hub** no ato do `docker run`, com duração e status medidos após a execução e gravação direta no SQLite; nenhum SDK/HTTP na imagem e nenhuma stack alterada. Fila/retry/drop do produtor genérico são **não aplicáveis** nesta frente, por ruling.
+- Exporter OTLP substituído por exporter SQLite assíncrono (canal limitado, writer único, flush no shutdown); W3C `trace_id`/flags preservados.
+- E2E local reproduzível: `scripts/spanstore-e2e.sh` sobe hub com `--otel-enabled` e DB/porta temporários, ingere spans, consulta `/spans` e `/wide` com token, verifica inércia com a flag desligada em DB nova e imprime RSS/latência. `bash -n` ok; execução medida com `E2E_OK`.
+- Suíte: **605/0** sem feature e **606/0** com `otel-mock` (baselines 604/0 e 605/0 + 1 teste de retenção em lote grande).
+
+Pendência de rollout (decisão do operador):
+
+- Nenhuma stack foi alterada e `--otel-enabled` não foi ligado em produção; habilitar exige autorização para mexer em `/opt/stacks`, rebuild/recreate do hub e acompanhamento de CI.
+- Backend central B (Tempo/Jaeger/OTLP) segue **não escolhido**: nesta fase o destino é o SQLite local do hub e nenhum container novo foi criado.
+- Antes de ligar em produção: medir custo real (RSS/CPU/latência) com amostragem baixa (`--otel-sample`, padrão 0.01) e decidir se a visão técnica entra no dashboard (Fase 2, fora desta frente).
+- Merge na `main` é do controller, após review; esta lane não faz merge, deploy, push nem build de imagem.

@@ -343,6 +343,106 @@ async fn wide_event_is_a_single_derived_projection_of_spans() {
     assert_eq!(object_count(&pool, "table", "wide_events").await, 0);
 }
 
+// Task 4 — validação final da retenção com lote grande e números medidos.
+#[tokio::test]
+async fn retention_evicts_oldest_in_batches_and_preserves_recent_rows() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous_days = std::env::var_os("NERVATURE_SPAN_RETENTION_DAYS");
+    let previous_bytes = std::env::var_os("NERVATURE_SPAN_DB_MAX_BYTES");
+
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "retention-large.db").await;
+    let store = SpanStore::new(pool.clone());
+    let mut batch = Vec::new();
+    for index in 0..600 {
+        let mut entry = row(
+            &format!("{:016x}", index + 1),
+            index as i64,
+            "nervature.get_trace",
+            "ok",
+            &format!(r#"{{"blob":"{}"}}"#, "x".repeat(2000)),
+        );
+        entry.created_at = db::now();
+        batch.push(entry);
+    }
+    store
+        .insert_batch(batch)
+        .await
+        .expect("insert de 600 spans");
+
+    let rows_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    let bytes_before = store.estimated_live_bytes().await.expect("bytes antes");
+    assert_eq!(rows_before, 600);
+    assert!(
+        bytes_before > 1_000_000,
+        "fixture pequena demais: {bytes_before}"
+    );
+
+    std::env::set_var("NERVATURE_SPAN_RETENTION_DAYS", "0");
+    std::env::set_var(
+        "NERVATURE_SPAN_DB_MAX_BYTES",
+        (bytes_before - 1).to_string(),
+    );
+    let target = ((bytes_before - 1) as f64 * 0.9) as i64;
+    let evicted_before = spans_evicted_total();
+    store.retention_tick().await.expect("tick de retenção");
+
+    let rows_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    let bytes_after = store.estimated_live_bytes().await.expect("bytes depois");
+    eprintln!(
+        "retention: rows {rows_before}->{rows_after}, bytes {bytes_before}->{bytes_after}, target {target}"
+    );
+    assert!(rows_after < rows_before, "nada foi evictado");
+    assert!(bytes_after <= target, "evicção não parou no alvo de 90%");
+    assert_eq!(
+        spans_evicted_total(),
+        evicted_before + (rows_before - rows_after) as u64,
+        "contador de evicção divergente"
+    );
+
+    // As 10 linhas mais recentes (maior start_ns) sobrevivem.
+    let recent: Vec<String> =
+        sqlx::query_scalar("SELECT span_id FROM spans ORDER BY start_ns DESC LIMIT 10")
+            .fetch_all(&pool)
+            .await
+            .expect("recentes");
+    assert_eq!(recent.len(), 10);
+    assert!(recent.iter().all(|id| {
+        let value = u64::from_str_radix(id, 16).expect("hex do span");
+        (591..=600).contains(&value)
+    }));
+
+    // Segundo tick logo em seguida: estimado abaixo do teto, nada é removido.
+    let evicted_after = spans_evicted_total();
+    store.retention_tick().await.expect("segundo tick");
+    let rows_second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(
+        rows_second, rows_after,
+        "segundo tick removeu spans recentes"
+    );
+    assert_eq!(spans_evicted_total(), evicted_after);
+
+    match previous_days {
+        Some(value) => std::env::set_var("NERVATURE_SPAN_RETENTION_DAYS", value),
+        None => std::env::remove_var("NERVATURE_SPAN_RETENTION_DAYS"),
+    }
+    match previous_bytes {
+        Some(value) => std::env::set_var("NERVATURE_SPAN_DB_MAX_BYTES", value),
+        None => std::env::remove_var("NERVATURE_SPAN_DB_MAX_BYTES"),
+    }
+}
+
 // Task 2, fix round 1 — F1: o limite precisa estar no SQL, não no Rust.
 #[tokio::test]
 async fn by_trace_id_limited_applies_sql_limit_and_keeps_order() {
