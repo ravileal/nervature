@@ -37,11 +37,12 @@ check_dockerfile() {
   local marker
   for marker in \
     'FROM hub-executor:local' \
-    'opentelemetry-sdk' \
     'TRACEPARENT' \
     'nervature.executor.task' \
-    '"service.name": "nervature"' \
-    'OTEL_EXPORTER_OTLP_ENDPOINT'; do
+    '/trace/spans/ingest' \
+    'x-mesh-token' \
+    'urllib.request' \
+    'NERVATURE_HUB_URL'; do
     grep -qF -- "$marker" <<<"$body" || return 1
   done
 }
@@ -49,8 +50,6 @@ check_dockerfile() {
 DOCKERFILE="${DOCKERFILE:-docker/Dockerfile.hub-executor-otel}"
 check_dockerfile "$DOCKERFILE" || fail "Dockerfile sem marcadores de código obrigatórios"
 # A documentação do endpoint é comentário de propósito: o hub só injeta TRACEPARENT.
-grep -qF -- '--executor-env OTEL_EXPORTER_OTLP_ENDPOINT' "$DOCKERFILE" \
-  || fail "documentação de --executor-env ausente no Dockerfile"
 grep -qF -- '--executor-env OTEL_EXPORTER_OTLP_ENDPOINT' docker/docker-compose.hub-otel.yml \
   || fail "documentação de --executor-env ausente no compose"
 
@@ -111,8 +110,8 @@ label, path = sys.argv[1:]
 lines = [line for line in open(path) if "test result:" in line]
 passed = sum(int(re.search(r"(\d+) passed", line).group(1)) for line in lines)
 failed = sum(int(re.search(r"(\d+) failed", line).group(1)) for line in lines)
-# Baselines acompanham a suíte após o merge do span store.
-expected = {"SEM_FEATURE": (608, 0), "COM_FEATURE": (609, 0)}[label]
+# Baselines medidos após o merge do hub como backend de traces (609/0 e 610/0).
+expected = {"SEM_FEATURE": (609, 0), "COM_FEATURE": (610, 0)}[label]
 assert (passed, failed) == expected, (label, passed, failed, expected)
 print(f"{label} {passed}/{failed}")
 PY
