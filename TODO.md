@@ -1,5 +1,14 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Rollout OTel anime2 — frente executor (branch `feat/anime2-otel-exec`)
+
+8. [done] Preparar o lado executor do anime2 para OTel, sem aplicar em produção. BAN-LIST: `/opt/stacks`, `main`, worktree `nervature-anime2-hub`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem merge/deploy/push/subagentes.
+   - Provas: PyYAML `YAML_OK parse=ok`, `services=1`, `command_len=8`, `executor_image=hub-executor:local-otel`, `has_executor_env=True`, `ASSERTIONS_OK`; `git status --short` → 3 paths próprios; `NO_BANNED_PATH_TOUCHED`.
+   - [x] Step 1: `docker/anime2-executor-otel-override.yml` — override de referência trocando `hub-executor:local` → `hub-executor:local-otel` no service `hub` do anime2 e documentando `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT` (hub injeta só `TRACEPARENT`). Prova: `cmd.index("--executor-image")+1 == hub-executor:local-otel`, `cmd.count("hub-executor:local") == 0` (asserção negativa).
+   - [x] Step 2: `docs/anime2-otel-executor.md` — contrato da imagem `hub-executor:local-otel` (SDK, `TRACEPARENT`, span `nervature.executor.task`, `service.name=nervature`), explícito que é preparação: sem build/push/deploy.
+   - [x] Step 3: validar YAML com PyYAML; conferir que nenhum path banido foi tocado (`git diff --name-only`). Prova: comando de validação acima + grep de ban-list vazio.
+   - [x] Step 4: commit `feat(anime2): prepare executor otel override` com paths explícitos; reportar no canal `anime2-otel-rollout` para `nrv-manager`.
+
 ## Integração OTel (branch `feat/otel-integration`)
 
 6. [done] Fix round 1/5 (Task 3) — gate de verificação não vacuo e documentação do endpoint do executor. Sem merge/deploy/push/produção/containers novos.

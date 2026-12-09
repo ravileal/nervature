@@ -1,0 +1,29 @@
+# Compose de REFERÊNCIA — lado EXECUTOR do anime2 para OTel.
+# NÃO executar `docker compose ... -f docker/anime2-executor-otel-override.yml` nesta task.
+# Nada foi aplicado a /opt/stacks; nenhuma imagem foi construída, publicada ou deployada.
+#
+# Diferenças em relação ao compose atual do anime2 (service `hub`):
+#   1) --executor-image: hub-executor:local -> hub-executor:local-otel
+#   2) --executor-env OTEL_EXPORTER_OTLP_ENDPOINT=<endpoint real do coletor OTLP>
+#
+# Por que (2) é obrigatório: o hub injeta SOMENTE TRACEPARENT no container do executor
+# (contexto de propagação W3C). Ele NÃO repassa OTEL_EXPORTER_OTLP_ENDPOINT. Sem o
+# --executor-env, o SDK dentro do executor usa o default 127.0.0.1:4317, que aponta para
+# o próprio container e não alcança o coletor: o span nervature.executor.task se perde.
+# Use o MESMO endpoint configurado no hub (ver docker/anime2-hub-otel-override.yml).
+#
+# O habilite do lado hub (--otel-enabled/--otel-endpoint/--otel-sample) é ownership da
+# frente hub; sem ele não há TRACEPARENT para o executor ler. Os demais argumentos
+# originais do service `hub` devem ser preservados no compose real — este arquivo é só
+# a referência das duas alterações acima.
+services:
+  hub:
+    command:
+      - --db
+      - /data/nervature.db
+      - --port
+      - "8095"
+      - --executor-image
+      - hub-executor:local-otel
+      - --executor-env
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
