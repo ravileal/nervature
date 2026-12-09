@@ -12,7 +12,7 @@
    - [x] Step 3b (direção do operador): despatch das duas frentes no canal — w1 em `feat/anime2-otel-hub` (doc do hub, gRPC/4317 vs 4318) e w2 em `feat/anime2-otel-exec` (formas de `--executor-env`, com verificação do código). Prova: mensagens id=12 e id=13; listeners `nrv-w1`/`nrv-w2` ativos.
    - [x] Step 4a: frentes entregues — hub `58a91d7` + fix `7a8b4e8`, executor `0c2d4f2`, 2 paths por commit, `--check` 0, worktrees limpas. Prova: `git show --stat` e PyYAML 6/11 e 4/8.
    - [x] Step 4b: review separado em `/tmp/opencode/anime2-final-review.md` → REPROVADO no item 4 (default `127.0.0.1:4317` no override do hub); w1 corrigiu em `7a8b4e8`; re-review em `/tmp/opencode/anime2-final-rereview.md` → **APROVADO** (default `http://otel-collector:4317`, sem loopback, 6/11 preservado).
-   - [ ] Step 4c: integrar os três commits na lane e reconciliar os docs; manifesto já corrigido em `1356034`, sem nova alteração necessária.
+   - [x] Step 4c: três commits integrados na lane (`f223529` hub, `eb26b94` executor) com reconciliação de conflitos preservando gRPC/4317, default `otel-collector:4317`, equivalência das formas de `--executor-env` e 6/11 + 4/8. Manifesto mantido em `1356034`. Prova: PyYAML 11/6 e 8/4, `git diff --check` exit 0, 9 asserções de doc/manifesto PASS, `git status` limpo.
    - [ ] Step 5: merge `--no-ff` na main, validar status/YAML/suíte, remover 3 worktrees/branches, `cargo clean` se houver `target/`, encerrar listener e reportar ao operador.
 
 ## Rollout OTel anime2 — frente executor (branch `feat/anime2-otel-exec`)
