@@ -154,6 +154,9 @@ pub fn traceparent_flags() -> Option<u8> {
 /// W3C recebido. `flags=01` gera linha com o mesmo `trace_id` e o span id do
 /// pai; `flags=00` não gera nada e apenas contabiliza o descarte. O flag nunca
 /// é "corrigido" para 01. Sem opt-in ou traceparent malformado: `None` + warn.
+///
+/// A linha volta com `duration_ns=0`/`status=unset`: o chamador completa duração
+/// e status depois do `execute` e só então grava via `SpanStore::insert_batch`.
 pub fn executor_child_span(traceparent: &str) -> Option<SpanRow> {
     if !enabled() {
         return None;

@@ -1,6 +1,6 @@
 use crate::trace;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, RawQuery, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{error, warn, Instrument};
 
@@ -112,7 +112,10 @@ pub fn router(state: AppState) -> Router {
         // Spans técnicos da request e wide event derivado da mesma tabela `spans`.
         .route("/trace/{trace_id}/spans", get(get_trace_spans))
         .route("/trace/{trace_id}/wide", get(get_trace_wide))
-        .route("/trace/spans/ingest", post(post_trace_spans_ingest))
+        .route(
+            "/trace/spans/ingest",
+            post(post_trace_spans_ingest).layer(DefaultBodyLimit::max(INGEST_MAX_BODY_BYTES)),
+        )
         // Visao de sequencia do dashboard: events recentes com o fan-out de cada um.
         .route("/flow", get(get_flow))
         // Stream ao vivo (SSE): produto separado das deliveries — sem banco, sem retry.
@@ -1190,17 +1193,15 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
         drop(entered);
     }
 
-    // Ruling: o HUB cria o child span no ato do docker run e grava direto no SQLite.
-    // A imagem do executor não recebe SDK nem HTTP; flags 00 não gera linha.
+    // Ruling: o HUB cria o child span no ato do docker run. A imagem do executor
+    // não recebe SDK nem HTTP; flags 00 não gera linha. A linha fica pendente até
+    // o `execute` terminar, para carregar duração e status medidos.
+    let mut child_pending = None;
     if let Some(traceparent) = traceparent_for_child {
-        if let Some(child) = crate::otel::executor_child_span(&traceparent) {
-            let store = SpanStore::new(state.pool.clone());
-            if let Err(error) = store.insert_batch(vec![child]).await {
-                tracing::warn!(error = %error, "falha ao gravar child span do executor");
-            }
-        }
+        child_pending = crate::otel::executor_child_span(&traceparent);
     }
 
+    let started = Instant::now();
     let run = command::execute(
         &ctx.executor,
         &ctx.config,
@@ -1217,6 +1218,39 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
     .await;
 
     record_executor_run(executor_span.as_ref(), &run);
+
+    // Exceção documentada (ruling do controller): um único insert síncrono por
+    // `docker run`, não tráfego de spans. Medir latência no E2E (Task 4).
+    if let Some(mut child) = child_pending {
+        let status = executor_run_status(&run);
+        child.duration_ns = i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        child.status = status.to_string();
+        if status == "error" {
+            let reason = run.error.as_deref().unwrap_or(&run.detail);
+            let message = if reason.trim().is_empty() {
+                format!(
+                    "executor command failed: code={:?}, timed_out={}",
+                    run.code, run.timed_out
+                )
+            } else {
+                reason.to_string()
+            };
+            child.attributes_json = json!({"error.message": message}).to_string();
+        }
+        let inserted_at = Instant::now();
+        match SpanStore::new(state.pool.clone())
+            .insert_batch(vec![child])
+            .await
+        {
+            Ok(()) => tracing::debug!(
+                elapsed_ns = inserted_at.elapsed().as_nanos() as u64,
+                "child span do executor gravado"
+            ),
+            Err(error) => {
+                tracing::warn!(error = %error, "falha ao gravar child span do executor")
+            }
+        }
+    }
 
     tracing::info!(
         command = %validado.command,
@@ -2161,6 +2195,8 @@ fn ingest_i64(value: &Value) -> Option<i64> {
 
 /// `POST /trace/spans/ingest` — produtor genérico opcional. O executor não usa
 /// este caminho: o hub cria o child span diretamente no `docker run`.
+/// Ruling: fila/retry/drop do produtor genérico são **não aplicáveis** nesta
+/// frente (sem SDK/HTTP na imagem); não é pendência.
 async fn post_trace_spans_ingest(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2172,13 +2208,8 @@ async fn post_trace_spans_ingest(
     if !otel::enabled() {
         return json_status(StatusCode::OK, &json!({"enabled":false,"accepted":0}));
     }
-    // Limite de corpo antes de alocar/parsear um payload grande.
-    if body.len() > INGEST_MAX_BODY_BYTES {
-        return json_status(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            &json!({"error":"payload_too_large"}),
-        );
-    }
+    // O limite de 512 KiB é aplicado pelo `DefaultBodyLimit` da rota, antes do
+    // buffering; não há checagem pós-fato (o body nunca passa do limite).
     let batch: IngestBatchPayload = match serde_json::from_slice(&body) {
         Ok(batch) => batch,
         Err(_) => return json_status(StatusCode::BAD_REQUEST, &json!({"error":"invalid_json"})),

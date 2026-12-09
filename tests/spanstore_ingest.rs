@@ -5,6 +5,7 @@ use axum::http::{Method, Request, StatusCode};
 use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::db;
+use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig, ExecutorLimits};
 use nervature::mesh;
 use nervature::otel::{
     configure, enabled, executor_child_span, spans_dropped_unsampled_total, spans_writer_active,
@@ -41,6 +42,52 @@ fn state(pool: SqlitePool) -> AppState {
         ephemeral: None,
         pipeline_worker: None,
     }
+}
+
+/// Mesmo `run_command` do binário, com executor local (sem Docker) para o teste.
+fn state_with_local_executor(pool: SqlitePool) -> AppState {
+    let mut current = state(pool);
+    current.mesh = mesh::MeshConfig::default();
+    current.executor = Some(Arc::new(DeliveryContext {
+        http: reqwest::Client::new(),
+        executor: Executor::Local,
+        config: ExecutorConfig {
+            socket: String::new(),
+            image: String::new(),
+            network: String::new(),
+            timeout_ms: 20_000,
+            env: Vec::new(),
+            scripts: String::new(),
+            stack_dir: String::new(),
+            run_timeout_max_ms: 60_000,
+            limits: Arc::new(std::sync::RwLock::new(ExecutorLimits::default())),
+        },
+        stream: nervature::stream::StreamHub::new(),
+        group: None,
+    }));
+    current
+}
+
+async fn post_run(app: &axum::Router, command: &str) -> (StatusCode, String) {
+    let body =
+        serde_json::to_string(&json!({"command":command,"event":{"a":1}})).expect("payload do run");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/run")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .expect("request"),
+        )
+        .await
+        .expect("oneshot");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
 }
 
 fn span(span_id: &str) -> Value {
@@ -86,7 +133,8 @@ fn json(body: &str) -> Value {
 }
 
 async fn span_count(pool: &SqlitePool) -> i64 {
-    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM spans")
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM spans WHERE trace_id = ?")
+        .bind(TRACE)
         .fetch_one(pool)
         .await
         .unwrap_or(0)
@@ -142,6 +190,63 @@ async fn ingest_and_executor_child_cover_all_states() {
         }
         tokio::task::yield_now().await;
     }
+
+    // F4: exercitar o wiring real de `run_command`, não helper + insert direto.
+    std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin");
+    let run_app = api::router(state_with_local_executor(pool.clone()));
+    let started = std::time::Instant::now();
+    let (status, run_body) = post_run(&run_app, "env").await;
+    assert_eq!(status, StatusCode::OK, "run falhou: {run_body}");
+    eprintln!("run_command + child insert: {:?}", started.elapsed());
+    let stdout = json(&run_body)["stdout"]
+        .as_str()
+        .expect("stdout do /run")
+        .to_string();
+    let traceparent = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("TRACEPARENT="))
+        .expect("TRACEPARENT no stdout do /run");
+    let parts: Vec<&str> = traceparent.split('-').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[3], "01", "sampler 1.0 deve marcar amostrado");
+    let child_store = SpanStore::new(pool.clone());
+    let child_rows = child_store
+        .by_trace_id(parts[1])
+        .await
+        .expect("leitura do child do run");
+    let child_row = child_rows
+        .iter()
+        .find(|row| row.name == "nervature.executor.task")
+        .expect("run_command não gravou o child span");
+    assert_eq!(child_row.trace_id, parts[1]);
+    assert_eq!(child_row.parent_span_id.as_deref(), Some(parts[2]));
+    assert_ne!(child_row.span_id, parts[2]);
+    assert!(child_row.duration_ns > 0, "child sem duração medida");
+    assert_eq!(
+        child_row.status, "ok",
+        "child não reflete o resultado do run"
+    );
+
+    // Falha do executor precisa chegar ao child (e ao wide) como status/error.message.
+    let (status, failed_body) = post_run(&run_app, "false").await;
+    assert_eq!(status, StatusCode::OK, "run falhou: {failed_body}");
+    // `false` não imprime stdout; localizar o child pelo status gravado.
+    let failed_rows: Vec<_> = sqlx::query_as::<_, nervature::spanstore::SpanRow>(
+        "SELECT trace_id, span_id, parent_span_id, name, start_ns, duration_ns, \
+         status, attributes_json, service, created_at FROM spans \
+         WHERE name = 'nervature.executor.task' AND status = 'error'",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("leitura do child com falha");
+    let failed_child = failed_rows.first().expect("child do run com falha");
+    assert_eq!(failed_child.status, "error");
+    assert!(
+        failed_child.attributes_json.contains("error.message"),
+        "mensagem de erro ausente: {}",
+        failed_child.attributes_json
+    );
+    assert!(failed_child.duration_ns > 0);
 
     let (status, body) = post(&app, payload(vec![span(SPAN_A), span(SPAN_B)]), true).await;
     assert_eq!(status, StatusCode::ACCEPTED, "lote válido: {body}");

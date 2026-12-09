@@ -1,5 +1,14 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Task 3, Fix round 1/5 (5 findings Important)
+
+T3F1. [done] Limite de corpo no buffer, child span completo após `execute`, wiring testado e rulings documentados.
+   - Rulings do controller: (F1) manter o único `insert_batch` síncrono por `docker run` como exceção documentada, com medição a fazer no E2E (Task 4); (F5) fila/retry/drop do produtor genérico é **não aplicável** nesta frente (sem SDK/HTTP na imagem), registrar como ruling e não como pendência.
+   - [x] Step 1 (done): RED escrito — integração real de `run_command` com `Executor::Local`/OTel ligado, lendo `TRACEPARENT` do stdout e exigindo child com `trace_id`/`parent_id` idênticos, `span_id` novo, `duration_ns>0` e `status=ok`.
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore_ingest` → `EXIT=101`, `child sem duração medida` em `tests/spanstore_ingest.rs:222`; medição indicativa do caminho `run_command + child insert`: 3,34 ms.
+   - [x] Step 3 (done): `src/api.rs` aplicou `DefaultBodyLimit::max(512*1024)` na rota e removeu a checagem pós-buffer; o child é completado após `execute` com duração medida por `Instant` (não `run.ms`, que arredonda para 0), status por `executor_run_status` e `error.message` quando falha; exceção síncrona documentada no código. `src/otel.rs` documenta a linha pendente. F5 registrado como **não aplicável** em código e TODO, não como pendência. Prova: `cargo test --test spanstore_ingest` 1/0; relacionadas 9/0, 3/0, 10/0, 1/0, 1/0.
+   - [x] Step 4 (done): RED `child sem duração medida`/`EXIT=101`; GREEN focado 1/0 e relacionadas 9/0, 3/0, 10/0, 1/0, 1/0; suíte completa 604/0 e 605/0 com `--features otel-mock`; `rustfmt --check` exceto 2 diffs pré-existentes em `api.rs`, `git diff --check` exit 0; commit `fix(spanstore): complete executor span and pre-buffer limit`; self-review; fix report appendado ao `task-3-report.md`. F5 (fila/retry/drop do produtor) registrado como **não aplicável** por ruling, não pendência. Medição da latência do insert síncrono a fazer no E2E (Task 4); medição indicativa no teste: ~2,7 ms para `run_command + insert`. Sem merge/deploy/push.
+
 ## Hub Span Store — Task 3: ingestão e child span do executor (lane `feat/spanstore-impl`, base `94189dc`)
 
 T3. [done] `POST /trace/spans/ingest` e child span criado pelo hub no `docker run`, gravado direto no SQLite.
