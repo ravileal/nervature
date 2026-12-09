@@ -14,7 +14,9 @@
 
 - `--since` exclusivo (`id > since`); `history` é array puro.
 - `x-mesh-token` por header; `NERVATURE_TOKEN` precedência; token nunca em query/saída.
-- `--json` determinístico; saída padrão `id <n> from <nome> text <texto>`.
+- `--json` com chaves/tipos/ordem estáveis (não bytes); saída padrão `id <n> from <nome> text <texto>`.
+- Códigos: 0 ok/`--allow-empty`, 3 config inválida, 4 gap/`last_id < since`/rede, 5 timeout sem mensagem.
+- Seen-set por `id` entre `history` e frames ao vivo.
 - Sem mudança no hub, protocolo, `src/main.rs`, MCP ou HTTP/SSE.
 - Commits com paths explíticos; `cargo clean` e remoção da worktree no fim; sem push.
 
@@ -22,6 +24,7 @@
 
 - `since` filtra corretamente histórico e só imprime mensagens novas.
 - Nenhum token vaza em stdout/stderr.
+- Gap e cursor alto (`last_id < since`) retornam `exit 4` com mensagem explícita.
 - `--json` determinístico; timeout encerra com 0.
 
 ---
