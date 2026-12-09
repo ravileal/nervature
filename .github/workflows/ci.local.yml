@@ -40,7 +40,7 @@ jobs:
         working-directory: packages/npm
         run: npm pack
       - name: Pack legacy npm alias with resolved version
-        # release.local.yml injects the release version inside the publishing step;
+        # release.yml injects the release version inside the publishing step;
         # run the same injection here so CI cannot pass with a ^0.0.0 alias.
         working-directory: packages/npm-legacy
         run: |
@@ -64,7 +64,7 @@ jobs:
       - name: Build wheel and sdist
         run: python -m build --outdir packages/python/dist packages/python
       - name: Build legacy Python alias wheel and sdist
-        # release.local.yml publishes canonical nervature and the deprecated
+        # release.yml publishes canonical nervature and the deprecated
         # full-event-hub alias; keep the shim buildable.
         run: python -m build --outdir packages/python-legacy/dist packages/python-legacy
       - name: Install built wheel

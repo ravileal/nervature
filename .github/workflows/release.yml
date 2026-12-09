@@ -282,7 +282,7 @@ jobs:
       # Trusted publishing: no username/password and no GitHub `environment:`.
       # Pending publishers must be registered for BOTH PyPI projects
       # (`nervature` and `full-event-hub`) for owner `ravileal`,
-      # repository `nervature`, workflow file `release.local.yml`.
+      # repository `nervature`, workflow file `release.yml`.
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -353,7 +353,7 @@ jobs:
           path: packages/python-legacy/dist
       - name: Publish full-event-hub to PyPI
         # Trusted publisher for `full-event-hub` must be registered for owner
-        # `ravileal`, repository `nervature`, workflow file `release.local.yml`.
+        # `ravileal`, repository `nervature`, workflow file `release.yml`.
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: packages/python-legacy/dist/

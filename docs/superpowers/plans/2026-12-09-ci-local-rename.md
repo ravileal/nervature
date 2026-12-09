@@ -1,8 +1,8 @@
 Leia /home/ravi/AGENTS-DEVELOPMENT.md inteiro antes de começar.
 
-# Rename de CI — Implementation Plan
+# Rename de CI — Implementation Plan (corrigido: release preservado)
 
-**Goal:** renomear workflows para `ci.local.yml`/`release.local.yml` sem mudar comportamento.
+**Goal:** renomear somente `ci.yml` → `ci.local.yml` sem mudar comportamento; manter `release.yml` por exigência da identidade OIDC dos trusted publishers da PyPI.
 
 **Architecture:** `git mv` + varredura de referências + script de verificação.
 
@@ -10,13 +10,14 @@ Leia /home/ravi/AGENTS-DEVELOPMENT.md inteiro antes de começar.
 
 ## Global Constraints
 
-- `name:`, `on:` e `jobs:` inalterados; só o caminho muda.
+- `name:`, `on:` e `jobs:` inalterados; só o caminho do CI muda.
+- `release.yml` permanece byte-idêntico; `release.local.yml` não pode existir.
 - Nenhuma mudança em `src/`; suíte Rust 565/0 permanece.
-- Commits com paths explíticos; sem push.
+- Commits com paths explíticos; sem push, sem merge.
 
 ## Tasks
 
-- [x] **Step 1:** escrever `scripts/ci-rename-check.sh` e medir RED com os arquivos antigos. RED medido: EXIT=1 (2 antigos presentes, 2 novos ausentes, 3 arquivos com refs pendentes).
-- [x] **Step 2:** `git mv` dos dois workflows; atualizar referências em README/docs/scripts. Diff pós-rename mostra só 4 linhas de comentário; `name:`/`on:`/`jobs:` intactos.
-- [x] **Step 3:** GREEN no script; validar YAML; `git status` limpo. GREEN medido: EXIT=0; PyYAML parseou ambos; zero refs pendentes.
-- [x] **Step 4:** commit `chore(ci): rename workflow files to *.local.yml`. Números e evidência em `TODO.ci-rename.md`.
+- [x] **Step 1:** reescrever `scripts/ci-rename-check.sh` para o escopo só-CI e corrigir findings do reviewer (exceções documentadas, validador ausente ≠ YAML inválido, `git ls-files` com erro fecha o gate). RED medido: EXIT=1, 4 falhas no estado ainda quebrado.
+- [x] **Step 2:** `git mv release.local.yml → release.yml`, restaurar conteúdo original, reverter comentários de `ci.local.yml`, atualizar spec/plano/README. Release byte-idêntico ao original (`cmp` ok); badge só em `ci.local.yml`.
+- [x] **Step 3:** GREEN no script; sondas de validador e `git ls-files`; validar YAML; `git status` limpo. GREEN medido: EXIT=0 (RED EXIT=1, 4 falhas); sonda sem PyYAML → EXIT=1 "validador indisponível"; sonda com `git ls-files` falso → EXIT=1.
+- [x] **Step 4:** commit `fix(ci): keep release workflow name for PyPI OIDC` com paths explíticos. Números e evidência em `TODO.ci-rename.md`.
