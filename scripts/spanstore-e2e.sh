@@ -122,7 +122,18 @@ done
 ROWS="$(sqlite3 "$ON_DB" "SELECT COUNT(*) FROM spans;")"
 [ "$ROWS" = "3" ] || fail "SQLite deveria ter 3 spans, tem $ROWS"
 
-# DEPOIS: mesmo token, hub novo sem --otel-enabled e DB nova: nada é escrito/consultado.
+# DEPOIS no MESMO PID ligado: nova amostra de RSS e latência após o tráfego,
+# antes de encerrar o processo. A amostra do hub desligado é só prova de inércia.
+kill -0 "$HUB_PID" 2>/dev/null || fail "hub ligado morreu antes da amostra DEPOIS"
+RSS_AFTER_ENABLED="$(rss_kb "$HUB_PID")"
+read -r CODE LAT_AFTER_ENABLED <<<"$(get_json "$HUB_PORT" "/trace/$TRACE/spans" "$TMP/after-spans.json")"
+[ "$CODE" = "200" ] || fail "GET /spans depois (ligado): $CODE"
+jq -e --arg trace "$TRACE" '
+  .trace_id == $trace and .otel_enabled == true and (.spans | length) >= 3
+' "$TMP/after-spans.json" >/dev/null || fail "amostra DEPOIS do hub ligado"
+
+# Hub desligado em DB nova: inércia, com rótulo explícito (não é a amostra "depois").
+
 kill -TERM "$HUB_PID"
 wait "$HUB_PID" 2>/dev/null || true
 HUB_PID=""
@@ -134,7 +145,7 @@ env -u NERVATURE_OTEL_POC -u NERVATURE_OTEL_SAMPLE -u NERVATURE_OTEL_ENDPOINT \
 OFF_PID=$!
 wait_ready "$OFF_PORT"
 
-read -r CODE LAT_AFTER <<<"$(get_json "$OFF_PORT" "/trace/$TRACE/spans" "$TMP/off-spans.json")"
+read -r CODE LAT_DISABLED <<<"$(get_json "$OFF_PORT" "/trace/$TRACE/spans" "$TMP/off-spans.json")"
 [ "$CODE" = "200" ] || fail "GET /spans desligado: $CODE"
 jq -e --arg trace "$TRACE" '
   .trace_id == $trace and .otel_enabled == false and .label == "Spans da request"
@@ -157,9 +168,36 @@ jq -e '.enabled == false and .accepted == 0' "$TMP/off-ingest.json" >/dev/null \
 
 [ "$(sqlite3 "$OFF_DB" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='spans';")" = "0" ] \
   || fail "desligado criou a tabela spans"
-RSS_AFTER="$(rss_kb "$OFF_PID")"
+RSS_DISABLED="$(rss_kb "$OFF_PID")"
 
-echo "RSS_KB antes=$RSS_BEFORE durante=$RSS_DURING depois=$RSS_AFTER"
-echo "LAT_S antes=${LAT_BEFORE}s durante=${LAT_SPANS}s depois=${LAT_AFTER}s"
-echo "LAT_WIDE durante=${LAT_WIDE}s"
+cat >"$TMP/metrics.json" <<JSON
+{
+  "enabled_pid_same": {
+    "rss_kb": {"before": $RSS_BEFORE, "during": $RSS_DURING, "after": $RSS_AFTER_ENABLED},
+    "latency_s": {
+      "spans_before": $LAT_BEFORE,
+      "spans_during": $LAT_SPANS,
+      "wide_during": $LAT_WIDE,
+      "spans_after": $LAT_AFTER_ENABLED
+    }
+  },
+  "disabled_inertia": {
+    "rss_kb": $RSS_DISABLED,
+    "spans_latency_s": $LAT_DISABLED
+  }
+}
+JSON
+jq -e '
+  .enabled_pid_same.rss_kb.after > 0 and .disabled_inertia.rss_kb > 0
+  and (.enabled_pid_same.latency_s.spans_after | type == "number")
+' "$TMP/metrics.json" >/dev/null || fail "JSON de métricas inválido"
+
+echo "RSS_KB_ENABLED antes=$RSS_BEFORE durante=$RSS_DURING depois=$RSS_AFTER_ENABLED (mesmo PID)"
+echo "LAT_S_ENABLED antes=${LAT_BEFORE}s durante=${LAT_SPANS}s depois=${LAT_AFTER_ENABLED}s (mesmo PID)"
+echo "LAT_WIDE_ENABLED durante=${LAT_WIDE}s (mesmo PID)"
+echo "RSS_KB_DISABLED inertia=$RSS_DISABLED"
+echo "LAT_S_DISABLED inertia=${LAT_DISABLED}s"
+echo "METRICS_JSON_BEGIN"
+cat "$TMP/metrics.json"
+echo "METRICS_JSON_END"
 echo "E2E_OK"

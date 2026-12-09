@@ -1,11 +1,20 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Task 4, Fix round 1/5 (2 findings Important)
+
+T4F1. [done] Consistência do TODO e amostra "depois" no mesmo PID ligado.
+   - BAN-LIST: merge, deploy, push, produção, subagentes. Minors deferidos: checagem de jq/sqlite3 e portas fixas com override.
+   - [x] Step 1 (done): RED escrito — (F1) checkbox `Step 2 (in progress)` no T4 com item `T4. [done]`; (F2) E2E deve imprimir `RSS_KB_ENABLED`/`LAT_S_ENABLED` com amostra pós-tráfego do PID ligado.
+   - [x] Step 2 (done): RED medido na mesma ação — `grep -n '^   - \[ \] Step 2 (in progress)' TODO.md` → linha 17, `EXIT=0`; `bash scripts/spanstore-e2e.sh` → `E2E_OK`, `EXIT=0`, mas `grep -c RSS_KB_ENABLED` → 0, `EXIT=1`. Registrado junto.
+   - [x] Step 3 (done): T4 Step 2 marcado `done`; E2E passou a amostrar `RSS_KB_ENABLED`/`LAT_S_ENABLED` no mesmo PID ligado ANTES/DURANTE/DEPOIS (após ingest/leituras e antes do kill), com JSON rotulado (`enabled_pid_same` vs `disabled_inertia`) e guarda `kill -0`. Prova: `grep -c RSS_KB_ENABLED` no log → 1; `grep '^   - \[ \] Step 2 (in progress)' TODO.md` → `EXIT=1`.
+   - [x] Step 4 (done): E2E re-medido `RSS_KB_ENABLED antes=34268 durante=34952 depois=35028 (mesmo PID)`, `LAT_S_ENABLED antes=0,001911s durante=0,000967s depois=0,000949s`; `bash -n` ok; suíte 605/0 e 606/0 com `--features otel-mock`; `rustfmt --check` e `git diff --check` exit 0; commit `fix(spanstore): sample enabled hub and fix todo state`; self-review; fix report appendado ao `task-4-report.md`. Sem merge/deploy/push.
+
 ## Hub Span Store — Task 4: retenção medida, E2E e fechamento (lane `feat/spanstore-impl`, base `f0e3977`)
 
 T4. [done] Validar retenção com números medidos, provar o fluxo completo local e documentar estado/pendência de rollout.
    - BAN-LIST: merge, deploy, push, build de imagem, `/opt/stacks`, stacks, produção, subagentes. Merge na `main` é do controller.
    - [x] Step 1 (done): RED — `bash scripts/spanstore-e2e.sh` → `No such file or directory`, `EXIT=127`. Registrado na mesma ação da medição.
-   - [ ] Step 2 (in progress): RED confirmado; escrever `scripts/spanstore-e2e.sh` com hub local `--otel-enabled`, DB/porta temporários, ingest + leituras `/spans`/`/wide` com `x-mesh-token`, wide como um objeto, spans ordenados, inércia desligada em DB nova, medição de RSS/latência ANTES/DURANTE/DEPOIS e `trap` de limpeza.
+   - [x] Step 2 (done): `scripts/spanstore-e2e.sh` escrito e executado com `E2E_OK`: hub local `--otel-enabled`, DB/porta temporários, ingest + leituras `/spans`/`/wide` com `x-mesh-token`, wide como objeto, spans ordenados, inércia desligada em DB nova e `trap` de limpeza.
    - [x] Step 3 (done): `scripts/spanstore-e2e.sh` escrito e executado com `E2E_OK` (`RSS_KB antes=34644 durante=35316 depois=34496`; `LAT_S antes=0,002047s durante=0,000989s depois=0,000438s`; `LAT_WIDE durante=0,000947s`), `bash -n` ok; retenção medida com 600 spans: 600→539 linhas, bytes 1.276.090→1.146.414 (alvo 1.148.480), 61 evictados e 10 recentes preservados; suíte 605/0 e 606/0 com `--features otel-mock`; `rustfmt --check` dos paths da frente exit 0.
    - [x] Step 4 (done): `TODO.md` e `docs/roadmap-next.md` atualizados com estado entregue, números medidos e pendência de rollout (backend B não escolhido; autorização para mexer em stacks; merge do controller); commit `test(spanstore): prove local span store end-to-end`; self-review do diff; relatório em `.superpowers/sdd/2026-12-09-hub-span-store/task-4-report.md`; checkpoint `nrv-build-t4` id 16 no canal `spanstore-design`. Sem merge/deploy/push/build de imagem.
 
