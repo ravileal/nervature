@@ -9,11 +9,16 @@ O hub do anime2 é o binário `nervature` (imagem `nervature:local`). O rastream
 
 - `--otel-enabled` — liga o OTel no processo do hub. Default `false`. Sem ele não há
   exporter, nenhum header `traceparent` é injetado e nenhum span novo é criado.
-- `--otel-endpoint <url>` — endpoint OTLP/HTTP do coletor. Flag vence
+- `--otel-endpoint <url>` — endpoint OTLP/**gRPC** do coletor. Flag vence
   `OTEL_EXPORTER_OTLP_ENDPOINT` e `NERVATURE_OTEL_ENDPOINT`. Endpoint vazio desliga
-  o exporter sem pânico.
+  o exporter sem pânico. O exporter usa `with_tonic()` (`src/otel.rs`): a porta
+  padrão é **4317** (OTLP/gRPC). A **4318** é OTLP/HTTP e **não** é o destino deste
+  exporter.
 - `--otel-sample <f64>` — razão de amostragem. Default **`0.01`**. Flag vence
   `NERVATURE_OTEL_SAMPLE`; valor inválido cai para `0.01`.
+
+O override preserva 3 flags (`--db`, `--port`, `--executor-image`) e adiciona 3
+(`--otel-enabled`, `--otel-endpoint`, `--otel-sample`): **6 flags / 11 tokens**.
 
 Com opt-in ativo, o hub usa `service.name = nervature` e emite os spans
 `nervature.proxy.client`, `nervature.executor.run`, `nervature.get_trace` e
@@ -29,21 +34,36 @@ No override de referência o valor é:
 --otel-endpoint ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
 ```
 
-O default `http://127.0.0.1:4317` serve apenas para POC local. Em produção o valor
-deve apontar para um coletor OTLP alcançável pelo container do hub, definido na
-variável `OTEL_EXPORTER_OTLP_ENDPOINT` do ambiente do compose. O sampler segue
-fixado em `0.01` no override (`--otel-sample 0.01`).
+O default `http://127.0.0.1:4317` serve apenas para rodar o binário no host (POC
+local); dentro do container, `127.0.0.1` é o próprio container e não alcança
+coletor algum. Em produção o valor deve ser definido no `environment` do serviço
+`hub` no compose real, via `OTEL_EXPORTER_OTLP_ENDPOINT`, apontando para um coletor
+OTLP/gRPC **alcançável pelo container** (por exemplo, o nome do serviço na rede do
+compose) na porta **4317**. O override repete a variável em `environment` para que
+o mesmo valor também fique disponível ao `--executor-env`. O sampler segue fixado
+em `0.01` no override (`--otel-sample 0.01`).
 
 ## Divisão com o executor
 
 O hub **não** repassa o endpoint OTLP ao executor: ele injeta somente `TRACEPARENT`
 no `Env` do container. Por isso o SDK dentro do executor tentaria `127.0.0.1:4317`
-dentro do próprio container e falharia. A stack real precisa acrescentar, na command
-do hub, a opção de ambiente do executor:
+dentro do próprio container e falharia.
+
+`--executor-env` aceita somente o **nome** da variável (`value_name = "NAME"` em
+`src/main.rs`). O hub lê o valor no próprio ambiente do processo com
+`std::env::var(name)` (`src/destinations/command.rs`) e repassa `NOME=valor` ao
+container do executor. Portanto `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT=...`
+não é interpretado: a forma correta é só o nome, com o valor presente no ambiente
+do serviço `hub`:
 
 ```
---executor-env OTEL_EXPORTER_OTLP_ENDPOINT=http://<coletor>:4317
+--executor-env OTEL_EXPORTER_OTLP_ENDPOINT
 ```
+
+Isso **não** é a equivalência genérica do Docker, em que `docker run -e NOME` e
+`-e NOME=valor` são duas formas válidas. Neste hub o contrato é name-only: não há
+repasse de `NOME=valor` na própria flag, e o valor vem do ambiente do processo do
+hub.
 
 Essa troca pertence à frente do executor (`docker/anime2-executor-otel-override.yml`,
 imagem `hub-executor:local-otel`). Este arquivo mantém `--executor-image hub-executor:local`
