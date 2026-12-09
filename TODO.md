@@ -14,3 +14,9 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 - CI: nenhuma mudança em `src/`; nenhum workflow de release renomeado.
 - Prometheus: `/metrics` JSON inalterado; sem novas dependências, OTel ou mudança de DB.
 - Worktrees temporárias removidas ao final; `cargo clean` quando a frente termina. **Nenhum push** salvo autorização explícita.
+
+## Verificação final na `main` (`f3803b6`)
+
+- Suíte completa: **574 passed / 0 failed** em três execuções consecutivas. Uma execução intermediária deu 500/74 por contenção de disco com um `cargo test` órfão da lane Prometheus; o processo foi encerrado, a lane limpa e a medição repetida.
+- Gate de CI: 0; gate de mDNS: default 5/0 e feature 8/0.
+- Worktrees das quatro frentes removidas; `feat/nrv-chat-wait`, `feat/mdns`, `feat/ci-local-rename` e `feat/prometheus-metrics` excluídas. Sem push.
