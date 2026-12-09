@@ -13,13 +13,13 @@ use std::fmt::Write as _;
 
 const PREFIX: &str = "nervature_";
 
-/// Escapa valor de label segundo Prometheus: `\\`, `"` e quebras de linha.
+/// Escapa valor de label segundo Prometheus: apenas `\\`, `\"` e `\n`.
+/// CR não tem escape definido no formato: permanece literal (nunca vira `\r` escapado).
 pub fn escape_label_value(value: &str) -> String {
     value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
-        .replace('\r', "\\r")
 }
 
 fn int_field(value: &Value, key: &str) -> Option<i64> {
@@ -218,7 +218,30 @@ mod tests {
     }
 
     #[test]
-    fn escapes_backslash_quote_newline_and_carriage_return() {
-        assert_eq!(escape_label_value("a\\b\"c\nd\re"), "a\\\\b\\\"c\\nd\\re");
+    fn escapes_only_valid_prometheus_sequences() {
+        let out = escape_label_value("a\\b\"c\nd\re");
+        assert!(out.contains("\\\\"), "escape de \\ ausente: {out:?}");
+        assert!(out.contains("\\\""), "escape de \" ausente: {out:?}");
+        assert!(out.contains("\\n"), "escape de \\n ausente: {out:?}");
+        assert!(!out.contains("\\r"), "escape inválido de \\r: {out:?}");
+        assert!(out.contains('\r'), "CR deve permanecer literal: {out:?}");
+    }
+
+    #[test]
+    fn formatter_emits_only_valid_label_escapes() {
+        let value = json!({
+            "events_total": 1,
+            "deliveries": {"x\"y\nz\rw": 1}
+        });
+        let out = to_prometheus(&value);
+        assert!(
+            out.contains("status=\"x\\\"y\\nz"),
+            "escapes válidos ausentes: {out:?}"
+        );
+        assert!(
+            !out.contains("\\r"),
+            "escape inválido de \\r na saída: {out:?}"
+        );
+        assert!(out.contains('\r'), "CR deve permanecer literal: {out:?}");
     }
 }

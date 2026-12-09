@@ -32,7 +32,7 @@ Mudar `/metrics` JSON, adicionar dependências, OTel/OpenTelemetry, histogramas 
 
 ## Critérios de aceite
 
-- Suíte verde (baseline 565/0 + novos testes), `cargo fmt --check`.
+- Suíte verde (baseline medido 551/0 na base `74d018a` + 11 novos testes = 562/0), `cargo fmt --check` nos arquivos da frente.
 - E2E local: hub sobe, `/metrics` e `/metrics/prometheus` respondem; valores conferidos.
 - Commit com paths explíticos `feat(metrics): expose prometheus text endpoint`.
 - **Sem push.**
