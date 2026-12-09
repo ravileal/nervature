@@ -8,7 +8,9 @@
 # Adicionadas: --otel-enabled, --otel-endpoint, --otel-sample. Total: 6 flags / 11 tokens.
 # O endpoint e OTLP/gRPC (with_tonic()), porta padrao 4317; 4318 e OTLP/HTTP e nao
 # e o destino deste exporter. Configuravel por OTEL_EXPORTER_OTLP_ENDPOINT e
-# repetido em `environment` para tambem alimentar o --executor-env abaixo.
+# repetido em `environment` para que o mesmo valor fique disponivel ao
+# --executor-env, que a command real da stack deve acrescentar (este fragmento
+# nao o inclui).
 # O hub NAO repassa o endpoint ao executor: ele injeta so TRACEPARENT no container.
 # --executor-env aceita SOMENTE o nome da variavel (value_name = "NAME"); o valor
 # vem do ambiente do processo do hub (std::env::var). `NOME=valor` nao e repassado;
@@ -24,7 +26,7 @@ services:
   hub:
     image: nervature:local
     environment:
-      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
     command:
       - --db
       - /data/nervature.db
@@ -34,6 +36,6 @@ services:
       - hub-executor:local
       - --otel-enabled
       - --otel-endpoint
-      - ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+      - ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
       - --otel-sample
       - "0.01"

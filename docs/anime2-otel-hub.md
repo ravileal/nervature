@@ -31,17 +31,19 @@ contexto ativo fornece o `TRACEPARENT` (W3C) injetado no container do executor.
 No override de referência o valor é:
 
 ```
---otel-endpoint ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+--otel-endpoint ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
 ```
 
-O default `http://127.0.0.1:4317` serve apenas para rodar o binário no host (POC
-local); dentro do container, `127.0.0.1` é o próprio container e não alcança
-coletor algum. Em produção o valor deve ser definido no `environment` do serviço
-`hub` no compose real, via `OTEL_EXPORTER_OTLP_ENDPOINT`, apontando para um coletor
+O default `http://otel-collector:4317` presume um coletor OTLP/gRPC no serviço
+`otel-collector` da mesma rede do compose. Dentro do container, `127.0.0.1`
+(ou `localhost`) é o próprio container e não alcança coletor algum, por isso não
+serve como default. Em produção defina `OTEL_EXPORTER_OTLP_ENDPOINT` no
+`environment` do serviço `hub` no compose real, apontando para um coletor
 OTLP/gRPC **alcançável pelo container** (por exemplo, o nome do serviço na rede do
 compose) na porta **4317**. O override repete a variável em `environment` para que
-o mesmo valor também fique disponível ao `--executor-env`. O sampler segue fixado
-em `0.01` no override (`--otel-sample 0.01`).
+o mesmo valor fique disponível ao `--executor-env`, que a command real da stack
+deve acrescentar (este fragmento não o inclui). O sampler segue fixado em `0.01`
+no override (`--otel-sample 0.01`).
 
 ## Divisão com o executor
 
@@ -75,11 +77,14 @@ e não altera a imagem do executor nem a imagem `nervature:local`.
   terceiro hub exportando. Backend central ficou fora de escopo por decisão do operador.
 - **Deploy:** nenhuma mudança em `/opt/stacks`, nenhum `docker compose up`, nenhum
   container recriado e nenhum serviço reiniciado.
-- **Push:** nenhum `docker build`/`tag`/`push` de imagem e nenhum merge na `main`.
+- **Push:** nenhum `docker build`/`tag`/`push` de imagem nesta frente; a
+  convergência da branch é tratada fora deste documento.
 - Nenhuma alteração em `src/`, chat, `/stream`, pipelines, mesh, config declarativa,
   protocolo, ou nas imagens `nervature:local` / `hub-executor:local`.
 
 ## Validação deste artefato
 
-O YAML de referência foi validado com `yaml.safe_load` (PyYAML). O arquivo existe
-apenas no branch `feat/anime2-otel-hub` e não é carregado por nenhum stack em produção.
+O YAML de referência foi validado com `yaml.safe_load` (PyYAML). O arquivo é um
+fragmento de referência do repositório e não é carregado automaticamente por
+nenhum stack: só entra em uso quando referenciado explicitamente no
+`docker compose`.
