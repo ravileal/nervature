@@ -1,7 +1,7 @@
 //! Helpers do contrato WS nativo para o `nrv chat`.
 //! Nenhum ack, correlation_id ou journal: o `id` do servidor é a ordem.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub const CONTRACT_KEYS: [&str; 6] = ["id", "channel", "from", "ts", "type", "payload"];
 
@@ -96,6 +96,11 @@ pub fn ws_endpoint(base_url: &str) -> String {
     } else {
         base.to_string()
     }
+}
+
+/// Cursor exclusivo + seen-set: imprime só uma vez cada id maior que `since`.
+pub fn should_emit(id: i64, since: i64, seen: &mut std::collections::HashSet<i64>) -> bool {
+    id > since && seen.insert(id)
 }
 
 /// Endpoint completo do canal, usado pelos subcomandos na Task 2.

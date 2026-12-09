@@ -5,15 +5,16 @@ use axum::http::HeaderValue;
 use clap::{CommandFactory, Parser, Subcommand};
 use futures_util::{SinkExt, Stream, StreamExt};
 use nervature::nrv_chat::{
-    channel_endpoint, first_object, message_input, parse_message as parse_chat_message, url_encode,
+    channel_endpoint, first_object, message_input, parse_message as parse_chat_message,
+    should_emit, url_encode,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration as StdDuration;
 use tokio::net::TcpStream;
-use tokio::time::{Duration, Instant, timeout};
+use tokio::time::{timeout, Duration, Instant};
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// Renderiza o diff determinístico entre duas versões do arquivo de config.
@@ -442,6 +443,18 @@ enum ChatCommand {
         #[arg(long)]
         name: String,
     },
+    /// Espera mensagens novas com cursor por id e sai
+    Wait {
+        channel: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        since: i64,
+        #[arg(long, default_value_t = 10)]
+        timeout: u64,
+        #[arg(long)]
+        allow_empty: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -544,21 +557,34 @@ async fn connect_chat(
     Ok(socket)
 }
 
-async fn next_ws_value<S>(reader: &mut S, wait: StdDuration) -> Result<serde_json::Value, CliError>
+async fn next_ws_value_opt<S>(
+    reader: &mut S,
+    wait: StdDuration,
+) -> Result<Option<serde_json::Value>, CliError>
 where
     S: Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    let frame = timeout(wait, reader.next())
-        .await
-        .map_err(|_| chat_error(4, "timeout esperando mensagem WS"))?
-        .ok_or_else(|| chat_error(4, "canal WS fechado"))?
-        .map_err(|err| chat_error(4, format!("erro no WS: {err}")))?;
+    let frame = match timeout(wait, reader.next()).await {
+        Ok(Some(frame)) => frame.map_err(|err| chat_error(4, format!("erro no WS: {err}")))?,
+        Ok(None) => return Err(chat_error(4, "canal WS fechado")),
+        Err(_) => return Ok(None),
+    };
     match frame {
         WsMessage::Text(text) => serde_json::from_str(&text)
+            .map(Some)
             .map_err(|err| chat_error(1, format!("JSON inválido no WS: {err}"))),
         WsMessage::Close(_) => Err(chat_error(4, "canal WS fechado")),
         _ => Err(chat_error(1, "frame WS não é texto")),
     }
+}
+
+async fn next_ws_value<S>(reader: &mut S, wait: StdDuration) -> Result<serde_json::Value, CliError>
+where
+    S: Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    next_ws_value_opt(reader, wait)
+        .await?
+        .ok_or_else(|| chat_error(4, "timeout esperando mensagem WS"))
 }
 
 /// N1: `hello`/`pong`/`error` não têm payload.text; são lidos via `first_object`.
@@ -576,6 +602,28 @@ where
         return Err(chat_error(1, "history não é array puro"));
     }
     Ok(history.as_array().expect("array").clone())
+}
+
+/// Ingresso do `wait`: devolve `last_id` do hello e o history (array puro).
+async fn read_wait_ingress<S>(reader: &mut S) -> Result<(i64, Vec<serde_json::Value>), CliError>
+where
+    S: Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let hello = next_ws_value(reader, StdDuration::from_secs(5)).await?;
+    let hello = first_object(&hello).ok_or_else(|| chat_error(1, "hello não é objeto com type"))?;
+    if hello.get("type").and_then(serde_json::Value::as_str) != Some("hello") {
+        return Err(chat_error(1, "primeiro frame não é hello"));
+    }
+    let last_id = hello
+        .get("payload")
+        .and_then(|payload| payload.get("last_id"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let history = next_ws_value(reader, StdDuration::from_secs(5)).await?;
+    if !history.is_array() {
+        return Err(chat_error(1, "history não é array puro"));
+    }
+    Ok((last_id, history.as_array().expect("array").clone()))
 }
 
 fn print_chat_message(message: &nervature::nrv_chat::ChatMessage, compact: bool) {
@@ -630,6 +678,69 @@ async fn publish_and_wait(
             }
         }
     }
+}
+
+/// `wait`: cursor exclusivo por id, seen-set entre history e frames ao vivo.
+async fn wait_messages(
+    base: &str,
+    token: Option<&str>,
+    channel: &str,
+    name: &str,
+    since: i64,
+    timeout_secs: u64,
+    allow_empty: bool,
+    compact: bool,
+) -> Result<(), CliError> {
+    let socket = connect_chat(base, token, channel, name).await?;
+    let (_writer, mut reader) = socket.split();
+    let (last_id, history) = read_wait_ingress(&mut reader).await?;
+    if last_id < since {
+        return Err(chat_error(
+            4,
+            format!("gap: last_id {last_id} < since {since} (hub reiniciou?)"),
+        ));
+    }
+
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut printed = 0usize;
+    let mut emit = |value: &serde_json::Value| -> bool {
+        if let Some(object) = first_object(value) {
+            if object.get("type").and_then(serde_json::Value::as_str) == Some("msg") {
+                if let Ok(message) = parse_chat_message(object) {
+                    if should_emit(message.id, since, &mut seen) {
+                        print_chat_message(&message, compact);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    for row in &history {
+        if emit(row) {
+            printed += 1;
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Some(value) = next_ws_value_opt(&mut reader, remaining.into()).await? else {
+            break;
+        };
+        if emit(&value) {
+            printed += 1;
+        }
+    }
+
+    if printed == 0 && !allow_empty {
+        return Err(chat_error(5, "nenhuma mensagem"));
+    }
+    Ok(())
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
@@ -730,6 +841,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         }
                     }
                 }
+            }
+            ChatCommand::Wait {
+                channel,
+                name,
+                since,
+                timeout,
+                allow_empty,
+            } => {
+                wait_messages(
+                    &base,
+                    token.as_deref(),
+                    &channel,
+                    &name,
+                    since,
+                    timeout,
+                    allow_empty,
+                    compact,
+                )
+                .await
             }
             ChatCommand::Join {
                 channel,
