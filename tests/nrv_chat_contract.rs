@@ -1,6 +1,8 @@
 //! Task 1 — contrato do `nrv chat` sobre o WS nativo (RED antes do GREEN).
 
-use nervature::nrv_chat::{first_object, message_input, parse_message, ws_endpoint, CONTRACT_KEYS};
+use nervature::nrv_chat::{
+    channel_endpoint, first_object, message_input, parse_message, ws_endpoint, CONTRACT_KEYS,
+};
 use serde_json::{json, Value};
 
 #[test]
@@ -69,4 +71,8 @@ fn history_array_is_skipped_until_a_typed_object() {
 fn base_url_becomes_ws_endpoint() {
     assert_eq!(ws_endpoint("http://127.0.0.1:8097"), "ws://127.0.0.1:8097");
     assert_eq!(ws_endpoint("https://hub.example/"), "wss://hub.example");
+    assert_eq!(
+        channel_endpoint("http://127.0.0.1:8097", "geral"),
+        "ws://127.0.0.1:8097/agent-chat/geral/ws"
+    );
 }
