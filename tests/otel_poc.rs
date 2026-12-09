@@ -12,7 +12,9 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use tracing::subscriber::with_default;
-use tracing_subscriber::{layer::Context, layer::SubscriberExt, Layer, Registry};
+use tracing_subscriber::{
+    layer::Context, layer::SubscriberExt, registry::LookupSpan, Layer, Registry,
+};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -113,10 +115,26 @@ fn endpoint_follows_standard_env_with_nervature_fallback() {
     );
 }
 
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<String>>>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpanEvent {
+    New,
+    Close,
+}
 
-impl<S: tracing::Subscriber> Layer<S> for Capture {
+#[derive(Clone, Copy, Debug)]
+struct Observed {
+    name: &'static str,
+    event: SpanEvent,
+    at: std::time::Instant,
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<Observed>>>);
+
+impl<S> Layer<S> for Capture
+where
+    S: tracing::Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
     fn on_new_span(
         &self,
         attrs: &tracing::span::Attributes<'_>,
@@ -126,7 +144,26 @@ impl<S: tracing::Subscriber> Layer<S> for Capture {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(attrs.metadata().name().to_string());
+            .push(Observed {
+                name: attrs.metadata().name(),
+                event: SpanEvent::New,
+                at: std::time::Instant::now(),
+            });
+    }
+
+    fn on_close(&self, id: tracing::Id, ctx: Context<'_, S>) {
+        let name = ctx
+            .span(&id)
+            .map(|span| span.metadata().name())
+            .unwrap_or("unknown");
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Observed {
+                name,
+                event: SpanEvent::Close,
+                at: std::time::Instant::now(),
+            });
     }
 }
 
@@ -172,43 +209,52 @@ async fn call_instrumented_routes() {
     let _ = app.oneshot(ingest).await;
 }
 
-fn captured_names() -> Vec<String> {
+fn captured_events() -> Vec<Observed> {
     let capture = Capture::default();
     let subscriber = Registry::default().with(capture.clone());
     with_default(subscriber, || {
         let runtime = tokio::runtime::Runtime::new().expect("runtime de teste");
         runtime.block_on(async { call_instrumented_routes().await });
     });
-    let names = capture.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    names
+    let events = capture.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    events
+}
+
+fn assert_full_duration(events: &[Observed], name: &'static str) {
+    let opened = events
+        .iter()
+        .find(|event| event.name == name && event.event == SpanEvent::New)
+        .unwrap_or_else(|| panic!("span {name} não foi aberto: {events:?}"));
+    let closed = events
+        .iter()
+        .find(|event| event.name == name && event.event == SpanEvent::Close)
+        .unwrap_or_else(|| panic!("span {name} não foi fechado: {events:?}"));
+    let duration = closed.at.duration_since(opened.at);
+    eprintln!("span {name} duração observada: {duration:?}");
+    assert!(closed.at > opened.at, "close anterior ao open de {name}");
+    assert!(
+        duration > std::time::Duration::from_micros(50),
+        "span {name} durou menos que o trabalho do handler: {:?}",
+        closed.at.duration_since(opened.at)
+    );
 }
 
 #[test]
 fn no_spans_are_emitted_when_poc_is_off() {
     with_env("NERVATURE_OTEL_POC", None, || {
-        let names = captured_names();
+        let events = captured_events();
         assert!(
-            !names.iter().any(|name| name == "nervature.get_trace"),
-            "sem opt-in não pode emitir get_trace: {names:?}"
-        );
-        assert!(
-            !names.iter().any(|name| name == "nervature.ingest_event"),
-            "sem opt-in não pode emitir ingest_event: {names:?}"
+            events.is_empty(),
+            "sem opt-in não pode emitir spans: {events:?}"
         );
     });
 }
 
 #[test]
-fn both_spans_are_emitted_when_poc_is_on() {
+fn both_handler_spans_cover_the_work_when_poc_is_on() {
     with_env("NERVATURE_OTEL_POC", Some("1"), || {
-        let names = captured_names();
-        assert!(
-            names.iter().any(|name| name == "nervature.get_trace"),
-            "get_trace ausente: {names:?}"
-        );
-        assert!(
-            names.iter().any(|name| name == "nervature.ingest_event"),
-            "ingest_event ausente: {names:?}"
-        );
+        let events = captured_events();
+        assert_full_duration(&events, "nervature.get_trace");
+        assert_full_duration(&events, "nervature.ingest_event");
     });
 }

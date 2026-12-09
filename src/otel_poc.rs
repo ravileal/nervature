@@ -41,12 +41,16 @@ pub fn service_name() -> &'static str {
     SERVICE_NAME
 }
 
-/// Nomes canônicos dos spans dos handlers instrumentados.
-#[tracing::instrument(name = "nervature.get_trace", skip_all)]
-pub fn get_trace_span() {}
+/// Guard de span que permanece aberto até o fim do handler.
+/// Com o POC desligado não cria span algum (opt-in).
+pub fn get_trace_span() -> Option<tracing::Span> {
+    enabled().then(|| tracing::info_span!("nervature.get_trace"))
+}
 
-#[tracing::instrument(name = "nervature.ingest_event", skip_all)]
-pub fn ingest_event_span() {}
+/// Guard de span que permanece aberto até o fim do handler.
+pub fn ingest_event_span() -> Option<tracing::Span> {
+    enabled().then(|| tracing::info_span!("nervature.ingest_event"))
+}
 
 /// Guarda o provider para `shutdown()` explícito na saída do main.
 pub struct PocGuard {
