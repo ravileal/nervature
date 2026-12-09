@@ -1,0 +1,47 @@
+# Compose de REFERÊNCIA — lado EXECUTOR do anime2 para OTel.
+# NÃO executar `docker compose ... -f docker/anime2-executor-otel-override.yml` nesta task.
+# Nada foi aplicado a /opt/stacks; nenhuma imagem foi construída, publicada ou deployada.
+#
+# Diferenças em relação ao compose atual do anime2 (service `hub`):
+#   1) --executor-image: hub-executor:local -> hub-executor:local-otel
+#   2) --executor-env OTEL_EXPORTER_OTLP_ENDPOINT (somente o NOME; o valor vem do
+#      `environment` do próprio hub, logo abaixo)
+#
+# Por que (2) é obrigatório: o hub injeta SOMENTE TRACEPARENT no container do executor
+# (contexto de propagação W3C). Ele NÃO repassa OTEL_EXPORTER_OTLP_ENDPOINT. Sem o
+# --executor-env, o SDK dentro do executor usa o default 127.0.0.1:4317, que aponta para
+# o próprio container e não alcança o coletor: o span nervature.executor.task se perde.
+#
+# Como o hub resolve o valor: `--executor-env` aceita apenas o NOME da variável
+# (`value_name = "NAME"` em src/main.rs) e lê o valor do ambiente do próprio hub com
+# std::env::var(name) (src/destinations/command.rs:180) — normalize_env não divide em "=".
+# Por isso a variável precisa estar no `environment` deste service. Escrever
+# `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT=http://...` NÃO funciona: o hub procura uma
+# variável com esse nome literal, não acha e registra
+# "executor-env: ... missing in environment of hub; not repassada to executor" (aviso,
+# sem erro fatal; o span simplesmente não é exportado). No contrato genérico de
+# `docker run -e`, `-e NOME` e `-e NOME=valor` são equivalentes; neste hub, não são.
+#
+# Endpoint: o SDK do executor usa OTLP/gRPC, então a porta é a 4317 (4318 é OTLP/HTTP e
+# não serve sem trocar o exporter). O host precisa ser alcançável de dentro do container
+# do executor — o nome do coletor na rede do compose (ex.: http://otel-collector:4317),
+# nunca 127.0.0.1/localhost, que ali apontam para o próprio executor.
+# Use o MESMO endpoint configurado no hub (ver docker/anime2-hub-otel-override.yml).
+#
+# O habilite do lado hub (--otel-enabled/--otel-endpoint/--otel-sample) é ownership da
+# frente hub; sem ele não há TRACEPARENT para o executor ler. Os demais argumentos
+# originais do service `hub` devem ser preservados no compose real — este arquivo é só
+# a referência das duas alterações acima.
+services:
+  hub:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+    command:
+      - --db
+      - /data/nervature.db
+      - --port
+      - "8095"
+      - --executor-image
+      - hub-executor:local-otel
+      - --executor-env
+      - OTEL_EXPORTER_OTLP_ENDPOINT

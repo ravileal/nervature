@@ -1,0 +1,41 @@
+# Compose de REFERÊNCIA — NÃO aplicar em produção nesta task.
+# Override do service `hub` da stack anime2 para habilitar OTel no processo do hub.
+# Uso (quando autorizado): docker compose -p anime2 -f docker-compose.yml \
+#   -f docker-compose.hub.yml -f docker/anime2-hub-otel-override.yml \
+#   up -d --no-deps --force-recreate hub
+#
+# Flags originais preservadas: --db, --port, --executor-image (tag local inalterada).
+# Adicionadas: --otel-enabled, --otel-endpoint, --otel-sample. Total: 6 flags / 11 tokens.
+# O endpoint e OTLP/gRPC (with_tonic()), porta padrao 4317; 4318 e OTLP/HTTP e nao
+# e o destino deste exporter. Configuravel por OTEL_EXPORTER_OTLP_ENDPOINT e
+# repetido em `environment` para que o mesmo valor fique disponivel ao
+# --executor-env, que a command real da stack deve acrescentar (este fragmento
+# nao o inclui).
+# O hub NAO repassa o endpoint ao executor: ele injeta so TRACEPARENT no container.
+# --executor-env aceita SOMENTE o nome da variavel (value_name = "NAME"); o valor
+# vem do ambiente do processo do hub (std::env::var). `NOME=valor` nao e repassado;
+# nao confundir com `docker run -e NOME` / `-e NOME=valor`.
+# Em producao OTEL_EXPORTER_OTLP_ENDPOINT deve apontar para um coletor alcancavel
+# pelo container na porta 4317 (nao 127.0.0.1, que seria o proprio container).
+# Para o SDK do executor exportar, a stack real deve acrescentar
+#   --executor-env OTEL_EXPORTER_OTLP_ENDPOINT
+# com o valor presente no environment do hub (frente separada; este arquivo nao
+# mexe na imagem do executor).
+# Nada foi aplicado a /opt/stacks; nenhuma imagem foi buildada, pushada ou recreada.
+services:
+  hub:
+    image: nervature:local
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+    command:
+      - --db
+      - /data/nervature.db
+      - --port
+      - "8095"
+      - --executor-image
+      - hub-executor:local
+      - --otel-enabled
+      - --otel-endpoint
+      - ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+      - --otel-sample
+      - "0.01"

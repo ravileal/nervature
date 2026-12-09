@@ -1,5 +1,29 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Correções pós-review OTel anime2 (lane integração `feat/anime2-otel`)
+
+9. [in progress] Nova manager `nrv-fin-manager` (sessão anterior cancelada). Reverificar as duas frentes no canal `anime2-otel-final` e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push.
+   - Provas: 4 findings fechados com `git diff --check` limpo; PyYAML ok nos 2 overrides; `git diff --name-only` sem path banido; re-review separado; merge verificado com `git status`.
+   - [x] Step 3c (retomada): manager anterior em `1356034` (`fix(anime2): correct rollout manifest details`); manifesto reverificado — 6 flags/11 tokens, 4 flags/8 tokens, default `HUB_EXECUTOR_IMAGE` em `:21`, equivalência das formas de `--executor-env` e distinção do contrato name-only do hub. Prova: PyYAML 2/2, `git diff --check` exit 0, greps no manifesto.
+   - [x] Step 3d (retomada): despacho das frentes FIN-W1/FIN-W2 no canal `anime2-otel-final` com nomes `nrv-fin-w1`/`nrv-fin-w2`; announce ids 2 e 3, frentes enviadas em ids 4 e 5; listeners ativos. Prova: `nrv chat wait` com cursor id 5.
+   - [x] Step 1: corrigir protocolo em `docs/anime2-otel-hub.md` — `--otel-endpoint` é OTLP/gRPC (`with_tonic()`, 4317), `4318` é HTTP e não é usado; `--executor-env` name-only. Prova: `DOC_ASSERTIONS_OK`.
+   - [x] Step 2: corrigir `docs/anime2-otel-rollout.md` — hub 6 flags/11 tokens, executor 4 flags/8 tokens, default `${HUB_EXECUTOR_IMAGE:-hub-executor:local}` e contrato name-only. Prova: `DOC_ASSERTIONS_OK`.
+   - [x] Step 3: alinhar `docker/anime2-executor-otel-override.yml` (8 tokens, sem `=`) e `docs/anime2-otel-executor.md` ao contrato name-only; afirmações pós-merge ajustadas. Prova: `YAML_OK` + `git diff --check` limpo.
+   - [x] Step 3b (direção do operador): despatch das duas frentes no canal — w1 em `feat/anime2-otel-hub` (doc do hub, gRPC/4317 vs 4318) e w2 em `feat/anime2-otel-exec` (formas de `--executor-env`, com verificação do código). Prova: mensagens id=12 e id=13; listeners `nrv-w1`/`nrv-w2` ativos.
+   - [x] Step 4a: frentes entregues — hub `58a91d7` + fix `7a8b4e8`, executor `0c2d4f2`, 2 paths por commit, `--check` 0, worktrees limpas. Prova: `git show --stat` e PyYAML 6/11 e 4/8.
+   - [x] Step 4b: review separado em `/tmp/opencode/anime2-final-review.md` → REPROVADO no item 4 (default `127.0.0.1:4317` no override do hub); w1 corrigiu em `7a8b4e8`; re-review em `/tmp/opencode/anime2-final-rereview.md` → **APROVADO** (default `http://otel-collector:4317`, sem loopback, 6/11 preservado).
+   - [x] Step 4c: três commits integrados na lane (`f223529` hub, `eb26b94` executor) com reconciliação de conflitos preservando gRPC/4317, default `otel-collector:4317`, equivalência das formas de `--executor-env` e 6/11 + 4/8. Manifesto mantido em `1356034`. Prova: PyYAML 11/6 e 8/4, `git diff --check` exit 0, 9 asserções de doc/manifesto PASS, `git status` limpo.
+   - [ ] Step 5: merge `--no-ff` na main, validar status/YAML/suíte, remover 3 worktrees/branches, `cargo clean` se houver `target/`, encerrar listener e reportar ao operador.
+
+## Rollout OTel anime2 — frente executor (branch `feat/anime2-otel-exec`)
+
+8. [done] Preparar o lado executor do anime2 para OTel, sem aplicar em produção. BAN-LIST: `/opt/stacks`, `main`, worktree `nervature-anime2-hub`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem merge/deploy/push/subagentes.
+   - Provas: PyYAML `YAML_OK parse=ok`, `services=1`, `command_len=8`, `executor_image=hub-executor:local-otel`, `has_executor_env=True`, `ASSERTIONS_OK`; `git status --short` → 3 paths próprios; `NO_BANNED_PATH_TOUCHED`.
+   - [x] Step 1: `docker/anime2-executor-otel-override.yml` — override de referência trocando `hub-executor:local` → `hub-executor:local-otel` no service `hub` do anime2 e documentando `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT` (hub injeta só `TRACEPARENT`). Prova: `cmd.index("--executor-image")+1 == hub-executor:local-otel`, `cmd.count("hub-executor:local") == 0` (asserção negativa).
+   - [x] Step 2: `docs/anime2-otel-executor.md` — contrato da imagem `hub-executor:local-otel` (SDK, `TRACEPARENT`, span `nervature.executor.task`, `service.name=nervature`), explícito que é preparação: sem build/push/deploy.
+   - [x] Step 3: validar YAML com PyYAML; conferir que nenhum path banido foi tocado (`git diff --name-only`). Prova: comando de validação acima + grep de ban-list vazio.
+   - [x] Step 4: commit `feat(anime2): prepare executor otel override` com paths explícitos; reportar no canal `anime2-otel-rollout` para `nrv-manager`.
+
 ## Integração OTel (branch `feat/otel-integration`)
 
 6. [done] Fix round 1/5 (Task 3) — gate de verificação não vacuo e documentação do endpoint do executor. Sem merge/deploy/push/produção/containers novos.
@@ -87,6 +111,13 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 2. [done] Submódulo `mdns/` — trait `Backend`, estados `Disabled`/`Active`/`Failed`, backends `none`/`fake`, feature flags, `bind → announce → serve` com `listener.local_addr().port()`, `withdraw()` no shutdown, config inválida = `exit 3`, runtime = warn sem abortar. Provas: gate default 5/0 e feature 8/0; suíte **562/0** no merge; E2E `--mdns-backend none` na porta 18095 com `/health` 200, `exit=0`, sem warn. Merge `35c66a1`; `cargo clean` liberou 22,9 GiB.
 3. [done] Rename de CI — somente `.github/workflows/ci.yml` → `ci.local.yml`, badge do README atualizado; `release.yml` **preservado** porque os pending publishers da PyPI registraram esse nome de arquivo (OIDC). Provas: `scripts/ci-rename-check.sh` verde (ci.local.yml presente, ci.yml ausente, release.yml intacto, sem refs pendentes, YAML válido); sondas de PyYAML ausente e `git ls-files` falho fecham o gate com EXIT=1. Merge `741b66a`.
 4. [done] Métricas Prometheus — `GET /metrics/prometheus` em texto, reaproveitando `coletar_metrics` sem nova SQL; prefixo `nervature_`, `# TYPE`, labels só de baixa cardinalidade (`status` escapado/ordenado; `destino` omitido por cardinalidade arbitrária); escapes válidos `\\`/`\"`/`\n`; `/metrics` JSON byte-idêntico. Provas: formatter RED 1/6 → GREEN 8/0; rota RED 1/3 → GREEN 4/0; E2E local na porta 18096 com 200 e content-type `text/plain; version=0.0.4; charset=utf-8`; suíte **563/0**; `rustfmt --check` nos arquivos da frente ok (`cargo fmt --check` global falha em 478 diffs pré-existentes com rustfmt 1.9). Merge pendente.
+
+## Front OTel hub anime2 (lane nrv-w1, branch feat/anime2-otel-hub)
+
+- [done] Criar `docker/anime2-hub-otel-override.yml`: override de referência do service `hub` com `--otel-enabled`, `--otel-endpoint` (`${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}`) e `--otel-sample 0.01`, preservando `--db /data/nervature.db`, `--port 8095` e `--executor-image hub-executor:local`. Prova: PyYAML parseia e `command` contém as 6 flags na ordem.
+- [done] Criar `docs/anime2-otel-hub.md`: contrato operacional (flags, endpoint configurável, sampler 0.01, `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT` para o executor, o que NÃO foi feito: backend B, deploy, push). Prova: seções presentes e sem tocar em `src/`.
+- [done] Validar YAML com PyYAML; `bash -n` se houver script. Prova: `yaml.safe_load` ok em 4 composes; `command` = 6 flags (3 originais + 3 OTel), 11 tokens.
+- [done] Commit com paths explíticos `feat(anime2): prepare hub otel override`. Prova: `git show --stat` só com os 3 paths.
 
 ## Regras das frentes
 
