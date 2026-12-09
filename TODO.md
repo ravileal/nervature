@@ -4,8 +4,8 @@
 
 H3. [in progress] Integrar as duas frentes e fechar o backend de traces sem tocar em produção.
    - BAN-LIST: main, push, deploy, plex, host 8097, recriação de `anime2-hub`, compose real além da frente W2, `.env`, `src/`, chat/stream/pipelines/mesh/config/protocolo. Merge apenas na lane de integração; rollout final é decisão do operador.
-   - [ ] Step 1 (pending): merge `--no-ff` de `feat/hub-backend-w1` (525e62e) e `feat/hub-backend-w2` (f460f0a) na lane `feat/hub-backend`, com paths explíticos e conflitos de `TODO.md`/roadmap resolvidos preservando as duas frentes. Prova: dois commits de merge e `git status` limpo.
-   - [ ] Step 2 (pending): `git diff --check` na lane integrada, `bash tests/hub-backend-entrypoint.sh` e `python3 -m py_compile docker/hub-executor-ingest.py`. Prova: EXIT=0 nos três e número de checks do teste.
+   - [x] Step 1 (done): merge `--no-ff` de `feat/hub-backend-w1` (525e62e) e `feat/hub-backend-w2` (f460f0a) na lane `feat/hub-backend`, com paths explíticos e conflitos de `TODO.md`/roadmap resolvidos preservando as duas frentes. Prova: merges `062e1cc` e `d2f2db8`, `git status --short` vazio.
+   - [ ] Step 2 (in progress): `git diff --check` na lane integrada, `bash tests/hub-backend-entrypoint.sh` e `python3 -m py_compile docker/hub-executor-ingest.py`. Prova: EXIT=0 nos três e número de checks do teste.
    - [ ] Step 3 (pending): `docker build -t hub-executor:local-otel -f docker/Dockerfile.hub-executor-otel` na lane integrada; medir ID/tamanho vs ~641 MiB da imagem anterior, confirmar ausência de `pip install opentelemetry` e entrypoint stdlib.
    - [ ] Step 4 (pending): E2E local com hub `--otel-enabled`, DB/porta temporários e trap; `TRACEPARENT flags=01` gera linha consultável em `/trace/<id>/spans` e `/wide` com `x-mesh-token`; `flags=00` não gera linha. Sem recreate de container.
    - [ ] Step 5 (pending): reportar commits, RED/GREEN, E2E, tamanho da imagem e pendências no canal e ao operador; anunciar saída e matar listeners.
