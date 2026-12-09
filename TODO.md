@@ -2,13 +2,18 @@
 
 ## Correções pós-review OTel anime2 (lane integração `feat/anime2-otel`)
 
-9. [in progress] Fechar o veredito do reviewer (canal `anime2-otel-rollout`, id=9) e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push.
+9. [in progress] Nova manager `nrv-fin-manager` (sessão anterior cancelada). Reverificar as duas frentes no canal `anime2-otel-final` e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push.
    - Provas: 4 findings fechados com `git diff --check` limpo; PyYAML ok nos 2 overrides; `git diff --name-only` sem path banido; re-review separado; merge verificado com `git status`.
+   - [x] Step 3c (retomada): manager anterior em `1356034` (`fix(anime2): correct rollout manifest details`); manifesto reverificado — 6 flags/11 tokens, 4 flags/8 tokens, default `HUB_EXECUTOR_IMAGE` em `:21`, equivalência das formas de `--executor-env` e distinção do contrato name-only do hub. Prova: PyYAML 2/2, `git diff --check` exit 0, greps no manifesto.
+   - [x] Step 3d (retomada): despacho das frentes FIN-W1/FIN-W2 no canal `anime2-otel-final` com nomes `nrv-fin-w1`/`nrv-fin-w2`; announce ids 2 e 3, frentes enviadas em ids 4 e 5; listeners ativos. Prova: `nrv chat wait` com cursor id 5.
    - [x] Step 1: corrigir protocolo em `docs/anime2-otel-hub.md` — `--otel-endpoint` é OTLP/gRPC (`with_tonic()`, 4317), `4318` é HTTP e não é usado; `--executor-env` name-only. Prova: `DOC_ASSERTIONS_OK`.
    - [x] Step 2: corrigir `docs/anime2-otel-rollout.md` — hub 6 flags/11 tokens, executor 4 flags/8 tokens, default `${HUB_EXECUTOR_IMAGE:-hub-executor:local}` e contrato name-only. Prova: `DOC_ASSERTIONS_OK`.
    - [x] Step 3: alinhar `docker/anime2-executor-otel-override.yml` (8 tokens, sem `=`) e `docs/anime2-otel-executor.md` ao contrato name-only; afirmações pós-merge ajustadas. Prova: `YAML_OK` + `git diff --check` limpo.
-   - [ ] Step 4: commit com paths explíticos e re-review por subagente separado (read-only).
-   - [ ] Step 5: merge `--no-ff` na main, validar status/YAML/suíte, remover 3 worktrees/branches, `cargo clean`, encerrar listener e reportar ao operador.
+   - [x] Step 3b (direção do operador): despatch das duas frentes no canal — w1 em `feat/anime2-otel-hub` (doc do hub, gRPC/4317 vs 4318) e w2 em `feat/anime2-otel-exec` (formas de `--executor-env`, com verificação do código). Prova: mensagens id=12 e id=13; listeners `nrv-w1`/`nrv-w2` ativos.
+   - [x] Step 4a: frentes entregues — hub `58a91d7` + fix `7a8b4e8`, executor `0c2d4f2`, 2 paths por commit, `--check` 0, worktrees limpas. Prova: `git show --stat` e PyYAML 6/11 e 4/8.
+   - [x] Step 4b: review separado em `/tmp/opencode/anime2-final-review.md` → REPROVADO no item 4 (default `127.0.0.1:4317` no override do hub); w1 corrigiu em `7a8b4e8`; re-review em `/tmp/opencode/anime2-final-rereview.md` → **APROVADO** (default `http://otel-collector:4317`, sem loopback, 6/11 preservado).
+   - [ ] Step 4c: integrar os três commits na lane e reconciliar os docs; manifesto já corrigido em `1356034`, sem nova alteração necessária.
+   - [ ] Step 5: merge `--no-ff` na main, validar status/YAML/suíte, remover 3 worktrees/branches, `cargo clean` se houver `target/`, encerrar listener e reportar ao operador.
 
 ## Rollout OTel anime2 — frente executor (branch `feat/anime2-otel-exec`)
 
