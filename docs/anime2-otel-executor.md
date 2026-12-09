@@ -38,18 +38,22 @@ runner (o span é criado sem pai). Isso é o que liga o span do executor ao span
 ### Endpoint do exporter — obrigatório via `--executor-env`
 
 O hub **injeta somente `TRACEPARENT`**; ele não repassa `OTEL_EXPORTER_OTLP_ENDPOINT` ao
-container. Dentro do executor, o default do SDK (`http://127.0.0.1:4317`) aponta para o
-próprio container e não alcança o coletor. A stack real precisa repassar a variável:
+container. Dentro do executor, o default do SDK (`http://127.0.0.1:4317`, OTLP/gRPC)
+aponta para o próprio container e não alcança o coletor. A stack real precisa repassar
+**o nome** da variável — o hub lê o valor do próprio ambiente (`std::env::var(name)` em
+`src/destinations/command.rs`), então `NOME=valor` no `--executor-env` não funciona:
 
 ```yaml
+environment:
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://<coletor>:4317
 command:
   - --executor-image
   - hub-executor:local-otel
   - --executor-env
-  - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+  - OTEL_EXPORTER_OTLP_ENDPOINT
 ```
 
-O valor deve ser o mesmo endpoint usado pelo hub. Sem esse repasse, os spans
+O valor deve ser o mesmo endpoint gRPC usado pelo hub. Sem esse repasse, os spans
 `nervature.executor.task` são exportados para um destino inalcançável e perdidos.
 
 ## Dependência da frente hub
@@ -64,8 +68,9 @@ frentes são complementares e nenhuma foi aplicada a `/opt/stacks`.
 - Nenhum `docker build` da imagem `hub-executor:local-otel`.
 - Nenhum `docker push` / publicação em registry.
 - Nenhum `docker compose up` / recreate de stack / deploy.
-- Nenhuma alteração em `/opt/stacks`, na `main`, em `src/`, em chat/stream/pipelines/
-  mesh/config/protocolo ou na imagem `nervature:local`.
+- Nenhuma alteração em `/opt/stacks`, em `src/`, em chat/stream/pipelines/
+  mesh/config/protocolo ou na imagem `nervature:local`. O merge destes documentos na
+  `main` ocorreu depois, apenas como integração — sem build, push ou deploy.
 - Nenhum backend OTLP (Tempo/Jaeger) criado: sem ele não há destino durável para os spans.
 
 ## Validação permitida (read-only)

@@ -1,5 +1,15 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Correções pós-review OTel anime2 (lane integração `feat/anime2-otel`)
+
+9. [in progress] Fechar o veredito do reviewer (canal `anime2-otel-rollout`, id=9) e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push.
+   - Provas: 4 findings fechados com `git diff --check` limpo; PyYAML ok nos 2 overrides; `git diff --name-only` sem path banido; re-review separado; merge verificado com `git status`.
+   - [x] Step 1: corrigir protocolo em `docs/anime2-otel-hub.md` — `--otel-endpoint` é OTLP/gRPC (`with_tonic()`, 4317), `4318` é HTTP e não é usado; `--executor-env` name-only. Prova: `DOC_ASSERTIONS_OK`.
+   - [x] Step 2: corrigir `docs/anime2-otel-rollout.md` — hub 6 flags/11 tokens, executor 4 flags/8 tokens, default `${HUB_EXECUTOR_IMAGE:-hub-executor:local}` e contrato name-only. Prova: `DOC_ASSERTIONS_OK`.
+   - [x] Step 3: alinhar `docker/anime2-executor-otel-override.yml` (8 tokens, sem `=`) e `docs/anime2-otel-executor.md` ao contrato name-only; afirmações pós-merge ajustadas. Prova: `YAML_OK` + `git diff --check` limpo.
+   - [ ] Step 4: commit com paths explíticos e re-review por subagente separado (read-only).
+   - [ ] Step 5: merge `--no-ff` na main, validar status/YAML/suíte, remover 3 worktrees/branches, `cargo clean`, encerrar listener e reportar ao operador.
+
 ## Rollout OTel anime2 — frente executor (branch `feat/anime2-otel-exec`)
 
 8. [done] Preparar o lado executor do anime2 para OTel, sem aplicar em produção. BAN-LIST: `/opt/stacks`, `main`, worktree `nervature-anime2-hub`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem merge/deploy/push/subagentes.
