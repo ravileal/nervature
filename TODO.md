@@ -20,3 +20,8 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 - Suíte completa: **574 passed / 0 failed** em três execuções consecutivas. Uma execução intermediária deu 500/74 por contenção de disco com um `cargo test` órfão da lane Prometheus; o processo foi encerrado, a lane limpa e a medição repetida.
 - Gate de CI: 0; gate de mDNS: default 5/0 e feature 8/0.
 - Worktrees das quatro frentes removidas; `feat/nrv-chat-wait`, `feat/mdns`, `feat/ci-local-rename` e `feat/prometheus-metrics` excluídas. Sem push.
+
+## Deploy Prometheus (autorizado)
+
+- Host 8097: binário novo instalado com os 18 argumentos preservados e backup `nervature-bin.bak`; `/health` 200, `/metrics/prometheus` 200, `nrv chat ping` 0 ms, mesh sync ok.
+- Containers `hub` e `anime2-hub`: dependem do rebuild de `nervature:local`; verificação pendente.
