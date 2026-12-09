@@ -80,8 +80,12 @@ struct Inner {
 
 impl EphemeralManager {
     pub fn new(pool: SqlitePool, docker: Option<Docker>) -> Self {
+        // Sem timeout total no client: o proxy repassa corpos SSE infinitos e um
+        // timeout de 30 s transformava o stream em `proxy body error`/502 (~30 s).
+        // Restam dois limites, nenhum deles sobre a duração do corpo: o de conexão
+        // aqui e o `wake_timeout_ms` por serviço, aplicado em `wait_ready`.
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
@@ -289,7 +293,11 @@ impl EphemeralManager {
         let path = cfg.health_path.clone().unwrap_or_else(|| "/".to_string());
         let url = format!("{}{}", cfg.target_url.trim_end_matches('/'), path);
         loop {
-            let resp = self.inner.http.get(&url).send().await;
+            // O timeout de wake continua sendo `cfg.wake_timeout_ms`: cada sonda
+            // fica limitada ao tempo restante do orçamento, para uma health check
+            // travada não impedir o deadline de ser aplicado.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let resp = self.inner.http.get(&url).timeout(remaining).send().await;
             if let Ok(r) = resp {
                 if r.status().is_success()
                     || r.status().is_redirection()
@@ -512,13 +520,10 @@ async fn proxy_handler(State(state): State<GateState>, req: Request<Body>) -> Re
         }
         out = out.header(k, v);
     }
-    let bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("proxy body error: {e}")).into_response()
-        }
-    };
-    out.body(Body::from(bytes))
+    // Repassa o corpo em chunks: `bytes().await` agregaria um stream infinito
+    // (SSE) até estourar o timeout e virar 502. Com `bytes_stream()` os headers
+    // saem imediatamente e cada chunk do upstream segue para o cliente.
+    out.body(Body::from_stream(resp.bytes_stream()))
         .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
