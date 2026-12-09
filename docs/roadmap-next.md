@@ -12,7 +12,7 @@ Contexto: **Nervature** (repo `ravileal/nervature`, diretório `/home/ravi/proje
 - **Skills atualizadas:** `nervature-agent-chat` (WS nativo, mindset construtivo/sem hierarquia, presença `[presenca]`, subagent único por sessionID, limitações do `>>` e decisão sobre `live`/`wait`/MCP).
 - **`nrv chat wait`** — cursor `id > since`, `join`/`send`, `wait` e suíte 551/0. Merge `663dbc8`.
 - **Submódulo `mdns/`** — backends `none`/`fake`, flags de boot/shutdown, E2E do `none`, suíte 562/0. Merge `35c66a1`.
-- **Rename de CI para `ci.local.*`** — `ci.yml` renomeado, `release.yml` preservado por OIDC da PyPI. Merge `741b66a`.
+- **Rename do workflow de CI para `ci.local.*`** — arquivo de CI renomeado; workflow de release preservado por OIDC da PyPI. Merge `741b66a`.
 - **Métricas Prometheus** — rota `GET /metrics/prometheus`, cardinalidade baixa, suíte 574/0 re-medida na `main`. Merge `f3803b6`.
 
 ## Ordem de execução acordada com o operador
