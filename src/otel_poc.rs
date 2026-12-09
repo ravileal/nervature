@@ -96,6 +96,11 @@ impl PocGuard {
 impl Drop for PocGuard {
     fn drop(&mut self) {
         self.shutdown();
+        // O propagator é global: ao encerrar o opt-in ele volta a noop, para que
+        // nenhum `traceparent` continue vazando depois do guard.
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry::trace::noop::NoopTextMapPropagator::new(),
+        );
     }
 }
 

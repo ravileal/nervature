@@ -2,6 +2,11 @@
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
+7. [done] Onda única do review final — hash stale no TODO, reset do propagator no drop do guard, teste do caminho composto strip+inject e CPU amostrado depois do warmup. Sem merge/deploy/push/produção.
+   - Provas: `cargo test --test otel_poc` 8/0; `cargo test --lib strip_plus_inject` 1/0; `cargo test --bin otel-poc-mock` 1/0; suíte serial `586/0`; `POC=off|A|C` exit 0 e relatório re-medido; `rustfmt --check` sem diffs novos.
+   - RED medido ANTES do fix: `cargo test --test otel_poc traceparent_links_proxy_client_to_extracted_context` → `0 passed; 1 failed`: `drop do guard deve restaurar o propagator noop` (ainda injetava `traceparent` após o drop).
+   - Teste novo `strip_plus_inject_leaves_exactly_one_traceparent` falhou primeiro por asserção excessiva em `tracestate` vazio; corrigida para aceitar vazio, sem alterar produção.
+
 6. [done] Fix round 1/5 (Task 2 traceparent) — estimador de p99 por nearest-rank nos três modos e re-medição da cauda. Sem merge/deploy/push/produção.
    - Provas: `bash -n` ok; `POC=off|A|C` exit 0 com 9 requests cada; p99 re-medidos off 0,805 ms / A 1,058 ms / C 1,122 ms; suíte serial `585/0`; relatório público atualizado com todas as métricas dos mesmos runs.
    - RED medido ANTES do fix: `python3` com `s=[0.740,0.748,0.755,0.765,0.902]` → `old_index 3 old_p99 0.765 max 0.902 nearest_rank_index 4 new_p99 0.902` — o estimador atual descarta o máximo.
@@ -26,7 +31,7 @@
    - [x] Step 3: `set_text_map_propagator` dentro de `init()` com opt-in; `otel_poc::inject_current`; span `nervature.proxy.client` e injeção em `src/proxy_server.rs:170-173`. Prova: `cargo test --test otel_poc` → 8/0; verificação manual via proxy→mock devolveu `traceparent` e `/child` com `parent_id` do client.
    - [x] Step 4: bin `otel-poc-mock` com `GET /child` (span filho + ids) e `GET /echo` (sem span). Prova: `cargo test --bin otel-poc-mock` → 1/0 (asserção positiva no `/child` e negativa no `/echo`).
    - [x] Step 5: suíte completa uma vez: `FULL EXIT 0 PASS 583 FAIL 0` (baseline 581 + 2 testes novos); `rustfmt --check` ok em `src/otel_poc.rs`, `src/bin/otel-poc-mock.rs`, `tests/otel_poc.rs`; `src/proxy_server.rs` mantém exatamente os 14 diffs pré-existentes do HEAD (nenhum novo).
-   - [x] Step 6: commit `feat(otel-poc): propagate traceparent through proxy to mock` com paths explícitos. Prova: `f336d45` e `git status` limpo.
+   - [x] Step 6: commit `feat(otel-poc): propagate traceparent through proxy to mock` com paths explícitos. Prova: `06758bc` e `git status` limpo.
 
 2. [done] Onda final do review — spans `entered`, guard via `Drop`, endpoints/assay do E2E e testes. Sem merge/deploy/push.
    - Provas: `cargo test --test otel_poc` → `7 passed; 0 failed`; `bash -n scripts/otel-poc-e2e.sh` ok; `POC=off` RED sem spans; `POC=on` GREEN `14 requests → 14 trace_ids → 14 spans → 14 span_ids distintos`, split 7/7 por nome asserido; custo re-medido no relatório público.

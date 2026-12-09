@@ -420,4 +420,14 @@ fn traceparent_links_proxy_client_to_extracted_context() {
         );
     });
     drop(guard);
+
+    // DEPOIS do drop: o propagator volta a noop e nenhum header vaza para outro dono.
+    with_client_span(|_span| {
+        let mut map = HashMap::new();
+        inject_current(&mut MapInjector(&mut map));
+        assert!(
+            map.get("traceparent").is_none(),
+            "drop do guard deve restaurar o propagator noop: {map:?}"
+        );
+    });
 }

@@ -135,7 +135,6 @@ SUB_PATH="/echo"
 [ "$MODE" = "C" ] && SUB_PATH="/child"
 
 rss_before="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
-cpu_before="$(cpu_ticks "$HUB_PID")"
 : >"$TMPDIR/latency.txt"
 : >"$TMPDIR/rss.txt"
 : >"$TMPDIR/cpu.txt"
@@ -156,7 +155,8 @@ proxy_request() {
 warm_ms="$(python3 -c 'import sys; a=[float(x) for x in sys.argv[1:]]; print(sum(a)/len(a))' \
   "$(proxy_request)" "$(proxy_request)")"
 REQUESTS=$((REQUESTS + 2))
-rss_before_warm="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
+# CPU "antes" do burst: o warmup não entra em "durante".
+cpu_before="$(cpu_ticks "$HUB_PID")"
 
 for _ in $(seq 1 5); do
   ms="$(proxy_request)"
@@ -206,11 +206,11 @@ else
 fi
 
 python3 - "$MODE" "$TMPDIR/latency.txt" "$TMPDIR/rss.txt" "$TMPDIR/cpu.txt" \
-  "$TMPDIR/bodies.txt" "$rss_before" "$rss_before_warm" "$rss_after" \
+  "$TMPDIR/bodies.txt" "$rss_before" "$rss_after" \
   "$cpu_before" "$cpu_during" "$cpu_after" "$CLK_TCK" "$warm_ms" "$after_ms" "$REQUESTS" <<'PY'
 import json, math, re, statistics, sys, urllib.request
 
-(mode, lat_path, rss_path, cpu_path, bodies_path, rss_before, rss_warm,
+(mode, lat_path, rss_path, cpu_path, bodies_path, rss_before,
  rss_after, cpu_before, cpu_during, cpu_after, clk_tck, warm_ms, after_ms,
  requests) = sys.argv[1:]
 requests = int(requests)

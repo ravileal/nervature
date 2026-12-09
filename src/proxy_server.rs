@@ -412,6 +412,7 @@ fn registrar_log(
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+    use std::sync::Mutex;
 
     const INBOUND_TRACEPARENT: &str = "00-11111111111111111111111111111111-2222222222222222-01";
 
@@ -457,5 +458,64 @@ mod tests {
             headers.get("tracestate").and_then(|v| v.to_str().ok()),
             Some("vendor=abc")
         );
+    }
+
+    #[test]
+    fn strip_plus_inject_leaves_exactly_one_traceparent() {
+        static POC_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = POC_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter OTLP");
+        let _runtime = runtime.enter();
+        std::env::set_var("NERVATURE_OTEL_POC", "1");
+        let guard = crate::otel_poc::init().expect("init do POC");
+        std::env::remove_var("NERVATURE_OTEL_POC");
+
+        let span = tracing::info_span!("nervature.proxy.client");
+        let entered = span.enter();
+        let mut injected: HashMap<String, String> = HashMap::new();
+        crate::otel_poc::inject_current(&mut injected);
+        drop(entered);
+        assert!(
+            injected.contains_key("traceparent"),
+            "inject não gerou traceparent"
+        );
+
+        let mut pedido = repassar_headers(&inbound_headers(), builder(), "10.0.0.1", "http", true);
+        for (nome, valor) in injected {
+            pedido = pedido.header(nome, valor);
+        }
+        let pedido = pedido.build().expect("request build");
+        let headers = pedido.headers();
+        let traceparents: Vec<&str> = headers
+            .get_all("traceparent")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        assert_eq!(
+            traceparents.len(),
+            1,
+            "strip + inject devem deixar UM traceparent: {headers:?}"
+        );
+        assert_ne!(
+            traceparents[0], INBOUND_TRACEPARENT,
+            "o traceparent inbound venceu"
+        );
+        assert!(
+            traceparents[0].starts_with("00-"),
+            "traceparent injetado inválido: {}",
+            traceparents[0]
+        );
+        assert_eq!(
+            headers
+                .get("tracestate")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default(),
+            "",
+            "tracestate vazio é aceitável; inbound com valor não é"
+        );
+        drop(guard);
     }
 }
