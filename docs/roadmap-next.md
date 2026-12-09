@@ -86,3 +86,10 @@ Pendência de rollout (decisão do operador):
 - Backend central B (Tempo/Jaeger/OTLP) segue **não escolhido**: nesta fase o destino é o SQLite local do hub e nenhum container novo foi criado.
 - Antes de ligar em produção: medir custo real (RSS/CPU/latência) com amostragem baixa (`--otel-sample`, padrão 0.01) e decidir se a visão técnica entra no dashboard (Fase 2, fora desta frente).
 - Merge na `main` é do controller, após review; esta lane não faz merge, deploy, push nem build de imagem.
+
+## Hub as Trace Backend (compose preparado, rollout pendente)
+
+- **Decisão de arquitetura:** o **hub é o backend de tracing**. O executor posta spans em `POST /trace/spans/ingest` com `x-mesh-token`; não há coletor OTLP externo nem porta nova. O `--otel-endpoint` legado (`otel-collector:4317`) deixa de ser o destino dos spans do executor.
+- `/opt/stacks/anime2/docker-compose.hub.yml`: `NERVATURE_TOKEN=${MESH_TOKEN:-}` e `NERVATURE_HUB_URL=${NERVATURE_HUB_URL:-http://hub:8095}` no `environment` do service `hub`, mais `--executor-env NERVATURE_TOKEN` e `--executor-env NERVATURE_HUB_URL` no `command`. Backup com timestamp: `docker-compose.hub.yml.bak-20261209T225929Z` (SHA256 `53bf3c7266fc8e1595415d0ba59f7fadf3536d7fcd78a8acc0f78d5ed7a66e61`).
+- Validação medida: PyYAML `services=1`, 49 entradas em `environment`, 102 tokens em `command`; `docker compose -p anime2 -f docker-compose.yml -f docker-compose.hub.yml config` com `MESH_TOKEN=` vazio → `RC=0`, token ausente no output (`TOKEN_LEAK=no`), `NERVATURE_TOKEN: ""`, `NERVATURE_HUB_URL: http://hub:8095`. O segredo nunca foi impresso: entrou apenas como alvo de `grep -F` no comando redactado.
+- **Pendência de rollout (decisão do operador):** build da imagem sem SDK da Task 1 (frente W1), recreate do `hub`, `--otel-enabled`/sampling e E2E `flags=01`/`00` da Task 3. Nenhum container foi recriado; `.env`, host 8097, Dockerfile, `src/`, plex e worktree W1 intactos; sem merge, deploy ou push.
