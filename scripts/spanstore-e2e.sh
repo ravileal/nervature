@@ -9,6 +9,13 @@ if ! command -v cargo >/dev/null 2>&1; then
   export PATH="/home/ravi/.cargo/bin:$PATH"
 fi
 
+for tool in jq sqlite3; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "FALHA: ferramenta obrigatória '$tool' não encontrada no PATH" >&2
+    exit 1
+  fi
+done
+
 CARGO="${CARGO:-cargo}"
 BIN="target/debug/nervature"
 HUB_PORT="${HUB_PORT:-18096}"

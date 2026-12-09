@@ -1,5 +1,15 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — final review: onda única de minors
+
+FR. [done] Fechar a lista completa do review final do branch.
+   - BAN-LIST: merge, deploy, push, produção, subagentes, chat/stream/pipelines/mesh/config/protocolo/metrics JSON, `/opt/stacks`.
+   - [x] Step 1 (done): RED escrito para todos os findings: ids zero/no wide vazio, insert com ids zero, desligado com id inválido, `limit=%32`, teto de atributos na leitura, ingest com ids zero, contador global no `flush_batch`, mais checagens estáticas de cache/TODO/tools.
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore` → 11/0 com 2 FAILED (`all_zero_ids...`, `insert_batch_rejects_all_zero_ids...`); `cargo test --test spanstore_routes` → `left: 200 / right: 400` em `tests/spanstore_routes.rs:142`, `EXIT=101`; `cargo test --test spanstore_ingest` → `left: 202 / right: 400`, `EXIT=101`; `cargo test --lib otel::tests::flush_batch_failure` → `left: 0 / right: 1`, `EXIT=101`; `grep -c SCHEMA_READY src/spanstore.rs` → 0; `grep '^T1. [in progress]' TODO.md` → linha 97; `grep -c 'command -v jq'` → 0.
+   - [x] Step 3 (done): `src/spanstore.rs` cacheou DDL por arquivo via `PRAGMA database_list` + `SCHEMA_READY`, rejeitou ids "todos zero", dimensionou lotes de evicção até 500 pela soma cumulativa de bytes e removeu epoch do wide vazio; `src/otel.rs` contabilizou falha de DB no `spans_dropped_total()` e redactou logs; `src/api.rs` validou trace antes do desligado, limitou atributos na leitura, decodificou `%XX` em `limit`, redactou logs e documentou rulings.
+   - [x] Step 4 (done): `T1` marcado `done`, amostra antiga `34496` substituída por referência ao Fix round 1; E2E acrescentou `for tool in jq sqlite3` com falha clara; `bash -n` exit 0.
+   - [x] Step 5 (done): GREEN focado 13/0 (`--test spanstore`), 1/0 (rotas), 1/0 (ingest), 1/0 (unit flush); suíte 608/0 e 609/0 com `--features otel-mock`; E2E `E2E_OK` com RSS 34580→35252→35276 kB no mesmo PID; `rustfmt --check`, `git diff --check` exit 0; commit `fix(spanstore): close final review minors`; self-review; fix report appendado ao `task-4-report.md`. Sem merge/deploy/push.
+
 ## Hub Span Store — Task 4, Fix round 1/5 (2 findings Important)
 
 T4F1. [done] Consistência do TODO e amostra "depois" no mesmo PID ligado.
@@ -15,7 +25,7 @@ T4. [done] Validar retenção com números medidos, provar o fluxo completo loca
    - BAN-LIST: merge, deploy, push, build de imagem, `/opt/stacks`, stacks, produção, subagentes. Merge na `main` é do controller.
    - [x] Step 1 (done): RED — `bash scripts/spanstore-e2e.sh` → `No such file or directory`, `EXIT=127`. Registrado na mesma ação da medição.
    - [x] Step 2 (done): `scripts/spanstore-e2e.sh` escrito e executado com `E2E_OK`: hub local `--otel-enabled`, DB/porta temporários, ingest + leituras `/spans`/`/wide` com `x-mesh-token`, wide como objeto, spans ordenados, inércia desligada em DB nova e `trap` de limpeza.
-   - [x] Step 3 (done): `scripts/spanstore-e2e.sh` escrito e executado com `E2E_OK` (`RSS_KB antes=34644 durante=35316 depois=34496`; `LAT_S antes=0,002047s durante=0,000989s depois=0,000438s`; `LAT_WIDE durante=0,000947s`), `bash -n` ok; retenção medida com 600 spans: 600→539 linhas, bytes 1.276.090→1.146.414 (alvo 1.148.480), 61 evictados e 10 recentes preservados; suíte 605/0 e 606/0 com `--features otel-mock`; `rustfmt --check` dos paths da frente exit 0.
+   - [x] Step 3 (done): `scripts/spanstore-e2e.sh` escrito e executado com `E2E_OK`; a amostra inicial `34496` veio do hub desligado e foi superada pelo Fix round 1 — ver o item T4F1 para os números do mesmo PID ligado. `bash -n` ok; retenção medida com 600 spans: 600→539 linhas, bytes 1.276.090→1.146.414 (alvo 1.148.480), 61 evictados e 10 recentes preservados; suíte 605/0 e 606/0 com `--features otel-mock`; `rustfmt --check` dos paths da frente exit 0.
    - [x] Step 4 (done): `TODO.md` e `docs/roadmap-next.md` atualizados com estado entregue, números medidos e pendência de rollout (backend B não escolhido; autorização para mexer em stacks; merge do controller); commit `test(spanstore): prove local span store end-to-end`; self-review do diff; relatório em `.superpowers/sdd/2026-12-09-hub-span-store/task-4-report.md`; checkpoint `nrv-build-t4` id 16 no canal `spanstore-design`. Sem merge/deploy/push/build de imagem.
 
 ## Hub Span Store — Task 3, Fix round 1/5 (5 findings Important)
@@ -85,7 +95,7 @@ F1. [done] Fechar 1 Critical + 3 Important com teste de regressão antes do fix.
 
 ## Hub Span Store — Task 1 (lane `feat/spanstore-impl`, base `c79085b`)
 
-T1. [in progress] Entregar `SpanRow`, `SpanStore`, `wide` e o exporter SQLite assíncrono, com TDD e suíte verde.
+T1. [done] Entregar `SpanRow`, `SpanStore`, `wide` e o exporter SQLite assíncrono, com TDD e suíte verde.
    - BAN-LIST: `/opt/stacks`, `main`, produção, deploy, push, merge, subagentes, `static/dashboard.html`. Fase 1 só JSON.
    - Contrato: `SpanRow` com 10 campos; `insert_batch`, `by_trace_id`, `WideEvent`, `wide`; tabela `spans` + índice `idx_spans_trace_id`; **nenhuma** tabela `wide_events`; OTLP removido; W3C/flags mantidos; canal tokio limitado.
    - [x] Step 0 (done): ler brief, spec, plano e `AGENTS-DEVELOPMENT.md` na íntegra; confirmar baseline 591/0 (592/0 com `otel-mock`) e árvore limpa em `c79085b`.

@@ -9,7 +9,8 @@ use nervature::otel::{
     QUEUE_CAPACITY,
 };
 use nervature::spanstore::{
-    is_valid_trace_id, spans_dropped_total, spans_evicted_total, SpanRow, SpanStore,
+    derive_wide, is_valid_span_id, is_valid_trace_id, spans_dropped_total, spans_evicted_total,
+    SpanRow, SpanStore,
 };
 use opentelemetry_sdk::trace::SpanExporter as _;
 use sqlx::{Row, SqlitePool};
@@ -441,6 +442,34 @@ async fn retention_evicts_oldest_in_batches_and_preserves_recent_rows() {
         Some(value) => std::env::set_var("NERVATURE_SPAN_DB_MAX_BYTES", value),
         None => std::env::remove_var("NERVATURE_SPAN_DB_MAX_BYTES"),
     }
+}
+
+// Review final — ids "todos zero" e wide de trace vazio.
+#[test]
+fn all_zero_ids_are_invalid_and_empty_wide_has_no_epoch() {
+    assert!(!is_valid_trace_id(&"0".repeat(32)));
+    assert!(!is_valid_span_id(&"0".repeat(16)));
+    assert!(is_valid_trace_id(TRACE));
+    let wide = derive_wide(TRACE, &[]);
+    assert_eq!(wide.started_at, "", "wide vazio não pode usar epoch 1970");
+    assert_eq!(wide.span_count, 0);
+    assert_eq!(wide.duration_ms, 0.0);
+}
+
+#[tokio::test]
+async fn insert_batch_rejects_all_zero_ids_before_touching_db() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "zero-ids.db").await;
+    let store = SpanStore::new(pool.clone());
+    let mut invalid = row(SPAN_A, 1_000, "nervature.get_trace", "ok", "{}");
+    invalid.trace_id = "0".repeat(32);
+    assert!(store.insert_batch(vec![invalid]).await.is_err());
+    assert_eq!(object_count(&pool, "table", "spans").await, 0);
+
+    let mut invalid = row(SPAN_A, 1_000, "nervature.get_trace", "ok", "{}");
+    invalid.span_id = "0".repeat(16);
+    assert!(store.insert_batch(vec![invalid]).await.is_err());
+    assert_eq!(object_count(&pool, "table", "spans").await, 0);
 }
 
 // Task 2, fix round 1 — F1: o limite precisa estar no SQL, não no Rust.

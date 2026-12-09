@@ -18,7 +18,9 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_ATTRIBUTES: usize = 32;
@@ -30,9 +32,20 @@ pub const DEFAULT_RETENTION_DAYS: i64 = 7;
 pub const DEFAULT_DB_MAX_BYTES: i64 = 536_870_912;
 pub const RETENTION_BATCH: usize = 500;
 const EVICTION_TARGET_RATIO: f64 = 0.9;
+/// Soma dos comprimentos das 10 colunas — métrica monotônica de bytes vivos.
+const LIVE_BYTES_EXPR: &str =
+    "length(trace_id) + length(span_id) + COALESCE(length(parent_span_id), 0) \
+     + length(name) + length(CAST(start_ns AS TEXT)) + length(CAST(duration_ns AS TEXT)) \
+     + length(status) + length(attributes_json) + length(service) + length(created_at)";
 
 static SPANS_EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SPANS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// DDL é idempotente e caro: cachear por arquivo SQLite (chave de `PRAGMA database_list`).
+static SCHEMA_READY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn schema_ready() -> &'static Mutex<HashSet<String>> {
+    SCHEMA_READY.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 pub fn spans_evicted_total() -> u64 {
     SPANS_EVICTED_TOTAL.load(Ordering::Relaxed)
@@ -112,6 +125,8 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        // W3C IDs inválidos ("todos zeros") não podem virar PK legítima.
+        && value.bytes().any(|b| b != b'0')
 }
 
 /// W3C: 32 hex minúsculos. Nunca ecoar o valor em erro.
@@ -239,12 +254,36 @@ impl SpanStore {
         &self.pool
     }
 
-    /// DDL idempotente. Só é chamado quando há spans para gravar (módulo ligado).
+    /// Chave estável do arquivo SQLite, para cachear o DDL por DB (não por processo).
+    async fn db_key(&self) -> Result<String> {
+        let row = sqlx::query("PRAGMA database_list")
+            .fetch_one(&self.pool)
+            .await
+            .context("pragma database_list")?;
+        let name: String = row.try_get("name").unwrap_or_default();
+        let file: Option<String> = row.try_get("file").ok().flatten();
+        Ok(format!("{name}:{}", file.unwrap_or_default()))
+    }
+
+    /// DDL idempotente, executado uma vez por arquivo de DB. Com otel desligado
+    /// nenhum `SpanStore` é criado, então o módulo permanece inerte.
     pub async fn ensure_schema(&self) -> Result<()> {
+        let key = self.db_key().await?;
+        if schema_ready()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&key)
+        {
+            return Ok(());
+        }
         sqlx::raw_sql(SPANS_DDL)
             .execute(&self.pool)
             .await
             .context("schema de spans")?;
+        schema_ready()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key);
         Ok(())
     }
 
@@ -328,37 +367,64 @@ impl SpanStore {
     /// Bytes vivos estimados das colunas de `spans` (ruling round 3). Métrica
     /// monotônica: diminui a cada DELETE, ao contrário de `page_count`.
     pub async fn estimated_live_bytes(&self) -> Result<i64> {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(SUM(
-                length(trace_id) + length(span_id) + COALESCE(length(parent_span_id), 0)
-                + length(name) + length(CAST(start_ns AS TEXT)) + length(CAST(duration_ns AS TEXT))
-                + length(status) + length(attributes_json) + length(service) + length(created_at)
-            ), 0) FROM spans",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .context("estimativa de bytes vivos de spans")
+        let sql = format!("SELECT COALESCE(SUM({LIVE_BYTES_EXPR}), 0) FROM spans");
+        sqlx::query_scalar::<_, i64>(&sql)
+            .fetch_one(&self.pool)
+            .await
+            .context("estimativa de bytes vivos de spans")
     }
 
     async fn should_evict(&self, cap_bytes: i64) -> Result<bool> {
         Ok(self.estimated_live_bytes().await? > cap_bytes)
     }
 
+    async fn span_count(&self) -> Result<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+            .fetch_one(&self.pool)
+            .await
+            .context("contagem de spans")
+    }
+
     /// Apaga os mais antigos até 90% do teto. O alvo é fixo pelo teto, nunca
     /// recalculado da contagem atual; inserts abaixo do teto não disparam evicção.
     async fn evict_to_target(&self, target_bytes: i64) -> Result<()> {
         loop {
-            if self.estimated_live_bytes().await? <= target_bytes {
+            let used = self.estimated_live_bytes().await?;
+            if used <= target_bytes {
                 break;
             }
-            // `DELETE ... LIMIT` depende de compile option: usar subconsulta por
-            // rowid. Uma linha por vez (<= RETENTION_BATCH) evita ultrapassar o
-            // alvo e apagar spans recentes quando faltam poucos bytes.
+            // Lote de até RETENTION_BATCH, dimensionado pelo excedente estimado
+            // para não passar do alvo e apagar spans recentes sem necessidade.
+            let rows = self.span_count().await?;
+            if rows <= 0 {
+                break;
+            }
+            let needed = used - target_bytes;
+            // Maior quantidade de linhas antigas cuja soma de bytes cabe no excedente:
+            // evita ultrapassar o alvo e apagar spans recentes.
+            let sql = format!(
+                "SELECT COALESCE(MAX(n), 0) FROM ( \
+                 SELECT ROW_NUMBER() OVER (ORDER BY start_ns ASC, span_id ASC) AS n, \
+                        SUM({LIVE_BYTES_EXPR}) OVER ( \
+                          ORDER BY start_ns ASC, span_id ASC \
+                          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW \
+                        ) AS running \
+                 FROM spans \
+                 ) WHERE running <= ?"
+            );
+            let batch: i64 = sqlx::query_scalar(&sql)
+                .bind(needed)
+                .fetch_one(&self.pool)
+                .await
+                .context("dimensionamento do lote de evicção")?;
+            let limit = batch.clamp(1, RETENTION_BATCH as i64);
+            // `DELETE ... LIMIT` depende de compile option: usar subconsulta por rowid.
             let removed = sqlx::query(
                 "DELETE FROM spans WHERE rowid IN ( \
-                 SELECT rowid FROM spans ORDER BY start_ns ASC, span_id ASC LIMIT 1 \
+                 SELECT rowid FROM spans ORDER BY start_ns ASC, span_id ASC LIMIT ? \
                  )",
             )
+            .bind(limit)
             .execute(&self.pool)
             .await
             .context("evicção de spans por teto")?
@@ -515,7 +581,12 @@ pub fn derive_wide(trace_id: &str, rows: &[SpanRow]) -> WideEvent {
 
     WideEvent {
         trace_id: trace_id.to_string(),
-        started_at: format_instant(started_ns),
+        // Trace sem spans não tem início medido: "" em vez do epoch 1970.
+        started_at: if ordered.is_empty() {
+            String::new()
+        } else {
+            format_instant(started_ns)
+        },
         duration_ms: duration_ns as f64 / 1_000_000.0,
         status: status.to_string(),
         error,

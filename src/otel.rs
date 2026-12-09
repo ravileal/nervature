@@ -305,9 +305,11 @@ async fn flush_batch(store: &SpanStore, batch: &mut Vec<SpanRow>, dropped: &Atom
     }
     let count = batch.len() as u64;
     let rows = std::mem::take(batch);
-    if let Err(error) = store.insert_batch(rows).await {
+    if store.insert_batch(rows).await.is_err() {
         dropped.fetch_add(count, Ordering::Relaxed);
-        tracing::warn!(error = %error, "lote de spans não persistido");
+        // Contador global também vê a perda; detalhe de sqlx não entra no log.
+        crate::spanstore::note_span_dropped();
+        tracing::warn!("lote de spans não persistido");
     }
 }
 
@@ -418,8 +420,8 @@ pub fn spawn_sqlite_writer(store: SpanStore) -> (SqliteSpanExporter, tokio::task
         let mut next_retention = Instant::now() + RETENTION_INITIAL_DELAY;
         loop {
             if Instant::now() >= next_retention {
-                if let Err(error) = store.retention_tick().await {
-                    tracing::warn!(error = %error, "retenção/teto de spans falhou");
+                if store.retention_tick().await.is_err() {
+                    tracing::warn!("retenção/teto de spans falhou");
                 }
                 next_retention = Instant::now() + RETENTION_INTERVAL;
             }
@@ -642,6 +644,40 @@ mod tests {
             store.by_trace_id(TRACE).await.expect("leitura").len(),
             1,
             "shutdown condicional descartou o lote pendente"
+        );
+    }
+
+    // Review final: falha de DB no flush precisa alimentar o contador global.
+    #[tokio::test]
+    async fn flush_batch_failure_increases_global_drop_counter() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("inexistente.db"))
+            .create_if_missing(false);
+        let pool = SqlitePoolOptions::new().connect_lazy_with(options);
+        let store = SpanStore::new(pool);
+        let before = crate::spanstore::spans_dropped_total();
+        let local = AtomicU64::new(0);
+        let mut batch = vec![SpanRow {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: "00f067aa0ba902b7".to_string(),
+            parent_span_id: None,
+            name: "nervature.get_trace".to_string(),
+            start_ns: 1_000,
+            duration_ns: 10_000,
+            status: "ok".to_string(),
+            attributes_json: "{}".to_string(),
+            service: SERVICE_NAME.to_string(),
+            created_at: "2026-12-09T00:00:00Z".to_string(),
+        }];
+
+        super::flush_batch(&store, &mut batch, &local).await;
+
+        assert_eq!(local.load(Ordering::Relaxed), 1, "contador local");
+        assert_eq!(
+            crate::spanstore::spans_dropped_total(),
+            before + 1,
+            "contador global de descartes não foi incrementado"
         );
     }
 }

@@ -132,6 +132,18 @@ async fn span_and_wide_read_routes_cover_disabled_auth_validation_and_data() {
     assert_eq!(payload["spans"], format!("/trace/{TRACE}/spans"));
     assert!(!body.contains(TOKEN), "token vazou no wide desligado");
 
+    // Review final: id inválido é 400 mesmo com otel desligado (não é ecoado).
+    let invalid = TRACE.to_uppercase();
+    for uri in [
+        format!("/trace/{invalid}/spans"),
+        format!("/trace/{invalid}/wide"),
+    ] {
+        let (status, body) = get(&app, &uri, true).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "desligado com id inválido");
+        assert_eq!(json(&body)["error"], "invalid_trace_id");
+        assert!(!body.contains(&invalid));
+    }
+
     // Sem token: 401 nas duas rotas, inclusive com token na query (não aceito).
     for uri in [&spans_uri, &wide_uri] {
         let (status, body) = get(&app, uri, false).await;
@@ -239,6 +251,52 @@ async fn span_and_wide_read_routes_cover_disabled_auth_validation_and_data() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "limit inválido com token");
     assert_eq!(json(&body)["error"], "invalid_limit");
     assert!(!body.contains(TOKEN));
+
+    // Review final: decodificação percentual em `limit`.
+    let (status, body) = get(&app, &format!("{spans_uri}?limit=%32"), true).await;
+    assert_eq!(status, StatusCode::OK, "limit percentual: {body}");
+    assert_eq!(json(&body)["spans"].as_array().expect("spans").len(), 2);
+
+    // Review final: teto de atributos na leitura (32 chaves/4 KiB por valor).
+    let capped_trace = "11111111111111111111111111111111";
+    let mut many_attributes = serde_json::Map::new();
+    for index in 0..40 {
+        many_attributes.insert(format!("k{index:02}"), serde_json::json!(index));
+    }
+    many_attributes.insert("big".to_string(), serde_json::json!("x".repeat(5000)));
+    let capped = SpanRow {
+        trace_id: capped_trace.to_string(),
+        span_id: "1111111111111111".to_string(),
+        parent_span_id: None,
+        name: "nervature.get_trace".to_string(),
+        start_ns: 1_000,
+        duration_ns: 1_000_000,
+        status: "ok".to_string(),
+        attributes_json: serde_json::Value::Object(many_attributes).to_string(),
+        service: "nervature".to_string(),
+        created_at: "2026-12-09T00:00:00Z".to_string(),
+    };
+    SpanStore::new(pool.clone())
+        .insert_batch(vec![capped])
+        .await
+        .expect("insert com muitos atributos");
+    let (status, body) = get(&app, &format!("/trace/{capped_trace}/spans"), true).await;
+    assert_eq!(status, StatusCode::OK);
+    let attributes = json(&body)["spans"][0]["attributes"]
+        .as_object()
+        .expect("objeto de atributos")
+        .clone();
+    assert!(
+        attributes.len() <= 32,
+        "vazaram {} chaves",
+        attributes.len()
+    );
+    assert!(
+        attributes
+            .values()
+            .all(|value| value.to_string().len() <= 4096),
+        "valor acima de 4 KiB vazou na leitura"
+    );
 
     // trace_id inválido: 400 sem ecoar o valor; sem token continua 401.
     for invalid in [TRACE.to_uppercase(), "curto".to_string()] {

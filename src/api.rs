@@ -112,6 +112,8 @@ pub fn router(state: AppState) -> Router {
         // Spans técnicos da request e wide event derivado da mesma tabela `spans`.
         .route("/trace/{trace_id}/spans", get(get_trace_spans))
         .route("/trace/{trace_id}/wide", get(get_trace_wide))
+        // Ruling aceito: o limite de corpo do axum responde 413 antes do handler,
+        // portanto antes da checagem de token (401); sem vazamento de token no erro.
         .route(
             "/trace/spans/ingest",
             post(post_trace_spans_ingest).layer(DefaultBodyLimit::max(INGEST_MAX_BODY_BYTES)),
@@ -1246,9 +1248,7 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
                 elapsed_ns = inserted_at.elapsed().as_nanos() as u64,
                 "child span do executor gravado"
             ),
-            Err(error) => {
-                tracing::warn!(error = %error, "falha ao gravar child span do executor")
-            }
+            Err(_) => tracing::warn!("falha ao gravar child span do executor"),
         }
     }
 
@@ -2010,6 +2010,31 @@ async fn get_trace(
     .await
 }
 
+/// Decodifica `%XX` na query crua, sem dependência extra.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high << 4 | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Parse manual da query cru: axum não pode rejeitar `?limit=abc` antes da autenticação.
 fn parse_spans_limit(raw: Option<&str>) -> Result<usize, ()> {
     let Some(raw) = raw else {
@@ -2017,8 +2042,9 @@ fn parse_spans_limit(raw: Option<&str>) -> Result<usize, ()> {
     };
     for pair in raw.split('&') {
         let mut parts = pair.splitn(2, '=');
-        if parts.next() == Some("limit") {
-            return parts.next().unwrap_or("").parse::<usize>().map_err(|_| ());
+        if percent_decode(parts.next().unwrap_or("")) == "limit" {
+            let value = percent_decode(parts.next().unwrap_or(""));
+            return value.parse::<usize>().map_err(|_| ());
         }
     }
     Ok(1000)
@@ -2028,13 +2054,26 @@ fn parse_spans_limit(raw: Option<&str>) -> Result<usize, ()> {
 /// Autenticação única por `x-mesh-token`; `trace_id` inválido nunca é ecoado.
 fn span_json(row: &SpanRow) -> Value {
     let attributes = match serde_json::from_str::<Value>(&row.attributes_json) {
-        Ok(Value::Object(map)) => Value::Object(map),
+        Ok(Value::Object(map)) => {
+            // Mesmo teto da ingestão: 32 chaves e 4 KiB por valor na leitura.
+            let mut capped = Map::new();
+            for (key, value) in map {
+                if capped.len() >= MAX_ATTRIBUTES {
+                    break;
+                }
+                if value.to_string().len() > MAX_ATTRIBUTE_VALUE_BYTES {
+                    continue;
+                }
+                capped.insert(key, value);
+            }
+            Value::Object(capped)
+        }
         Ok(_) => {
             warn!("attributes_json de span não é objeto");
             Value::Null
         }
-        Err(error) => {
-            warn!(error = %error, "attributes_json de span inválido");
+        Err(_) => {
+            warn!("attributes_json de span inválido");
             Value::Null
         }
     };
@@ -2061,6 +2100,13 @@ async fn get_trace_spans(
         return err;
     }
     let label = "Spans da request";
+    // Validar antes do estado desligado: id inválido é 400 mesmo sem opt-in.
+    if !is_valid_trace_id(&trace_id) {
+        return json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":"invalid_trace_id"}),
+        );
+    }
     if !otel::enabled() {
         return json_status(
             StatusCode::OK,
@@ -2071,12 +2117,6 @@ async fn get_trace_spans(
                 "spans": [],
                 "truncated": false,
             }),
-        );
-    }
-    if !is_valid_trace_id(&trace_id) {
-        return json_status(
-            StatusCode::BAD_REQUEST,
-            &json!({"error":"invalid_trace_id"}),
         );
     }
 
@@ -2103,8 +2143,8 @@ async fn get_trace_spans(
                 }),
             )
         }
-        Err(error) => {
-            error!(error = %error, "falha ao ler spans do trace");
+        Err(_) => {
+            error!("falha ao ler spans do trace");
             json_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error":"spanstore_unavailable"}),
@@ -2122,6 +2162,12 @@ async fn get_trace_wide(
     if let Some(err) = require_mesh_token(&state, &headers) {
         return err;
     }
+    if !is_valid_trace_id(&trace_id) {
+        return json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":"invalid_trace_id"}),
+        );
+    }
     if !otel::enabled() {
         let empty = WideEvent {
             trace_id: trace_id.clone(),
@@ -2136,18 +2182,12 @@ async fn get_trace_wide(
         };
         return json_status(StatusCode::OK, &empty);
     }
-    if !is_valid_trace_id(&trace_id) {
-        return json_status(
-            StatusCode::BAD_REQUEST,
-            &json!({"error":"invalid_trace_id"}),
-        );
-    }
 
     let store = SpanStore::new(state.pool.clone());
     match store.wide(&trace_id).await {
         Ok(wide) => json_status(StatusCode::OK, &wide),
-        Err(error) => {
-            error!(error = %error, "falha ao derivar wide event");
+        Err(_) => {
+            error!("falha ao derivar wide event");
             json_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error":"spanstore_unavailable"}),
@@ -2278,11 +2318,12 @@ async fn post_trace_spans_ingest(
         });
     }
 
+    // Ruling aceito: payload `{"spans":[]}` é válido e responde 202 com `accepted:0`.
     let accepted = rows.len();
     match SpanStore::new(state.pool.clone()).insert_batch(rows).await {
         Ok(()) => json_status(StatusCode::ACCEPTED, &json!({"accepted":accepted})),
-        Err(error) => {
-            error!(error = %error, "falha ao inserir spans ingeridos");
+        Err(_) => {
+            error!("falha ao inserir spans ingeridos");
             json_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error":"ingest_unavailable"}),

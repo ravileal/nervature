@@ -286,6 +286,19 @@ async fn ingest_and_executor_child_cover_all_states() {
     assert!(!body.contains("9223372036854775808"));
     assert_eq!(span_count(&pool).await, 2, "overflow gravou linha");
 
+    // Review final: ids "todos zero" são rejeitados com 400 e field correto.
+    let mut zero_trace = span(SPAN_A);
+    zero_trace["trace_id"] = json!("0".repeat(32));
+    let (status, body) = post(&app, payload(vec![zero_trace]), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json(&body)["field"], "trace_id");
+    let mut zero_span = span(SPAN_A);
+    zero_span["span_id"] = json!("0".repeat(16));
+    let (status, body) = post(&app, payload(vec![zero_span]), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(json(&body)["field"], "span_id");
+    assert_eq!(span_count(&pool).await, 2, "ids zero gravaram linha");
+
     // Limites: 257 spans e corpo >512 KiB → 413 antes de qualquer escrita.
     let many: Vec<Value> = (0..257)
         .map(|index| span(&format!("{:016x}", index + 1)))
