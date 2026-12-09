@@ -8,7 +8,9 @@ use nervature::otel::{
     configure, enabled, spans_writer_active, spawn_sqlite_writer, SqliteSpanExporter,
     QUEUE_CAPACITY,
 };
-use nervature::spanstore::{is_valid_trace_id, SpanRow, SpanStore};
+use nervature::spanstore::{
+    is_valid_trace_id, spans_dropped_total, spans_evicted_total, SpanRow, SpanStore,
+};
 use opentelemetry_sdk::trace::SpanExporter as _;
 use sqlx::{Row, SqlitePool};
 use std::sync::Mutex;
@@ -248,6 +250,10 @@ async fn sqlite_exporter_drains_rows_and_reports_drop_without_writer() {
     let inert = SqliteSpanExporter::inert();
     assert!(!inert.enqueue_row(row(SPAN_A, 1, "nervature.get_trace", "ok", "{}")));
     assert_eq!(inert.dropped(), 1, "descarte precisa de contador");
+    assert!(
+        spans_dropped_total() >= 1,
+        "descarte também precisa de contador global"
+    );
     assert!(QUEUE_CAPACITY > 0);
 }
 
@@ -306,4 +312,152 @@ async fn wide_event_is_a_single_derived_projection_of_spans() {
 
     // Negação: wide não cria segunda fonte de verdade.
     assert_eq!(object_count(&pool, "table", "wide_events").await, 0);
+}
+
+// Fix round 1 — I3: leitura em DB ligado e ainda sem tabela.
+#[tokio::test]
+async fn by_trace_id_on_empty_database_returns_empty_and_creates_schema() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "empty-read.db").await;
+    // ANTES: a migration comum não cria `spans`.
+    assert_eq!(object_count(&pool, "table", "spans").await, 0);
+
+    let store = SpanStore::new(pool.clone());
+    let rows = store
+        .by_trace_id(TRACE)
+        .await
+        .expect("leitura em DB sem tabela não pode erro");
+    assert!(rows.is_empty(), "DB vazio deve devolver vetor vazio");
+    // DEPOIS: schema garantido, sem linhas.
+    assert_eq!(object_count(&pool, "table", "spans").await, 1);
+    let wide = store.wide(TRACE).await.expect("wide em DB sem tabela");
+    assert_eq!(wide.span_count, 0);
+    assert_eq!(wide.status, "ok");
+    assert!(wide.attributes.is_empty());
+
+    // Negação: id inválido continua sem tocar no DB.
+    let pool2 = fresh_pool(&dir, "empty-read-invalid.db").await;
+    let store2 = SpanStore::new(pool2.clone());
+    assert!(store2
+        .by_trace_id("invalido")
+        .await
+        .expect("leitura inválida")
+        .is_empty());
+    assert_eq!(object_count(&pool2, "table", "spans").await, 0);
+}
+
+// Fix round 1 — I2: lote parcial precisa ser descarregado no tick do writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_batch_is_drained_by_writer_tick_without_explicit_flush() {
+    let _writer_lock = WRITER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "tick.db").await;
+    let store = SpanStore::new(pool.clone());
+    store.ensure_schema().await.expect("schema");
+    let (exporter, writer) = spawn_sqlite_writer(store.clone());
+    for _ in 0..200 {
+        if spans_writer_active() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(spans_writer_active(), "writer não escalou");
+
+    assert!(exporter.enqueue_row(row(SPAN_A, 100, "nervature.get_trace", "ok", "{}")));
+    // ANTES: uma linha isolada está só na fila, não no SQLite.
+    assert_eq!(store.by_trace_id(TRACE).await.expect("leitura").len(), 0);
+
+    // DURANTE/DEPOIS: o tick do writer descarrega sem flush explícito.
+    let mut persisted = false;
+    for _ in 0..40 {
+        if store.by_trace_id(TRACE).await.expect("leitura").len() == 1 {
+            persisted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        persisted,
+        "lote parcial ficou preso até 256 linhas ou shutdown"
+    );
+
+    let _ = exporter.shutdown();
+    writer.await.expect("writer encerra");
+}
+
+// Fix round 1 — C1: retenção temporal, teto com histerese e contadores.
+#[tokio::test]
+async fn retention_deletes_old_rows_and_cap_evicts_oldest() {
+    let _env = ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous_days = std::env::var_os("NERVATURE_SPAN_RETENTION_DAYS");
+    let previous_bytes = std::env::var_os("NERVATURE_SPAN_DB_MAX_BYTES");
+
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "retention.db").await;
+    let store = SpanStore::new(pool.clone());
+    let mut old = row(SPAN_A, 1_000, "nervature.get_trace", "ok", "{}");
+    old.created_at = "2020-01-01T00:00:00Z".to_string();
+    let mut fresh = row(SPAN_B, 2_000, "nervature.proxy.client", "ok", "{}");
+    fresh.created_at = "2099-01-01T00:00:00Z".to_string();
+    store
+        .insert_batch(vec![old.clone(), fresh])
+        .await
+        .expect("insert");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM spans")
+            .fetch_one(&pool)
+            .await
+            .expect("count"),
+        2
+    );
+
+    std::env::set_var("NERVATURE_SPAN_RETENTION_DAYS", "7");
+    std::env::set_var("NERVATURE_SPAN_DB_MAX_BYTES", "536870912");
+    store.retention_tick().await.expect("tick de retenção");
+    let remaining: Vec<String> = sqlx::query_scalar("SELECT span_id FROM spans")
+        .fetch_all(&pool)
+        .await
+        .expect("leitura");
+    assert_eq!(remaining, vec![SPAN_B], "linha antiga deve ser apagada");
+    assert!(spans_evicted_total() >= 1, "evicção precisa de contador");
+
+    // `<= 0` desliga a limpeza temporal.
+    store.insert_batch(vec![old]).await.expect("reinsert");
+    std::env::set_var("NERVATURE_SPAN_RETENTION_DAYS", "0");
+    store
+        .retention_tick()
+        .await
+        .expect("tick com retenção desligada");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 2, "retention_days <= 0 não pode apagar por idade");
+
+    // Teto: abaixo do teto mínimo, o writer evicta em lotes e termina.
+    let evicted_before = spans_evicted_total();
+    std::env::set_var("NERVATURE_SPAN_DB_MAX_BYTES", "1");
+    store.retention_tick().await.expect("tick de teto");
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert!(after < count, "teto precisa reduzir o número de linhas");
+    assert!(
+        spans_evicted_total() >= evicted_before + (count - after) as u64,
+        "contador de evicção deve refletir as linhas removidas"
+    );
+
+    match previous_days {
+        Some(value) => std::env::set_var("NERVATURE_SPAN_RETENTION_DAYS", value),
+        None => std::env::remove_var("NERVATURE_SPAN_RETENTION_DAYS"),
+    }
+    match previous_bytes {
+        Some(value) => std::env::set_var("NERVATURE_SPAN_DB_MAX_BYTES", value),
+        None => std::env::remove_var("NERVATURE_SPAN_DB_MAX_BYTES"),
+    }
 }

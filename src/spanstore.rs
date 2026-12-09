@@ -6,17 +6,52 @@
 //! não há tabela `wide_events` nem segunda escrita.
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use opentelemetry::trace::{SpanId, Status as OTelStatus};
 use opentelemetry_sdk::trace::SpanData;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_ATTRIBUTES: usize = 32;
 pub const MAX_ATTRIBUTE_VALUE_BYTES: usize = 4096;
+
+pub const RETENTION_DAYS_ENV: &str = "NERVATURE_SPAN_RETENTION_DAYS";
+pub const DB_MAX_BYTES_ENV: &str = "NERVATURE_SPAN_DB_MAX_BYTES";
+pub const DEFAULT_RETENTION_DAYS: i64 = 7;
+pub const DEFAULT_DB_MAX_BYTES: i64 = 536_870_912;
+pub const RETENTION_BATCH: usize = 500;
+const EVICTION_TARGET_RATIO: f64 = 0.9;
+
+static SPANS_EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SPANS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub fn spans_evicted_total() -> u64 {
+    SPANS_EVICTED_TOTAL.load(Ordering::Relaxed)
+}
+
+pub fn spans_dropped_total() -> u64 {
+    SPANS_DROPPED_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Chamado pelo exporter quando a fila descarta; dono único do contador global.
+pub fn note_span_dropped() {
+    SPANS_DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+fn note_spans_evicted(count: u64) {
+    SPANS_EVICTED_TOTAL.fetch_add(count, Ordering::Relaxed);
+}
+
+fn env_i64(key: &str, default: i64) -> i64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(default)
+}
 
 const SPANS_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS spans (
@@ -249,6 +284,8 @@ impl SpanStore {
         if !is_valid_trace_id(trace_id) {
             return Ok(Vec::new());
         }
+        // DB ligado e ainda sem spans: responder 200 com vetor vazio, não erro.
+        self.ensure_schema().await?;
         sqlx::query_as::<_, SpanRow>(
             "SELECT trace_id, span_id, parent_span_id, name, start_ns, duration_ns, \
              status, attributes_json, service, created_at \
@@ -263,6 +300,73 @@ impl SpanStore {
     /// Wide event derivado na leitura, sem tabela própria.
     pub async fn wide(&self, trace_id: &str) -> Result<WideEvent> {
         Ok(derive_wide(trace_id, &self.by_trace_id(trace_id).await?))
+    }
+
+    /// Bytes do arquivo SQLite após `wal_checkpoint(TRUNCATE)`: medir sem WAL pendente.
+    pub async fn db_size_bytes(&self) -> Result<i64> {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .context("medição do tamanho do SQLite")
+    }
+
+    async fn checkpoint(&self) -> Result<()> {
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.pool)
+            .await
+            .context("checkpoint WAL")?;
+        Ok(())
+    }
+
+    /// (1) apaga por idade; (2) se acima do teto, remove os mais antigos em lotes
+    /// de 500 até 90% do limite (histerese). `<= 0` desliga cada critério.
+    pub async fn retention_tick(&self) -> Result<()> {
+        self.ensure_schema().await?;
+
+        let days = env_i64(RETENTION_DAYS_ENV, DEFAULT_RETENTION_DAYS);
+        if days > 0 {
+            let cutoff = Utc::now()
+                .checked_sub_signed(ChronoDuration::days(days))
+                .map(crate::db::formatar)
+                .unwrap_or_else(crate::db::now);
+            let removed = sqlx::query("DELETE FROM spans WHERE created_at < ?")
+                .bind(cutoff)
+                .execute(&self.pool)
+                .await
+                .context("limpeza temporal de spans")?
+                .rows_affected();
+            note_spans_evicted(removed);
+        }
+
+        let cap = env_i64(DB_MAX_BYTES_ENV, DEFAULT_DB_MAX_BYTES);
+        if cap <= 0 {
+            return Ok(());
+        }
+        let target = (cap as f64 * EVICTION_TARGET_RATIO) as i64;
+        self.checkpoint().await?;
+        let mut size = self.db_size_bytes().await?;
+        while size > target {
+            // `DELETE ... LIMIT` depende de compile option: usar subconsulta por rowid.
+            let removed = sqlx::query(
+                "DELETE FROM spans WHERE rowid IN ( \
+                 SELECT rowid FROM spans ORDER BY start_ns ASC, span_id ASC LIMIT ? \
+                 )",
+            )
+            .bind(RETENTION_BATCH as i64)
+            .execute(&self.pool)
+            .await
+            .context("evicção de spans por teto")?
+            .rows_affected();
+            if removed == 0 {
+                break;
+            }
+            note_spans_evicted(removed);
+            self.checkpoint().await?;
+            size = self.db_size_bytes().await?;
+        }
+        Ok(())
     }
 }
 

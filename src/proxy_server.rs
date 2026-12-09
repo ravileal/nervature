@@ -467,13 +467,15 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter OTLP");
+        let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter SQLite");
         let _runtime = runtime.enter();
         std::env::set_var("NERVATURE_OTEL_POC", "1");
         let guard = crate::otel::configure(true, None, 1.0)
             .expect("configure do POC")
             .expect("guard do POC");
         std::env::remove_var("NERVATURE_OTEL_POC");
+        // Writer escalado antes do shutdown incondicional do provider.
+        runtime.block_on(async { tokio::task::yield_now().await });
 
         let span = tracing::info_span!("nervature.proxy.client");
         let entered = span.enter();

@@ -18,7 +18,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer as _};
 
@@ -27,6 +27,8 @@ pub const SERVICE_NAME: &str = "nervature";
 pub const QUEUE_CAPACITY: usize = 1024;
 pub const BATCH_SIZE: usize = 256;
 pub const SPAN_DB_ENV: &str = "NERVATURE_SPAN_DB";
+pub const RETENTION_INITIAL_DELAY: Duration = Duration::from_secs(300);
+pub const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
 
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_TICK: Duration = Duration::from_millis(100);
@@ -278,12 +280,14 @@ impl SqliteSpanExporter {
                 Ok(()) => true,
                 Err(_) => {
                     let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                    crate::spanstore::note_span_dropped();
                     warn_drop_once(dropped);
                     false
                 }
             },
             None => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                crate::spanstore::note_span_dropped();
                 false
             }
         }
@@ -349,7 +353,14 @@ pub fn spawn_sqlite_writer(store: SpanStore) -> (SqliteSpanExporter, tokio::task
     let writer = tokio::spawn(async move {
         WRITER_ACTIVE.store(true, Ordering::Relaxed);
         let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut next_retention = Instant::now() + RETENTION_INITIAL_DELAY;
         loop {
+            if Instant::now() >= next_retention {
+                if let Err(error) = store.retention_tick().await {
+                    tracing::warn!(error = %error, "retenção/teto de spans falhou");
+                }
+                next_retention = Instant::now() + RETENTION_INTERVAL;
+            }
             match control_rx.try_recv() {
                 Ok(Control::Flush(ack)) => {
                     drain_rows(&mut row_rx, &mut batch);
@@ -376,7 +387,12 @@ pub fn spawn_sqlite_writer(store: SpanStore) -> (SqliteSpanExporter, tokio::task
                     flush_batch(&store, &mut batch, &writer_dropped).await;
                     break;
                 }
-                Err(_) => {}
+                Err(_) => {
+                    // Tick sem chegada: descarrega lote parcial, sem esperar 256/shutdown.
+                    if !batch.is_empty() {
+                        flush_batch(&store, &mut batch, &writer_dropped).await;
+                    }
+                }
             }
             drain_rows(&mut row_rx, &mut batch);
             if batch.len() >= BATCH_SIZE {
@@ -405,12 +421,10 @@ pub struct OtelGuard {
 
 impl OtelGuard {
     fn shutdown(&mut self) {
-        // Runtime não acionado (ex.: teste que só entrou no runtime): o writer
-        // nunca escalou, então não há ACK possível e shutdown bloquearia à toa.
-        if spans_writer_active() {
-            if let Err(err) = self.provider.shutdown() {
-                tracing::warn!(error = %err, "otel shutdown failed");
-            }
+        // Sempre flushar o provider: uma janela de escalonamento do task não
+        // pode descartar o lote pendente. Ajustar o teste, não a produção.
+        if let Err(err) = self.provider.shutdown() {
+            tracing::warn!(error = %err, "otel shutdown failed");
         }
         if let Some(writer) = self.writer.take() {
             writer.abort();
@@ -482,10 +496,8 @@ pub fn configure(
         .try_init()
         .is_err()
     {
-        if spans_writer_active() {
-            if let Err(err) = provider.shutdown() {
-                tracing::warn!(error = %err, "otel shutdown after install failure failed");
-            }
+        if let Err(err) = provider.shutdown() {
+            tracing::warn!(error = %err, "otel shutdown after install failure failed");
         }
         opentelemetry::global::set_text_map_propagator(
             opentelemetry::trace::noop::NoopTextMapPropagator::new(),
@@ -513,6 +525,61 @@ mod tests {
         assert_eq!(
             non_empty(Some("http://flag:4317".to_string())).as_deref(),
             Some("http://flag:4317")
+        );
+    }
+
+    // Fix round 1 — I4: shutdown condicional por escalonamento perde o lote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guard_shutdown_flushes_even_if_writer_flag_is_false() {
+        const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+        const SPAN: &str = "00f067aa0ba902b7";
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("guard.db"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(FLUSH_TIMEOUT);
+        let pool = SqlitePoolOptions::new().connect_lazy_with(options);
+        let store = SpanStore::new(pool.clone());
+        let (exporter, writer) = spawn_sqlite_writer(store.clone());
+        for _ in 0..200 {
+            if spans_writer_active() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(spans_writer_active(), "writer não escalou");
+
+        // Simula a janela de escalonamento: writer vivo, flag ainda false.
+        WRITER_ACTIVE.store(false, Ordering::Relaxed);
+        assert!(exporter.enqueue_row(SpanRow {
+            trace_id: TRACE.to_string(),
+            span_id: SPAN.to_string(),
+            parent_span_id: None,
+            name: "nervature.get_trace".to_string(),
+            start_ns: 1_000,
+            duration_ns: 10_000,
+            status: "ok".to_string(),
+            attributes_json: "{}".to_string(),
+            service: SERVICE_NAME.to_string(),
+            created_at: "2026-12-09T00:00:00Z".to_string(),
+        }));
+        assert_eq!(store.by_trace_id(TRACE).await.expect("leitura").len(), 0);
+
+        let provider = SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .build();
+        let mut guard = OtelGuard {
+            provider,
+            writer: Some(writer),
+        };
+        guard.shutdown();
+
+        assert_eq!(
+            store.by_trace_id(TRACE).await.expect("leitura").len(),
+            1,
+            "shutdown condicional descartou o lote pendente"
         );
     }
 }

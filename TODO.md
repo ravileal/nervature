@@ -1,5 +1,15 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Fix round 1/5 (4 findings do review)
+
+F1. [done] Fechar 1 Critical + 3 Important com teste de regressão antes do fix.
+   - BAN-LIST: merge, deploy, push, produção, subagentes, `/opt/stacks`, `static/dashboard.html`. Sem chave nova no `/metrics` JSON.
+   - [x] Step 1 (done): RED escrito — (C1) `retention_deletes_old_rows_and_cap_evicts_oldest`, (I2) `partial_batch_is_drained_by_writer_tick_without_explicit_flush`, (I3) `by_trace_id_on_empty_database_returns_empty_and_creates_schema`, (I4) unit `guard_shutdown_flushes_even_if_writer_flag_is_false`; contadores globais `spans_evicted_total`/`spans_dropped_total` também assertidos. ANTES/DURANTE/DEPOIS com asserção positiva e negativa.
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore` → `EXIT=101`, `E0432` (counters ausentes) + 3× `E0599` (`retention_tick` ausente); `cargo test --lib otel::tests::guard_shutdown_flushes_even_if_writer_flag_is_false` → `EXIT=101`, `no such table: spans` (lote pendente nunca flushado). Nenhum dos quatro comportamentos existia antes do fix.
+   - [x] Step 3 (done): `src/spanstore.rs` ganhou `retention_tick` (DELETE por `created_at` com `NERVATURE_SPAN_RETENTION_DAYS`, `<=0` desliga; teto `NERVATURE_SPAN_DB_MAX_BYTES` default 536870912, `wal_checkpoint(TRUNCATE)` + `page_count*page_size`, evicção em lotes 500 por `start_ns` até 90%, contadores `spans_evicted_total`/`spans_dropped_total`); `src/otel.rs` agenda tick no writer com atraso inicial 5 min e intervalo 1 h e contabiliza drops globalmente. Prova: `cargo test --test spanstore` 9/0.
+   - [x] Step 4 (done): ramo `Err(_)` do timeout agora flusha lote parcial; `by_trace_id` chama `ensure_schema` após validar o id; `OtelGuard::shutdown` e o failure path sempre chamam `provider.shutdown()`; testes de runtime em `tests/otel.rs`, `tests/otel_configure_failure.rs` e `src/proxy_server.rs` passaram a acionar o runtime com `block_on(yield_now())`. Prova: `--test otel` 9/0, `--test otel_configure_failure` 1/0, `--lib` 143/0 (inclui o regressivo I4).
+   - [x] Step 5 (done): GREEN focado 9/0 (`--test spanstore`), 9/0 (`--test otel`), 1/0 (`--test otel_configure_failure`), 143/0 (`--lib`, inclui I4); suíte completa 601/0 e 602/0 com `--features otel-mock` (baseline da Task 1: 597/0 e 598/0 + 4 novos); `rustfmt --check` nos 6 paths alterados e `git diff --check` exit 0; commit `fix(spanstore): add retention cap and reliable flush`; fix report appendado ao relatório da Task 1. Sem merge/deploy/push.
+
 ## Hub Span Store — Task 1 (lane `feat/spanstore-impl`, base `c79085b`)
 
 T1. [in progress] Entregar `SpanRow`, `SpanStore`, `wide` e o exporter SQLite assíncrono, com TDD e suíte verde.
