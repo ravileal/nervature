@@ -71,13 +71,21 @@ fi
 
 rss_before="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
 : >"$TMPDIR/latency.txt"
+REQUESTS=0
 for _ in $(seq 1 5); do
   trace_ms="$(curl -sS -o /dev/null -w '%{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
   event_ms="$(curl -sS -o /dev/null -w '%{time_total}' -X POST \
     -H 'content-type: application/json' -d '{"text":"otel poc"}' \
     "http://127.0.0.1:$PORT/events/probe")"
   printf '%s %s\n' "$trace_ms" "$event_ms" >>"$TMPDIR/latency.txt"
+  REQUESTS=$((REQUESTS + 2))
 done
+# O par "depois" também é request real e entra na contagem antes da consulta final.
+after_trace_ms="$(curl -sS -o /dev/null -w '%{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
+after_event_ms="$(curl -sS -o /dev/null -w '%{time_total}' -X POST \
+  -H 'content-type: application/json' -d '{"text":"otel poc after"}' \
+  "http://127.0.0.1:$PORT/events/probe")"
+REQUESTS=$((REQUESTS + 2))
 rss_during="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
 if [ "$MODE" = "on" ]; then
   exported=0
@@ -85,9 +93,12 @@ if [ "$MODE" = "on" ]; then
     found="$(curl -sS 'http://127.0.0.1:16686/api/traces?service=nervature' | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-names = [s.get("operationName") for t in (data.get("data") or []) for s in t.get("spans", [])]
-print("1" if all(n in names for n in ("nervature.get_trace", "nervature.ingest_event")) else "0")
-')"
+spans = [s for t in (data.get("data") or []) for s in t.get("spans", [])]
+names = [s.get("operationName") for s in spans]
+ids = {s.get("traceID", "") for s in spans}
+expected = int(sys.argv[1])
+print("1" if all(n in names for n in ("nervature.get_trace", "nervature.ingest_event")) and len(ids) == expected else "0")
+' "$REQUESTS")"
     if [ "$found" = "1" ]; then
       exported=1
       break
@@ -103,15 +114,12 @@ else
   sleep 2
 fi
 rss_after="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
-after_trace_ms="$(curl -sS -o /dev/null -w '%{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
-after_event_ms="$(curl -sS -o /dev/null -w '%{time_total}' -X POST \
-  -H 'content-type: application/json' -d '{"text":"otel poc after"}' \
-  "http://127.0.0.1:$PORT/events/probe")"
 
-python3 - "$MODE" "$TMPDIR/latency.txt" "$rss_before" "$rss_during" "$rss_after" "$after_trace_ms" "$after_event_ms" <<'PY'
+python3 - "$MODE" "$TMPDIR/latency.txt" "$rss_before" "$rss_during" "$rss_after" "$after_trace_ms" "$after_event_ms" "$REQUESTS" <<'PY'
 import json, re, statistics, sys, urllib.request
 
-mode, path, rss_before, rss_during, rss_after, after_trace, after_event = sys.argv[1:]
+mode, path, rss_before, rss_during, rss_after, after_trace, after_event, requests = sys.argv[1:]
+requests = int(requests)
 after_ms = (float(after_trace) + float(after_event)) / 2
 samples = [float(value) for line in open(path) for value in line.split()]
 payload = json.load(
@@ -138,12 +146,15 @@ if mode == "off":
 else:
     for name in ("nervature.get_trace", "nervature.ingest_event"):
         assert name in names, f"span {name} ausente: {names}"
-    assert valid_trace and len(trace_ids) >= 2, trace_ids
+    assert valid_trace and len(trace_ids) == requests, (trace_ids, requests)
+    canonical = [name for name in names if name in ("nervature.get_trace", "nervature.ingest_event")]
+    assert len(canonical) == requests, (canonical, requests)
     assert len(set(span_ids)) == len(span_ids), "span_ids repetidos"
     print(
         json.dumps(
             {
                 "GREEN": True,
+                "requests": requests,
                 "spans": len(spans),
                 "trace_ids": len(trace_ids),
                 "span_ids_distintos": len(set(span_ids)),
