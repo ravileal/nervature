@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
-use tracing::{error, Instrument};
+use tracing::{error, warn, Instrument};
 
 use crate::cache::SubscriberCache;
 use crate::db;
@@ -25,7 +25,9 @@ use crate::destinations::command;
 use crate::destinations::{DeliveryContext, Executor};
 use crate::ingest::{self, ErrorIngest};
 use crate::models::{NewSubscriberRequest, NewTipoRequest};
+use crate::otel;
 use crate::routes::{comando_valido, EventsConfig};
+use crate::spanstore::{is_valid_trace_id, SpanRow, SpanStore, WideEvent};
 use crate::service::{self, ErrorIngestao};
 
 #[derive(Clone)]
@@ -104,6 +106,9 @@ pub fn router(state: AppState) -> Router {
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
         .route("/proxied", get(list_proxied))
         .route("/trace", get(get_trace))
+        // Spans técnicos da request e wide event derivado da mesma tabela `spans`.
+        .route("/trace/{trace_id}/spans", get(get_trace_spans))
+        .route("/trace/{trace_id}/wide", get(get_trace_wide))
         // Visao de sequencia do dashboard: events recentes com o fan-out de cada um.
         .route("/flow", get(get_flow))
         // Stream ao vivo (SSE): produto separado das deliveries — sem banco, sem retry.
@@ -1952,6 +1957,142 @@ async fn get_trace(
     }
     .instrument(poc_span)
     .await
+}
+
+/// `GET /trace/<trace_id>/spans` — detalhe técnico da request (waterfall).
+/// Autenticação única por `x-mesh-token`; `trace_id` inválido nunca é ecoado.
+#[derive(Debug, Deserialize)]
+struct SpansQuery {
+    limit: Option<usize>,
+}
+
+fn span_json(row: &SpanRow) -> Value {
+    let attributes = match serde_json::from_str::<Value>(&row.attributes_json) {
+        Ok(Value::Object(map)) => Value::Object(map),
+        Ok(_) => {
+            warn!("attributes_json de span não é objeto");
+            Value::Null
+        }
+        Err(error) => {
+            warn!(error = %error, "attributes_json de span inválido");
+            Value::Null
+        }
+    };
+    json!({
+        "span_id": row.span_id,
+        "parent_span_id": row.parent_span_id,
+        "name": row.name,
+        "start_ns": row.start_ns,
+        "duration_ns": row.duration_ns,
+        "status": row.status,
+        "attributes": attributes,
+        "service": row.service,
+        "created_at": row.created_at,
+    })
+}
+
+async fn get_trace_spans(
+    State(state): State<AppState>,
+    Path(trace_id): Path<String>,
+    Query(query): Query<SpansQuery>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let label = "Spans da request";
+    if !otel::enabled() {
+        return json_status(
+            StatusCode::OK,
+            &json!({
+                "trace_id": trace_id,
+                "label": label,
+                "otel_enabled": false,
+                "spans": [],
+                "truncated": false,
+            }),
+        );
+    }
+    if !is_valid_trace_id(&trace_id) {
+        return json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":"invalid_trace_id"}),
+        );
+    }
+
+    let limit = query.limit.unwrap_or(1000).clamp(1, 1000);
+    let store = SpanStore::new(state.pool.clone());
+    match store.by_trace_id(&trace_id).await {
+        Ok(rows) => {
+            let spans: Vec<Value> = rows
+                .into_iter()
+                .take(limit)
+                .map(|row| span_json(&row))
+                .collect();
+            // Contrato da spec: `truncated` é true quando o retorno iguala `limit`.
+            let truncated = spans.len() == limit;
+            json_status(
+                StatusCode::OK,
+                &json!({
+                    "trace_id": trace_id,
+                    "label": label,
+                    "otel_enabled": true,
+                    "spans": spans,
+                    "truncated": truncated,
+                }),
+            )
+        }
+        Err(error) => {
+            error!(error = %error, "falha ao ler spans do trace");
+            json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error":"spanstore_unavailable"}),
+            )
+        }
+    }
+}
+
+/// `GET /trace/<trace_id>/wide` — projeção derivada na leitura, um objeto por trace.
+async fn get_trace_wide(
+    State(state): State<AppState>,
+    Path(trace_id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    if !otel::enabled() {
+        let empty = WideEvent {
+            trace_id: trace_id.clone(),
+            started_at: String::new(),
+            duration_ms: 0.0,
+            status: "ok".to_string(),
+            error: None,
+            span_count: 0,
+            phases_ms: Map::new(),
+            attributes: Map::new(),
+            spans: format!("/trace/{trace_id}/spans"),
+        };
+        return json_status(StatusCode::OK, &empty);
+    }
+    if !is_valid_trace_id(&trace_id) {
+        return json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":"invalid_trace_id"}),
+        );
+    }
+
+    let store = SpanStore::new(state.pool.clone());
+    match store.wide(&trace_id).await {
+        Ok(wide) => json_status(StatusCode::OK, &wide),
+        Err(error) => {
+            error!(error = %error, "falha ao derivar wide event");
+            json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error":"spanstore_unavailable"}),
+            )
+        }
+    }
 }
 
 /// E14 — reprocessa em LOTE as deliveries com falha permanente.

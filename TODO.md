@@ -1,5 +1,15 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Task 2: rotas de leitura e wide (lane `feat/spanstore-impl`, base `70d45fb`)
+
+T2. [done] Registrar `GET /trace/{trace_id}/spans` e `GET /trace/{trace_id}/wide` com autenticação única, trechos desligados e wide derivado.
+   - BAN-LIST: merge, deploy, push, produção, subagentes, `static/dashboard.html`, `/trace` de domínio, `/metrics` JSON, chat/stream/pipelines/mesh/config/protocolo.
+   - Contrato: `x-mesh-token` via `require_mesh_token`; ausente → 401; `trace_id` inválido → 400 sem eco; `?limit=` default 1000/clamp 1..=1000; `truncated` quando retorno == limit; desligado → 200 `otel_enabled:false`/`spans:[]`/`truncated:false` (wide com `span_count:0`); sem tabela `wide_events`; token nunca em query/URL/body/log.
+   - [x] Step 1 (done): RED escrito — único teste com ANTES (desligado, 200 inerte e nenhuma tabela), 401 sem token e com token na query, DURANTE (`configure(true)` + insert de 3 spans) e DEPOIS (spans ordenados/limit/attributes objeto, wide de um objeto, 400 sem eco).
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore_routes` → `EXIT=101`, `left: 404 / right: 200` em `tests/spanstore_routes.rs:107`: rotas ainda não registradas.
+   - [x] Step 3 (done): `src/api.rs` registrou `/trace/{trace_id}/spans` e `/trace/{trace_id}/wide`; `get_trace_spans` usa `require_mesh_token`, estado desligado, validação de `trace_id`, `limit` default 1000/clamp 1..=1000, `truncated` quando retorno == limit, `attributes_json` inválido → `null` + `warn`; `get_trace_wide` devolve `WideEvent` derivado (um objeto) ou projeção vazia desligada. Nenhuma chave nova em `/metrics`, nenhum SQL próprio nas rotas. Prova: `cargo test --test spanstore_routes` 1/0.
+   - [x] Step 4 (done): RED 404→200 (`EXIT=101`); GREEN focado 1/0; suíte completa 602/0 e 603/0 com `--features otel-mock` (baseline 601/0 e 602/0 + 1); `rustfmt --check` do novo teste e dos trechos alterados em `api.rs` (3 diffs pré-existentes em `api.rs:27,78,655` preservados), `git diff --check` exit 0; commit `feat(spanstore): add span and wide read routes`; self-review; relatório em `.superpowers/sdd/2026-12-09-hub-span-store/task-2-report.md`; checkpoint `nrv-build-t2` id 14 no canal `spanstore-design`. Sem merge/deploy/push.
+
 ## Hub Span Store — Fix round 3/5 (Important não endereçado)
 
 F3. [done] Medir teto/alvo por bytes vivos estimados, não por `page_count`.
