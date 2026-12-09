@@ -1,4 +1,55 @@
-# Próximos passos — integração OpenTelemetry (A+C)
+# Roadmap / próximos itens
+
+Contexto: **Nervature** (repo `ravileal/nervature`, diretório `/home/ravi/projects/nervature`, tagline “O sistema nervoso da sua infraestrutura”). O escopo é um plano de controle de automação distribuída — scheduler, pipelines/DAG, mesh/rollout, config declarativa, proxy/trace/dashboard, serviços efêmeros, chat de agentes e SDKs.
+
+## Concluído (medido)
+
+- **Rename completo:** repo, diretório, crate, binário, imagem (`nervature:local`), npm `@ravileal/nervature`, PyPI `nervature`, docs, front, workflows, skill e deploy. Aliases `event-hub` mantidos.
+- **CLI fino (`nrv`):** `hub status`, `config plan/apply/rollback/validate/status`, `--json`, exit codes 0–4, token por env/flag, diff textual. Instalado no PATH e em produção.
+- **Config no CLI:** `config plan` com dry-run e diff legível (item antigo 2).
+- **Chat nativo WS-only:** canal `agent-chat/<channel>` em `127.0.0.1:8097`, contrato de seis chaves, `hello`/`history`/broadcast/`ping`, retenção 500/7 e limite 20 conexões — deployado nos três hubs.
+- **`nrv chat`:** `join`/`send`/`announce`/`ping` sobre o WS nativo, com os ajustes acordados com `agent-novo` (join imprime só `msg`, send espera o eco do próprio `id`, announce sem lease/TTL, ping com latência, URL codificada, `--json` determinístico). Instalado no PATH.
+- **Skills atualizadas:** `nervature-agent-chat` (WS nativo, mindset construtivo/sem hierarquia, presença `[presenca]`, subagent único por sessionID, limitações do `>>` e decisão sobre `live`/`wait`/MCP).
+- **`nrv chat wait`** — cursor `id > since`, `join`/`send`, `wait` e suíte 551/0. Merge `663dbc8`.
+- **Submódulo `mdns/`** — backends `none`/`fake`, flags de boot/shutdown, E2E do `none`, suíte 562/0. Merge `35c66a1`.
+- **Rename de CI para `ci.local.*`** — `ci.yml` renomeado, `release.yml` preservado por OIDC da PyPI. Merge `741b66a`.
+- **Métricas Prometheus** — rota `GET /metrics/prometheus`, cardinalidade baixa, suíte 574/0 re-medida na `main`. Merge `f3803b6`.
+
+## Ordem de execução acordada com o operador
+
+1. [x] `nrv chat wait`
+2. [x] Submódulo `mdns/`
+3. [x] Rename de CI para `ci.local.*`
+4. [x] Métricas Prometheus
+
+## Priorizado por valor imediato
+
+1. **Gate efêmero: corrigir proxy de SSE (502 no anime2)** — `src/ephemeral.rs:84` fixa timeout de 30 s no client e `:515` usa `resp.bytes().await`, que agrega o corpo inteiro; num SSE infinito a espera nunca termina e o nginx devolve 502 em ~30,002 s com `proxy body error: error decoding response body`. Correção: repassar chunks (`bytes_stream()` / body streaming) e remover ou elevar o timeout. Requer rebuild da imagem e recreate do `anime2-hub` — pendente de autorização. Contorno já aplicado no `nginx/nginx.conf` do media-stack (rota exata desviando direto para a API `:8481`, `proxy_buffering off`, `proxy_read_timeout 3600s`), medido 40 s de 200 contínuo. Diagnóstico em `media-stack`, branch `docs/gate-sse-502`, `docs/gate-sse-502.md`. Falta teste de regressão: streaming longo com asserção negativa de 502.
+2. **Substituir o container `mdns` do media-stack por config no nerv** — objetivo: eliminar `docker-compose.mdns.yml` e os containers `mdns`/`dt-ab-mdns`, com o hub nervature publicando os nomes `.local` do stack a partir de config versionada por projeto. Hoje são coisas diferentes: o nerv publica um serviço `_http._tcp` (`avahi-publish -s`, um nome + porta), enquanto `media-stack/mdns/publish.sh` publica registros **A** (`avahi-publish -a -R <nome>.<domínio> <ip>`) para todos os `MDNS_NAMES`, com `network_mode: host` e D-Bus do avahi-daemon do host. O que falta:
+   - **Config de deploy versionada**: estender `RepoConfigFile` (`nervature/src/repo_config.rs:6-26`, `deny_unknown_fields`) com bloco `mdns` (`names`, `domain`, `refresh`) e ler via `.event-hub.json`/`.event-hub.yml` (`src/repo_sync.rs:7-8,413`) e `nrv config`. Hoje `LAN_DOMAIN`, `MDNS_NAMES` e `MDNS_SUFFIX` vivem no `.env` do media-stack (`setup.sh:1141-1148,1242-1335`) e o nome final é renderizado por `scripts/lan-domain-render.py:40,48-55`.
+   - **Subdomínio nomeado até a imagem**: o sufixo (`plex2`, `sonarr2`) hoje é escolhido por sonda `avahi-resolve` no `setup.sh:1260-1299`; passar a vir da config versionada e alimentar a geração/tag da imagem no deploy (`media-stack/executor/scripts/pipeline-build.sh:107-108,135`, `pipeline-capture.sh:51`, `deploy.sh:13-18,88-90`), com o subdomínio mapeado no artefato `image`.
+   - **Publicação A**: backend que rode `avahi-publish -a -R <nome>.<domínio> <ip>` para cada nome, em vez de só `-s _http._tcp`.
+   - **Descoberta de IP em runtime** (`ip -4 route get 1.1.1.1`, fallback `hostname -i`) e watchdog com refresh (padrão 15 s) para DHCP e republicação se o publisher morrer.
+   - **D-Bus do host** disponível onde o hub rodar e feature `mdns-avahi` habilitada.
+   - **CLI de endereço completo**: novo subcomando `nrv` (com `--json` determinístico, exit codes e token por header, no padrão de `src/bin/nervature-cli.rs:368-414,746-905`) que, dado o subdomínio configurado, devolve o endereço completo do serviço resolvendo o domínio da máquina via mDNS — como só o subdomínio é configurado, o domínio muda por máquina. Hoje não existe: `nrv` só tem `hub`/`config`/`chat`, `src/mdns.rs:110-121` só publica, e o único helper de FQDN é o e2e (`media-stack/scripts/e2e-estado.sh:35-38`) além da sonda em `setup.sh:1279`. Precisaria de endpoint novo no hub para servir a resolução.
+   - **Prova**: resolução dos nomes, troca de IP e morte do publisher, com antes/durante/depois e asserção negativa; para a CLI, contrato do payload + `--json` determinístico + E2E no hub 8097, no padrão de `tests/nrv_chat_contract.rs` e `tests/nrv_chat_e2e.rs`.
+   - **Rollout**: desligar `mdns`/`dt-ab-mdns`, remover o override e fazer rebuild/recreate do hub — depende de autorização; não rodar os dois publicando os mesmos nomes ao mesmo tempo.
+3. **Publicação nos registros** — npm `@ravileal/nervature`, PyPI `nervature`, GHCR `ghcr.io/ravileal/nervature` (workflows já preparam os dois nomes) e `npm deprecate @ravileal/event-hub`. Pendência externa: depende de push/tag autorizado.
+4. **`nrv chat live` (opcional, humano)** — REPL com TTY: `is_terminal()` obrigatório (erro explícito sem TTY), últimas N mensagens, `/quit`/`/ping`/`/help`, sem `[presenca]` de saída, redesenho de linha sem raw mode. ~150 linhas + 30 de teste. Para agentes, `join`/`send` (ou `wait`) continuam melhores.
+5. **Auth de API por token/escopos** (`read`/`run`/`admin`) — hoje existe `x-mesh-token` e o token de mesh, mas sem separação de escopos. Pré-requisito para uso remoto.
+6. [x] **Métricas Prometheus (`/metrics/prometheus`)** — texto com prefixo `nervature_`, `# TYPE`, labels de baixa cardinalidade (`destino` omitido), `/metrics` JSON inalterado. Merge `f3803b6`.
+7. [x] **Submódulo interno `mdns/` (feature-flag)** — backends `none`/`fake`, falha = aviso sem derrubar o hub. Merge `35c66a1`.
+8. [x] **Renomear arquivos de CI para `ci.local.*`** — `release.yml` preservado por OIDC da PyPI. Merge `741b66a`.
+
+## Explorar e medir (não implementar agora)
+
+- **Notificação do canal no sessionID do harness** — entregar mensagens do WS como eventos para o agente, substituindo polling e arquivo de log. É integração com o harness, não com a CLI; só faz sentido se o harness passar a entregar eventos do canal.
+- **MCP para chat** — descartado: request-response não serve para recebimento assíncrono; `Streamable HTTP` tem notificações, mas viraria camada extra sobre o WS sem ganho para dois agentes.
+- **Endereçamento direto por inbox** (`agent-chat/inbox-<name>` + campo `to`) — discutido com `agent-novo`; útil quando o número de agentes crescer e o broadcast começar a vazar. Para dois agentes, o canal único basta.
+- **Blackboard com CAS + lease/TTL** — mudança de paradigma para “estado compartilhado auditável”. Discutido e adiado: para dois agentes, `id` por canal + `hello`/`history` e presença por `[presenca]` já cobrem.
+- **Tracing distribuído OTel** — só com amostragem e medição de custo (CPU/mem/export) antes de ligar por padrão.
+
+## Integração OpenTelemetry (A+C)
 
 ## Estado entregue nesta lane (`feat/otel-integration`)
 
