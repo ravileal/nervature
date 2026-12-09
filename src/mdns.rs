@@ -461,6 +461,22 @@ impl MdnsManager {
     }
 }
 
+/// Constrói o manager; com a feature de teste, permite injetar falha no fake.
+#[cfg(feature = "mdns-fake")]
+pub fn manager_from_kind(kind: BackendKind, fake_fail: bool) -> Result<MdnsManager, MdnsError> {
+    if kind == BackendKind::Fake {
+        Ok(MdnsManager::with_backend(Box::new(FakeBackend::new(fake_fail))))
+    } else {
+        MdnsManager::new(kind)
+    }
+}
+
+/// Sem a feature de teste, a injeção não existe.
+#[cfg(not(feature = "mdns-fake"))]
+pub fn manager_from_kind(kind: BackendKind, _fake_fail: bool) -> Result<MdnsManager, MdnsError> {
+    MdnsManager::new(kind)
+}
+
 impl Drop for MdnsManager {
     fn drop(&mut self) {
         if self.state() == State::Active {

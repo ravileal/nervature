@@ -95,6 +95,54 @@ fn none_backend_boots_serves_health_and_shuts_down_cleanly() {
     );
 }
 
+#[cfg(feature = "mdns-fake")]
+#[test]
+fn failed_announce_keeps_hub_serving_with_single_warning() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let db = dir.path().join("hub-fake.db");
+    let port = free_port();
+    let mut child = Command::new(BIN)
+        .args([
+            "--db",
+            db.to_str().expect("path"),
+            "--port",
+            &port.to_string(),
+            "--mdns-backend",
+            "fake",
+        ])
+        .env("NERVATURE_MDNS_FAKE_FAIL", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hub com fake falho");
+    std::thread::sleep(Duration::from_millis(800));
+    let health = Command::new("curl")
+        .args(["-fsS", &format!("http://127.0.0.1:{port}/health")])
+        .output()
+        .expect("curl health");
+    assert!(health.status.success(), "hub abortou após announce falho");
+
+    let _ = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status();
+    let output = child.wait_with_output().expect("shutdown output");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        combined.matches("mdns runtime failure").count(),
+        1,
+        "warn deve ser emitido uma única vez: {combined}"
+    );
+    assert!(
+        combined.contains("servidor http encerrado"),
+        "shutdown limpo: {combined}"
+    );
+}
+
 #[test]
 fn boot_uses_real_port_and_withdraws_on_shutdown() {
     let source = include_str!("../src/main.rs");

@@ -12,7 +12,7 @@ use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
 use nervature::fila;
-use nervature::mdns::{self, BackendKind, MdnsManager};
+use nervature::mdns::{self, BackendKind};
 use nervature::routes::EventsConfig;
 use nervature::{
     agent_chat_config, backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server,
@@ -248,6 +248,20 @@ async fn main() -> Result<()> {
     let mdns_name = match mdns::resolve_name(args.mdns_name.as_deref(), mesh_config.name.as_deref())
     {
         Ok(name) => name,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(3);
+        }
+    };
+
+    #[cfg(feature = "mdns-fake")]
+    let fake_fail = std::env::var("NERVATURE_MDNS_FAKE_FAIL")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    #[cfg(not(feature = "mdns-fake"))]
+    let fake_fail = false;
+    let mdns = match mdns::manager_from_kind(mdns_kind, fake_fail) {
+        Ok(manager) => manager,
         Err(err) => {
             eprintln!("{err}");
             std::process::exit(3);
@@ -584,10 +598,9 @@ async fn main() -> Result<()> {
     });
 
     // Env-only também precisa chegar ao loop: `current` mescla ambiente e flags.
-    let chat_retention_task = retention::spawn_agent_chat_retention(
-        pool.clone(),
-        *agent_chat_config::AgentChatConfig::current(),
-    );
+    #[rustfmt::skip]
+    let chat_retention_task =
+        retention::spawn_agent_chat_retention(pool.clone(), *agent_chat_config::AgentChatConfig::current());
 
     let backup_task = if args.backup_dir.is_empty() {
         None
@@ -730,16 +743,12 @@ async fn main() -> Result<()> {
     tracing::info!("nervature ouvindo in http://{}", endereco);
 
     // bind → announce → serve: a porta anunciada é a real do listener, não --port.
-    let mdns = MdnsManager::new(mdns_kind).unwrap_or_else(|err| {
-        eprintln!("{err}");
-        std::process::exit(3);
-    });
     info!(backend = %args.mdns_backend, name = %mdns_name, "mdns configurado");
     let announced_port = listener.local_addr()?.port();
-    match mdns.announce(&mdns_name, announced_port) {
-        Ok(()) => info!(backend = %args.mdns_backend, port = announced_port, "mdns anunciado"),
-        Err(err) => warn!(backend = %args.mdns_backend, error = %err, "mdns runtime failure"),
+    if mdns.announce(&mdns_name, announced_port).is_ok() {
+        info!(backend = %args.mdns_backend, port = announced_port, "mdns anunciado");
     }
+    // Falha de runtime já tem warn estruturado em src/mdns.rs; o serve segue.
 
     // E4 — o proxy transparente sobe JUNTO (decisao do usuario: "sempre ligado"). Ele escuta
     // numa porta propria e e' o alvo dos nomes de servico que devem ser interceptados.
