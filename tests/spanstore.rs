@@ -438,18 +438,51 @@ async fn retention_deletes_old_rows_and_cap_evicts_oldest() {
         .expect("count");
     assert_eq!(count, 2, "retention_days <= 0 não pode apagar por idade");
 
-    // Teto: abaixo do teto mínimo, o writer evicta em lotes e termina.
+    // Teto: `page_count*page_size` decide que o DB está acima do limite; o
+    // progresso da evicção NÃO pode usar page_count (não encolhe com DELETE).
     let evicted_before = spans_evicted_total();
-    std::env::set_var("NERVATURE_SPAN_DB_MAX_BYTES", "1");
+    let cap = store.db_size_bytes().await.expect("medição do DB") - 1;
+    std::env::set_var("NERVATURE_SPAN_DB_MAX_BYTES", cap.to_string());
     store.retention_tick().await.expect("tick de teto");
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
         .fetch_one(&pool)
         .await
         .expect("count");
     assert!(after < count, "teto precisa reduzir o número de linhas");
+    assert_eq!(
+        after, 1,
+        "evicção deve parar no alvo, não esvaziar a tabela"
+    );
+
+    let survivors: Vec<(String, String)> =
+        sqlx::query_as("SELECT span_id, created_at FROM spans ORDER BY start_ns ASC")
+            .fetch_all(&pool)
+            .await
+            .expect("sobreviventes");
+    assert_eq!(survivors.len(), 1);
+    assert_eq!(
+        survivors[0].0, SPAN_B,
+        "span com created_at recente deve sobreviver"
+    );
+    assert_eq!(survivors[0].1, "2099-01-01T00:00:00Z");
     assert!(
         spans_evicted_total() >= evicted_before + (count - after) as u64,
         "contador de evicção deve refletir as linhas removidas"
+    );
+
+    // Segundo tick imediato: o arquivo ainda mede acima do teto, mas não há
+    // linha nova a remover — spans frescos precisam permanecer.
+    let evicted_after_first = spans_evicted_total();
+    store.retention_tick().await.expect("segundo tick de teto");
+    let second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(second, after, "segundo tick não pode apagar span recente");
+    assert_eq!(
+        spans_evicted_total(),
+        evicted_after_first,
+        "segundo tick não pode contar nova evicção"
     );
 
     match previous_days {

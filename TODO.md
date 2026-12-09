@@ -1,5 +1,13 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Fix round 2/5 (C1 não endereçado + nova breakage)
+
+F2. [done] Fazer a evicção parar no alvo e preservar spans frescos.
+   - BAN-LIST: merge, deploy, push, produção, subagentes. Não refazer I2/I3/I4 (ADDRESSED). Minors deferidos: DDL em toda leitura, shutdown na falha, contador de insert failures.
+   - [x] Step 1 (done): RED — `retention_deletes_old_rows_and_cap_evicts_oldest` reforçado: teto medido por `db_size_bytes()` antes do loop, `after < before`, `after == 1`, sobrevivente com `created_at=2099-01-01T00:00:00Z`, contador proporcional e segundo tick sem remoção. `cargo test --test spanstore retention_deletes_old_rows_and_cap_evicts_oldest` → `EXIT=101`, `left: 0 right: 1` em `tests/spanstore.rs:452`: o tick esvaziou a tabela. Registrado na mesma ação da medição.
+   - [x] Step 2 (done): `src/spanstore.rs` — `page_count*page_size` (`db_size_bytes`) mede só a decisão de entrar na evicção; progresso por `COUNT(*) FROM spans` com alvo 90% do baseline e `CAP_EVICTION_TARGET_ROWS` persistido (segundo tick não reapaga); `LIMIT` do lote limitado a `rows - target` para não passar do alvo. Causa raiz medida: `removed=2` com `LIMIT 500` e apenas 2 linhas. Prova: `cargo test --test spanstore` 9/0.
+   - [x] Step 3 (done): `cargo test --test spanstore` 9/0; `cargo test` 601/0; `cargo test --features otel-mock` 602/0 (primeira execução teve falha transitória em `nrv_chat_e2e::announce_publishes_presence_text`, E2E contra hub real 8097; binário repetido 2× 6/0 e suíte repetida 602/0); `rustfmt --check` e `git diff --check` exit 0; commit `fix(spanstore): stop eviction at target and preserve recent spans`; fix report appendado ao `task-1-report.md`. Sem merge/deploy/push.
+
 ## Hub Span Store — Fix round 1/5 (4 findings do review)
 
 F1. [done] Fechar 1 Critical + 3 Important com teste de regressão antes do fix.

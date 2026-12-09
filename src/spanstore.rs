@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_ATTRIBUTES: usize = 32;
@@ -28,6 +28,9 @@ const EVICTION_TARGET_RATIO: f64 = 0.9;
 
 static SPANS_EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SPANS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Alvo de linhas persistido após uma evicção por teto: `page_count` não encolhe
+/// com DELETE, então sem este estado cada tick horário esvaziaria o DB de novo.
+static CAP_EVICTION_TARGET_ROWS: AtomicI64 = AtomicI64::new(0);
 
 pub fn spans_evicted_total() -> u64 {
     SPANS_EVICTED_TOTAL.load(Ordering::Relaxed)
@@ -320,8 +323,18 @@ impl SpanStore {
         Ok(())
     }
 
-    /// (1) apaga por idade; (2) se acima do teto, remove os mais antigos em lotes
-    /// de 500 até 90% do limite (histerese). `<= 0` desliga cada critério.
+    /// Métrica de progresso da evicção: diminui de verdade a cada DELETE.
+    async fn span_count(&self) -> Result<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+            .fetch_one(&self.pool)
+            .await
+            .context("contagem de spans")
+    }
+
+    /// (1) apaga por idade; (2) se `page_count*page_size` passar do teto, remove
+    /// os mais antigos em lotes de 500 até 90% da contagem de linhas (histerese),
+    /// preservando as recentes e não repetindo a evicção no tick seguinte.
+    /// `<= 0` desliga cada critério.
     pub async fn retention_tick(&self) -> Result<()> {
         self.ensure_schema().await?;
 
@@ -344,17 +357,33 @@ impl SpanStore {
         if cap <= 0 {
             return Ok(());
         }
-        let target = (cap as f64 * EVICTION_TARGET_RATIO) as i64;
         self.checkpoint().await?;
-        let mut size = self.db_size_bytes().await?;
-        while size > target {
+        // `page_count*page_size` serve só para decidir SE o DB passou do teto:
+        // ele não encolhe com DELETE, então não pode medir progresso da evicção.
+        if self.db_size_bytes().await? <= cap {
+            CAP_EVICTION_TARGET_ROWS.store(0, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut rows = self.span_count().await?;
+        let target = CAP_EVICTION_TARGET_ROWS.load(Ordering::Relaxed);
+        if target > 0 && rows <= target {
+            // Teto já resolvido: o próximo tick não pode apagar spans novos.
+            return Ok(());
+        }
+        // Progresso = contagem de linhas (diminui com DELETE). Histerese de 90%
+        // sobre o baseline deste tick; os mais recentes ficam.
+        let target = (rows as f64 * EVICTION_TARGET_RATIO).floor() as i64;
+        while rows > target {
             // `DELETE ... LIMIT` depende de compile option: usar subconsulta por rowid.
             let removed = sqlx::query(
                 "DELETE FROM spans WHERE rowid IN ( \
                  SELECT rowid FROM spans ORDER BY start_ns ASC, span_id ASC LIMIT ? \
                  )",
             )
-            .bind(RETENTION_BATCH as i64)
+            // Limitar o lote ao que falta para o alvo: um lote de 500 não pode
+            // apagar as linhas recentes quando faltam poucas para o alvo.
+            .bind((rows - target).min(RETENTION_BATCH as i64))
             .execute(&self.pool)
             .await
             .context("evicção de spans por teto")?
@@ -363,9 +392,9 @@ impl SpanStore {
                 break;
             }
             note_spans_evicted(removed);
-            self.checkpoint().await?;
-            size = self.db_size_bytes().await?;
+            rows -= removed as i64;
         }
+        CAP_EVICTION_TARGET_ROWS.store(target.max(0), Ordering::Relaxed);
         Ok(())
     }
 }
