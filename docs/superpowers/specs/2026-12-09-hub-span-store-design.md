@@ -13,7 +13,8 @@ Integração dos fragmentos `spanstore-hub-fragment.md` (W1, commit `51f00c2`) e
 ## 1. Intenção
 
 Armazenar spans técnicos de uma request diretamente no SQLite local do hub, sem Collector, sem
-Jaeger/Tempo e sem backend externo. Duas visões sobre a mesma fonte:
+Jaeger/Tempo e sem backend externo. **OTLP/gRPC é substituído pelo exporter SQLite**, mantendo
+`trace_id`/flags W3C. Duas visões sobre a mesma fonte:
 
 - **"Spans da request"** — detalhe técnico, waterfall por span.
 - **"Linha do tempo do título"** — trace de domínio/negócio, já em produção.
@@ -30,16 +31,21 @@ São perguntas diferentes e não competem por rota. O campo **`trace_id` permane
 | Alias de compatibilidade | `GET /trace?tvdb=` (temporário) | Linha do tempo do título |
 | Waterfall técnico | `GET /trace/<trace_id>/spans` | Spans da request |
 | Wide event da request | `GET /trace/<trace_id>/wide` | Spans da request |
+| Ingest (produtor genérico opcional) | `POST /trace/spans/ingest` | Spans da request |
 
 - `/trace?tvdb=` **continua funcionando** como alias; não quebrar README, front nem clientes. É
   alias temporário, o caminho canônico é `/trace/domain`.
 - **Não** usar `/traces/<trace_id>` nem `/spans/<trace_id>` como leitura. **Não** renomear `/trace`
   para `/timeline`. **Não** criar aliases novos. Os fragmentos W1/W2 usavam
-  `/trace/spans/<trace_id>`; a forma correta é `/trace/<trace_id>/spans`.
-- Autenticação de leitura: `x-mesh-token` em header, via `require_mesh_token(&state, &headers)`.
-  Token **nunca** em query, URL, stdout, stderr, corpo de erro, `Referer`, métrica ou log.
+  `/trace/spans/<trace_id>`; a forma correta é `/trace/<trace_id>/spans`. `POST /spans/ingest`
+  não é mais proposta: a rota de escrita canônica é `POST /trace/spans/ingest`.
+- **Autenticação única:** leitura e escrita usam `x-mesh-token` em header, via
+  `require_mesh_token(&state, &headers)` — o helper global **não** é alterado. Token ausente nas
+  rotas novas → `401`. Token **nunca** em query, URL, body, stdout, stderr, corpo de erro,
+  `Referer`, métrica ou log. Não usar `Authorization: Bearer`.
 - Opt-in reaproveita **`--otel-enabled`**. Desligado, o módulo é inerte: sem tabela, canal, task,
-  contador ou escrita; as rotas respondem 200 com estado "desligado" (não 404 enganoso).
+  contador ou escrita; as rotas respondem 200 com estado "desligado" (não 404 enganoso). No ingest,
+  a resposta é `200 {"enabled":false,"accepted":0}` sem tocar no DB.
 
 ## 3. Approach A — storage local no hub
 
@@ -134,9 +140,10 @@ nova flag de CLI. Ordem no `main`: graceful shutdown HTTP → provider/spanstore
 
 ## 4. Approach B — ingestão executor → hub
 
-### 4.1 `POST /spans/ingest` (rota de escrita proposta)
+### 4.1 `POST /trace/spans/ingest` (produtor genérico opcional)
 
-Lote de até 256 spans; payload canônico:
+Rota de escrita canônica, sob o namespace `/trace`. Não é mais proposta e `POST /spans/ingest`
+não existe. Lote de até 256 spans; payload canônico:
 
 ```json
 {
@@ -156,30 +163,45 @@ Lote de até 256 spans; payload canônico:
 }
 ```
 
-- Autenticação: `Authorization: Bearer $NERVATURE_TOKEN` em **header**, comparação constant-time,
-  redaction de `Authorization` em log. Nunca em query/URL/corpo/métrica. (Ver pendência P1 sobre
-  unificação com `x-mesh-token`.)
+- Autenticação: **`x-mesh-token` em header**, o mesmo `require_mesh_token(&state, &headers)` das
+  leituras; helper global inalterado. Token ausente ou inválido → `401`. Nunca em query, URL, body,
+  stdout, log ou métrica. **Sem `Authorization: Bearer`.**
 - Respostas: `202` com `{"accepted": <n>}`; `400` com `{"error":"invalid_span","index":<i>,"field":"<campo>"}`;
   `401` sem/bad token; `413` acima do limite; `500` em falha de DB, sem detalhe interno.
+- Com `--otel-enabled` desligado: `200 {"enabled":false,"accepted":0}`, sem tocar no DB.
+- `start_ns`/`duration_ns` chegam como `u64` e viram `i64` no banco por conversão **`checked`**;
+  overflow → `400` com `{"error":"invalid_span","index":<i>,"field":"start_ns|duration_ns"}`, sem
+  ecoar o valor.
 - Validação **antes** de tocar no DB: um span inválido rejeita o lote inteiro em transação única,
   sem gravação parcial.
 - Limites: corpo ≤ 512 KiB; ≤ 256 spans/lote; ≤ 32 atributos/span; chave ≤ 128 B; valor ≤ 4 KiB;
   `name` ≤ 256 B; `service` ≤ 128 B; ids em hex minúsculo com comprimentos exatos; `status` ∈
   `{ok, error, unset}`. Rejeição com `413` antes de alocação grande.
 
-### 4.2 Executor: `TRACEPARENT` e span filho
+### 4.2 Executor: span filho criado pelo hub no `docker run`
 
-- Fonte: env `TRACEPARENT`, formato W3C `00-<trace_id 32 hex>-<span id 16 hex>-<flags 2 hex>`.
-- `flags=01` (amostrado): cria `nervature.executor.task` com **mesmo `trace_id`**, `parent_id` igual
-  ao span id recebido e `span_id` novo (16 hex). Asserção positiva e negativa: `trace_id` idêntico,
-  `span_id` diferente do pai.
-- `flags=00` (não amostrado): não cria nem exporta span; incrementa
+Ruling do controller: o **hub** cria o span filho **no ato do `docker run`** e o grava **direto no
+SQLite** via `SpanStore::insert_batch`. **Não** há SDK nem HTTP dentro da imagem do executor e
+**nenhuma stack é alterada**. A imagem não recebe código de instrumentação novo.
+
+- Fonte: env `TRACEPARENT` lido pelo hub, formato W3C `00-<trace_id 32 hex>-<span id 16 hex>-<flags 2 hex>`.
+- `flags=01` (amostrado): hub cria `nervature.executor.task` com **mesmo `trace_id`**, `parent_span_id`
+  igual ao span id recebido e `span_id` novo (16 hex). Asserção positiva e negativa: `trace_id`
+  idêntico, `span_id` diferente do pai. A gravação vai direto ao batch do `SpanStore`.
+- `flags=00` (não amostrado): nenhum span é criado nem gravado; incrementa
   `nervature_spans_dropped_unsampled_total`. Contexto mantido para propagação; **não** "corrigir"
   o flag para `01`. Nenhuma linha aparece em `/spans`.
 - Malformado: `warn` sem dado sensível, nenhum span, nenhuma exceção. Ausente: sem span filho e
   sem erro.
+- O `POST /trace/spans/ingest` continua disponível como **produtor genérico opcional** (outros
+  emissores), não como caminho obrigatório do executor.
 
-### 4.3 Batching, retry, flush
+### 4.3 Batching, retry, flush do produtor opcional
+
+Caminho primário (hub no `docker run`): o span filho entra no mesmo canal/writer de §3.3 —
+`try_send` O(1), sem I/O no hot path, flush no shutdown.
+
+Produtor genérico opcional (`POST /trace/spans/ingest`):
 
 - Fila `tokio::sync::mpsc` limitada a 1024; hot path usa `try_send` — nunca `send().await`, nunca
   I/O de rede na tarefa.
@@ -190,7 +212,7 @@ Lote de até 256 spans; payload canônico:
   `nervature_spans_dropped_total`. Nenhum drop silencioso.
 - Shutdown: fecha entrada, drena até 5 s, aguarda `JoinHandle`; pendente após timeout é contado
   como drop. Meta **a medir** (não resultado): p99 do `try_send` < 100 µs com fila pela metade.
-- Dois estágios de drop (SDK 2048 e exporter 1024, lado hub; fila 1024, lado executor) devem ter
+- Estágios de drop (SDK 2048 e exporter 1024 no hub; fila 1024 no produtor opcional) têm
   contadores distintos para não confundir "perdido no SDK" com "perdido no DB".
 
 ## 5. Approach C — leitura do waterfall
@@ -233,9 +255,10 @@ Lote de até 256 spans; payload canônico:
 ## 6. Approach D — wide events como projeção derivada
 
 **Fonte única de verdade: a tabela `spans`.** O wide event é uma **projeção derivada na leitura**,
-calculada em `GET /trace/<trace_id>/wide`. **Não** criar tabela `wide_events` nem segunda escrita
-agora: isso evitaria divergência entre as duas visões e custo de write no hot path. Se a consulta
-ficar cara, materializa na **mesma transação do batch** — nunca por escrita paralela.
+calculada em `GET /trace/<trace_id>/wide`. **Não** criar tabela `wide_events` nem segunda escrita:
+isso evitaria divergência entre as duas visões e custo de write no hot path. **Sem materialização
+nesta fase** — P4 só será reavaliado com medição real e decisão do operador; se um dia for
+materializado, deve ser na mesma transação do batch, nunca por escrita paralela.
 
 Formato (uma linha por request):
 
@@ -279,6 +302,7 @@ Regras de derivação:
 - Não renomear `/trace` além do alias de compatibilidade; não criar `/timeline`, `/traces/` de
   leitura ou `/spans/<trace_id>` de leitura.
 - Não instrumentar terceiros (dependências, runtime, libs de terceiros).
+- Fase 1 entrega **somente JSON**: nenhuma mudança em `static/dashboard.html` nem em stacks.
 - Não alterar `/trace/domain` em si, `/metrics` JSON, `/metrics/prometheus`, chat, `/stream`,
   pipelines, mesh, config declarativa, protocolo ou imagem `nervature:local`.
 - Nesta frente: nenhum código, build, container, teste executado, deploy, merge ou push. Apenas este
@@ -291,6 +315,8 @@ Regras de derivação:
 - `trace_id` é o identificador W3C único nas três rotas; `/spans` e `/wide` devem devolver o mesmo
   valor recebido na URL.
 - Wide event não tem estado próprio: é projeção de `spans`.
+- `require_mesh_token` é o único ponto de decisão de autenticação das rotas novas (leitura e escrita).
+- O hub é o único ponto que cria o span filho do executor, no `docker run`.
 
 ## 9. Plano de testes (para a futura frente de implementação)
 
@@ -301,9 +327,11 @@ transição, medir **ANTES / DURANTE / DEPOIS** com asserção positiva **e** ne
 - W1 — 10 testes: schema/índice; export fora do hot path; fila cheia descarta e conta; flush drena
   sem duplicata; leitura ordenada e autenticada; nenhum token em resposta/log/URL; `trace_id`
   inválido; otel desligado inerte; compatibilidade `/trace?tvdb=` + `/metrics`; retenção e teto.
-- W2 — 12 transições × 3 fases × 2 asserções = **72 asserções**: `TRACEPARENT` `01`/`00`/malformado;
-  `try_send`; fila cheia; lote de 256; retry `5xx`; descarta `400`; shutdown; payload inválido;
-  token ausente; leitura → waterfall.
+- W2 — 12 transições × 3 fases × 2 asserções = **72 asserções**: `TRACEPARENT` `01`/`00`/malformado
+  (span filho criado pelo hub no `docker run`, gravado direto no SQLite); `try_send`; fila cheia;
+  lote de 256; retry `5xx`; descarta `400`; shutdown; payload inválido; overflow `u64→i64` → `400`;
+  token ausente → `401` com `x-mesh-token` (sem `Authorization: Bearer`); ingest desligado →
+  `200 {"enabled":false,"accepted":0}`; leitura → waterfall.
 - Wide — transições adicionais: `/wide` com 1 span, com erro, com spans concorrentes (soma de
   durações documentada), colisão de atributos (sem chave duplicada), `otel_enabled=false`,
   `trace_id` inválido, token em query rejeitado. Placar a fechar no plano de implementação.
@@ -316,8 +344,16 @@ transição, medir **ANTES / DURANTE / DEPOIS** com asserção positiva **e** ne
 - Tabela `spans` com as 10 colunas e índice por `trace_id`; nenhuma tabela `wide_events`.
 - Nenhuma escrita em DB no hot path; fila limitada, descarte com contador, flush no shutdown sem
   duplicata.
-- Token ausente de query, URL, stdout, corpo, log e métrica em todas as rotas.
-- Sem `--otel-enabled`, tudo inerte provado por asserção negativa.
+- Token ausente de query, URL, body, stdout, corpo, log e métrica em todas as rotas; leitura e
+  escrita autenticadas só por `x-mesh-token`, token ausente → `401`, sem `Authorization: Bearer`.
+- Sem `--otel-enabled`, tudo inerte provado por asserção negativa; `POST /trace/spans/ingest`
+  responde `200 {"enabled":false,"accepted":0}` sem tocar no DB.
+- `POST /trace/spans/ingest` é a rota de escrita canônica; `POST /spans/ingest` não existe.
+- Overflow `u64→i64` em `start_ns`/`duration_ns` → `400`, sem ecoar o valor.
+- Span filho do executor criado pelo hub no `docker run` e gravado direto no SQLite; nenhum
+  SDK/HTTP na imagem, nenhuma stack alterada.
+- Fase 1 só JSON: `static/dashboard.html` inalterado.
+- Wide event derivado na leitura, sem tabela `wide_events` nem materialização nesta fase.
 - Nomenclatura aplicada nos três artefatos (fragmentos W1/W2 e este doc): nenhum `/traces/`,
   nenhum `/trace/spans/<trace_id>` de leitura, nenhum `tvbd`, nenhum `/timeline`.
 - Entrega somente docs; sem merge, deploy, push ou `git add -A`.
@@ -336,18 +372,29 @@ transição, medir **ANTES / DURANTE / DEPOIS** com asserção positiva **e** ne
 - Divergência de contrato entre fragmentos resolvida aqui (`parent_id` → `parent_span_id`,
   `duration` → `duration_ns`, `SpanRow` como dono único); se a implementação reimplementar o
   mapeamento na rota, a leitura quebra.
+- Criação do span filho no `docker run` depende de `TRACEPARENT` chegar ao hub e virar `SpanRow`
+  diretamente; sem isso, a visão "Spans da request" fica vazia mesmo com o ingest opcional ativo.
 - Números de volume são **estimativa, não medição** (W2): ~9.000 spans/dia, ~3,2 MB/dia, ~22 MB em
   7 dias, ~1,2 GB/ano sem retenção. Substituir por `count(*)`/dia e `page_count` após habilitar.
 
-## 12. Pendências (decisão do operador antes de implementar)
+## 12. Pendências
 
-- **P1** — Unificar autenticação? Ingest usa `Authorization: Bearer $NERVATURE_TOKEN` (W2) e leitura
-  usa `x-mesh-token` (W1). Manter os dois ou adotar um único header?
-- **P2** — Namespaces da escrita: `POST /spans/ingest` ficou como proposta, fora de `/trace`.
-  Confirmar ou mover para `/trace/spans/ingest` (a decisão de rotas cobriu apenas as leituras).
-- **P3** — `start_ns`/`duration_ns` chegam como `u64` no payload e são `i64` no banco: confirmar
-  conversão `checked` com `400` em overflow.
-- **P4** — Gatilho para materializar o wide (se a agregação ficar cara): definir com medição real,
-  na mesma transação do batch — nunca escrita paralela.
-- **P5** — Rollout e sequencing ficam com o operador. A aprovação deste doc é pré-requisito para
+Resolvidas pelo operador/controller (não reabrir):
+
+- **P1 — resolvido:** autenticação única por `x-mesh-token` em leitura e escrita, via
+  `require_mesh_token(&state, &headers)`; sem `Authorization: Bearer`; token ausente → `401`;
+  helper global inalterado.
+- **P2 — resolvido:** rota de escrita canônica `POST /trace/spans/ingest`, sob `/trace`.
+  `POST /spans/ingest` deixou de ser proposta.
+- **P3 — resolvido:** `u64→i64` por conversão `checked`, com `400` em overflow.
+- **P4 — resolvido:** wide event continua derivado na leitura, sem materialização agora; só
+  reavaliar com medição real e decisão do operador.
+- Rulings adicionais já incorporados: OTLP/gRPC substituído pelo exporter SQLite (W3C mantido);
+  span filho criado pelo hub no `docker run` e gravado direto no SQLite (sem SDK/HTTP na imagem,
+  sem stacks); ingest desligado responde `200 {"enabled":false,"accepted":0}`; fase 1 só JSON, sem
+  `static/dashboard.html`.
+
+Em aberto:
+
+- **P5 — rollout e sequencing:** decisão do operador. A aprovação deste doc é pré-requisito para
   **planejar**; não autoriza código, build, deploy, merge, push nem abertura de PR.
