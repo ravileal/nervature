@@ -12,7 +12,7 @@ continuam com `hub-executor:local`. Nenhuma alteração foi aplicada em produç�
   e troca o entrypoint por `/otel-entrypoint.py`.
 - `docker/anime2-executor-otel-override.yml` — compose de referência: troca
   `hub-executor:local` por `hub-executor:local-otel` no service `hub` do anime2 e
-  repassa o endpoint ao executor via `--executor-env`.
+  repassa ao executor o nome `OTEL_EXPORTER_OTLP_ENDPOINT` via `--executor-env`.
 
 ## Contrato da imagem
 
@@ -38,22 +38,42 @@ runner (o span é criado sem pai). Isso é o que liga o span do executor ao span
 ### Endpoint do exporter — obrigatório via `--executor-env`
 
 O hub **injeta somente `TRACEPARENT`**; ele não repassa `OTEL_EXPORTER_OTLP_ENDPOINT` ao
-container. Dentro do executor, o default do SDK (`http://127.0.0.1:4317`, OTLP/gRPC)
-aponta para o próprio container e não alcança o coletor. A stack real precisa repassar
-**o nome** da variável — o hub lê o valor do próprio ambiente (`std::env::var(name)` em
-`src/destinations/command.rs`), então `NOME=valor` no `--executor-env` não funciona:
+container. Dentro do executor, o default do SDK (`http://127.0.0.1:4317`) aponta para o
+próprio container e não alcança o coletor. A stack real precisa repassar a variável pelo
+**nome**, com o valor presente no ambiente do hub:
 
 ```yaml
-environment:
-  OTEL_EXPORTER_OTLP_ENDPOINT: http://<coletor>:4317
-command:
-  - --executor-image
-  - hub-executor:local-otel
-  - --executor-env
-  - OTEL_EXPORTER_OTLP_ENDPOINT
+services:
+  hub:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    command:
+      - --executor-image
+      - hub-executor:local-otel
+      - --executor-env
+      - OTEL_EXPORTER_OTLP_ENDPOINT
 ```
 
-O valor deve ser o mesmo endpoint gRPC usado pelo hub. Sem esse repasse, os spans
+Quatro regras valem para esse repasse:
+
+- **Só o nome neste hub.** `--executor-env` recebe o nome da variável
+  (`value_name = "NAME"` em `src/main.rs`) e o hub lê o valor no próprio ambiente com
+  `std::env::var(name)` (`src/destinations/command.rs:180`). Escrever
+  `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT=http://...` faz o hub procurar uma variável
+  com esse nome literal, não achar e registrar
+  `executor-env: ... missing in environment of hub; not repassada to executor`: a variável
+  não chega ao executor, o span não é exportado e não há erro fatal.
+- **O contrato genérico do Docker é diferente.** Em `docker run -e`, `-e NOME` (herda do
+  ambiente de quem invoca) e `-e NOME=valor` (valor inline) são equivalentes no efeito. A
+  equivalência não se aplica aqui: o hub sempre resolve o valor por nome no próprio
+  ambiente e não interpreta `=` no argumento.
+- **gRPC na 4317.** O SDK do executor usa OTLP/gRPC, então a porta é a `4317`; a `4318` é
+  OTLP/HTTP e não serve sem trocar o exporter.
+- **Nada de loopback.** O host precisa ser alcançável de dentro do container do executor —
+  o nome do coletor na rede do compose (ex.: `http://otel-collector:4317`), nunca
+  `127.0.0.1`/`localhost`, que ali apontam para o próprio executor.
+
+O valor deve ser o mesmo endpoint usado pelo hub. Sem esse repasse, os spans
 `nervature.executor.task` são exportados para um destino inalcançável e perdidos.
 
 ## Dependência da frente hub
@@ -68,9 +88,8 @@ frentes são complementares e nenhuma foi aplicada a `/opt/stacks`.
 - Nenhum `docker build` da imagem `hub-executor:local-otel`.
 - Nenhum `docker push` / publicação em registry.
 - Nenhum `docker compose up` / recreate de stack / deploy.
-- Nenhuma alteração em `/opt/stacks`, em `src/`, em chat/stream/pipelines/
-  mesh/config/protocolo ou na imagem `nervature:local`. O merge destes documentos na
-  `main` ocorreu depois, apenas como integração — sem build, push ou deploy.
+- Nenhuma alteração em `/opt/stacks`, na `main`, em `src/`, em chat/stream/pipelines/
+  mesh/config/protocolo ou na imagem `nervature:local`.
 - Nenhum backend OTLP (Tempo/Jaeger) criado: sem ele não há destino durável para os spans.
 
 ## Validação permitida (read-only)
