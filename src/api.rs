@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
-use tracing::error;
+use tracing::{error, Instrument};
 
 use crate::cache::SubscriberCache;
 use crate::db;
@@ -1347,57 +1347,61 @@ pub(crate) async fn ingest_event_local(
     skip_hmac: bool,
     idempotency_override: Option<&str>,
 ) -> (StatusCode, Json<Value>) {
-    let _poc_span = crate::otel_poc::enabled().then(crate::otel_poc::ingest_event_span);
-    let signature = headers
-        .get("X-Signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let key = idempotency_key(headers).or_else(|| {
-        idempotency_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    });
-    let headers_json = serializar_headers(headers);
+    let poc_span = crate::otel_poc::ingest_event_span().unwrap_or_else(tracing::Span::none);
+    async move {
+        let signature = headers
+            .get("X-Signature")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let key = idempotency_key(headers).or_else(|| {
+            idempotency_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+        let headers_json = serializar_headers(headers);
 
-    let secret = if skip_hmac {
-        None
-    } else {
-        state.hmac_secret.as_deref().map(|s| s.as_str())
-    };
+        let secret = if skip_hmac {
+            None
+        } else {
+            state.hmac_secret.as_deref().map(|s| s.as_str())
+        };
 
-    let result = service::ingest_event(
-        &state.pool,
-        &state.cache,
-        secret,
-        topic,
-        &body,
-        headers_json.as_deref(),
-        key.as_deref(),
-        &signature,
-    )
-    .await;
+        let result = service::ingest_event(
+            &state.pool,
+            &state.cache,
+            secret,
+            topic,
+            &body,
+            headers_json.as_deref(),
+            key.as_deref(),
+            &signature,
+        )
+        .await;
 
-    match result {
-        Ok(accepted) if accepted.duplicado => json_status(StatusCode::OK, &accepted),
-        Ok(accepted) => {
-            state.fila.acordar();
-            json_status(StatusCode::ACCEPTED, &accepted)
-        }
-        Err(ErrorIngestao::InvalidSignature) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "signature invalid" })),
-        ),
-        Err(ErrorIngestao::TopicNotFound) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "topic_not_found" })),
-        ),
-        Err(ErrorIngestao::Internal(e)) => {
-            error!("failure to ingest event: {}", e);
-            error_internal(&e)
+        match result {
+            Ok(accepted) if accepted.duplicado => json_status(StatusCode::OK, &accepted),
+            Ok(accepted) => {
+                state.fila.acordar();
+                json_status(StatusCode::ACCEPTED, &accepted)
+            }
+            Err(ErrorIngestao::InvalidSignature) => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "signature invalid" })),
+            ),
+            Err(ErrorIngestao::TopicNotFound) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "topic_not_found" })),
+            ),
+            Err(ErrorIngestao::Internal(e)) => {
+                error!("failure to ingest event: {}", e);
+                error_internal(&e)
+            }
         }
     }
+    .instrument(poc_span)
+    .await
 }
 
 async fn receber_event(
@@ -1667,40 +1671,44 @@ async fn get_trace(
     State(state): State<AppState>,
     Query(f): Query<FiltroTrace>,
 ) -> impl IntoResponse {
-    let _poc_span = crate::otel_poc::enabled().then(crate::otel_poc::get_trace_span);
-    // Exatamente UMA ancora por consulta: aceitar varias misturaria traces de titulos
-    // diferentes numa resposta so', e o usuario nao saberia qual linha veio de qual.
-    let escolhida = [
-        ("tvdb", f.tvdb),
-        ("tmdb", f.tmdb),
-        ("imdb", f.imdb),
-        ("torrent", f.torrent),
-        ("path", f.path),
-    ]
-    .into_iter()
-    .filter_map(|(k, v)| v.map(|v| (k, v)))
-    .collect::<Vec<_>>();
+    let poc_span = crate::otel_poc::get_trace_span().unwrap_or_else(tracing::Span::none);
+    async move {
+        // Exatamente UMA ancora por consulta: aceitar varias misturaria traces de titulos
+        // diferentes numa resposta so', e o usuario nao saberia qual linha veio de qual.
+        let escolhida = [
+            ("tvdb", f.tvdb),
+            ("tmdb", f.tmdb),
+            ("imdb", f.imdb),
+            ("torrent", f.torrent),
+            ("path", f.path),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k, v)))
+        .collect::<Vec<_>>();
 
-    match escolhida.len() {
-        1 => {
-            let (kind, valor) = &escolhida[0];
-            match trace::trace(&state.pool, kind, valor).await {
-                Ok(t) => json_status(StatusCode::OK, &t),
-                Err(e) => error_internal(&e),
+        match escolhida.len() {
+            1 => {
+                let (kind, valor) = &escolhida[0];
+                match trace::trace(&state.pool, kind, valor).await {
+                    Ok(t) => json_status(StatusCode::OK, &t),
+                    Err(e) => error_internal(&e),
+                }
             }
+            0 => json_status(
+                StatusCode::BAD_REQUEST,
+                &json!({
+                    "error": "informe uma ancora: ?tvdb=, ?tmdb=, ?imdb=, ?torrent= ou ?path=",
+                    "exemplo": "/trace?tvdb=371310",
+                }),
+            ),
+            _ => json_status(
+                StatusCode::BAD_REQUEST,
+                &json!({"error": "informe apenas UMA ancora por consulta"}),
+            ),
         }
-        0 => json_status(
-            StatusCode::BAD_REQUEST,
-            &json!({
-                "error": "informe uma ancora: ?tvdb=, ?tmdb=, ?imdb=, ?torrent= ou ?path=",
-                "exemplo": "/trace?tvdb=371310",
-            }),
-        ),
-        _ => json_status(
-            StatusCode::BAD_REQUEST,
-            &json!({"error": "informe apenas UMA ancora por consulta"}),
-        ),
     }
+    .instrument(poc_span)
+    .await
 }
 
 /// E14 — reprocessa em LOTE as deliveries com falha permanente.

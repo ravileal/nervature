@@ -1,6 +1,7 @@
 //! POC OpenTelemetry — config opt-in e provider OTLP gRPC (spike descartável).
 
 use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::Key;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use opentelemetry_sdk::Resource;
@@ -8,7 +9,6 @@ use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer as _};
 
 pub const DEFAULT_SAMPLE: f64 = 0.01;
-pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:4317";
 pub const SERVICE_NAME: &str = "nervature";
 
 /// Opt-in: `NERVATURE_OTEL_POC=1`. Com a variável ausente, nada muda no hub.
@@ -41,6 +41,20 @@ pub fn service_name() -> &'static str {
     SERVICE_NAME
 }
 
+/// Resource exatamente como instalado por `init()`; usado também no teste comportamental.
+fn resource() -> Resource {
+    Resource::builder()
+        .with_service_name(service_name())
+        .build()
+}
+
+/// Valor real do atributo `service.name` no `Resource`, para teste comportamental.
+pub fn resource_service_name() -> Option<String> {
+    resource()
+        .get(&Key::new("service.name"))
+        .map(|value| value.to_string())
+}
+
 /// Guard de span que permanece aberto até o fim do handler.
 /// Com o POC desligado não cria span algum (opt-in).
 pub fn get_trace_span() -> Option<tracing::Span> {
@@ -52,16 +66,22 @@ pub fn ingest_event_span() -> Option<tracing::Span> {
     enabled().then(|| tracing::info_span!("nervature.ingest_event"))
 }
 
-/// Guarda o provider para `shutdown()` explícito na saída do main.
+/// Guarda o provider; o flush acontece no `Drop`, inclusive em early `Err`.
 pub struct PocGuard {
     provider: SdkTracerProvider,
 }
 
 impl PocGuard {
-    pub fn shutdown(&self) {
+    fn shutdown(&self) {
         if let Err(err) = self.provider.shutdown() {
             tracing::warn!(error = %err, "otel poc shutdown failed");
         }
+    }
+}
+
+impl Drop for PocGuard {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -74,11 +94,7 @@ pub fn init() -> anyhow::Result<PocGuard> {
     }
     let exporter = exporter_builder.build()?;
     let provider = SdkTracerProvider::builder()
-        .with_resource(
-            Resource::builder()
-                .with_service_name(service_name())
-                .build(),
-        )
+        .with_resource(resource())
         .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
             sampler_ratio(),
         ))))

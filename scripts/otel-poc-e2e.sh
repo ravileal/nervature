@@ -69,24 +69,56 @@ if [ "$hub_ready" -ne 1 ]; then
   exit 1
 fi
 
+assert_http() {
+  local code="${1%% *}"
+  case "$code" in
+    2??) ;;
+    *) echo "FALHA: HTTP $code inesperado" >&2; exit 1 ;;
+  esac
+}
+
+# Setup: tópico real para que POST /events retorne 202 (sem "-f" um 404 passaria batido).
+topic_status="$(curl -fsS -o /dev/null -w '%{http_code}' -X POST \
+  -H 'content-type: application/json' -d '{"name":"otel-poc"}' \
+  "http://127.0.0.1:$PORT/topics")"
+assert_http "$topic_status"
+
 rss_before="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
 : >"$TMPDIR/latency.txt"
+: >"$TMPDIR/rss.txt"
 REQUESTS=0
+
+# Par de warmup: amostra de latência pré-burst e request real (entra na contagem).
+warm_trace="$(curl -fsS -o /dev/null -w '%{http_code} %{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
+warm_event="$(curl -fsS -o /dev/null -w '%{http_code} %{time_total}' -X POST \
+  -H 'content-type: application/json' -d '{"text":"otel poc warmup"}' \
+  "http://127.0.0.1:$PORT/events/otel-poc")"
+assert_http "$warm_trace"
+assert_http "$warm_event"
+warm_ms="$(python3 -c 'import sys; print((float(sys.argv[1].split()[1]) + float(sys.argv[2].split()[1])) / 2)' "$warm_trace" "$warm_event")"
+REQUESTS=$((REQUESTS + 2))
+
 for _ in $(seq 1 5); do
-  trace_ms="$(curl -sS -o /dev/null -w '%{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
-  event_ms="$(curl -sS -o /dev/null -w '%{time_total}' -X POST \
+  trace="$(curl -fsS -o /dev/null -w '%{http_code} %{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
+  event="$(curl -fsS -o /dev/null -w '%{http_code} %{time_total}' -X POST \
     -H 'content-type: application/json' -d '{"text":"otel poc"}' \
-    "http://127.0.0.1:$PORT/events/probe")"
-  printf '%s %s\n' "$trace_ms" "$event_ms" >>"$TMPDIR/latency.txt"
+    "http://127.0.0.1:$PORT/events/otel-poc")"
+  assert_http "$trace"
+  assert_http "$event"
+  printf '%s %s\n' "${trace##* }" "${event##* }" >>"$TMPDIR/latency.txt"
+  ps -o rss= -p "$HUB_PID" | tr -d ' ' >>"$TMPDIR/rss.txt"
   REQUESTS=$((REQUESTS + 2))
 done
+
 # O par "depois" também é request real e entra na contagem antes da consulta final.
-after_trace_ms="$(curl -sS -o /dev/null -w '%{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
-after_event_ms="$(curl -sS -o /dev/null -w '%{time_total}' -X POST \
+after_trace="$(curl -fsS -o /dev/null -w '%{http_code} %{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
+after_event="$(curl -fsS -o /dev/null -w '%{http_code} %{time_total}' -X POST \
   -H 'content-type: application/json' -d '{"text":"otel poc after"}' \
-  "http://127.0.0.1:$PORT/events/probe")"
+  "http://127.0.0.1:$PORT/events/otel-poc")"
+assert_http "$after_trace"
+assert_http "$after_event"
+after_ms="$(python3 -c 'import sys; print((float(sys.argv[1].split()[1]) + float(sys.argv[2].split()[1])) / 2)' "$after_trace" "$after_event")"
 REQUESTS=$((REQUESTS + 2))
-rss_during="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
 if [ "$MODE" = "on" ]; then
   exported=0
   for _ in $(seq 1 150); do
@@ -97,7 +129,9 @@ spans = [s for t in (data.get("data") or []) for s in t.get("spans", [])]
 names = [s.get("operationName") for s in spans]
 ids = {s.get("traceID", "") for s in spans}
 expected = int(sys.argv[1])
-print("1" if all(n in names for n in ("nervature.get_trace", "nervature.ingest_event")) and len(ids) == expected else "0")
+canonical = ("nervature.get_trace", "nervature.ingest_event")
+ready = all(names.count(n) == expected // 2 for n in canonical) and len(ids) == expected
+print("1" if ready else "0")
 ' "$REQUESTS")"
     if [ "$found" = "1" ]; then
       exported=1
@@ -115,13 +149,14 @@ else
 fi
 rss_after="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
 
-python3 - "$MODE" "$TMPDIR/latency.txt" "$rss_before" "$rss_during" "$rss_after" "$after_trace_ms" "$after_event_ms" "$REQUESTS" <<'PY'
+python3 - "$MODE" "$TMPDIR/latency.txt" "$TMPDIR/rss.txt" "$rss_before" "$rss_after" "$warm_ms" "$after_ms" "$REQUESTS" <<'PY'
 import json, re, statistics, sys, urllib.request
 
-mode, path, rss_before, rss_during, rss_after, after_trace, after_event, requests = sys.argv[1:]
+mode, path, rss_path, rss_before, rss_after, before_ms, after_ms, requests = sys.argv[1:]
 requests = int(requests)
-after_ms = (float(after_trace) + float(after_event)) / 2
+before_ms, after_ms = float(before_ms), float(after_ms)
 samples = [float(value) for line in open(path) for value in line.split()]
+rss_during = statistics.median(int(line) for line in open(rss_path))
 payload = json.load(
     urllib.request.urlopen(
         "http://127.0.0.1:16686/api/traces?service=nervature", timeout=5
@@ -139,13 +174,15 @@ if mode == "off":
     print(json.dumps({
         "RED": True,
         "rss_kb": {"antes": int(rss_before), "durante": int(rss_during), "depois": int(rss_after)},
+        "latencia_s_antes": round(before_ms, 6),
         "latencia_s_mediana": round(statistics.median(samples), 6),
         "latencia_s_depois": round(after_ms, 6),
         "amostras": len(samples),
     }))
 else:
+    expected_each = requests // 2
     for name in ("nervature.get_trace", "nervature.ingest_event"):
-        assert name in names, f"span {name} ausente: {names}"
+        assert names.count(name) == expected_each, (name, names.count(name), expected_each)
     assert valid_trace and len(trace_ids) == requests, (trace_ids, requests)
     canonical = [name for name in names if name in ("nervature.get_trace", "nervature.ingest_event")]
     assert len(canonical) == requests, (canonical, requests)
@@ -159,6 +196,7 @@ else:
                 "trace_ids": len(trace_ids),
                 "span_ids_distintos": len(set(span_ids)),
                 "rss_kb": {"antes": int(rss_before), "durante": int(rss_during), "depois": int(rss_after)},
+                "latencia_s_antes": round(before_ms, 6),
                 "latencia_s_mediana": round(statistics.median(samples), 6),
                 "latencia_s_depois": round(after_ms, 6),
                 "amostras": len(samples),

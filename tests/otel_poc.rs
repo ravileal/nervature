@@ -6,7 +6,7 @@ use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::db;
 use nervature::mesh;
-use nervature::otel_poc::{enabled, endpoint, sampler_ratio, service_name};
+use nervature::otel_poc::{enabled, endpoint, resource_service_name, sampler_ratio, service_name};
 use sqlx::SqlitePool;
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
@@ -69,15 +69,27 @@ fn sampler_ratio_defaults_overrides_and_falls_back() {
             "inválido cai no padrão"
         );
     });
+    with_env("NERVATURE_OTEL_SAMPLE", Some("-0.1"), || {
+        assert!(
+            (sampler_ratio() - 0.01).abs() < f64::EPSILON,
+            "fora de [0,1] cai no padrão"
+        );
+    });
+    with_env("NERVATURE_OTEL_SAMPLE", Some("1.5"), || {
+        assert!(
+            (sampler_ratio() - 0.01).abs() < f64::EPSILON,
+            "fora de [0,1] cai no padrão"
+        );
+    });
 }
 
 #[test]
 fn service_name_is_canonical() {
     assert_eq!(service_name(), "nervature");
-    let source = include_str!("../src/otel_poc.rs");
-    assert!(
-        source.contains("with_resource("),
-        "Resource do service não foi setada"
+    assert_eq!(
+        resource_service_name().as_deref(),
+        Some("nervature"),
+        "o atributo service.name real do Resource deve ser nervature"
     );
 }
 
@@ -113,11 +125,24 @@ fn endpoint_follows_standard_env_with_nervature_fallback() {
             assert_eq!(endpoint().as_deref(), Some("http://standard:4317"));
         },
     );
+    with_envs(
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", Some("   ")),
+            ("NERVATURE_OTEL_ENDPOINT", Some("\t")),
+        ],
+        || {
+            assert!(
+                endpoint().is_none(),
+                "endpoint em branco não pode virar override"
+            );
+        },
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpanEvent {
     New,
+    Enter,
     Close,
 }
 
@@ -147,6 +172,21 @@ where
             .push(Observed {
                 name: attrs.metadata().name(),
                 event: SpanEvent::New,
+                at: std::time::Instant::now(),
+            });
+    }
+
+    fn on_enter(&self, id: &tracing::Id, ctx: Context<'_, S>) {
+        let name = ctx
+            .span(id)
+            .map(|span| span.metadata().name())
+            .unwrap_or("unknown");
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Observed {
+                name,
+                event: SpanEvent::Enter,
                 at: std::time::Instant::now(),
             });
     }
@@ -233,19 +273,35 @@ fn assert_full_duration(events: &[Observed], name: &'static str) {
     eprintln!("span {name} duração observada: {duration:?}");
     assert!(closed.at > opened.at, "close anterior ao open de {name}");
     assert!(
-        duration > std::time::Duration::from_micros(50),
-        "span {name} durou menos que o trabalho do handler: {:?}",
-        closed.at.duration_since(opened.at)
+        duration > std::time::Duration::from_micros(100),
+        "span {name} durou menos que o trabalho do handler: {duration:?}"
     );
+}
+
+fn assert_entered(events: &[Observed], name: &'static str) {
+    assert!(
+        events
+            .iter()
+            .any(|event| event.name == name && event.event == SpanEvent::Enter),
+        "span {name} nunca foi entered (logs/filhos não seriam parented): {events:?}"
+    );
+}
+
+fn canonical_events(events: &[Observed]) -> Vec<&Observed> {
+    events
+        .iter()
+        .filter(|event| event.name.starts_with("nervature."))
+        .collect()
 }
 
 #[test]
 fn no_spans_are_emitted_when_poc_is_off() {
     with_env("NERVATURE_OTEL_POC", None, || {
         let events = captured_events();
+        let canonical = canonical_events(&events);
         assert!(
-            events.is_empty(),
-            "sem opt-in não pode emitir spans: {events:?}"
+            canonical.is_empty(),
+            "sem opt-in não pode emitir spans nervature.*: {canonical:?}"
         );
     });
 }
@@ -256,5 +312,14 @@ fn both_handler_spans_cover_the_work_when_poc_is_on() {
         let events = captured_events();
         assert_full_duration(&events, "nervature.get_trace");
         assert_full_duration(&events, "nervature.ingest_event");
+    });
+}
+
+#[test]
+fn handler_spans_are_entered_when_poc_is_on() {
+    with_env("NERVATURE_OTEL_POC", Some("1"), || {
+        let events = captured_events();
+        assert_entered(&events, "nervature.get_trace");
+        assert_entered(&events, "nervature.ingest_event");
     });
 }

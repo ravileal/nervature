@@ -2,7 +2,9 @@
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
-2. [in progress] Task 2 — Jaeger local isolado, E2E POC=off/POC=on e relatório de custo. Sem merge/deploy/push.
+2. [done] Onda final do review — spans `entered`, guard via `Drop`, endpoints/assay do E2E e testes. Sem merge/deploy/push.
+   - Provas: `cargo test --test otel_poc` → `7 passed; 0 failed`; `bash -n scripts/otel-poc-e2e.sh` ok; `POC=off` RED sem spans; `POC=on` GREEN `14 requests → 14 trace_ids → 14 spans → 14 span_ids distintos`, split 7/7 por nome asserido; custo re-medido no relatório público.
+   - RED medido ANTES do fix: `cargo test --test otel_poc` → `6 passed; 1 failed`: `span nervature.get_trace nunca foi entered` (nenhum `on_enter`, apenas `New`/`Close`).
    - RED medido ANTES do fix: `cargo test --test otel_poc` → `5 passed; 1 failed`: `span nervature.get_trace durou menos que o trabalho do handler: 34.42µs`.
    - RED medido ANTES do fix: `cargo test --test otel_poc` → erro de compilação (`service_name` ausente e `endpoint()` ainda retorna `String`); os testes comportamentais de span foram escritos.
    - RED medido ANTES da implementação: `cargo test --test otel_poc` → `0 passed; 3 failed` (stubs de opt-in, sampler e endpoint).

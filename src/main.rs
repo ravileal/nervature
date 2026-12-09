@@ -924,9 +924,8 @@ async fn main() -> Result<()> {
     let returned = db::recover_delivering(&pool).await.unwrap_or(0);
     info!("encerrando: {} deliveries returned para pending", returned);
 
-    if let Some(guard) = poc_guard.as_ref() {
-        guard.shutdown();
-    }
+    // `PocGuard::drop()` faz o flush, inclusive em retornos antecipados por `?`.
+    drop(poc_guard);
 
     Ok(())
 }
