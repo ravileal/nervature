@@ -12,6 +12,7 @@
 //! verdade), metodo, caminho, status, bytes de request/response, ms e erro de conexao.
 //! Corpo NUNCA — nem de request nem de response.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use sqlx::SqlitePool;
 use std::net::SocketAddr;
-use tracing::warn;
+use tracing::{warn, Instrument};
 
 use crate::db;
 use crate::proxy::ProxyConfig;
@@ -170,7 +171,20 @@ async fn encaminhar(
     pedido = pedido.header("X-Forwarded-For", &origem);
     pedido = pedido.header("X-Forwarded-Proto", esquema);
 
-    let resposta = match pedido.body(corpo).send().await {
+    // POC OTel: span client cobre o request externo e injeta o contexto no outbound.
+    // Sem opt-in o span é `none()` e o propagator global é noop — nenhum header muda.
+    let client_span = crate::otel_poc::proxy_client_span();
+    if client_span.is_some() {
+        let _entered = client_span.as_ref().expect("span do proxy").enter();
+        let mut injected: HashMap<String, String> = HashMap::new();
+        crate::otel_poc::inject_current(&mut injected);
+        for (nome, valor) in injected {
+            pedido = pedido.header(&nome, valor);
+        }
+    }
+    let client_span = client_span.unwrap_or_else(tracing::Span::none);
+
+    let resposta = match pedido.body(corpo).send().instrument(client_span).await {
         Ok(r) => r,
         Err(e) => {
             let ms = inicio.elapsed().as_millis() as i64;

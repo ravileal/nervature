@@ -5,7 +5,7 @@ use opentelemetry::Key;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use opentelemetry_sdk::Resource;
-use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer as _};
 
 pub const DEFAULT_SAMPLE: f64 = 0.01;
@@ -55,6 +55,20 @@ pub fn resource_service_name() -> Option<String> {
         .map(|value| value.to_string())
 }
 
+/// Injeta o contexto do span de tracing atual (ex.: `nervature.proxy.client`) no `Injector`.
+/// Sem `init()` o propagator global é noop e nada é escrito.
+pub fn inject_current(injector: &mut dyn opentelemetry::propagation::Injector) {
+    let context = tracing::Span::current().context();
+    opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&context, injector)
+    });
+}
+
+/// Span client do proxy, criado apenas com o opt-in.
+pub fn proxy_client_span() -> Option<tracing::Span> {
+    enabled().then(|| tracing::info_span!("nervature.proxy.client"))
+}
+
 /// Guard de span que permanece aberto até o fim do handler.
 /// Com o POC desligado não cria span algum (opt-in).
 pub fn get_trace_span() -> Option<tracing::Span> {
@@ -88,6 +102,10 @@ impl Drop for PocGuard {
 /// Instala exporter OTLP gRPC, sampler `ParentBased(TraceIdRatioBased(ratio))`,
 /// `Resource` com service.name e a camada `OpenTelemetryLayer`.
 pub fn init() -> anyhow::Result<PocGuard> {
+    // Opt-in: sem init() o propagator global continua noop e nenhum header é injetado.
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+    );
     let mut exporter_builder = SpanExporter::builder().with_tonic();
     if let Some(endpoint) = endpoint() {
         exporter_builder = exporter_builder.with_endpoint(endpoint);

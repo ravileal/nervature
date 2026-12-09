@@ -2,6 +2,16 @@
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
+3. [in progress] Task 1 (expansão traceparent) — propagator, `inject_current`, client span no proxy e mock `/child`/`/echo`. Sem merge/deploy/push/produção.
+   - [x] Step 1: escrever teste RED (sem propagator não há `traceparent` válido; com propagator, `extract` devolve o mesmo `trace_id` e `parent_id == span_id` do client). Prova: RED #1 e #2 medidos abaixo.
+   - [x] Step 2: confirmar RED e registrar a saída neste arquivo na mesma ação.
+   - RED #1 medido ANTES da implementação: `cargo test --test otel_poc` → erro de compilação `unresolved import nervature::otel_poc::inject_current`.
+   - RED #2 medido ANTES do propagator: `cargo test --test otel_poc traceparent_links_proxy_client_to_extracted_context` → `0 passed; 1 failed`: `traceparent ausente: {}` (inject_current existe, mas init() ainda não instala o propagator).
+   - [x] Step 3: `set_text_map_propagator` dentro de `init()` com opt-in; `otel_poc::inject_current`; span `nervature.proxy.client` e injeção em `src/proxy_server.rs:170-173`. Prova: `cargo test --test otel_poc` → 8/0; verificação manual via proxy→mock devolveu `traceparent` e `/child` com `parent_id` do client.
+   - [x] Step 4: bin `otel-poc-mock` com `GET /child` (span filho + ids) e `GET /echo` (sem span). Prova: `cargo test --bin otel-poc-mock` → 1/0 (asserção positiva no `/child` e negativa no `/echo`).
+   - [x] Step 5: suíte completa uma vez: `FULL EXIT 0 PASS 583 FAIL 0` (baseline 581 + 2 testes novos); `rustfmt --check` ok em `src/otel_poc.rs`, `src/bin/otel-poc-mock.rs`, `tests/otel_poc.rs`; `src/proxy_server.rs` mantém exatamente os 14 diffs pré-existentes do HEAD (nenhum novo).
+   - [x] Step 6: commit `feat(otel-poc): propagate traceparent through proxy to mock` com paths explícitos. Prova: `f336d45` e `git status` limpo.
+
 2. [done] Onda final do review — spans `entered`, guard via `Drop`, endpoints/assay do E2E e testes. Sem merge/deploy/push.
    - Provas: `cargo test --test otel_poc` → `7 passed; 0 failed`; `bash -n scripts/otel-poc-e2e.sh` ok; `POC=off` RED sem spans; `POC=on` GREEN `14 requests → 14 trace_ids → 14 spans → 14 span_ids distintos`, split 7/7 por nome asserido; custo re-medido no relatório público.
    - RED medido ANTES do fix: `cargo test --test otel_poc` → `6 passed; 1 failed`: `span nervature.get_trace nunca foi entered` (nenhum `on_enter`, apenas `New`/`Close`).

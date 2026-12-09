@@ -6,12 +6,20 @@ use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::db;
 use nervature::mesh;
-use nervature::otel_poc::{enabled, endpoint, resource_service_name, sampler_ratio, service_name};
+use nervature::otel_poc::{
+    enabled, endpoint, inject_current, resource_service_name, sampler_ratio, service_name,
+};
+use opentelemetry::propagation::{Extractor, Injector};
+use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use tracing::subscriber::with_default;
+use tracing_opentelemetry::{OpenTelemetryLayer, OpenTelemetrySpanExt};
 use tracing_subscriber::{
     layer::Context, layer::SubscriberExt, registry::LookupSpan, Layer, Registry,
 };
@@ -322,4 +330,94 @@ fn handler_spans_are_entered_when_poc_is_on() {
         assert_entered(&events, "nervature.get_trace");
         assert_entered(&events, "nervature.ingest_event");
     });
+}
+
+struct MapInjector<'a>(&'a mut HashMap<String, String>);
+
+impl Injector for MapInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_ascii_lowercase(), value);
+    }
+}
+
+struct MapExtractor<'a>(&'a HashMap<String, String>);
+
+impl Extractor for MapExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(&key.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(String::as_str).collect()
+    }
+}
+
+fn with_client_span<F: FnOnce(&tracing::Span)>(f: F) {
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOn)
+        .build();
+    let layer = OpenTelemetryLayer::new(provider.tracer("otel-poc-test"));
+    with_default(Registry::default().with(layer), || {
+        let span = tracing::info_span!("nervature.proxy.client");
+        let _entered = span.enter();
+        f(&span);
+    });
+}
+
+#[test]
+fn traceparent_links_proxy_client_to_extracted_context() {
+    static PROPAGATOR_LOCK: Mutex<()> = Mutex::new(());
+    let _lock = PROPAGATOR_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // ANTES: sem init() o propagator global é noop — nenhum traceparent é emitido.
+    with_client_span(|_span| {
+        let mut map = HashMap::new();
+        inject_current(&mut MapInjector(&mut map));
+        assert!(
+            map.get("traceparent").is_none(),
+            "sem propagator não pode haver traceparent: {map:?}"
+        );
+    });
+
+    // DEPOIS: init() com opt-in instala o TraceContextPropagator.
+    let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter OTLP");
+    let _runtime_guard = runtime.enter();
+    let mut guard = None;
+    with_env("NERVATURE_OTEL_POC", Some("1"), || {
+        guard = Some(nervature::otel_poc::init().expect("init do POC"));
+    });
+    with_client_span(|span| {
+        let span_context = span.context().span().span_context().clone();
+        let trace_id = span_context.trace_id().to_string();
+        let span_id = span_context.span_id().to_string();
+
+        let mut map = HashMap::new();
+        inject_current(&mut MapInjector(&mut map));
+        let traceparent = map
+            .get("traceparent")
+            .unwrap_or_else(|| panic!("traceparent ausente: {map:?}"));
+        assert!(
+            traceparent.contains(&trace_id),
+            "trace_id do client ausente no traceparent: {traceparent}"
+        );
+
+        let extracted = opentelemetry::global::get_text_map_propagator(|propagator| {
+            propagator.extract(&MapExtractor(&map))
+        });
+        let extracted_span = extracted.span();
+        let extracted_context = extracted_span.span_context();
+        assert_eq!(extracted_context.trace_id().to_string(), trace_id);
+        assert_eq!(
+            extracted_context.span_id().to_string(),
+            span_id,
+            "o parent_id extraído deve ser o span_id do client"
+        );
+        assert!(
+            !traceparent.contains("00000000000000000000000000000000"),
+            "trace_id inválido no traceparent: {traceparent}"
+        );
+    });
+    drop(guard);
 }
