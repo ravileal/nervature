@@ -4,7 +4,8 @@ Spec: `docs/superpowers/specs/2026-12-08-mdns-design.md` (D1–D5 aplicadas). Pl
 
 1. [in progress] Task 1 — revisão W1-W5 (id=35): gate sem regressão silenciosa, `InvalidState` separada, doc drift `Child::kill`, rename de teste e rollback de `spawns`.
    - RED medido ANTES do fix: `cargo test --test mdns_lifecycle` → `4 passed; 1 failed` (spawn falho contava); `cargo test --features mdns-fake --test mdns_lifecycle` → erro de compilação (`MdnsError::InvalidState` não existe). Baseline 558/0.
-   - [done] GREEN: gate padrão 5/0 (testes não-fake sempre compilam), gate com `--features mdns-fake` 8/0 via `scripts/mdns-gate.sh` (mínimo 7), lib 127/0, suíte serial 559/0 (558 + 1), fmt ok, `cargo check` com as três features ok. W2 `InvalidState` mapeada para warn; W3/W4 docs e nome alinhados a `Child::kill()`; W5 `spawn_count` só incrementa no sucesso.
+   - [done] GREEN: gate padrão 5/0 (testes não-fake sempre compilam), gate com `--features mdns-fake` 8/0 via `scripts/mdns-gate.sh` (mínimo 7), lib 127/0, suíte serial 559/0 (558 + 1), fmt ok, `cargo check` com as três features ok.
+   - Revisão W1 final: `scripts/mdns-gate.sh` agora roda os DOIS modos e assegura contagem mínima em cada um — `default=5` (mínimo 5) e `feature=8` (mínimo 7), medidos com `PATH=/home/ravi/.cargo/bin:$PATH bash scripts/mdns-gate.sh`. O script usa `cargo` do PATH (`CARGO=${CARGO:-cargo}`), sem caminho hardcoded. W2 `InvalidState` mapeada para warn; W3/W4 docs e nome alinhados a `Child::kill()`; W5 `spawn_count` só incrementa no sucesso.
    - RED medido ANTES da implementação: `cargo test --test mdns_lifecycle` → `1 passed; 4 failed` (seleção/nome/falha ainda stubs). Baseline 551/0.
    - GREEN anterior: `mdns_lifecycle` 5/0, lib 127/0, suíte 556/0.
    - RED do fix medido ANTES da correção: `cargo test --features mdns-fake --test mdns_lifecycle` → `4 passed; 3 failed` (sem warn observável, announce repetido aceito, sem start_kill).
