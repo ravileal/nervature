@@ -108,7 +108,7 @@ CODE="$(get_json "/trace/$TRACE/spans" "$TMP/spans.json")"
 jq -e --arg trace "$TRACE" --arg parent "$PARENT" '
   .trace_id == $trace and (.spans | length) >= 1
   and ([.spans[] | select(.name == "nervature.executor.task")] | length) >= 1
-  and ([.spans[] | select(.parent_id == $parent)] | length) >= 1
+  and ([.spans[] | select(.parent_span_id == $parent)] | length) >= 1
   and ([.spans[] | select(.span_id == $parent)] | length) == 0
   and ([.spans[] | select(.status == "ok")] | length) >= 1
   and ([.spans[] | select(.duration_ns >= 0)] | length) >= 1
