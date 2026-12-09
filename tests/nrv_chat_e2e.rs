@@ -16,6 +16,14 @@ fn channel(label: &str) -> String {
     format!("cli-{}-{label}", std::process::id())
 }
 
+fn id_from_output(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find(|line| line.starts_with("id "))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map(str::to_string)
+}
+
 fn chat(args: &[&str]) -> std::process::Output {
     Command::new(BIN)
         .env("NERVATURE_TOKEN", token())
@@ -101,14 +109,77 @@ fn join_receives_message_from_another_process() {
         "chat", "send", &channel, "--name", "sender", "--text", "ola join",
     ]);
     assert!(sender.status.success());
-    let sent_id = String::from_utf8_lossy(&sender.stdout)
-        .lines()
-        .find(|line| line.contains("id"))
-        .unwrap_or("")
-        .to_string();
+    let sender_stdout = String::from_utf8_lossy(&sender.stdout);
+    let sent_id = id_from_output(&sender_stdout).expect("send não imprimiu id");
 
     let output = listener.wait_with_output().expect("join output");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("ola join"), "join não recebeu: {stdout}");
-    assert!(!sent_id.is_empty(), "send não imprimiu id");
+    assert!(
+        stdout.contains(&format!("id {sent_id} ")),
+        "join e send devem ver o mesmo id ({sent_id}): {stdout}"
+    );
+}
+
+#[test]
+fn join_replays_messages_present_in_history() {
+    let channel = channel("history");
+    let seed = chat(&[
+        "chat",
+        "send",
+        &channel,
+        "--name",
+        "seed",
+        "--text",
+        "mensagem do historico",
+    ]);
+    assert!(seed.status.success());
+
+    let output = Command::new("timeout")
+        .arg("12")
+        .arg(BIN)
+        .env("NERVATURE_TOKEN", token())
+        .args([
+            "chat",
+            "join",
+            &channel,
+            "--name",
+            "reader",
+            "--timeout",
+            "2",
+        ])
+        .output()
+        .expect("join history");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("mensagem do historico"),
+        "history não foi replicado: {stdout}"
+    );
+}
+
+#[test]
+fn ping_json_is_deterministic() {
+    let channel = channel("json");
+    let mut key_sets = Vec::new();
+    for _ in 0..2 {
+        let output = chat(&["--json", "chat", "ping", &channel, "--name", "agent-novo"]);
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let value: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("ping --json deve ser JSON puro");
+        assert_eq!(value["type"], "pong");
+        assert!(value.get("latency_ms").is_some());
+        let mut keys = value
+            .as_object()
+            .expect("objeto")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        key_sets.push(keys);
+    }
+    assert_eq!(
+        key_sets[0], key_sets[1],
+        "chaves do --json mudaram entre execuções"
+    );
 }

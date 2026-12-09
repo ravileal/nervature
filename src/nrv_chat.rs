@@ -1,7 +1,7 @@
 //! Helpers do contrato WS nativo para o `nrv chat`.
 //! Nenhum ack, correlation_id ou journal: o `id` do servidor é a ordem.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const CONTRACT_KEYS: [&str; 6] = ["id", "channel", "from", "ts", "type", "payload"];
 
@@ -71,6 +71,19 @@ pub fn first_object(value: &Value) -> Option<&Value> {
         .as_array()?
         .iter()
         .find(|item| item.is_object() && item.get("type").is_some())
+}
+
+/// Codifica um componente de URL (path/query), preservando caracteres não-reservados.
+pub fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Deriva o endpoint WS da base URL HTTP, sem caminho do canal.

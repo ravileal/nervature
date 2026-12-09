@@ -2,18 +2,18 @@
 
 use anyhow::Result;
 use axum::http::HeaderValue;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, Stream, StreamExt};
 use nervature::nrv_chat::{
-    channel_endpoint, first_object, message_input, parse_message as parse_chat_message,
+    channel_endpoint, first_object, message_input, parse_message as parse_chat_message, url_encode,
 };
 use std::collections::BTreeSet;
 use std::time::Duration as StdDuration;
 use tokio::net::TcpStream;
-use tokio::time::{timeout, Duration, Instant};
+use tokio::time::{Duration, Instant, timeout};
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// Renderiza o diff determinístico entre duas versões do arquivo de config.
@@ -525,7 +525,11 @@ async fn connect_chat(
     channel: &str,
     name: &str,
 ) -> Result<ChatSocket, CliError> {
-    let url = format!("{}?name={name}", channel_endpoint(base, channel));
+    let url = format!(
+        "{}?name={}",
+        channel_endpoint(base, &url_encode(channel)),
+        url_encode(name)
+    );
     let mut request = url
         .into_client_request()
         .map_err(|err| chat_error(1, format!("invalid ws url: {err}")))?;
@@ -558,7 +562,7 @@ where
 }
 
 /// N1: `hello`/`pong`/`error` não têm payload.text; são lidos via `first_object`.
-async fn read_ingress<S>(reader: &mut S) -> Result<(), CliError>
+async fn read_ingress<S>(reader: &mut S) -> Result<Vec<serde_json::Value>, CliError>
 where
     S: Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
@@ -571,7 +575,7 @@ where
     if !history.is_array() {
         return Err(chat_error(1, "history não é array puro"));
     }
-    Ok(())
+    Ok(history.as_array().expect("array").clone())
 }
 
 fn print_chat_message(message: &nervature::nrv_chat::ChatMessage, compact: bool) {
@@ -603,7 +607,7 @@ async fn publish_and_wait(
 ) -> Result<(), CliError> {
     let socket = connect_chat(base, token, channel, name).await?;
     let (mut writer, mut reader) = socket.split();
-    read_ingress(&mut reader).await?;
+    let _history = read_ingress(&mut reader).await?;
     writer
         .send(WsMessage::Text(message_input(text).to_string().into()))
         .await
@@ -703,7 +707,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             ChatCommand::Ping { channel, name } => {
                 let socket = connect_chat(&base, token.as_deref(), &channel, &name).await?;
                 let (mut writer, mut reader) = socket.split();
-                read_ingress(&mut reader).await?;
+                let _history = read_ingress(&mut reader).await?;
                 let started = Instant::now();
                 writer
                     .send(WsMessage::Text(r#"{"type":"ping"}"#.into()))
@@ -713,7 +717,15 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     let value = next_ws_value(&mut reader, StdDuration::from_secs(5)).await?;
                     if let Some(object) = first_object(&value) {
                         if object.get("type").and_then(serde_json::Value::as_str) == Some("pong") {
-                            println!("pong {} ms", started.elapsed().as_millis());
+                            let latency = started.elapsed().as_millis();
+                            if compact {
+                                print_json(
+                                    &serde_json::json!({"type": "pong", "latency_ms": latency}),
+                                    true,
+                                );
+                            } else {
+                                println!("pong {latency} ms");
+                            }
                             return Ok(());
                         }
                     }
@@ -726,7 +738,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } => {
                 let socket = connect_chat(&base, token.as_deref(), &channel, &name).await?;
                 let (_writer, mut reader) = socket.split();
-                read_ingress(&mut reader).await?;
+                let history = read_ingress(&mut reader).await?;
+                for row in &history {
+                    if let Some(object) = first_object(row) {
+                        if object.get("type").and_then(serde_json::Value::as_str) == Some("msg") {
+                            if let Ok(message) = parse_chat_message(object) {
+                                print_chat_message(&message, compact);
+                            }
+                        }
+                    }
+                }
                 let deadline = wait.map(|seconds| Instant::now() + Duration::from_secs(seconds));
                 loop {
                     let wait_for = match deadline {
