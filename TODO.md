@@ -1,8 +1,36 @@
+# TODO — gate efêmero: streaming SSE (lane `nervature-gate-sse-stream`, branch `feat/gate-sse-stream`)
+
+Spec: `spec/7.1-gate-sse-stream.md`. Diagnóstico: `media-stack` branch `docs/gate-sse-502`, `docs/gate-sse-502.md`.
+
+1. [done] Root cause confirmado por leitura: `src/ephemeral.rs:84` timeout de 30 s no client; `:515` `resp.bytes().await` agrega corpo infinito → 502 em ~30,002 s. Sem nova investigação salvo evidência contrária.
+2. [done] RED medido: `tests/ephemeral_gate_stream.rs` (1 teste, ANTES/DURANTE/DEPOIS com asserção positiva e negativa). Comando: `PATH=/home/ravi/.cargo/bin:$PATH CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-gate-sse-stream/target cargo test --test ephemeral_gate_stream`. Resultado exato: `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s` — falha no DURANTE: headers 200 SSE não chegam em <2 s com o stream ainda aberto (`Elapsed(())`). Implementação NÃO tocada (`src/ephemeral.rs` intacto); `rustfmt --check` do arquivo novo passou.
+3. [done] GREEN: substituir agregação por streaming de corpo, remover/elevar timeout documentadamente, preservar wake/headers/status. Medir teste, lib, suíte completa e fmt.
+   - [x] Código: `src/ephemeral.rs` — client sem timeout total (mantém só `connect_timeout` de 10 s), `wait_ready` com sonda limitada ao tempo restante de `wake_timeout_ms`, `proxy_handler` com `Body::from_stream(resp.bytes_stream())` no lugar de `resp.bytes().await`.
+   - [x] GREEN medido: comando `PATH=/home/ravi/.cargo/bin:$PATH CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-gate-sse-stream/target cargo test --test ephemeral_gate_stream` → `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s` (exit 0). ANTES/DURANTE/DEPOIS e asserções negativas do teste intactos.
+   - [x] Lib medida: mesmo `PATH`/`CARGO_TARGET_DIR`, `cargo test --lib -q` → `test result: ok. 142 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s` (exit 0).
+   - [x] Suíte completa medida: `CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-gate-sse-stream/target cargo test --no-fail-fast` (sem contenção de cargo/rustc; serial não necessário) → exit 0, soma de todos os `test result:` = **592 passed / 0 failed** (inclui o teste novo e 0 doc-tests), em `/home`, nunca `/tmp`.
+   - [x] Fmt medido: `PATH=/home/ravi/.cargo/bin:$PATH rustfmt --edition 2021 --check src/ephemeral.rs tests/ephemeral_gate_stream.rs` → exit 1 **apenas** com os 3 diffs pré-existentes, agora em `:464`, `:471`, `:476` (= `:456`, `:463`, `:468` + 8 linhas de comentários/timeout); conteúdo idêntico ao baseline, nenhum diff novo; `git diff --check` exit 0.
+   - [x] Achados baixos do reviewer fechados: histórico de 138 linhas restaurado (2 status ajustados com motivo, ver block abaixo) e comando `rustfmt --edition 2021 --check` registrado na seção Verificação.
+4. [done] Reviewer separado, read-only. RED do passo 2 aprovado (reproduzido: `0 passed; 1 failed`, 2,06 s, falha no DURANTE; `src/ephemeral.rs` intacto). Re-review do GREEN aprovado com 3 achados baixos, nenhum bloqueio: streaming em `src/ephemeral.rs:526`, timeout em `:84-87`, wake/`wake_timeout_ms` preservados; lib 142/0, suíte 592/0, teste novo 1/0, fmt só com os 3 diffs pré-existentes, `git diff --check` limpo; escopo/ban list respeitados. Achados registrados como risco de produto: (1) sem timeout de leitura, upstream que trava após headers mantém conexão aberta; (2) erro no meio do stream trunca o corpo sem 502/evento de erro, sem teste dedicado; (3) RED é registro do executor, sem log independente no review.
+5. [pending] Controller: decidir commit conjunto (fix + teste), merge/rebuild/recreate do hub — depende de autorização. Sem push.
+
+Regras: não tocar `src/main.rs`, mDNS, chat, `/stream`, pipelines, mesh, config, protocolo ou imagem dos hubs; não mexer no nginx; sem push/merge sem autorização; um escritor por worktree. Atualizar status na mesma ação que produz a mudança; `done` só com prova medida.
+
+## Verificação — comando correto de formatação (achado baixo do reviewer corrigido)
+
+- Gate de fmt: `PATH=/home/ravi/.cargo/bin:$PATH rustfmt --edition 2021 --check src/ephemeral.rs tests/ephemeral_gate_stream.rs`. `cargo fmt --check` global **não** é gate: rustfmt `1.9.0-stable (48a229ceae 2026-09-01)` reports diffs pré-existentes em todo o repo.
+- Baseline medido ANTES da mudança nesta frente: `src/ephemeral.rs` tinha exatamente 3 diffs pré-existentes, em `:456`, `:463` e `:468`. Nenhum diff novo pode surgir fora da mudança de streaming.
+- Suíte: `CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-gate-sse-stream/target cargo test --no-fail-fast` (serial com `-- --test-threads=1` se houver contenção). `CARGO_TARGET_DIR` sempre em `/home`, nunca em `/tmp`.
+
+---
+
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
+
+> Histórico das frentes anteriores restaurado integralmente (138 linhas) após reescrita indevida do `TODO.md` nesta lane — conforme `AGENTS-DEVELOPMENT.md:71-73`. Ajustes de status abaixo, com motivo: item 9 passou de `in progress` para `done` (frente `feat/anime2-otel` fechada com merge `55c51db`, provas registradas em seus sub-steps); Step 6 do item 1 da Integração OTel passou de pendente para `dropped` (commit pertence a frente já encerrada, sem evidência nesta worktree e fora do escopo da spec 7.1). Todos os demais status permanecem como no `HEAD:TODO.md` original.
 
 ## Correções pós-review OTel anime2 (lane integração `feat/anime2-otel`)
 
-9. [in progress] Nova manager `nrv-fin-manager` (sessão anterior cancelada). Reverificar as duas frentes no canal `anime2-otel-final` e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push.
+9. [done] Nova manager `nrv-fin-manager` (sessão anterior cancelada). Reverificar as duas frentes no canal `anime2-otel-final` e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push. **Fechada na lane `feat/anime2-otel`: merge `55c51db`, provas nos sub-steps abaixo. Fora do escopo da spec 7.1; não reabrir nesta worktree.**
    - Provas: 4 findings fechados com `git diff --check` limpo; PyYAML ok nos 2 overrides; `git diff --name-only` sem path banido; re-review separado; merge verificado com `git status`.
    - [x] Step 3c (retomada): manager anterior em `1356034` (`fix(anime2): correct rollout manifest details`); manifesto reverificado — 6 flags/11 tokens, 4 flags/8 tokens, default `HUB_EXECUTOR_IMAGE` em `:21`, equivalência das formas de `--executor-env` e distinção do contrato name-only do hub. Prova: PyYAML 2/2, `git diff --check` exit 0, greps no manifesto.
    - [x] Step 3d (retomada): despacho das frentes FIN-W1/FIN-W2 no canal `anime2-otel-final` com nomes `nrv-fin-w1`/`nrv-fin-w2`; announce ids 2 e 3, frentes enviadas em ids 4 e 5; listeners ativos. Prova: `nrv chat wait` com cursor id 5.
@@ -63,7 +91,7 @@
    - [x] Step 3: `git mv` de `otel_poc.rs`/`tests/otel_poc.rs`, `configure(...)` com `AtomicBool`, flags em `src/main.rs`, precedência flag > env.
    - [x] Step 4: feature `otel-mock` com `[[bin]] required-features`.
    - [x] Step 5: suíte sem e com feature, `cargo fmt --check`, `cargo build --release` sem feature sem mock.
-   - [ ] Step 6: commit `feat(otel): promote poc module to opt-in feature` com paths explícitos.
+   - [dropped] Step 6: commit `feat(otel): promote poc module to opt-in feature` com paths explícitos. Motivo: frente já encerrada/mergeada; commit pertence a outra lane e não há evidência dele nesta worktree. Fora do escopo da spec 7.1 — não reabrir.
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
