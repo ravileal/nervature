@@ -88,6 +88,13 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 3. [done] Rename de CI — somente `.github/workflows/ci.yml` → `ci.local.yml`, badge do README atualizado; `release.yml` **preservado** porque os pending publishers da PyPI registraram esse nome de arquivo (OIDC). Provas: `scripts/ci-rename-check.sh` verde (ci.local.yml presente, ci.yml ausente, release.yml intacto, sem refs pendentes, YAML válido); sondas de PyYAML ausente e `git ls-files` falho fecham o gate com EXIT=1. Merge `741b66a`.
 4. [done] Métricas Prometheus — `GET /metrics/prometheus` em texto, reaproveitando `coletar_metrics` sem nova SQL; prefixo `nervature_`, `# TYPE`, labels só de baixa cardinalidade (`status` escapado/ordenado; `destino` omitido por cardinalidade arbitrária); escapes válidos `\\`/`\"`/`\n`; `/metrics` JSON byte-idêntico. Provas: formatter RED 1/6 → GREEN 8/0; rota RED 1/3 → GREEN 4/0; E2E local na porta 18096 com 200 e content-type `text/plain; version=0.0.4; charset=utf-8`; suíte **563/0**; `rustfmt --check` nos arquivos da frente ok (`cargo fmt --check` global falha em 478 diffs pré-existentes com rustfmt 1.9). Merge pendente.
 
+## Front OTel hub anime2 (lane nrv-w1, branch feat/anime2-otel-hub)
+
+- [done] Criar `docker/anime2-hub-otel-override.yml`: override de referência do service `hub` com `--otel-enabled`, `--otel-endpoint` (`${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}`) e `--otel-sample 0.01`, preservando `--db /data/nervature.db`, `--port 8095` e `--executor-image hub-executor:local`. Prova: PyYAML parseia e `command` contém as 6 flags na ordem.
+- [done] Criar `docs/anime2-otel-hub.md`: contrato operacional (flags, endpoint configurável, sampler 0.01, `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT` para o executor, o que NÃO foi feito: backend B, deploy, push). Prova: seções presentes e sem tocar em `src/`.
+- [done] Validar YAML com PyYAML; `bash -n` se houver script. Prova: `yaml.safe_load` ok em 4 composes; `command` = 6 flags (3 originais + 3 OTel), 11 tokens.
+- [done] Commit com paths explíticos `feat(anime2): prepare hub otel override`. Prova: `git show --stat` só com os 3 paths.
+
 ## Regras das frentes
 
 - WS-only no chat de agentes: sem MCP, HTTP/SSE, `correlation_id` ou ack manual. `nrv chat join >> arquivo` é convenção do harness, não da CLI; `wait` é o caminho nativo do agente; `live` fica para humano com TTY.
