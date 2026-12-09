@@ -1,0 +1,91 @@
+//! Helpers do contrato WS nativo para o `nrv chat`.
+//! Nenhum ack, correlation_id ou journal: o `id` do servidor é a ordem.
+
+use serde_json::{json, Value};
+
+pub const CONTRACT_KEYS: [&str; 6] = ["id", "channel", "from", "ts", "type", "payload"];
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub id: i64,
+    pub channel: String,
+    pub from: String,
+    pub ts: String,
+    pub kind: String,
+    pub text: String,
+}
+
+fn string_field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("campo {key} ausente ou não-string"))
+}
+
+/// Entrada aceita pelo handler do hub: `text` no topo, sem `payload`.
+pub fn message_input(text: &str) -> Value {
+    json!({ "type": "msg", "text": text })
+}
+
+/// Saída do hub: exatamente seis chaves, com `payload.text`.
+pub fn parse_message(value: &Value) -> Result<ChatMessage, String> {
+    let object = value.as_object().ok_or("mensagem não é objeto")?;
+    if object.len() != CONTRACT_KEYS.len()
+        || !CONTRACT_KEYS.iter().all(|key| object.contains_key(*key))
+    {
+        return Err(format!(
+            "contrato deve ter exatamente {:?}, recebido {:?}",
+            CONTRACT_KEYS,
+            object.keys().collect::<Vec<_>>()
+        ));
+    }
+    let payload = object
+        .get("payload")
+        .and_then(Value::as_object)
+        .ok_or("payload não é objeto")?;
+    let text = payload
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or("payload.text ausente")?;
+    let id = object
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or("id não é inteiro")?;
+    Ok(ChatMessage {
+        id,
+        channel: string_field(value, "channel")?.to_string(),
+        from: string_field(value, "from")?.to_string(),
+        ts: string_field(value, "ts")?.to_string(),
+        kind: string_field(value, "type")?.to_string(),
+        text: text.to_string(),
+    })
+}
+
+/// `hello`/`error`/`pong` também seguem as seis chaves; este helper apenas
+/// localiza o primeiro objeto com `type` (o `history` chega como array puro).
+pub fn first_object(value: &Value) -> Option<&Value> {
+    if value.is_object() && value.get("type").is_some() {
+        return Some(value);
+    }
+    value
+        .as_array()?
+        .iter()
+        .find(|item| item.is_object() && item.get("type").is_some())
+}
+
+/// Deriva o endpoint WS da base URL HTTP, sem caminho do canal.
+pub fn ws_endpoint(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Endpoint completo do canal, usado pelos subcomandos na Task 2.
+pub fn channel_endpoint(base_url: &str, channel: &str) -> String {
+    format!("{}/agent-chat/{channel}/ws", ws_endpoint(base_url))
+}
