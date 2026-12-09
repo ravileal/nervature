@@ -2,6 +2,10 @@
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
+6. [done] Fix round 1/5 (Task 2 traceparent) — estimador de p99 por nearest-rank nos três modos e re-medição da cauda. Sem merge/deploy/push/produção.
+   - Provas: `bash -n` ok; `POC=off|A|C` exit 0 com 9 requests cada; p99 re-medidos off 0,805 ms / A 1,058 ms / C 1,122 ms; suíte serial `585/0`; relatório público atualizado com todas as métricas dos mesmos runs.
+   - RED medido ANTES do fix: `python3` com `s=[0.740,0.748,0.755,0.765,0.902]` → `old_index 3 old_p99 0.765 max 0.902 nearest_rank_index 4 new_p99 0.902` — o estimador atual descarta o máximo.
+
 5. [done] Task 2 (expansão traceparent) — E2E `off|A|C`, custo computacional e relatório. Sem merge/deploy/push/produção.
    - Provas: `bash -n` ok; `POC=off|A|C` todos exit 0 com 9 requests por modo; suíte serial `585/0`; tabela off/A/C e lista do que ficou sem prova no relatório público.
    - [x] Step 1: modos `off|A|C` no script, proxy apontando para o mock, `trap` limpando hub/mock/Jaeger/tempdir. Prontidão do proxy por TCP para não criar span extra.

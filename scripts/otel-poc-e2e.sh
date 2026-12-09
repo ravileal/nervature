@@ -208,7 +208,7 @@ fi
 python3 - "$MODE" "$TMPDIR/latency.txt" "$TMPDIR/rss.txt" "$TMPDIR/cpu.txt" \
   "$TMPDIR/bodies.txt" "$rss_before" "$rss_before_warm" "$rss_after" \
   "$cpu_before" "$cpu_during" "$cpu_after" "$CLK_TCK" "$warm_ms" "$after_ms" "$REQUESTS" <<'PY'
-import json, re, statistics, sys, urllib.request
+import json, math, re, statistics, sys, urllib.request
 
 (mode, lat_path, rss_path, cpu_path, bodies_path, rss_before, rss_warm,
  rss_after, cpu_before, cpu_during, cpu_after, clk_tck, warm_ms, after_ms,
@@ -216,6 +216,9 @@ import json, re, statistics, sys, urllib.request
 requests = int(requests)
 clk_tck = float(clk_tck)
 samples = [float(line) for line in open(lat_path)]
+# nearest-rank: com n=5 o índice é 4 (o máximo). O estimador anterior usava 3 e descartava a cauda.
+p99_index = math.ceil(0.99 * len(samples)) - 1
+assert p99_index >= int(0.99 * (len(samples) - 1)), "p99 não pode subestimar a cauda"
 bodies = [json.loads(line) for line in open(bodies_path) if line.strip()]
 rss_during = statistics.median(int(line) for line in open(rss_path))
 cpu_ticks = [int(line) for line in open(cpu_path)]
@@ -235,7 +238,7 @@ result = {
     "mode": mode,
     "requests": requests,
     "p50_ms": round(statistics.median(samples) * 1000, 3),
-    "p99_ms": round(sorted(samples)[int(0.99 * (len(samples) - 1))] * 1000, 3),
+    "p99_ms": round(sorted(samples)[p99_index] * 1000, 3),
     "rss_kb": {"antes": int(rss_before), "durante": int(rss_during), "depois": int(rss_after)},
     "cpu_s": {
         "antes": 0.0,
