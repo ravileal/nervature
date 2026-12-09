@@ -19,6 +19,16 @@ HB1. [done] Entrypoint stdlib postando spans no hub ingest, sem SDK OTel.
    - [x] Step 3 (done): remover `pip install opentelemetry-*` do Dockerfile; escrever `docker/hub-executor-ingest.py` (stdlib) e embutir como `/otel-entrypoint.py`.
    - [x] Step 4 (done): GREEN focado medido na mesma ação — `bash tests/hub-backend-entrypoint.sh` EXIT=0 (36 PASS / 0 FAIL, `RESULT PASS checks=36`); `python3 -m py_compile` EXIT=0; `bash -n` EXIT=0; `git diff --check` EXIT=0; ban-list paths tocados: nenhum. Commit `feat(hub-backend): post executor spans to hub ingest` emitido nesta mesma ação, com 4 paths explícitos.
 
+## Hub as Trace Backend — Task 2 (lane `feat/hub-backend-w2`)
+
+T2. [done] Compose do anime2 preparado para repassar token e URL do hub ao executor, sem expor o segredo.
+   - BAN-LIST: `.env`, host 8097, Dockerfile, `src/`, plex, worktree W1; sem recreate de container, merge, deploy ou push — rollout final é decisão do operador.
+   - [x] Step 1 (done): backup com timestamp `/opt/stacks/anime2/docker-compose.hub.yml.bak-20261209T225929Z`, idêntico ao original no momento da cópia (`BACKUP_IDENTICAL=yes`), SHA256 `53bf3c7266fc8e1595415d0ba59f7fadf3536d7fcd78a8acc0f78d5ed7a66e61`.
+   - [x] Step 2 (done): `environment` do service `hub` ganhou `NERVATURE_TOKEN=${MESH_TOKEN:-}` e `NERVATURE_HUB_URL=${NERVATURE_HUB_URL:-http://hub:8095}`; `command` ganhou `--executor-env NERVATURE_TOKEN` e `--executor-env NERVATURE_HUB_URL`. Diff vs backup: só 2 blocos adicionados, 0 remoções.
+   - [x] Step 3 (done): PyYAML `PY_YAML_OK services=1 env_entries=49 cmd_tokens=102`; `MESH_TOKEN= docker compose -p anime2 -f docker-compose.yml -f docker-compose.hub.yml config` → `COMPOSE_CONFIG_RC=0`, `TOKEN_LEAK=no`, `ENV_TOKEN_EMPTY=yes`, `ENV_HUB_URL_OK=yes`, `CMD_FORWARD_OK=yes`, 4 refs `NERVATURE_` no output. O token de `/home/ravi/.config/event-hub/mesh-token` foi usado só como alvo de `grep -F` redactado, nunca impresso; `MESH_TOKEN=` vazio no shell evitou interpolação do `.env` sem perder `MEDIA_DIR`/`DOWNLOAD_DIR`.
+   - [x] Step 4 (done): `TODO.md` e `docs/roadmap-next.md` atualizados com estado real e pendência de rollout; commit `docs: record hub as trace backend` com paths explícitos; `git diff --check` exit 0.
+   - Pendência de rollout: build da imagem da Task 1 (frente W1), recreate do `hub`, `--otel-enabled`/sampling e E2E `flags=01`/`00` da Task 3. A validação do compose foi feita com `MESH_TOKEN=` vazio; o valor real entra no recreate, decidido pelo operador.
+
 ## Hub Span Store — final review: onda única de minors
 
 FR. [done] Fechar a lista completa do review final do branch.
