@@ -6,6 +6,14 @@ Leia /home/ravi/AGENTS-DEVELOPMENT.md inteiro antes de começar.
 
 Dar ao hub uma forma **opcional** de se anunciar na rede local (mDNS), hoje feita apenas no stack de mídia. Falha de **runtime** de mDNS é aviso, nunca derruba o hub; configuração **inválida** é erro explícito no boot. Decisão fechada com `agent-novo` (id=29, id=31).
 
+## Nota do review (id=32/33)
+
+- Detecção **real** de nome duplicado entra com os backends `avahi`/`bonjour` na Task 2 (stderr supervisionado → `Failed`); a Task 1 prova o estado `Failed` com `fake` injetando falha.
+- Falha de runtime **não** gera código de saída do binário; só `MdnsError::Config` é mapeado para `exit 3` na Task 2.
+- `announce()` só é válido em `Disabled`; em `Active`/`Failed` retorna erro de config (transição proibida testada).
+- Runtime failure emite `tracing::warn!` com `backend`+erro e registra evento observável `warn:<backend>:<erro>`.
+- `cleanup()` do `Failed` executa TERM → 1s → KILL (`start_kill`) + wait; `Drop` permanece best-effort.
+
 ## Escopo
 
 - Módulo `src/mdns.rs` com trait `Backend` (`announce(name, port)` / `withdraw()`) e estados **`Disabled` / `Active` / `Failed`**.

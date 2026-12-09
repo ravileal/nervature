@@ -26,6 +26,7 @@ path = "src/bin/nervature-cli.rs"
 [features]
 mdns-avahi = []
 mdns-bonjour = []
+mdns-fake = []
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

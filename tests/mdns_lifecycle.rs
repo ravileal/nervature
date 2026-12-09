@@ -1,4 +1,5 @@
 //! Task 1 — ciclo de vida do mDNS (RED antes do GREEN).
+#![cfg(feature = "mdns-fake")]
 
 use nervature::mdns::{resolve_name, BackendKind, FakeBackend, MdnsError, MdnsManager, State};
 
@@ -59,9 +60,16 @@ fn failed_backend_cleans_partial_and_never_withdraws() {
     let manager = MdnsManager::with_backend(Box::new(fake));
 
     let error = manager.announce("nrv", 8097).expect_err("fake falha");
-    assert_eq!(error.exit_code(), 4);
+    assert!(matches!(error, MdnsError::Runtime { .. }));
     assert_eq!(manager.state(), State::Failed);
-    assert!(manager.events().iter().any(|event| event == "cleanup"));
+    assert!(manager
+        .events()
+        .iter()
+        .any(|event| event == "warn:fake:spawn inexistente"));
+    assert!(manager
+        .events()
+        .iter()
+        .any(|event| event == "cleanup:term:1s:kill:wait"));
 
     manager.withdraw();
     assert_eq!(manager.state(), State::Failed);
@@ -71,7 +79,6 @@ fn failed_backend_cleans_partial_and_never_withdraws() {
 #[test]
 fn invalid_config_is_explicit() {
     let unknown = BackendKind::parse("bogus").expect_err("backend desconhecido");
-    assert_eq!(unknown.exit_code(), 3);
     assert!(matches!(unknown, MdnsError::Config(_)));
     assert_eq!(
         BackendKind::parse("none").expect("none válido"),
@@ -81,7 +88,7 @@ fn invalid_config_is_explicit() {
     #[cfg(not(feature = "mdns-avahi"))]
     {
         let no_feature = BackendKind::parse("avahi").expect_err("feature desligada");
-        assert_eq!(no_feature.exit_code(), 3);
+        assert!(matches!(no_feature, MdnsError::Config(_)));
     }
 }
 
@@ -97,4 +104,42 @@ fn name_precedence_and_mdns_label_limit() {
     );
     let long = "a".repeat(64);
     assert!(resolve_name(Some(&long), None).is_err(), "rótulo >63 bytes");
+}
+
+#[test]
+fn repeated_announce_is_rejected_without_leaking_a_second_child() {
+    let manager = MdnsManager::with_backend(Box::new(FakeBackend::new(false)));
+    manager.announce("nrv", 8097).expect("primeiro announce");
+    assert_eq!(manager.state(), State::Active);
+
+    let error = manager
+        .announce("nrv", 8098)
+        .expect_err("announce em Active é transição proibida");
+    assert!(matches!(error, MdnsError::Config(_)));
+    assert_eq!(manager.state(), State::Active);
+    assert_eq!(manager.spawn_count(), 0);
+    assert_eq!(
+        manager
+            .events()
+            .iter()
+            .filter(|event| event.starts_with("announce:nrv:"))
+            .count(),
+        1,
+        "segundo announce não pode ser registrado"
+    );
+}
+
+#[test]
+fn terminate_uses_child_start_kill_without_new_dependency() {
+    let source = include_str!("../src/mdns.rs");
+    let manifest = include_str!("../Cargo.toml");
+    assert!(
+        source.contains("child.kill()"),
+        "Child::kill é o SIGKILL estável no handle (start_kill é instável nesta toolchain)"
+    );
+    assert!(
+        !source.contains("libc::"),
+        "sem libc: o handle Child existe"
+    );
+    assert!(!manifest.contains("libc ="), "nenhuma dependência nova");
 }

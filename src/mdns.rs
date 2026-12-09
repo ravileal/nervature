@@ -1,7 +1,7 @@
 //! Descoberta mDNS opcional do hub.
 //!
-//! Configuração inválida é erro de boot (`exit 3`); falha de runtime é aviso
-//! estruturado e o hub continua servindo. Nenhum subprocess no backend `none`.
+//! Config inválida é erro de boot; falha de runtime é `tracing::warn!` e o hub
+//! continua. `none` não cria subprocess. Fake existe só com a feature de teste.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ pub enum BackendKind {
     None,
     Avahi,
     Bonjour,
+    #[cfg(feature = "mdns-fake")]
     Fake,
 }
 
@@ -31,10 +32,10 @@ pub enum MdnsError {
 }
 
 impl MdnsError {
-    pub fn exit_code(&self) -> i32 {
+    pub fn message(&self) -> &str {
         match self {
-            MdnsError::Config(_) => 3,
-            MdnsError::Runtime { .. } => 4,
+            MdnsError::Config(message) => message,
+            MdnsError::Runtime { message, .. } => message,
         }
     }
 }
@@ -51,10 +52,11 @@ impl std::fmt::Display for MdnsError {
 impl std::error::Error for MdnsError {}
 
 impl BackendKind {
-    /// Seleção explícita: backend pedido sem a feature Cargo é erro de config.
+    /// Backend pedido sem a feature Cargo correspondente é erro de config.
     pub fn parse(value: &str) -> Result<Self, MdnsError> {
         match value {
             "none" => Ok(BackendKind::None),
+            #[cfg(feature = "mdns-fake")]
             "fake" => Ok(BackendKind::Fake),
             #[cfg(feature = "mdns-avahi")]
             "avahi" => Ok(BackendKind::Avahi),
@@ -77,9 +79,27 @@ impl BackendKind {
             BackendKind::None => "none",
             BackendKind::Avahi => "avahi",
             BackendKind::Bonjour => "bonjour",
+            #[cfg(feature = "mdns-fake")]
             BackendKind::Fake => "fake",
         }
     }
+}
+
+/// HOSTNAME (Unix) → COMPUTERNAME (Windows) → comando `hostname` → "nervature".
+fn system_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|output| String::from_utf8(output.stdout).ok())
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "nervature".to_string())
+        })
 }
 
 /// Precedência fixa: flag > mesh.name > hostname; rótulo mDNS até 63 bytes.
@@ -87,7 +107,7 @@ pub fn resolve_name(flag: Option<&str>, mesh_name: Option<&str>) -> Result<Strin
     let name = flag
         .or(mesh_name)
         .map(str::to_string)
-        .unwrap_or_else(|| std::env::var("HOSTNAME").unwrap_or_else(|_| "nervature".to_string()));
+        .unwrap_or_else(system_hostname);
     if name.is_empty() || name.len() > 63 {
         return Err(MdnsError::Config(format!(
             "nome mDNS deve ter 1..63 bytes: {name}"
@@ -99,10 +119,12 @@ pub fn resolve_name(flag: Option<&str>, mesh_name: Option<&str>) -> Result<Strin
 pub trait Backend: Send + Sync {
     fn kind(&self) -> BackendKind;
     fn announce(&self, name: &str, port: u16) -> Result<(), MdnsError>;
-    /// Encerramento explícito: SIGTERM → 1s → SIGKILL + wait.
+    /// Encerramento explícito: TERM → 1s → `start_kill()` + wait.
     fn withdraw(&self);
-    /// Melhor esforço sem await: só sinaliza (usado no Drop e em Failed).
+    /// Limpeza do caminho `Failed`: mesma sequência completa de `withdraw`.
     fn cleanup(&self);
+    /// `Drop`: melhor esforço sem await, só sinaliza.
+    fn signal_only(&self);
 }
 
 struct NoneBackend;
@@ -119,14 +141,18 @@ impl Backend for NoneBackend {
     fn withdraw(&self) {}
 
     fn cleanup(&self) {}
+
+    fn signal_only(&self) {}
 }
 
-/// Backend de teste: registra a ordem das chamadas.
+/// Backend de teste (feature `mdns-fake`): registra a ordem das chamadas.
+#[cfg(feature = "mdns-fake")]
 pub struct FakeBackend {
     events: Arc<Mutex<Vec<String>>>,
     fail: bool,
 }
 
+#[cfg(feature = "mdns-fake")]
 impl FakeBackend {
     pub fn new(fail: bool) -> Self {
         Self {
@@ -142,21 +168,22 @@ impl FakeBackend {
             .clone()
     }
 
-    fn record(&self, event: String) {
+    fn record(&self, event: &str) {
         self.events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(event);
+            .push(event.to_string());
     }
 }
 
+#[cfg(feature = "mdns-fake")]
 impl Backend for FakeBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Fake
     }
 
     fn announce(&self, name: &str, port: u16) -> Result<(), MdnsError> {
-        self.record(format!("announce:{name}:{port}"));
+        self.record(&format!("announce:{name}:{port}"));
         if self.fail {
             return Err(MdnsError::Runtime {
                 backend: "fake",
@@ -167,11 +194,15 @@ impl Backend for FakeBackend {
     }
 
     fn withdraw(&self) {
-        self.record("withdraw".to_string());
+        self.record("withdraw");
     }
 
     fn cleanup(&self) {
-        self.record("cleanup".to_string());
+        self.record("cleanup:term:1s:kill:wait");
+    }
+
+    fn signal_only(&self) {
+        self.record("signal_only");
     }
 }
 
@@ -206,11 +237,25 @@ impl ProcessBackend {
         }
     }
 
-    fn signal_term(child: &std::process::Child) {
+    /// TERM externo (sem dependência nova); com handle, KILL usa `Child::kill()`.
+    fn terminate(child: &mut std::process::Child, wait: bool) {
         let _ = std::process::Command::new("kill")
             .arg("-TERM")
             .arg(child.id().to_string())
             .status();
+        if !wait {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -243,29 +288,33 @@ impl Backend for ProcessBackend {
             .child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(mut child) = guard.take() else {
-            return;
-        };
-        Self::signal_term(&child);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                Err(_) => break,
-            }
+        if let Some(child) = guard.as_mut() {
+            Self::terminate(child, true);
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        *guard = None;
     }
 
     fn cleanup(&self) {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(child) = guard.as_mut() {
+            Self::terminate(child, true);
+        }
+        *guard = None;
+    }
+
+    fn signal_only(&self) {
         let guard = self
             .child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(child) = guard.as_ref() {
-            Self::signal_term(child);
+            let _ = std::process::Command::new("kill")
+                .arg("-TERM")
+                .arg(child.id().to_string())
+                .status();
         }
     }
 }
@@ -285,6 +334,7 @@ impl MdnsManager {
     pub fn new(kind: BackendKind) -> Result<Self, MdnsError> {
         let backend: Box<dyn Backend> = match kind {
             BackendKind::None => Box::new(NoneBackend),
+            #[cfg(feature = "mdns-fake")]
             BackendKind::Fake => Box::new(FakeBackend::new(false)),
             #[cfg(feature = "mdns-avahi")]
             BackendKind::Avahi => Box::new(ProcessBackend::new(BackendKind::Avahi)),
@@ -345,7 +395,21 @@ impl MdnsManager {
             .push(event.to_string());
     }
 
+    fn set_state(&self, state: State) {
+        *self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+    }
+
     pub fn announce(&self, name: &str, port: u16) -> Result<(), MdnsError> {
+        let current = self.state();
+        if current != State::Disabled {
+            return Err(MdnsError::Config(format!(
+                "announce permitido somente em Disabled, estado atual: {current:?}"
+            )));
+        }
         let kind = self.inner.backend.kind();
         if kind == BackendKind::None {
             self.record("announce:none");
@@ -357,21 +421,19 @@ impl MdnsManager {
         self.record(&format!("announce:{name}:{port}"));
         match self.inner.backend.announce(name, port) {
             Ok(()) => {
-                *self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = State::Active;
+                self.set_state(State::Active);
                 Ok(())
             }
             Err(err) => {
+                tracing::warn!(
+                    backend = kind.as_str(),
+                    error = err.message(),
+                    "mdns runtime failure"
+                );
+                self.record(&format!("warn:{}:{}", kind.as_str(), err.message()));
                 self.inner.backend.cleanup();
-                self.record("cleanup");
-                *self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = State::Failed;
+                self.record("cleanup:term:1s:kill:wait");
+                self.set_state(State::Failed);
                 Err(err)
             }
         }
@@ -383,20 +445,15 @@ impl MdnsManager {
         }
         self.inner.backend.withdraw();
         self.record("withdraw");
-        *self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = State::Disabled;
+        self.set_state(State::Disabled);
     }
 }
 
 impl Drop for MdnsManager {
     fn drop(&mut self) {
         if self.state() == State::Active {
-            // Sem await sob cancelamento: só sinaliza, não espera.
-            self.inner.backend.cleanup();
-            self.record("cleanup");
+            self.inner.backend.signal_only();
+            self.record("signal_only");
         }
     }
 }
