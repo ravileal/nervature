@@ -111,7 +111,8 @@ label, path = sys.argv[1:]
 lines = [line for line in open(path) if "test result:" in line]
 passed = sum(int(re.search(r"(\d+) passed", line).group(1)) for line in lines)
 failed = sum(int(re.search(r"(\d+) failed", line).group(1)) for line in lines)
-expected = {"SEM_FEATURE": (591, 0), "COM_FEATURE": (592, 0)}[label]
+# Baselines acompanham a suíte após o merge do span store.
+expected = {"SEM_FEATURE": (608, 0), "COM_FEATURE": (609, 0)}[label]
 assert (passed, failed) == expected, (label, passed, failed, expected)
 print(f"{label} {passed}/{failed}")
 PY
