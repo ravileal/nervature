@@ -1,0 +1,13 @@
+# Jaeger isolado da POC OTel — NÃO é um stack de produção.
+name: nervature-otel-poc
+
+services:
+  jaeger:
+    image: jaegertracing/all-in-one@sha256:ab6f1a1f0fb49ea08bcd19f6b84f6081d0d44b364b6de148e1798eb5816bacac
+    container_name: otel-poc-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      SPAN_STORAGE_TYPE: memory
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:16686:16686"
