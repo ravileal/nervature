@@ -3,6 +3,8 @@
 
 Stdlib puro. Sem SDK OTel e sem desligamento de provider: os retries são drenados
 sincronicamente antes de devolver o código de saída do runner ao chamador.
+Este entrypoint é o DONO ÚNICO de `nervature.executor.task`: o hub só propaga o
+TRACEPARENT no `docker run`, não cria nem insere esse span.
 O token de mesh vive apenas no header x-mesh-token — nunca em URL, corpo,
 stdout ou stderr.
 """
@@ -25,8 +27,6 @@ SPAN_NAME = "nervature.executor.task"
 SERVICE_NAME = "nervature"
 HEX = frozenset("0123456789abcdef")
 
-DROP_COUNT = 0
-
 
 def _warn(message):
     print("hub-executor-ingest: aviso " + message, file=sys.stderr)
@@ -34,23 +34,28 @@ def _warn(message):
 
 def _drop(reason, count):
     """Conta o descarte sem imprimir token, corpo de resposta ou outro valor sensível."""
-    global DROP_COUNT
-    DROP_COUNT += count
     print(
-        "hub-executor-ingest: drop reason=%s spans=%d total=%d"
-        % (reason, count, DROP_COUNT),
+        "hub-executor-ingest: drop reason=%s spans=%d" % (reason, count),
         file=sys.stderr,
     )
+
+
+def _ingest_disabled(payload):
+    """2xx {"enabled":false,"accepted":0} é descarte, não entrega."""
+    try:
+        return json.loads(payload.decode("utf-8", "replace")).get("enabled") is False
+    except Exception:
+        return False
 
 
 def parse_traceparent(s):
     """W3C `00-<32hex>-<16hex>-<flags>` → dict ou None.
 
     `flags=01` (bit de amostragem ligado) envia o span; `flags=00` não envia.
-    Entrada malformada só avisa: nenhum span é criado nem postado.
+    Entrada vazia/ausente (tracing off) é no-op silencioso. Entrada malformada
+    só avisa: nenhum span é criado nem postado.
     """
-    if not isinstance(s, str):
-        _warn("traceparent malformado: tipo")
+    if not isinstance(s, str) or not s.strip():
         return None
     parts = s.strip().split("-")
     if len(parts) != 4 or parts[0] != "00":
@@ -96,38 +101,60 @@ def build_span(parent, start_ns, duration_ns, status, error_message=None):
 
 
 def post_batch(spans):
-    """POST /trace/spans/ingest com x-mesh-token; True só em resposta 2xx."""
+    """POST /trace/spans/ingest com x-mesh-token; True só em entrega confirmada.
+
+    Qualquer falha (URL sem scheme, header inválido, rede, HTTP) vira drop
+    contado e `False`: o exit code do runner nunca é substituído por um traceback.
+    """
     token = os.environ.get("NERVATURE_TOKEN", "")
     if not token:
         _drop("token_ausente", len(spans))
         return False
     hub_url = os.environ.get("NERVATURE_HUB_URL") or HUB_URL_DEFAULT
-    url = hub_url.rstrip("/") + INGEST_PATH
-    body = json.dumps({"spans": spans}, separators=(",", ":")).encode("utf-8")
 
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        request = urllib.request.Request(
-            url,
-            data=body,
-            method="POST",
-            headers={"Content-Type": "application/json", "x-mesh-token": token},
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
-                if 200 <= response.status < 300:
-                    return True
-                _drop("http_%d" % response.status, len(spans))
-                return False
-        except urllib.error.HTTPError as exc:
-            # 4xx é decisão permanente do hub: não reenvia e não ecoa o corpo.
-            if exc.code < 500:
-                _drop("http_%d" % exc.code, len(spans))
-                return False
-            _warn("ingest falhou (http=%d, tentativa=%d/%d)" % (exc.code, attempt, MAX_ATTEMPTS))
-        except (urllib.error.URLError, OSError, TimeoutError):
-            _warn("ingest indisponível (tentativa=%d/%d)" % (attempt, MAX_ATTEMPTS))
-        if attempt < MAX_ATTEMPTS:
-            time.sleep(BACKOFF_S[attempt - 1])
+    try:
+        url = hub_url.rstrip("/") + INGEST_PATH
+        body = json.dumps({"spans": spans}, separators=(",", ":")).encode("utf-8")
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            request = urllib.request.Request(
+                url,
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json", "x-mesh-token": token},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+                    payload = response.read()
+                    if 200 <= response.status < 300:
+                        if _ingest_disabled(payload):
+                            _drop("ingest_desabilitado", len(spans))
+                            return False
+                        return True
+                    _drop("http_%d" % response.status, len(spans))
+                    return False
+            except urllib.error.HTTPError as exc:
+                # 4xx é decisão permanente do hub: não reenvia e não ecoa o corpo.
+                try:
+                    if exc.code < 500:
+                        _drop("http_%d" % exc.code, len(spans))
+                        return False
+                    _warn(
+                        "ingest falhou (http=%d, tentativa=%d/%d)"
+                        % (exc.code, attempt, MAX_ATTEMPTS)
+                    )
+                finally:
+                    exc.close()
+            except (urllib.error.URLError, OSError, TimeoutError):
+                _warn("ingest indisponível (tentativa=%d/%d)" % (attempt, MAX_ATTEMPTS))
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(BACKOFF_S[attempt - 1])
+    except Exception as exc:
+        # ValueError de URL/header e qualquer outra exceção de urllib são drops:
+        # o runner já terminou e seu exit code precisa chegar ao chamador.
+        _warn("ingest exceção (%s)" % type(exc).__name__)
+        _drop("ingest_excecao", len(spans))
+        return False
 
     _drop("retries_esgotados", len(spans))
     return False

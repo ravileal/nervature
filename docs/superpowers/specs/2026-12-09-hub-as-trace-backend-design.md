@@ -6,6 +6,8 @@ Leia /home/ravi/AGENTS-DEVELOPMENT.md inteiro antes de começar.
 
 Fazer o próprio hub Nervature armazenar os spans do executor, sem backend externo. O hub já tem `spans`, `POST /trace/spans/ingest`, `/trace/<id>/spans` e `/trace/<id>/wide`; falta o executor escrever nesse endpoint em vez de exportar OTLP para `otel-collector:4317`.
 
+**Dono único (ruling do controller):** o entrypoint do executor cria e posta `nervature.executor.task`. O hub apenas gera e propaga o `TRACEPARENT` no `docker run`; **não** cria nem insere esse span. Se hub e entrypoint escreverem, o trace fica com spans duplicados e `/wide` soma `phases_ms.executor` duas vezes.
+
 ## Approaches
 
 - **A — ingest JSON (escolhida):** entrypoint do executor lê `TRACEPARENT`, mede o runner e posta um lote em `POST /trace/spans/ingest` com `x-mesh-token`. Reaproveita o contrato existente, não abre porta nova e permite remover o SDK OTLP da imagem.
@@ -28,6 +30,8 @@ Tempo/Jaeger/Collector, push de imagem, deploy no host 8097, edição no plex, U
 
 - Imagem `hub-executor:local-otel` reconstruída sem dependências OTel, menor que a atual (~641 MiB).
 - Executor com `TRACEPARENT flags=01` gera linha em `spans` com mesmo `trace_id` e `parent_id` correto; `flags=00` não gera linha.
+- `POST /run` real gera **exatamente um** `nervature.executor.task` por run em `/spans`, no DB e em `/wide`; nenhum span é escrito pelo hub no ato do `docker run`.
 - Token nunca em query/stdout/stderr; `401` sem token é tratado como drop com aviso sem valor.
+- `TRACEPARENT` vazio é no-op silencioso; URL sem scheme e header inválido viram drop contado sem alterar o exit code do runner.
 - `GET /trace/<trace_id>/spans` e `/wide` no hub retornam o span do executor com duração e status reais.
 - Suíte verde, `bash -n`, validação de YAML e E2E local.

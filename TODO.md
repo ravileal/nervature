@@ -1,5 +1,15 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Review whole-branch — hub-backend: dono único do span do executor (lane `feat/hub-backend`, HEAD `c7f7727`)
+
+RB. [in progress] Corrigir os findings do review sem merge, push, deploy, recreate ou produção.
+   - Ruling do controller: o **executor é o dono único** de `nervature.executor.task` via `POST /trace/spans/ingest`. O hub não cria nem insere esse span no `docker run`. Risco se errado: spans duplicados no trace e `phases_ms.executor` dobrado em `/wide`.
+   - BAN-LIST: `main`, `develop`, push, deploy, plex, host 8097, recreate de container, porta nova, backend externo, `.env`.
+   - [x] Step 1 (done): escrever testes focados que falham antes do fix: (a) `/run` não pode gravar span `nervature.executor.task`; (b) entrypoint sobrevive a URL/header inválidos e a `TRACEPARENT` vazio sem aviso de malformado; (c) resposta 2xx `{"enabled":false,"accepted":0}` conta como drop; (d) E2E pelo `/run` real prova exatamente um span de executor por run.
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore_ingest ingest_and_executor_child_cover_all_states` EXIT=101; test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s; primeiro failing: thread 'ingest_and_executor_child_cover_all_states' (892176) panicked at tests/spanstore_ingest.rs:225:5:. Primeira tentativa inválida (tabela `spans` ainda não criada) corrigida no helper do teste antes de re-medir. Registrado no TODO na mesma ação. Entrypoint RED na mesma ação: `bash -n` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=1 (45 PASS / 8 FAIL). E2E RED na mesma ação: `bash -n scripts/hub-backend-e2e.sh` EXIT=0; `bash scripts/hub-backend-e2e.sh` EXIT=1 (falha no /run real, span duplicado).
+   - [x] Step 3 (done): GREEN — remover criação/insert do hub, endurecer `post_batch`, tratar `TRACEPARENT` vazio, atualizar spec/plano/comentários/docs.
+   - [x] Step 4 (done): GREEN focado 1/0 (Rust) e 53 PASS/0 FAIL (entrypoint); suíte completa 608/0 e 609/0 com `otel-mock`; E2E real `/run` `run_task_spans=1 run_trace_spans=1`; `git diff --check`, `bash -n` e `py_compile` EXIT=0; self-review do diff; relatório em `docs/superpowers/reports/2026-12-09-hub-backend-fix.md`.
+
 ## Hub as Trace Backend — Task 3: integração, build, E2E e fechamento (lane `feat/hub-backend`)
 
 H3. [in progress] Integrar as duas frentes e fechar o backend de traces sem tocar em produção.

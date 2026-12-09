@@ -107,10 +107,11 @@ class Handler(BaseHTTPRequestHandler):
             ctl = {}
         n = sum(1 for _ in open(LOG))
         code = 500 if n <= int(ctl.get("fail_first", 0)) else int(ctl.get("status", 202))
+        payload = str(ctl.get("body", "ok")).encode("utf-8")
         self.send_response(code)
-        self.send_header("Content-Length", "2")
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(b"ok")
+        self.wfile.write(payload)
 
     def log_message(self, *args):
         pass
@@ -136,10 +137,11 @@ pass "hub falso subiu em porta dinamica"
 
 run_case() {
   local name="$1" tp="$2" token="$3" code="$4"
+  local url="${HUB_URL_OVERRIDE:-http://127.0.0.1:$PORT}"
   shift 4
   : > "$LOG"
   TRACEPARENT="$tp" NERVATURE_TOKEN="$token" \
-    NERVATURE_HUB_URL="http://127.0.0.1:$PORT" \
+    NERVATURE_HUB_URL="$url" \
     FAKE_RUNNER_CODE="$code" PATH="$TMP/bin:$PATH" \
     "$REAL_PY" "$PY" "$@" > "$TMP/$name.out" 2> "$TMP/$name.err"
   printf '%d' "$?" > "$TMP/$name.rc"
@@ -253,6 +255,40 @@ PY
 if [ $? -eq 0 ]; then pass "unauthorized: uma tentativa, sem retry"; else fail "unauthorized: $(printf '%s' "$out" | tail -1)"; fi
 assert_grep "unauthorized: drop contado" "http_401" "$TMP/unauthorized.err"
 no_leak unauthorized
+
+# TRACEPARENT vazio (tracing off) — no-op silencioso: runner roda, nenhum POST, nenhum aviso.
+run_case empty_tp "" "$TOKEN" 0
+assert_eq "empty_tp: exit do runner" "$(cat "$TMP/empty_tp.rc")" "0"
+if [ -s "$LOG" ]; then fail "empty_tp: POST indevido ao hub"; else pass "empty_tp: nenhum POST ao hub"; fi
+assert_not_grep "empty_tp: sem aviso de malformado" "malformado" "$TMP/empty_tp.err"
+assert_not_grep "empty_tp: nenhum aviso" "aviso" "$TMP/empty_tp.err"
+assert_grep "empty_tp: runner executado" "RUNNER_ARGS=/runner.py" "$TMP/empty_tp.out"
+
+# URL sem scheme — ValueError não pode matar o entrypoint; exit do runner é preservado.
+HUB_URL_OVERRIDE="sem-scheme"
+run_case bad_url "00-$TRACE-$PARENT-01" "$TOKEN" 7
+HUB_URL_OVERRIDE=""
+assert_eq "bad_url: exit do runner" "$(cat "$TMP/bad_url.rc")" "7"
+if [ -s "$LOG" ]; then fail "bad_url: POST indevido ao hub"; else pass "bad_url: nenhum POST ao hub"; fi
+assert_grep "bad_url: drop contado" "drop reason=ingest_excecao" "$TMP/bad_url.err"
+no_leak bad_url
+
+# Header inválido (token com newline) — mesma regra, sem imprimir o valor.
+BAD_TOKEN="token-invalido
+com-newline"
+run_case bad_header "00-$TRACE-$PARENT-01" "$BAD_TOKEN" 7
+assert_eq "bad_header: exit do runner" "$(cat "$TMP/bad_header.rc")" "7"
+if [ -s "$LOG" ]; then fail "bad_header: POST indevido ao hub"; else pass "bad_header: nenhum POST ao hub"; fi
+assert_grep "bad_header: drop contado" "drop reason=ingest_excecao" "$TMP/bad_header.err"
+assert_not_grep "bad_header: valor sensivel ausente" "token-invalido" "$TMP/bad_header.err"
+assert_not_grep "bad_header: valor sensivel ausente no stdout" "token-invalido" "$TMP/bad_header.out"
+
+# 2xx {"enabled":false,"accepted":0} — hub desligado é drop, não entrega.
+printf '{"fail_first":0,"status":200,"body":"{\\"enabled\\":false,\\"accepted\\":0}"}' > "$CTL"
+run_case ingest_disabled "00-$TRACE-$PARENT-01" "$TOKEN" 0
+assert_eq "ingest_disabled: exit do runner" "$(cat "$TMP/ingest_disabled.rc")" "0"
+assert_grep "ingest_disabled: drop contado" "drop reason=ingest_desabilitado" "$TMP/ingest_disabled.err"
+no_leak ingest_disabled
 
 # -------------------------------------------------------------- DEPOIS ---------
 if [ "$FAILED" -ne 0 ]; then
