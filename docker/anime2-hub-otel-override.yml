@@ -1,0 +1,29 @@
+# Compose de REFERÊNCIA — NÃO aplicar em produção nesta task.
+# Override do service `hub` da stack anime2 para habilitar OTel no processo do hub.
+# Uso (quando autorizado): docker compose -p anime2 -f docker-compose.yml \
+#   -f docker-compose.hub.yml -f docker/anime2-hub-otel-override.yml \
+#   up -d --no-deps --force-recreate hub
+#
+# Flags originais preservadas: --db, --port, --executor-image (tag local inalterada).
+# Adicionadas: --otel-enabled, --otel-endpoint, --otel-sample.
+# O endpoint é configurável por OTEL_EXPORTER_OTLP_ENDPOINT (default local para POC).
+# O hub NÃO repassa o endpoint ao executor: ele injeta só TRACEPARENT no container.
+# Para o SDK do executor exportar, a stack real deve acrescentar
+#   --executor-env OTEL_EXPORTER_OTLP_ENDPOINT=<endpoint do coletor>
+# (isso é frente separada; este arquivo não mexe na imagem do executor).
+# Nada foi aplicado a /opt/stacks; nenhuma imagem foi buildada, pushada ou recreada.
+services:
+  hub:
+    image: nervature:local
+    command:
+      - --db
+      - /data/nervature.db
+      - --port
+      - "8095"
+      - --executor-image
+      - hub-executor:local
+      - --otel-enabled
+      - --otel-endpoint
+      - ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
+      - --otel-sample
+      - "0.01"
