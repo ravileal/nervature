@@ -2,6 +2,10 @@
 
 ## Integração OTel (branch `feat/otel-integration`)
 
+6. [done] Fix round 1/5 (Task 3) — gate de verificação não vacuo e documentação do endpoint do executor. Sem merge/deploy/push/produção/containers novos.
+   - Provas: `bash -n` ok; script completo `YAML_OK`, `DOCKERFILE_OK`, `STACKS_OK`, `CONTAINERS_OK`, `SEM_FEATURE 591/0`, `COM_FEATURE 592/0`, `OK`; sonda com Dockerfile sem corpo → exit 1; sonda com `STACKS_ROOT` inexistente → exit 1.
+   - RED medido ANTES do fix: (1) Dockerfile sem corpo Python ainda casava `TRACEPARENT` (`RED_1`); (2) `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT` ausente nos dois artefatos (`RED_2`); (3) `STACKS_OK` com paths de stack inexistentes (`RED_3`).
+
 5. [done] Task 3 — artefatos do executor, script de verificação e fechamento A+C. Sem merge/deploy/push/produção/containers novos.
    - Provas: `bash -n scripts/otel-integration-check.sh` ok; script completo → `YAML_OK`, `DOCKERFILE_OK`, `STACKS_OK`, `CONTAINERS_OK`, `SEM_FEATURE 591/0`, `COM_FEATURE 592/0`, `OK`.
    - RED medido durante a verificação: primeira execução do script reportou `COM_FEATURE 591/0` (esperado 592/0) porque a chamada não passava `--features otel-mock`; corrigida a invocação e re-medida.

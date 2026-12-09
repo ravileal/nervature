@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CARGO="${CARGO:-cargo}"
+STACKS_ROOT="${STACKS_ROOT:-/opt/stacks}"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
@@ -28,30 +29,66 @@ assert "hub-executor:local-otel" in command, f"tag não trocada: {command}"
 print("YAML_OK")
 PY
 
-# 2. Dockerfile de referência: derivado da imagem atual, com SDK e contexto W3C.
-DOCKERFILE="docker/Dockerfile.hub-executor-otel"
-grep -q '^FROM hub-executor:local' "$DOCKERFILE" || fail "Dockerfile não deriva de hub-executor:local"
-grep -q 'opentelemetry-sdk' "$DOCKERFILE" || fail "SDK OTel ausente no Dockerfile"
-grep -q 'TRACEPARENT' "$DOCKERFILE" || fail "leitura de TRACEPARENT ausente"
-grep -q 'nervature.executor.task' "$DOCKERFILE" || fail "span filho ausente"
-grep -q '"service.name": "nervature"' "$DOCKERFILE" || fail "service name ausente"
-grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT' "$DOCKERFILE" || fail "endpoint OTLP ausente"
+# 2. Dockerfile: comentários não contam. Cada marcador precisa estar em código.
+check_dockerfile() {
+  local file="$1"
+  local body
+  body="$(grep -v '^[[:space:]]*#' "$file")"
+  local marker
+  for marker in \
+    'FROM hub-executor:local' \
+    'opentelemetry-sdk' \
+    'TRACEPARENT' \
+    'nervature.executor.task' \
+    '"service.name": "nervature"' \
+    'OTEL_EXPORTER_OTLP_ENDPOINT'; do
+    grep -qF -- "$marker" <<<"$body" || return 1
+  done
+}
+
+DOCKERFILE="${DOCKERFILE:-docker/Dockerfile.hub-executor-otel}"
+check_dockerfile "$DOCKERFILE" || fail "Dockerfile sem marcadores de código obrigatórios"
+# A documentação do endpoint é comentário de propósito: o hub só injeta TRACEPARENT.
+grep -qF -- '--executor-env OTEL_EXPORTER_OTLP_ENDPOINT' "$DOCKERFILE" \
+  || fail "documentação de --executor-env ausente no Dockerfile"
+grep -qF -- '--executor-env OTEL_EXPORTER_OTLP_ENDPOINT' docker/docker-compose.hub-otel.yml \
+  || fail "documentação de --executor-env ausente no compose"
+
+# Sonda: sem o corpo Python, a validação precisa falhar (comentários não bastam).
+awk '
+  /^RUN cat > \/otel-entrypoint.py/ { skip = 1; next }
+  skip && /^PY$/ { skip = 0; next }
+  !skip { print }
+' "$DOCKERFILE" >"$TMPDIR/Dockerfile.sem-corpo"
+if check_dockerfile "$TMPDIR/Dockerfile.sem-corpo"; then
+  fail "sonda: Dockerfile sem corpo Python passou na validação"
+fi
 echo DOCKERFILE_OK
 
-# 3. /opt/stacks intacto: nenhum marcador desta task nos arquivos reais, nem no diff local.
-for stack_file in \
-  /opt/stacks/anime2/setup.sh \
-  /opt/stacks/anime2/docker-compose.hub.yml \
-  /opt/stacks/plex/docker-compose.hub.yml; do
-  [ -f "$stack_file" ] || continue
-  if grep -qiE 'hub-executor:local-otel|TRACEPARENT|nervature\.executor\.task' "$stack_file"; then
-    fail "stack tocado por esta task: $stack_file"
+# 3. /opt/stacks intacto: paths obrigatórios e nenhum marcador desta task.
+check_stacks() {
+  local root="$1"
+  local stack_file
+  for stack_file in \
+    "$root/anime2/setup.sh" \
+    "$root/anime2/docker-compose.hub.yml" \
+    "$root/plex/docker-compose.hub.yml"; do
+    [ -f "$stack_file" ] || return 1
+    if grep -qiE 'hub-executor:local-otel|TRACEPARENT|nervature\.executor\.task' "$stack_file"; then
+      return 1
+    fi
+  done
+  if git -C "$root/anime2" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    local stack_diff
+    stack_diff="$(git -C "$root/anime2" diff -- setup.sh docker-compose.hub.yml \
+      | grep -iE 'traceparent|local-otel|nervature\.executor\.task' || true)"
+    [ -z "$stack_diff" ] || return 1
   fi
-done
-if git -C /opt/stacks/anime2 rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  stack_diff="$(git -C /opt/stacks/anime2 diff -- setup.sh docker-compose.hub.yml \
-    | grep -iE 'traceparent|local-otel|nervature\.executor\.task' || true)"
-  [ -z "$stack_diff" ] || fail "diff OTel em /opt/stacks/anime2: $stack_diff"
+}
+
+check_stacks "$STACKS_ROOT" || fail "stacks ausentes ou tocados por esta task: $STACKS_ROOT"
+if check_stacks "$TMPDIR/stack-inexistente"; then
+  fail "sonda: paths de stack inexistentes passaram na validação"
 fi
 echo STACKS_OK
 
