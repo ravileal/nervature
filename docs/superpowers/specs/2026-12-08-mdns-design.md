@@ -9,10 +9,10 @@ Dar ao hub uma forma **opcional** de se anunciar na rede local (mDNS), hoje feit
 ## Nota do review (id=32/33)
 
 - Detecção **real** de nome duplicado entra com os backends `avahi`/`bonjour` na Task 2 (stderr supervisionado → `Failed`); a Task 1 prova o estado `Failed` com `fake` injetando falha.
-- Falha de runtime **não** gera código de saída do binário; só `MdnsError::Config` é mapeado para `exit 3` na Task 2.
-- `announce()` só é válido em `Disabled`; em `Active`/`Failed` retorna erro de config (transição proibida testada).
+- Falha de runtime **não** gera código de saída do binário; só `MdnsError::Config` (seleção/build) é mapeado para `exit 3` na Task 2. `MdnsError::InvalidState` e `MdnsError::Runtime` viram `tracing::warn!`, nunca abortam boot.
+- `announce()` só é válido em `Disabled`; em `Active`/`Failed` retorna `InvalidState` com warn (transição proibida testada), não `exit 3`.
 - Runtime failure emite `tracing::warn!` com `backend`+erro e registra evento observável `warn:<backend>:<erro>`.
-- `cleanup()` do `Failed` executa TERM → 1s → KILL (`start_kill`) + wait; `Drop` permanece best-effort.
+- `cleanup()` do `Failed` executa TERM → 1s → KILL (`Child::kill()`, SIGKILL estável; `start_kill` é instável nesta toolchain) + wait; `Drop` permanece best-effort.
 
 ## Escopo
 
@@ -23,7 +23,7 @@ Dar ao hub uma forma **opcional** de se anunciar na rede local (mDNS), hoje feit
   - `fake` (injeção em teste) — registra `announce`/`withdraw` e a ordem das chamadas.
 - **Configuração:** `--mdns-backend <none|avahi|bonjour>` (default `none`) e `--mdns-name <nome>` com precedência **flag > `mesh.name` > hostname**; validar rótulo mDNS (≤63 bytes) e logar o nome escolhido.
 - **Porta:** anunciar `listener.local_addr().port()`, não `--port` (com `--port 0` o anúncio estaria errado). Ordem no boot: `bind → announce → serve`; se `announce` falhar, `serve` segue com o listener.
-- **Ciclo de vida:** `withdraw()` explícito no shutdown — `start_kill` (SIGTERM) → timeout 1s → `kill` (SIGKILL) + `wait`; `Drop` só sinaliza best-effort (sem `await` sob cancelamento). `withdraw()` só de `Active`; `Failed` limpa o subprocess parcial com kill/wait, não chama `withdraw()`, sem retry nesta frente.
+- **Ciclo de vida:** `withdraw()` explícito no shutdown — `kill -TERM` no pid (sem dependência nova) → timeout 1s → `Child::kill()` (SIGKILL) + `wait`; `Drop` só sinaliza best-effort (sem `await` sob cancelamento). `withdraw()` só de `Active`; `Failed` limpa o subprocess parcial com kill/wait, não chama `withdraw()`, sem retry nesta frente.
 - **Distinção config vs runtime:** backend pedido sem a feature Cargo correspondente é **erro de config (`exit 3`)**, deterministicamente corrigível no build; falha de runtime (binário ausente, `spawn`, avahi ocupado) é `tracing::warn!` estruturado com `backend` + erro e o hub continua. Nome duplicado na LAN vira `Failed` + warn, **sem sufixo automático** (sufixo esconderia a colisão real).
 - Feature flags Cargo opcionais (`mdns-avahi`, `mdns-bonjour`); build padrão não exige ferramenta do sistema.
 - `/health` inalterado; observabilidade extra em `/status` fica para frente separada.

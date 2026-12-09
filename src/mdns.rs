@@ -25,6 +25,8 @@ pub enum State {
 #[derive(Debug)]
 pub enum MdnsError {
     Config(String),
+    /// Estado inválido para a operação: aviso, nunca `exit 3`.
+    InvalidState(String),
     Runtime {
         backend: &'static str,
         message: String,
@@ -35,6 +37,7 @@ impl MdnsError {
     pub fn message(&self) -> &str {
         match self {
             MdnsError::Config(message) => message,
+            MdnsError::InvalidState(message) => message,
             MdnsError::Runtime { message, .. } => message,
         }
     }
@@ -44,6 +47,7 @@ impl std::fmt::Display for MdnsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MdnsError::Config(message) => write!(f, "config: {message}"),
+            MdnsError::InvalidState(message) => write!(f, "invalid-state: {message}"),
             MdnsError::Runtime { backend, message } => write!(f, "runtime[{backend}]: {message}"),
         }
     }
@@ -404,23 +408,31 @@ impl MdnsManager {
     }
 
     pub fn announce(&self, name: &str, port: u16) -> Result<(), MdnsError> {
+        let kind = self.inner.backend.kind();
         let current = self.state();
         if current != State::Disabled {
-            return Err(MdnsError::Config(format!(
+            // Erro de programação: aviso, nunca `exit 3`.
+            let err = MdnsError::InvalidState(format!(
                 "announce permitido somente em Disabled, estado atual: {current:?}"
-            )));
+            ));
+            tracing::warn!(
+                backend = kind.as_str(),
+                error = err.message(),
+                "mdns invalid state"
+            );
+            self.record(&format!("warn:{}:{}", kind.as_str(), err.message()));
+            return Err(err);
         }
-        let kind = self.inner.backend.kind();
         if kind == BackendKind::None {
             self.record("announce:none");
             return Ok(());
         }
-        if matches!(kind, BackendKind::Avahi | BackendKind::Bonjour) {
-            self.inner.spawns.fetch_add(1, Ordering::SeqCst);
-        }
         self.record(&format!("announce:{name}:{port}"));
         match self.inner.backend.announce(name, port) {
             Ok(()) => {
+                if matches!(kind, BackendKind::Avahi | BackendKind::Bonjour) {
+                    self.inner.spawns.fetch_add(1, Ordering::SeqCst);
+                }
                 self.set_state(State::Active);
                 Ok(())
             }

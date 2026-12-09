@@ -1,7 +1,9 @@
 //! Task 1 — ciclo de vida do mDNS (RED antes do GREEN).
-#![cfg(feature = "mdns-fake")]
+//! Testes que não usam fake rodam no `cargo test` padrão; os de fake com a feature.
 
-use nervature::mdns::{resolve_name, BackendKind, FakeBackend, MdnsError, MdnsManager, State};
+#[cfg(feature = "mdns-fake")]
+use nervature::mdns::FakeBackend;
+use nervature::mdns::{resolve_name, Backend, BackendKind, MdnsError, MdnsManager, State};
 
 #[test]
 fn none_is_disabled_and_never_spawns() {
@@ -26,6 +28,7 @@ fn none_is_disabled_and_never_spawns() {
     assert!(!manager.events().iter().any(|event| event == "withdraw"));
 }
 
+#[cfg(feature = "mdns-fake")]
 #[test]
 fn fake_records_announce_then_single_withdraw() {
     let fake = FakeBackend::new(false);
@@ -54,6 +57,7 @@ fn fake_records_announce_then_single_withdraw() {
     assert!(!manager.events().iter().any(|event| event == "cleanup"));
 }
 
+#[cfg(feature = "mdns-fake")]
 #[test]
 fn failed_backend_cleans_partial_and_never_withdraws() {
     let fake = FakeBackend::new(true);
@@ -106,6 +110,7 @@ fn name_precedence_and_mdns_label_limit() {
     assert!(resolve_name(Some(&long), None).is_err(), "rótulo >63 bytes");
 }
 
+#[cfg(feature = "mdns-fake")]
 #[test]
 fn repeated_announce_is_rejected_without_leaking_a_second_child() {
     let manager = MdnsManager::with_backend(Box::new(FakeBackend::new(false)));
@@ -115,7 +120,7 @@ fn repeated_announce_is_rejected_without_leaking_a_second_child() {
     let error = manager
         .announce("nrv", 8098)
         .expect_err("announce em Active é transição proibida");
-    assert!(matches!(error, MdnsError::Config(_)));
+    assert!(matches!(error, MdnsError::InvalidState(_)));
     assert_eq!(manager.state(), State::Active);
     assert_eq!(manager.spawn_count(), 0);
     assert_eq!(
@@ -129,8 +134,42 @@ fn repeated_announce_is_rejected_without_leaking_a_second_child() {
     );
 }
 
+struct FailingProcessBackend;
+
+impl Backend for FailingProcessBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Avahi
+    }
+
+    fn announce(&self, _name: &str, _port: u16) -> Result<(), MdnsError> {
+        Err(MdnsError::Runtime {
+            backend: "avahi",
+            message: "spawn failed".to_string(),
+        })
+    }
+
+    fn withdraw(&self) {}
+
+    fn cleanup(&self) {}
+
+    fn signal_only(&self) {}
+}
+
 #[test]
-fn terminate_uses_child_start_kill_without_new_dependency() {
+fn failed_spawn_does_not_count_as_a_spawn() {
+    let manager = MdnsManager::with_backend(Box::new(FailingProcessBackend));
+    let error = manager.announce("nrv", 8097).expect_err("spawn falha");
+    assert!(matches!(error, MdnsError::Runtime { .. }));
+    assert_eq!(manager.spawn_count(), 0, "spawn falho não pode contar");
+    assert_eq!(manager.state(), State::Failed);
+    assert!(manager
+        .events()
+        .iter()
+        .any(|event| event == "warn:avahi:spawn failed"));
+}
+
+#[test]
+fn terminate_uses_child_kill_without_new_dependency() {
     let source = include_str!("../src/mdns.rs");
     let manifest = include_str!("../Cargo.toml");
     assert!(
