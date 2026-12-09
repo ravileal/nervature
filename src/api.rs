@@ -1347,7 +1347,7 @@ pub(crate) async fn ingest_event_local(
     skip_hmac: bool,
     idempotency_override: Option<&str>,
 ) -> (StatusCode, Json<Value>) {
-    let poc_span = crate::otel_poc::ingest_event_span().unwrap_or_else(tracing::Span::none);
+    let poc_span = crate::otel::ingest_event_span().unwrap_or_else(tracing::Span::none);
     async move {
         let signature = headers
             .get("X-Signature")
@@ -1671,7 +1671,7 @@ async fn get_trace(
     State(state): State<AppState>,
     Query(f): Query<FiltroTrace>,
 ) -> impl IntoResponse {
-    let poc_span = crate::otel_poc::get_trace_span().unwrap_or_else(tracing::Span::none);
+    let poc_span = crate::otel::get_trace_span().unwrap_or_else(tracing::Span::none);
     async move {
         // Exatamente UMA ancora por consulta: aceitar varias misturaria traces de titulos
         // diferentes numa resposta so', e o usuario nao saberia qual linha veio de qual.

@@ -1,5 +1,17 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Integração OTel (branch `feat/otel-integration`)
+
+1. [done] Task 1 — módulo `otel`, flags e mock feature-gated. Sem backend/container/deploy/push/produção.
+   - Provas: suíte sem feature `589/0`, com `--features otel-mock` `590/0`; `cargo test --test otel` 11/0; `cargo test --lib` 139/0; `cargo build --release` sem mock e `--bin otel-poc-mock` sem feature falha com `requires the features: otel-mock`; fmt ok nos arquivos novos, sem diffs novos em `api.rs`/`proxy_server.rs`.
+   - [x] Step 1: testes RED para precedência flag > env, `configure(false)` sem propagator/exporter, `configure(true, None, …)` sem `with_endpoint`, sample inválido → 0.01 e `traceparent_pair`. Prova: falha medida antes do GREEN.
+   - [x] Step 2: confirmar RED e registrar no TODO na mesma ação.
+   - RED medido ANTES da implementação: `cargo test --test otel_poc` → `error[E0432]: unresolved import nervature::otel` (módulo e API novos ainda não existem).
+   - [x] Step 3: `git mv` de `otel_poc.rs`/`tests/otel_poc.rs`, `configure(...)` com `AtomicBool`, flags em `src/main.rs`, precedência flag > env.
+   - [x] Step 4: feature `otel-mock` com `[[bin]] required-features`.
+   - [x] Step 5: suíte sem e com feature, `cargo fmt --check`, `cargo build --release` sem feature sem mock.
+   - [ ] Step 6: commit `feat(otel): promote poc module to opt-in feature` com paths explícitos.
+
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
 7. [done] Onda única do review final — hash stale no TODO, reset do propagator no drop do guard, teste do caminho composto strip+inject e CPU amostrado depois do warmup. Sem merge/deploy/push/produção.

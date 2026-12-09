@@ -145,6 +145,18 @@ struct Args {
     #[arg(long = "proxy-config", default_value = "")]
     proxy_config: String,
 
+    /// Habilita OpenTelemetry (ou `NERVATURE_OTEL_POC=1`).
+    #[arg(long, default_value_t = false)]
+    otel_enabled: bool,
+
+    /// Endpoint OTLP gRPC: vence `OTEL_EXPORTER_OTLP_ENDPOINT` e `NERVATURE_OTEL_ENDPOINT`.
+    #[arg(long)]
+    otel_endpoint: Option<String>,
+
+    /// Razão do sampler head-based: vence `NERVATURE_OTEL_SAMPLE` (padrão 0.01).
+    #[arg(long)]
+    otel_sample: Option<String>,
+
     /// Mesh node name (enables mesh when set together with mesh identity settings).
     #[arg(long = "mesh-name", default_value = "")]
     mesh_name: String,
@@ -188,19 +200,20 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // POC opt-in: com a variável ausente o subscriber segue exatamente como hoje.
-    let poc_guard = if nervature::otel_poc::enabled() {
-        Some(nervature::otel_poc::init()?)
-    } else {
+    let args = Args::parse();
+
+    // Opt-in: flag vence env; sem opt-in o subscriber segue exatamente como hoje.
+    let otel_enabled = nervature::otel::resolve_enabled(args.otel_enabled);
+    let otel_endpoint = nervature::otel::resolve_endpoint(args.otel_endpoint.as_deref());
+    let otel_sample = nervature::otel::resolve_sample(args.otel_sample.as_deref());
+    let otel_guard = nervature::otel::configure(otel_enabled, otel_endpoint, otel_sample)?;
+    if otel_guard.is_none() {
         tracing_subscriber::fmt()
             .with_env_filter(
                 EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
             )
             .init();
-        None
-    };
-
-    let args = Args::parse();
+    }
 
     // Diretorio dos commands do executor: a flag vence e a variavel HUB_EXECUTOR_SCRIPTS e' o
     // canal do compose. O env existe por compatibilidade — uma image ANTIGA do hub nao conhece a
@@ -924,8 +937,8 @@ async fn main() -> Result<()> {
     let returned = db::recover_delivering(&pool).await.unwrap_or(0);
     info!("encerrando: {} deliveries returned para pending", returned);
 
-    // `PocGuard::drop()` faz o flush, inclusive em retornos antecipados por `?`.
-    drop(poc_guard);
+    // `OtelGuard::drop()` faz o flush, inclusive em retornos antecipados por `?`.
+    drop(otel_guard);
 
     Ok(())
 }

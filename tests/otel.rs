@@ -6,8 +6,9 @@ use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::db;
 use nervature::mesh;
-use nervature::otel_poc::{
-    enabled, endpoint, inject_current, resource_service_name, sampler_ratio, service_name,
+use nervature::otel::{
+    configure, enabled, endpoint, inject_current, resolve_enabled, resolve_endpoint,
+    resolve_sample, resource_service_name, sampler_ratio, service_name, traceparent_pair,
 };
 use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
@@ -25,6 +26,7 @@ use tracing_subscriber::{
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+static OTEL_STATE_LOCK: Mutex<()> = Mutex::new(());
 
 fn with_envs<F: FnOnce()>(pairs: &[(&str, Option<&str>)], test: F) {
     let _guard = ENV_LOCK
@@ -53,13 +55,33 @@ fn with_env<F: FnOnce()>(key: &str, value: Option<&str>, test: F) {
     with_envs(&[(key, value)], test);
 }
 
+/// Serializa os testes que mexem no estado global do OTel; cada um configura e desfaz.
+fn with_configured<F: FnOnce()>(on: bool, test: F) {
+    let _lock = OTEL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter OTLP");
+    let _runtime = runtime.enter();
+    let guard = configure(on, None, 1.0).expect("configure");
+    assert_eq!(enabled(), on);
+    test();
+    drop(guard);
+}
+
 #[test]
 fn opt_in_is_off_by_default_and_on_with_flag() {
     with_env("NERVATURE_OTEL_POC", None, || {
-        assert!(!enabled(), "sem opt-in o hub deve seguir como hoje");
+        assert!(
+            !resolve_enabled(false),
+            "sem opt-in o hub deve seguir como hoje"
+        );
     });
     with_env("NERVATURE_OTEL_POC", Some("1"), || {
-        assert!(enabled(), "NERVATURE_OTEL_POC=1 deve ligar o POC");
+        assert!(
+            resolve_enabled(false),
+            "NERVATURE_OTEL_POC=1 deve ligar o POC"
+        );
+        assert!(resolve_enabled(true), "flag liga independente do env");
     });
 }
 
@@ -304,7 +326,7 @@ fn canonical_events(events: &[Observed]) -> Vec<&Observed> {
 
 #[test]
 fn no_spans_are_emitted_when_poc_is_off() {
-    with_env("NERVATURE_OTEL_POC", None, || {
+    with_configured(false, || {
         let events = captured_events();
         let canonical = canonical_events(&events);
         assert!(
@@ -316,7 +338,7 @@ fn no_spans_are_emitted_when_poc_is_off() {
 
 #[test]
 fn both_handler_spans_cover_the_work_when_poc_is_on() {
-    with_env("NERVATURE_OTEL_POC", Some("1"), || {
+    with_configured(true, || {
         let events = captured_events();
         assert_full_duration(&events, "nervature.get_trace");
         assert_full_duration(&events, "nervature.ingest_event");
@@ -325,7 +347,7 @@ fn both_handler_spans_cover_the_work_when_poc_is_on() {
 
 #[test]
 fn handler_spans_are_entered_when_poc_is_on() {
-    with_env("NERVATURE_OTEL_POC", Some("1"), || {
+    with_configured(true, || {
         let events = captured_events();
         assert_entered(&events, "nervature.get_trace");
         assert_entered(&events, "nervature.ingest_event");
@@ -366,8 +388,7 @@ fn with_client_span<F: FnOnce(&tracing::Span)>(f: F) {
 
 #[test]
 fn traceparent_links_proxy_client_to_extracted_context() {
-    static PROPAGATOR_LOCK: Mutex<()> = Mutex::new(());
-    let _lock = PROPAGATOR_LOCK
+    let _lock = OTEL_STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -386,7 +407,11 @@ fn traceparent_links_proxy_client_to_extracted_context() {
     let _runtime_guard = runtime.enter();
     let mut guard = None;
     with_env("NERVATURE_OTEL_POC", Some("1"), || {
-        guard = Some(nervature::otel_poc::init().expect("init do POC"));
+        guard = Some(
+            configure(true, None, 1.0)
+                .expect("configure do POC")
+                .expect("guard do POC"),
+        );
     });
     with_client_span(|span| {
         let span_context = span.context().span().span_context().clone();
@@ -429,5 +454,71 @@ fn traceparent_links_proxy_client_to_extracted_context() {
             map.get("traceparent").is_none(),
             "drop do guard deve restaurar o propagator noop: {map:?}"
         );
+    });
+}
+
+#[test]
+fn flags_win_over_env_for_enabled_endpoint_and_sample() {
+    with_envs(
+        &[
+            ("NERVATURE_OTEL_POC", Some("0")),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", Some("http://env:4317")),
+            ("NERVATURE_OTEL_SAMPLE", Some("0.7")),
+        ],
+        || {
+            assert!(resolve_enabled(true), "flag --otel-enabled vence env=0");
+            assert!(!resolve_enabled(false), "env=0 não liga sozinho");
+            assert_eq!(
+                resolve_endpoint(Some("http://flag:4317")).as_deref(),
+                Some("http://flag:4317")
+            );
+            assert_eq!(
+                resolve_endpoint(None).as_deref(),
+                Some("http://env:4317"),
+                "sem flag o env é usado"
+            );
+            assert!((resolve_sample(Some("0.2")) - 0.2).abs() < f64::EPSILON);
+            assert!((resolve_sample(None) - 0.7).abs() < f64::EPSILON);
+            assert!(
+                (resolve_sample(Some("lixo")) - 0.7).abs() < f64::EPSILON,
+                "flag inválida é ignorada e o env válido assume"
+            );
+        },
+    );
+    with_env("NERVATURE_OTEL_SAMPLE", None, || {
+        assert!(
+            (resolve_sample(Some("lixo")) - 0.01).abs() < f64::EPSILON,
+            "sem env válido, flag inválida cai no padrão"
+        );
+    });
+}
+
+#[test]
+fn configure_false_installs_neither_propagator_nor_state() {
+    let _lock = OTEL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(configure(false, None, 1.0).expect("configure").is_none());
+    assert!(!enabled());
+    with_client_span(|_span| {
+        let mut map = HashMap::new();
+        inject_current(&mut MapInjector(&mut map));
+        assert!(
+            map.get("traceparent").is_none(),
+            "configure(false) não pode instalar propagator: {map:?}"
+        );
+    });
+}
+
+#[test]
+fn traceparent_pair_matches_current_span_and_absent_outside() {
+    assert!(traceparent_pair().is_none(), "fora de span não há par");
+    with_client_span(|span| {
+        let (trace_id, span_id) = traceparent_pair().expect("par dentro do span");
+        let own = span.context();
+        let own_span = own.span();
+        let context = own_span.span_context();
+        assert_eq!(trace_id, context.trace_id().to_string());
+        assert_eq!(span_id, context.span_id().to_string());
     });
 }
