@@ -26,6 +26,10 @@ Leia /home/ravi/AGENTS-DEVELOPMENT.md inteiro antes de começar.
 
 ## Tasks
 
-- [ ] **Step 1:** formatter puro + testes RED (valores, escape, ordem, TYPE, negativa de cardinalidade).
-- [ ] **Step 2:** rota em `src/api.rs` + teste de integração (200, content-type, 500 sem panic, JSON inalterado).
-- [ ] **Step 3:** E2E local, suíte 565+N, fmt, commit `feat(metrics): expose prometheus text endpoint`.
+- [x] **Step 1:** formatter puro + testes RED (valores, escape, ordem, TYPE, negativa de cardinalidade).
+- [x] **Step 2:** rota em `src/api.rs` + teste de integração (200, content-type, 500 sem panic, JSON inalterado).
+- [x] **Step 3:** E2E local, suíte 551 + 12 = 563 no merge, fmt, commit `feat(metrics): expose prometheus text endpoint`.
+
+## Verificação final
+
+Re-medição independente na `main` (`f3803b6`) com `CARGO_TARGET_DIR=/home/ravi/projects/.nervature-main-target` e `-- --test-threads=1`: 574 passed / 0 failed, RC=0, zero linhas `error:`. Rodada paralela falhou apenas em `nrv_chat_wait` por concorrência; teste isolado 7/0 e rodada serial 574/0.

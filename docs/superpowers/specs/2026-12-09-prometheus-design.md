@@ -32,7 +32,7 @@ Mudar `/metrics` JSON, adicionar dependências, OTel/OpenTelemetry, histogramas 
 
 ## Critérios de aceite
 
-- Suíte verde (baseline medido 551/0 na base `74d018a` + 11 novos testes = 562/0), `cargo fmt --check` nos arquivos da frente.
+- Suíte verde: baseline medido 551/0 na base `74d018a` + 12 testes novos (8 no formatter `metrics_prometheus` + 4 no teste de integração `prometheus_metrics`) = 563/0 no merge `f3803b6`. Re-medição independente na `main` (`f3803b6`) com `CARGO_TARGET_DIR=/home/ravi/projects/.nervature-main-target` e `-- --test-threads=1`: 574 passed / 0 failed, RC=0, zero linhas `error:`. Rodada paralela falhou apenas em `nrv_chat_wait` por concorrência; teste isolado 7/0 e rodada serial 574/0. `cargo fmt --check` nos arquivos da frente.
 - E2E local: hub sobe, `/metrics` e `/metrics/prometheus` respondem; valores conferidos.
 - Commit com paths explíticos `feat(metrics): expose prometheus text endpoint`.
 - **Sem push.**
