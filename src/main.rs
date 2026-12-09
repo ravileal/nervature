@@ -188,11 +188,17 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    // POC opt-in: com a variável ausente o subscriber segue exatamente como hoje.
+    let poc_guard = if nervature::otel_poc::enabled() {
+        Some(nervature::otel_poc::init()?)
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .init();
+        None
+    };
 
     let args = Args::parse();
 
@@ -917,6 +923,10 @@ async fn main() -> Result<()> {
 
     let returned = db::recover_delivering(&pool).await.unwrap_or(0);
     info!("encerrando: {} deliveries returned para pending", returned);
+
+    if let Some(guard) = poc_guard.as_ref() {
+        guard.shutdown();
+    }
 
     Ok(())
 }

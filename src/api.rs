@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
-use tracing::error;
+use tracing::{error, instrument};
 
 use crate::cache::SubscriberCache;
 use crate::db;
@@ -1339,6 +1339,7 @@ async fn maybe_proxy_to_leader(
     }
 }
 
+#[instrument(name = "nervature.ingest_event", skip_all)]
 pub(crate) async fn ingest_event_local(
     state: &AppState,
     topic: &str,
@@ -1662,6 +1663,7 @@ struct FiltroTrace {
     path: Option<String>,
 }
 
+#[instrument(name = "nervature.get_trace", skip_all)]
 async fn get_trace(
     State(state): State<AppState>,
     Query(f): Query<FiltroTrace>,

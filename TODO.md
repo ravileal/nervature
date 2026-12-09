@@ -1,5 +1,10 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
+
+1. [in progress] Task 1 — config, provider OTLP, dois spans. RED a medir antes do GREEN; baseline serial 574/0. Sem merge/deploy/push.
+   - RED medido ANTES da implementação: `cargo test --test otel_poc` → `0 passed; 3 failed` (stubs de opt-in, sampler e endpoint).
+
 Status medido na `main`. Cada frente teve spec, plano, executor por subagente e reviewer separado. **Sem push** em todas.
 
 1. [done] `nrv chat wait` — `nrv chat wait <canal> --name <agente> --since <id> [--timeout <s>] [--json] [--allow-empty]`. Cursor `id > since`, seen-set, `--json` estrutural, códigos 0/3/4/5. Provas: E2E real no hub 8097 com `send`/`wait` no mesmo `id`; suíte **551/0**; gate de nomes 0; `nrv` com `wait` instalado no PATH. Merge `663dbc8`. Spec/plano em `docs/superpowers/specs|plans/2026-12-08-nrv-chat-wait*`.

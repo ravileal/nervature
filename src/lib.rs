@@ -23,6 +23,7 @@ pub mod mesh_sync;
 pub mod metrics_prometheus;
 pub mod models;
 pub mod nrv_chat;
+pub mod otel_poc;
 pub mod outputs;
 pub mod pipelines;
 pub mod provision;
