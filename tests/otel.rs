@@ -7,7 +7,7 @@ use nervature::cache::SubscriberCache;
 use nervature::db;
 use nervature::mesh;
 use nervature::otel::{
-    configure, enabled, endpoint, inject_current, resolve_enabled, resolve_endpoint,
+    configure, enabled, endpoint, executor_span, inject_current, resolve_enabled, resolve_endpoint,
     resolve_sample, resource_service_name, sampler_ratio, service_name, traceparent_pair,
 };
 use opentelemetry::propagation::{Extractor, Injector};
@@ -329,6 +329,16 @@ fn no_spans_are_emitted_when_poc_is_off() {
             canonical.is_empty(),
             "sem opt-in não pode emitir spans nervature.*: {canonical:?}"
         );
+        assert!(
+            executor_span("echo").is_none(),
+            "sem opt-in não há span do executor"
+        );
+        with_client_span(|_span| {
+            assert!(
+                traceparent_pair().is_none(),
+                "sem opt-in não pode haver par de traceparent"
+            );
+        });
     });
 }
 
@@ -387,6 +397,26 @@ fn otel_on_spans_and_traceparent() {
         .expect("configure do POC")
         .expect("guard do POC");
     assert!(enabled());
+
+    let executor = executor_span("echo").expect("span do executor com opt-in");
+    assert_eq!(
+        executor.metadata().map(|meta| meta.name()),
+        Some("nervature.executor.run")
+    );
+    {
+        let _entered = executor.enter();
+        let (trace_id, span_id) = traceparent_pair().expect("par com opt-in");
+        assert_eq!(trace_id.len(), 32, "trace_id W3C inválido: {trace_id}");
+        assert_eq!(span_id.len(), 16, "span_id W3C inválido: {span_id}");
+        assert!(trace_id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(span_id.chars().all(|c| c.is_ascii_hexdigit()));
+        let own = executor.context();
+        let own_span = own.span();
+        let own_context = own_span.span_context();
+        assert_eq!(trace_id, own_context.trace_id().to_string());
+        assert_eq!(span_id, own_context.span_id().to_string());
+    }
+    drop(executor);
 
     let events = captured_events();
     assert_full_duration(&events, "nervature.get_trace");
@@ -512,17 +542,4 @@ fn configure_false_preserves_caller_propagator() {
     opentelemetry::global::set_text_map_propagator(
         opentelemetry::trace::noop::NoopTextMapPropagator::new(),
     );
-}
-
-#[test]
-fn traceparent_pair_matches_current_span_and_absent_outside() {
-    assert!(traceparent_pair().is_none(), "fora de span não há par");
-    with_client_span(|span| {
-        let (trace_id, span_id) = traceparent_pair().expect("par dentro do span");
-        let own = span.context();
-        let own_span = own.span();
-        let context = own_span.span_context();
-        assert_eq!(trace_id, context.trace_id().to_string());
-        assert_eq!(span_id, context.span_id().to_string());
-    });
 }

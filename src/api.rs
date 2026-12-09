@@ -1082,6 +1082,25 @@ fn cauda(texto: &str, limite: usize) -> String {
     chars[total - limite..].iter().collect()
 }
 
+/// Único ponto que traduz o `ExecRun` (não é `Result`) em status do span.
+fn executor_run_status(run: &command::ExecRun) -> &'static str {
+    if run.error.is_some() || run.timed_out || run.code != Some(0) {
+        "error"
+    } else {
+        "ok"
+    }
+}
+
+/// W3C `traceparent` para o env do container; `None` sem opt-in/contexto válido.
+fn traceparent_env(pair: Option<(String, String)>) -> Option<(String, String)> {
+    pair.map(|(trace_id, span_id)| {
+        (
+            "TRACEPARENT".to_string(),
+            format!("00-{trace_id}-{span_id}-01"),
+        )
+    })
+}
+
 async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some((status, json)) =
         maybe_proxy_to_leader(&state, &headers, axum::http::Method::POST, "/run", &body).await
@@ -1134,6 +1153,17 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
     ];
     env.extend(command::env_do_executor(&ctx.config, &[]));
 
+    // Span do cliente cobrindo a chamada Docker; o par W3C vem do contexto dele.
+    let executor_span = crate::otel::executor_span(&validado.command);
+    if let Some(span) = &executor_span {
+        span.record("executor.image", ctx.config.image.as_str());
+        let entered = span.enter();
+        if let Some(env_pair) = traceparent_env(crate::otel::traceparent_pair()) {
+            env.push(env_pair);
+        }
+        drop(entered);
+    }
+
     let run = command::execute(
         &ctx.executor,
         &ctx.config,
@@ -1146,7 +1176,16 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
             combined: false,
         },
     )
+    .instrument(executor_span.clone().unwrap_or_else(tracing::Span::none))
     .await;
+
+    if let Some(span) = &executor_span {
+        let status = executor_run_status(&run);
+        span.record("status", status);
+        if status == "error" {
+            span.record("error.message", run.error.as_deref().unwrap_or(&run.detail));
+        }
+    }
 
     tracing::info!(
         command = %validado.command,
@@ -1181,6 +1220,46 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod otel_tests {
+    use super::*;
+    use crate::destinations::command::ExecRun;
+
+    fn run(code: Option<i32>, timed_out: bool, error: Option<&str>) -> ExecRun {
+        ExecRun {
+            code,
+            stdout: String::new(),
+            stderr: String::new(),
+            detail: String::new(),
+            ms: 1,
+            timed_out,
+            error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn executor_status_reflects_run_outcome() {
+        assert_eq!(executor_run_status(&run(Some(0), false, None)), "ok");
+        assert_eq!(executor_run_status(&run(Some(2), false, None)), "error");
+        assert_eq!(executor_run_status(&run(None, true, None)), "error");
+        assert_eq!(
+            executor_run_status(&run(None, false, Some("docker create falhou"))),
+            "error"
+        );
+    }
+
+    #[test]
+    fn traceparent_env_is_w3c_and_absent_without_pair() {
+        assert!(traceparent_env(None).is_none());
+        let trace_id = "a".repeat(32);
+        let span_id = "b".repeat(16);
+        let (key, value) =
+            traceparent_env(Some((trace_id.clone(), span_id.clone()))).expect("env W3C");
+        assert_eq!(key, "TRACEPARENT");
+        assert_eq!(value, format!("00-{trace_id}-{span_id}-01"));
+    }
 }
 
 fn validar_destination(req: &NewSubscriberRequest) -> Result<(), String> {

@@ -2,6 +2,15 @@
 
 ## Integração OTel (branch `feat/otel-integration`)
 
+3. [done] Task 2 — span `nervature.executor.run` e env `TRACEPARENT` no container. Sem backend/container/deploy/push/produção.
+   - Provas pré-commit: `cargo test --test otel` 9/0, `cargo test --lib otel_tests` 2/0, suíte sem feature 590/0 e com feature 590/0 em três execuções consecutivas; fmt ok sem diffs novos.
+   - [x] Step 1: RED — sem opt-in `traceparent_pair()`/`executor_span()` retornam `None`; com opt-in par válido e span com duração/atributos; status de erro vem de `run.code`/`run.timed_out`/`run.error`.
+   - [x] Step 2: confirmar RED e registrar.
+   - RED medido ANTES do GREEN: `cargo test --test otel` → `error[E0432]: unresolved import nervature::otel::executor_span`; `cargo test --lib executor_status_reflects_run_outcome` → `error[E0425]: cannot find function executor_run_status in this scope`.
+   - [x] Step 3: `executor_span(command)`, span envolvendo `command::execute().await`, atributos e `TRACEPARENT` no env.
+   - [x] Step 4: suíte sem e com `otel-mock` e fmt.
+   - [x] Step 5: commit `feat(otel): trace executor runs and propagate traceparent` com paths explícitos.
+
 2. [done] Fix round 1/5 (Task 1) — `configure(false)` inerte e `try_init` falho retornando Err. Sem backend/container/deploy/push/produção.
    - Provas: `cargo test --test otel` 10/0 (inclui sentinela), `cargo test --test otel_configure_failure` 1/0; suíte sem feature 589/0 e com feature 590/0; fmt ok.
    - RED medido ANTES do fix: `cargo test --test otel configure_false_preserves_caller_propagator` → `0 passed; 1 failed` (`configure(false) não pode substituir o propagator instalado pelo chamador: {}`); `cargo test --test otel_configure_failure` → `0 passed; 1 failed` (`try_init falho não pode virar Ok com provider destacado`).

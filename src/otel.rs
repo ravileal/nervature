@@ -89,6 +89,9 @@ pub fn inject_current(injector: &mut dyn opentelemetry::propagation::Injector) {
 
 /// `(trace_id, span_id)` do span atual, para `TRACEPARENT` do executor. `None` sem span válido.
 pub fn traceparent_pair() -> Option<(String, String)> {
+    if !enabled() {
+        return None;
+    }
     let context = tracing::Span::current().context();
     let span = context.span();
     let span_context = span.span_context();
@@ -104,6 +107,19 @@ pub fn traceparent_pair() -> Option<(String, String)> {
 
 pub fn proxy_client_span() -> Option<tracing::Span> {
     enabled().then(|| tracing::info_span!("nervature.proxy.client"))
+}
+
+/// Span do run do executor, com campos preenchidos pelo chamador depois do `execute`.
+pub fn executor_span(command: &str) -> Option<tracing::Span> {
+    enabled().then(|| {
+        tracing::info_span!(
+            "nervature.executor.run",
+            "executor.command" = command,
+            "executor.image" = tracing::field::Empty,
+            "status" = tracing::field::Empty,
+            "error.message" = tracing::field::Empty,
+        )
+    })
 }
 
 pub fn get_trace_span() -> Option<tracing::Span> {
