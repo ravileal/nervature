@@ -2,7 +2,8 @@
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
-1. [in progress] Task 1 — config, provider OTLP, dois spans. RED a medir antes do GREEN; baseline serial 574/0. Sem merge/deploy/push.
+1. [in progress] Fix round 1/5 da Task 1 — service resource, endpoint padrão do SDK e teste comportamental de spans. RED a medir antes do GREEN; baseline serial 578/0. Sem merge/deploy/push.
+   - RED medido ANTES do fix: `cargo test --test otel_poc` → erro de compilação (`service_name` ausente e `endpoint()` ainda retorna `String`); os testes comportamentais de span foram escritos.
    - RED medido ANTES da implementação: `cargo test --test otel_poc` → `0 passed; 3 failed` (stubs de opt-in, sampler e endpoint).
 
 Status medido na `main`. Cada frente teve spec, plano, executor por subagente e reviewer separado. **Sem push** em todas.

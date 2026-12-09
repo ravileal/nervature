@@ -3,11 +3,13 @@
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use opentelemetry_sdk::Resource;
 use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Layer as _};
 
 pub const DEFAULT_SAMPLE: f64 = 0.01;
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:4317";
+pub const SERVICE_NAME: &str = "nervature";
 
 /// Opt-in: `NERVATURE_OTEL_POC=1`. Com a variável ausente, nada muda no hub.
 pub fn enabled() -> bool {
@@ -26,13 +28,25 @@ pub fn sampler_ratio() -> f64 {
         .unwrap_or(DEFAULT_SAMPLE)
 }
 
-/// Endpoint OTLP gRPC; `NERVATURE_OTEL_ENDPOINT` sobrepõe o padrão.
-pub fn endpoint() -> String {
-    std::env::var("NERVATURE_OTEL_ENDPOINT")
+/// Endpoint OTLP: variável padrão do SDK tem precedência; `NERVATURE_OTEL_ENDPOINT`
+/// é fallback. `None` deixa o SDK usar o próprio default (sem `with_endpoint`).
+pub fn endpoint() -> Option<String> {
+    std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
         .ok()
+        .or_else(|| std::env::var("NERVATURE_OTEL_ENDPOINT").ok())
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string())
 }
+
+pub fn service_name() -> &'static str {
+    SERVICE_NAME
+}
+
+/// Nomes canônicos dos spans dos handlers instrumentados.
+#[tracing::instrument(name = "nervature.get_trace", skip_all)]
+pub fn get_trace_span() {}
+
+#[tracing::instrument(name = "nervature.ingest_event", skip_all)]
+pub fn ingest_event_span() {}
 
 /// Guarda o provider para `shutdown()` explícito na saída do main.
 pub struct PocGuard {
@@ -47,20 +61,26 @@ impl PocGuard {
     }
 }
 
-/// Instala exporter OTLP gRPC, sampler `ParentBased(TraceIdRatioBased(ratio))` e
-/// a camada `OpenTelemetryLayer` sobre o subscriber de texto atual.
+/// Instala exporter OTLP gRPC, sampler `ParentBased(TraceIdRatioBased(ratio))`,
+/// `Resource` com service.name e a camada `OpenTelemetryLayer`.
 pub fn init() -> anyhow::Result<PocGuard> {
-    let exporter = SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(endpoint())
-        .build()?;
+    let mut exporter_builder = SpanExporter::builder().with_tonic();
+    if let Some(endpoint) = endpoint() {
+        exporter_builder = exporter_builder.with_endpoint(endpoint);
+    }
+    let exporter = exporter_builder.build()?;
     let provider = SdkTracerProvider::builder()
+        .with_resource(
+            Resource::builder()
+                .with_service_name(service_name())
+                .build(),
+        )
         .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
             sampler_ratio(),
         ))))
         .with_batch_exporter(exporter)
         .build();
-    let tracer = provider.tracer("nervature");
+    let tracer = provider.tracer(service_name());
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(filter))

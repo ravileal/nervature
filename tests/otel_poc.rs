@@ -1,25 +1,46 @@
-//! Task 1 — config do POC OpenTelemetry (RED antes do GREEN).
+//! Task 1 — config, resource e spans comportamentais do POC OpenTelemetry.
 
-use nervature::otel_poc::{enabled, endpoint, sampler_ratio};
+use axum::body::Body;
+use axum::http::{Method, Request};
+use nervature::api::{self, AppState};
+use nervature::cache::SubscriberCache;
+use nervature::db;
+use nervature::mesh;
+use nervature::otel_poc::{enabled, endpoint, sampler_ratio, service_name};
+use sqlx::SqlitePool;
 use std::ffi::OsString;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+use tracing::subscriber::with_default;
+use tracing_subscriber::{layer::Context, layer::SubscriberExt, Layer, Registry};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-fn with_env<F: FnOnce()>(key: &str, value: Option<&str>, test: F) {
+fn with_envs<F: FnOnce()>(pairs: &[(&str, Option<&str>)], test: F) {
     let _guard = ENV_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let previous: Option<OsString> = std::env::var_os(key);
-    match value {
-        Some(value) => std::env::set_var(key, value),
-        None => std::env::remove_var(key),
+    let previous: Vec<(&str, Option<OsString>)> = pairs
+        .iter()
+        .map(|(key, _)| (*key, std::env::var_os(key)))
+        .collect();
+    for (key, value) in pairs {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
     }
     test();
-    match previous {
-        Some(value) => std::env::set_var(key, value),
-        None => std::env::remove_var(key),
+    for (key, value) in previous {
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
     }
+}
+
+fn with_env<F: FnOnce()>(key: &str, value: Option<&str>, test: F) {
+    with_envs(&[(key, value)], test);
 }
 
 #[test]
@@ -49,22 +70,145 @@ fn sampler_ratio_defaults_overrides_and_falls_back() {
 }
 
 #[test]
-fn span_names_are_wired_in_both_handlers() {
-    let source = include_str!("../src/api.rs");
-    assert!(source.contains("name = \"nervature.get_trace\""));
-    assert!(source.contains("name = \"nervature.ingest_event\""));
+fn service_name_is_canonical() {
+    assert_eq!(service_name(), "nervature");
+    let source = include_str!("../src/otel_poc.rs");
+    assert!(
+        source.contains("with_resource("),
+        "Resource do service não foi setada"
+    );
 }
 
 #[test]
-fn endpoint_defaults_and_overrides() {
-    with_env("NERVATURE_OTEL_ENDPOINT", None, || {
-        assert_eq!(endpoint(), "http://127.0.0.1:4317");
-    });
-    with_env(
-        "NERVATURE_OTEL_ENDPOINT",
-        Some("http://jaeger:4317"),
+fn endpoint_follows_standard_env_with_nervature_fallback() {
+    with_envs(
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", None),
+            ("NERVATURE_OTEL_ENDPOINT", None),
+        ],
         || {
-            assert_eq!(endpoint(), "http://jaeger:4317");
+            assert!(
+                endpoint().is_none(),
+                "sem override o SDK deve usar o default"
+            );
         },
     );
+    with_envs(
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", None),
+            ("NERVATURE_OTEL_ENDPOINT", Some("http://nervature:4317")),
+        ],
+        || {
+            assert_eq!(endpoint().as_deref(), Some("http://nervature:4317"));
+        },
+    );
+    with_envs(
+        &[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", Some("http://standard:4317")),
+            ("NERVATURE_OTEL_ENDPOINT", None),
+        ],
+        || {
+            assert_eq!(endpoint().as_deref(), Some("http://standard:4317"));
+        },
+    );
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> Layer<S> for Capture {
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::Id,
+        _ctx: Context<'_, S>,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(attrs.metadata().name().to_string());
+    }
+}
+
+fn state(pool: SqlitePool) -> AppState {
+    let (recarga, _rx) = tokio::sync::watch::channel(0u64);
+    AppState {
+        pool,
+        cache: Arc::new(SubscriberCache::new()),
+        recarga,
+        hmac_secret: None,
+        routes: None,
+        fila: nervature::fila::FilaAviso::nova(),
+        http: nervature::dashboard::probe_client().expect("cliente de probe"),
+        started: chrono::Utc::now(),
+        stream: nervature::stream::StreamHub::new(),
+        executor: None,
+        mesh: mesh::MeshConfig::default(),
+        group_gate: None,
+        ephemeral: None,
+        pipeline_worker: None,
+    }
+}
+
+async fn call_instrumented_routes() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = db::init(dir.path().join("otel.db").to_str().expect("path"))
+        .await
+        .expect("db");
+    let app = api::router(state(pool));
+
+    let trace = Request::builder()
+        .uri("/trace?tvdb=1")
+        .body(Body::empty())
+        .expect("request");
+    let _ = app.clone().oneshot(trace).await;
+
+    let ingest = Request::builder()
+        .method(Method::POST)
+        .uri("/events/probe")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"text":"probe"}"#))
+        .expect("request");
+    let _ = app.oneshot(ingest).await;
+}
+
+fn captured_names() -> Vec<String> {
+    let capture = Capture::default();
+    let subscriber = Registry::default().with(capture.clone());
+    with_default(subscriber, || {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime de teste");
+        runtime.block_on(async { call_instrumented_routes().await });
+    });
+    let names = capture.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    names
+}
+
+#[test]
+fn no_spans_are_emitted_when_poc_is_off() {
+    with_env("NERVATURE_OTEL_POC", None, || {
+        let names = captured_names();
+        assert!(
+            !names.iter().any(|name| name == "nervature.get_trace"),
+            "sem opt-in não pode emitir get_trace: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "nervature.ingest_event"),
+            "sem opt-in não pode emitir ingest_event: {names:?}"
+        );
+    });
+}
+
+#[test]
+fn both_spans_are_emitted_when_poc_is_on() {
+    with_env("NERVATURE_OTEL_POC", Some("1"), || {
+        let names = captured_names();
+        assert!(
+            names.iter().any(|name| name == "nervature.get_trace"),
+            "get_trace ausente: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name == "nervature.ingest_event"),
+            "ingest_event ausente: {names:?}"
+        );
+    });
 }

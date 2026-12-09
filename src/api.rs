@@ -17,7 +17,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
-use tracing::{error, instrument};
+use tracing::error;
 
 use crate::cache::SubscriberCache;
 use crate::db;
@@ -1339,7 +1339,6 @@ async fn maybe_proxy_to_leader(
     }
 }
 
-#[instrument(name = "nervature.ingest_event", skip_all)]
 pub(crate) async fn ingest_event_local(
     state: &AppState,
     topic: &str,
@@ -1348,6 +1347,7 @@ pub(crate) async fn ingest_event_local(
     skip_hmac: bool,
     idempotency_override: Option<&str>,
 ) -> (StatusCode, Json<Value>) {
+    let _poc_span = crate::otel_poc::enabled().then(crate::otel_poc::ingest_event_span);
     let signature = headers
         .get("X-Signature")
         .and_then(|v| v.to_str().ok())
@@ -1663,11 +1663,11 @@ struct FiltroTrace {
     path: Option<String>,
 }
 
-#[instrument(name = "nervature.get_trace", skip_all)]
 async fn get_trace(
     State(state): State<AppState>,
     Query(f): Query<FiltroTrace>,
 ) -> impl IntoResponse {
+    let _poc_span = crate::otel_poc::enabled().then(crate::otel_poc::get_trace_span);
     // Exatamente UMA ancora por consulta: aceitar varias misturaria traces de titulos
     // diferentes numa resposta so', e o usuario nao saberia qual linha veio de qual.
     let escolhida = [
