@@ -4,7 +4,7 @@ O sistema nervoso da sua infraestrutura.
 [![npm version](https://img.shields.io/npm/v/@ravileal/nervature)](https://www.npmjs.com/package/@ravileal/nervature)
 [![PyPI version](https://img.shields.io/pypi/v/nervature)](https://pypi.org/project/nervature/)
 [![Python versions](https://img.shields.io/pypi/pyversions/nervature)](https://pypi.org/project/nervature/)
-[![CI](https://github.com/ravileal/nervature/actions/workflows/ci.yml/badge.svg)](https://github.com/ravileal/nervature/actions/workflows/ci.yml)
+[![CI](https://github.com/ravileal/nervature/actions/workflows/ci.local.yml/badge.svg)](https://github.com/ravileal/nervature/actions/workflows/ci.local.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/ravileal/nervature)
 ![ghcr.io/nervature](https://img.shields.io/badge/ghcr.io-nervature-blue?logo=docker)
 
