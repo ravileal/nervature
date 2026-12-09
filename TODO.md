@@ -1,5 +1,14 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub as Trace Backend — Task 1 (lane `nrv-backend-w1`, branch `feat/hub-backend-w1`)
+
+HB1. [done] Entrypoint stdlib postando spans no hub ingest, sem SDK OTel.
+   - BAN-LIST: `/opt/stacks`, compose, `main`, worktree W2, `src/`, chat/stream/pipelines/mesh/config/protocolo; sem merge, deploy, push ou build de imagem.
+   - [x] Step 1 (done): escrever `tests/hub-backend-entrypoint.sh` com ANTES/DURANTE/DEPOIS e asserção positiva e negativa para `flags=01`, `flags=00`, malformado, erro do runner, token ausente, retry e 401.
+   - [x] Step 2 (done): RED medido na mesma ação — `bash -n tests/hub-backend-entrypoint.sh` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=1 com 13 PASS / 23 FAIL; primeiro failing: `FAIL modulo docker/hub-executor-ingest.py existe`. Registrado no mesmo comando da medição.
+   - [x] Step 3 (done): remover `pip install opentelemetry-*` do Dockerfile; escrever `docker/hub-executor-ingest.py` (stdlib) e embutir como `/otel-entrypoint.py`.
+   - [x] Step 4 (done): GREEN focado medido na mesma ação — `bash tests/hub-backend-entrypoint.sh` EXIT=0 (36 PASS / 0 FAIL, `RESULT PASS checks=36`); `python3 -m py_compile` EXIT=0; `bash -n` EXIT=0; `git diff --check` EXIT=0; ban-list paths tocados: nenhum. Commit `feat(hub-backend): post executor spans to hub ingest` emitido nesta mesma ação, com 4 paths explícitos.
+
 ## Hub Span Store — final review: onda única de minors
 
 FR. [done] Fechar a lista completa do review final do branch.
