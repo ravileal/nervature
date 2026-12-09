@@ -144,6 +144,13 @@ async fn span_and_wide_read_routes_cover_disabled_auth_validation_and_data() {
     assert!(!body.contains(TOKEN), "token da query vazou no body");
     assert_eq!(table_count(&pool, "spans").await, 0);
 
+    // Query malformada não pode ser validada antes da autenticação.
+    let bad_limit = format!("{spans_uri}?limit=abc");
+    let (status, body) = get(&app, &bad_limit, false).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "limit inválido sem token");
+    assert!(!body.contains(TOKEN));
+    assert_eq!(table_count(&pool, "spans").await, 0);
+
     // DURANTE: ligar o módulo e gravar spans diretamente no pool da rota.
     let previous = std::env::var_os("NERVATURE_SPAN_DB");
     std::env::set_var("NERVATURE_SPAN_DB", &db_path);
@@ -226,6 +233,12 @@ async fn span_and_wide_read_routes_cover_disabled_auth_validation_and_data() {
         payload["truncated"], true,
         "retorno igual a limit é truncado"
     );
+
+    let bad_limit = format!("{spans_uri}?limit=abc");
+    let (status, body) = get(&app, &bad_limit, true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "limit inválido com token");
+    assert_eq!(json(&body)["error"], "invalid_limit");
+    assert!(!body.contains(TOKEN));
 
     // trace_id inválido: 400 sem ecoar o valor; sem token continua 401.
     for invalid in [TRACE.to_uppercase(), "curto".to_string()] {

@@ -284,22 +284,40 @@ impl SpanStore {
         Ok(())
     }
 
-    /// Ordem canônica: `start_ns`, nunca `created_at`. `trace_id` inválido não toca no DB.
-    pub async fn by_trace_id(&self, trace_id: &str) -> Result<Vec<SpanRow>> {
+    async fn fetch_by_trace_id(&self, trace_id: &str, limit: Option<i64>) -> Result<Vec<SpanRow>> {
         if !is_valid_trace_id(trace_id) {
             return Ok(Vec::new());
         }
         // DB ligado e ainda sem spans: responder 200 com vetor vazio, não erro.
         self.ensure_schema().await?;
-        sqlx::query_as::<_, SpanRow>(
+        // Único ponto de decisão do SELECT; o limite vai para o SQL, nunca para o Rust.
+        const SELECT: &str =
             "SELECT trace_id, span_id, parent_span_id, name, start_ns, duration_ns, \
              status, attributes_json, service, created_at \
-             FROM spans WHERE trace_id = ? ORDER BY start_ns ASC, span_id ASC",
-        )
-        .bind(trace_id)
-        .fetch_all(&self.pool)
-        .await
-        .context("leitura de spans")
+             FROM spans WHERE trace_id = ? ORDER BY start_ns ASC, span_id ASC";
+        let sql = match limit {
+            Some(_) => format!("{SELECT} LIMIT ?"),
+            None => SELECT.to_string(),
+        };
+        let mut query = sqlx::query_as::<_, SpanRow>(&sql).bind(trace_id);
+        if let Some(limit) = limit {
+            query = query.bind(limit);
+        }
+        query
+            .fetch_all(&self.pool)
+            .await
+            .context("leitura de spans")
+    }
+
+    /// Ordem canônica: `start_ns`, nunca `created_at`. `trace_id` inválido não toca no DB.
+    pub async fn by_trace_id(&self, trace_id: &str) -> Result<Vec<SpanRow>> {
+        self.fetch_by_trace_id(trace_id, None).await
+    }
+
+    /// Leitura com `LIMIT ?` no SQL: um trace gigante não é trazido inteiro para a memória.
+    pub async fn by_trace_id_limited(&self, trace_id: &str, limit: usize) -> Result<Vec<SpanRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.fetch_by_trace_id(trace_id, Some(limit)).await
     }
 
     /// Wide event derivado na leitura, sem tabela própria.

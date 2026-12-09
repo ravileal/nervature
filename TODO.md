@@ -1,5 +1,14 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Task 2, Fix round 1/5 (2 findings Important)
+
+T2F1. [done] SQL `LIMIT` e autenticação antes do parse da query.
+   - BAN-LIST: merge, deploy, push, produção, subagentes. Minors deferidos: disabled antes da validação com id inválido, wide de trace vazio com epoch 1970, read path sem teto de atributos.
+   - [x] Step 1 (done): RED escrito — (F1) `by_trace_id_limited_applies_sql_limit_and_keeps_order` no store (3 linhas totais, 2 limitadas, ordem preservada, limit 0 e id inválido vazios); (F2) rota `?limit=abc` sem token → 401 e com token → 400 `invalid_limit`, com asserção negativa de token no body.
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore` → `EXIT=101`, 3× `E0599` (`by_trace_id_limited` ausente); `cargo test --test spanstore_routes` → `EXIT=101`, `left: 400 / right: 401` em `tests/spanstore_routes.rs:150` (axum rejeitou a query antes da autenticação).
+   - [x] Step 3 (done): `src/spanstore.rs` centralizou o SELECT em `fetch_by_trace_id` e acrescentou `by_trace_id_limited` com `LIMIT ?` no SQL (ordenação preservada); `src/api.rs` trocou `Query<SpansQuery>` por `RawQuery`, moveu o parse de `limit` para depois de `require_mesh_token` e consumiu `by_trace_id_limited` sem `.take()` no Rust. Prova: `cargo test --test spanstore --test spanstore_routes` → 10/0 e 1/0.
+   - [x] Step 4 (done): GREEN focado 10/0 (`--test spanstore`) e 1/0 (`--test spanstore_routes`); suíte completa 603/0 e 604/0 com `--features otel-mock` (duas falhas transitórias em binários/E2E externos — `agent_chat_binary_flags` e `nrv_chat_wait` — repetidos 5/0 e 7/0, suíte verde na repetição); `rustfmt --check` exceto 3 diffs pré-existentes em `api.rs`, `git diff --check` exit 0; commit `fix(spanstore): enforce sql limit and check auth first`; self-review; fix report appendado ao `task-2-report.md`. Sem merge/deploy/push.
+
 ## Hub Span Store — Task 2: rotas de leitura e wide (lane `feat/spanstore-impl`, base `70d45fb`)
 
 T2. [done] Registrar `GET /trace/{trace_id}/spans` e `GET /trace/{trace_id}/wide` com autenticação única, trechos desligados e wide derivado.

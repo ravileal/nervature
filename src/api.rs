@@ -1,6 +1,6 @@
 use crate::trace;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -1959,13 +1959,22 @@ async fn get_trace(
     .await
 }
 
-/// `GET /trace/<trace_id>/spans` — detalhe técnico da request (waterfall).
-/// Autenticação única por `x-mesh-token`; `trace_id` inválido nunca é ecoado.
-#[derive(Debug, Deserialize)]
-struct SpansQuery {
-    limit: Option<usize>,
+/// Parse manual da query cru: axum não pode rejeitar `?limit=abc` antes da autenticação.
+fn parse_spans_limit(raw: Option<&str>) -> Result<usize, ()> {
+    let Some(raw) = raw else {
+        return Ok(1000);
+    };
+    for pair in raw.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        if parts.next() == Some("limit") {
+            return parts.next().unwrap_or("").parse::<usize>().map_err(|_| ());
+        }
+    }
+    Ok(1000)
 }
 
+/// `GET /trace/<trace_id>/spans` — detalhe técnico da request (waterfall).
+/// Autenticação única por `x-mesh-token`; `trace_id` inválido nunca é ecoado.
 fn span_json(row: &SpanRow) -> Value {
     let attributes = match serde_json::from_str::<Value>(&row.attributes_json) {
         Ok(Value::Object(map)) => Value::Object(map),
@@ -1994,7 +2003,7 @@ fn span_json(row: &SpanRow) -> Value {
 async fn get_trace_spans(
     State(state): State<AppState>,
     Path(trace_id): Path<String>,
-    Query(query): Query<SpansQuery>,
+    RawQuery(raw): RawQuery,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
     if let Some(err) = require_mesh_token(&state, &headers) {
@@ -2020,15 +2029,16 @@ async fn get_trace_spans(
         );
     }
 
-    let limit = query.limit.unwrap_or(1000).clamp(1, 1000);
+    let limit = match parse_spans_limit(raw.as_deref()) {
+        Ok(limit) => limit.clamp(1, 1000),
+        Err(_) => {
+            return json_status(StatusCode::BAD_REQUEST, &json!({"error":"invalid_limit"}));
+        }
+    };
     let store = SpanStore::new(state.pool.clone());
-    match store.by_trace_id(&trace_id).await {
+    match store.by_trace_id_limited(&trace_id, limit).await {
         Ok(rows) => {
-            let spans: Vec<Value> = rows
-                .into_iter()
-                .take(limit)
-                .map(|row| span_json(&row))
-                .collect();
+            let spans: Vec<Value> = rows.into_iter().map(|row| span_json(&row)).collect();
             // Contrato da spec: `truncated` é true quando o retorno iguala `limit`.
             let truncated = spans.len() == limit;
             json_status(

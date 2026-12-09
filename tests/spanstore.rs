@@ -343,6 +343,55 @@ async fn wide_event_is_a_single_derived_projection_of_spans() {
     assert_eq!(object_count(&pool, "table", "wide_events").await, 0);
 }
 
+// Task 2, fix round 1 — F1: o limite precisa estar no SQL, não no Rust.
+#[tokio::test]
+async fn by_trace_id_limited_applies_sql_limit_and_keeps_order() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "limited.db").await;
+    let store = SpanStore::new(pool.clone());
+    store
+        .insert_batch(vec![
+            row(SPAN_B, 300, "nervature.proxy.client", "ok", "{}"),
+            row(SPAN_C, 200, "nervature.executor.task", "ok", "{}"),
+            row(SPAN_A, 100, "nervature.get_trace", "ok", "{}"),
+        ])
+        .await
+        .expect("insert");
+
+    assert_eq!(
+        store.by_trace_id(TRACE).await.expect("leitura total").len(),
+        3,
+        "leitura sem limite continua devolvendo todas"
+    );
+    let limited = store
+        .by_trace_id_limited(TRACE, 2)
+        .await
+        .expect("leitura limitada no SQL");
+    assert_eq!(
+        limited.len(),
+        2,
+        "LIMIT do SQL deve restringir as linhas lidas"
+    );
+    assert_eq!(
+        limited
+            .iter()
+            .map(|r| r.span_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![SPAN_A, SPAN_C],
+        "ordenação canônica preservada com LIMIT"
+    );
+    assert!(store
+        .by_trace_id_limited(TRACE, 0)
+        .await
+        .expect("limit zero")
+        .is_empty());
+    assert!(store
+        .by_trace_id_limited("invalido", 2)
+        .await
+        .expect("id inválido")
+        .is_empty());
+}
+
 // Fix round 1 — I3: leitura em DB ligado e ainda sem tabela.
 #[tokio::test]
 async fn by_trace_id_on_empty_database_returns_empty_and_creates_schema() {
