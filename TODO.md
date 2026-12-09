@@ -1,5 +1,15 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Task 3: ingestão e child span do executor (lane `feat/spanstore-impl`, base `94189dc`)
+
+T3. [done] `POST /trace/spans/ingest` e child span criado pelo hub no `docker run`, gravado direto no SQLite.
+   - BAN-LIST: merge, deploy, push, produção, subagentes, `/opt/stacks`, imagem `nervature:local`, SDK/HTTP dentro do executor, `static/dashboard.html`, `/metrics` JSON, stacks.
+   - Contrato: `x-mesh-token` via `require_mesh_token`; 202 `{"accepted":n}`; 400 `{"error":"invalid_span","index":i,"field":"..."}`; 401 sem/bad token; 413 corpo >512 KiB ou >256 spans; 500 genérico em DB; desligado 200 `{"enabled":false,"accepted":0}` sem DB; `u64→i64` checked; 32 atributos/chave 128 B/valor 4 KiB/nome 256 B/service 128 B; ids hex minúsculo; `TRACEPARENT` flags `01` cria filho com mesmo trace_id e span_id novo, `00` não cria e conta drop; malformado só `warn`.
+   - [x] Step 1 (done): RED escrito — `tests/spanstore_ingest.rs`: ANTES desligado inerte, 202/400 sem escrita parcial/401/413/overflow u64→i64, e helper com flags 01/00/malformado + gravação direta do filho.
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore_ingest` → `EXIT=101`, `E0432`: `executor_child_span` e `spans_dropped_unsampled_total` ausentes em `nervature::otel`.
+   - [x] Step 3 (done): `src/api.rs` registrou `POST /trace/spans/ingest` com auth antes do parse, limite de corpo/spans, validação completa antes do DB, `u64→i64` checked e `insert_batch` único; no `run_command`, o `TRACEPARENT` gerado alimenta `executor_child_span` e a linha vai direto ao `SpanStore`. `src/otel.rs` acrescentou `executor_child_span` e `spans_dropped_unsampled_total`. Prova: `cargo test --test spanstore_ingest` 1/0; suítes relacionadas 9/0, 10/0, 1/0, 1/0.
+   - [x] Step 4 (done): RED `E0432`/`EXIT=101`; GREEN focado 1/0 e suítes relacionadas 9/0, 10/0, 1/0, 1/0; suíte completa 604/0 e 605/0 com `--features otel-mock` (baseline 603/0 e 604/0 + 1); `rustfmt --check` exceto 2 diffs pré-existentes em `api.rs`, `git diff --check` exit 0; commit `feat(spanstore): add ingest route and executor child span`; self-review; relatório em `.superpowers/sdd/2026-12-09-hub-span-store/task-3-report.md`; checkpoint `nrv-build-t3` id 15 no canal `spanstore-design`. Sem merge/deploy/push.
+
 ## Hub Span Store — Task 2, Fix round 1/5 (2 findings Important)
 
 T2F1. [done] SQL `LIMIT` e autenticação antes do parse da query.

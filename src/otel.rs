@@ -6,7 +6,7 @@
 //! agrupa e grava via `SpanStore`. `NERVATURE_SPAN_DB` aponta o DB (default
 //! `./event-hub.db`, o mesmo default de `--db` do hub).
 
-use crate::spanstore::{span_to_row, SpanRow, SpanStore};
+use crate::spanstore::{is_valid_span_id, is_valid_trace_id, span_to_row, SpanRow, SpanStore};
 use opentelemetry::trace::{TraceContextExt, TracerProvider as _};
 use opentelemetry::Key;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
@@ -37,6 +37,11 @@ const WARN_INTERVAL_MS: u64 = 60_000;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static WRITER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_DROP_WARN_MS: AtomicU64 = AtomicU64::new(0);
+static SPANS_DROPPED_UNSAMPLED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub fn spans_dropped_unsampled_total() -> u64 {
+    SPANS_DROPPED_UNSAMPLED_TOTAL.load(Ordering::Relaxed)
+}
 
 /// Observável da inércia: desligado, nenhum canal/task de spans é criado.
 pub fn spans_writer_active() -> bool {
@@ -143,6 +148,60 @@ pub fn traceparent_flags() -> Option<u8> {
     } else {
         None
     }
+}
+
+/// Child span criado pelo HUB no ato do `docker run`, a partir do `TRACEPARENT`
+/// W3C recebido. `flags=01` gera linha com o mesmo `trace_id` e o span id do
+/// pai; `flags=00` não gera nada e apenas contabiliza o descarte. O flag nunca
+/// é "corrigido" para 01. Sem opt-in ou traceparent malformado: `None` + warn.
+pub fn executor_child_span(traceparent: &str) -> Option<SpanRow> {
+    if !enabled() {
+        return None;
+    }
+    let parts: Vec<&str> = traceparent.split('-').collect();
+    let valid = parts.len() == 4
+        && parts[0] == "00"
+        && is_valid_trace_id(parts[1])
+        && is_valid_span_id(parts[2])
+        && parts[3].len() == 2
+        && parts[3]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !valid {
+        // Sem valor do traceparent no log: nenhum dado sensível vaza.
+        tracing::warn!("traceparent malformado; child span do executor não criado");
+        return None;
+    }
+
+    let flags = u8::from_str_radix(parts[3], 16).unwrap_or(0);
+    if flags & 0x01 == 0 {
+        SPANS_DROPPED_UNSAMPLED_TOTAL.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+
+    let start_ns = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let span_id: String = uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(16)
+        .collect();
+
+    Some(SpanRow {
+        trace_id: parts[1].to_string(),
+        span_id,
+        parent_span_id: Some(parts[2].to_string()),
+        name: "nervature.executor.task".to_string(),
+        start_ns,
+        duration_ns: 0,
+        status: "unset".to_string(),
+        attributes_json: "{}".to_string(),
+        service: SERVICE_NAME.to_string(),
+        created_at: crate::db::now(),
+    })
 }
 
 pub fn proxy_client_span() -> Option<tracing::Span> {
