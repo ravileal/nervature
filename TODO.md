@@ -2,7 +2,7 @@
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
-1. [in progress] Fix round 2/5 da Task 1 — spans com duração de handler inteira, guardados pelo opt-in; testes provam duração e ausência. RED a medir antes do GREEN; baseline serial 580/0. Sem merge/deploy/push.
+2. [in progress] Task 2 — Jaeger local isolado, E2E POC=off/POC=on e relatório de custo. Sem merge/deploy/push.
    - RED medido ANTES do fix: `cargo test --test otel_poc` → `5 passed; 1 failed`: `span nervature.get_trace durou menos que o trabalho do handler: 34.42µs`.
    - RED medido ANTES do fix: `cargo test --test otel_poc` → erro de compilação (`service_name` ausente e `endpoint()` ainda retorna `String`); os testes comportamentais de span foram escritos.
    - RED medido ANTES da implementação: `cargo test --test otel_poc` → `0 passed; 3 failed` (stubs de opt-in, sampler e endpoint).

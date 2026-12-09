@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# E2E da POC OTel: POC=off (RED, nenhum trace) e POC=on (GREEN, spans OTLP no Jaeger).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+MODE="${POC:-off}"
+CARGO="${CARGO:-cargo}"
+BIN="target/debug/nervature"
+PORT="${PORT:-18097}"
+COMPOSE="docker-compose.otel-poc.yml"
+PROJECT="nervature-otel-poc"
+TMPDIR="$(mktemp -d)"
+HUB_PID=""
+
+cleanup() {
+  set +e
+  if [ -n "$HUB_PID" ] && kill -0 "$HUB_PID" 2>/dev/null; then
+    kill -TERM "$HUB_PID" 2>/dev/null
+    wait "$HUB_PID" 2>/dev/null
+  fi
+  docker compose -f "$COMPOSE" -p "$PROJECT" down -v >/dev/null 2>&1
+  rm -rf "$TMPDIR"
+}
+trap cleanup EXIT
+
+"$CARGO" build --bin nervature --quiet
+
+docker compose -f "$COMPOSE" -p "$PROJECT" up -d jaeger >/dev/null
+jaeger_ready=0
+for _ in $(seq 1 100); do
+  if curl -fsS http://127.0.0.1:16686/api/services >/dev/null 2>&1; then
+    jaeger_ready=1
+    break
+  fi
+  sleep 0.1
+done
+if [ "$jaeger_ready" -ne 1 ]; then
+  echo "FALHA: API do Jaeger não ficou pronta" >&2
+  exit 1
+fi
+
+if [ "$MODE" = "on" ]; then
+  NERVATURE_OTEL_POC=1 \
+  NERVATURE_OTEL_SAMPLE=1.0 \
+  OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 \
+    "$BIN" --port "$PORT" --db "$TMPDIR/hub.db" >"$TMPDIR/hub.log" 2>&1 &
+else
+  env -u NERVATURE_OTEL_POC -u NERVATURE_OTEL_SAMPLE -u OTEL_EXPORTER_OTLP_ENDPOINT \
+    "$BIN" --port "$PORT" --db "$TMPDIR/hub.db" >"$TMPDIR/hub.log" 2>&1 &
+fi
+HUB_PID=$!
+
+hub_ready=0
+for _ in $(seq 1 100); do
+  if ! kill -0 "$HUB_PID" 2>/dev/null; then
+    echo "FALHA: hub saiu antes do /health" >&2
+    cat "$TMPDIR/hub.log" >&2
+    exit 1
+  fi
+  if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    hub_ready=1
+    break
+  fi
+  sleep 0.1
+done
+if [ "$hub_ready" -ne 1 ]; then
+  echo "FALHA: /health não respondeu" >&2
+  cat "$TMPDIR/hub.log" >&2
+  exit 1
+fi
+
+rss_before="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
+: >"$TMPDIR/latency.txt"
+for _ in $(seq 1 5); do
+  trace_ms="$(curl -sS -o /dev/null -w '%{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
+  event_ms="$(curl -sS -o /dev/null -w '%{time_total}' -X POST \
+    -H 'content-type: application/json' -d '{"text":"otel poc"}' \
+    "http://127.0.0.1:$PORT/events/probe")"
+  printf '%s %s\n' "$trace_ms" "$event_ms" >>"$TMPDIR/latency.txt"
+done
+rss_during="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
+if [ "$MODE" = "on" ]; then
+  exported=0
+  for _ in $(seq 1 150); do
+    found="$(curl -sS 'http://127.0.0.1:16686/api/traces?service=nervature' | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+names = [s.get("operationName") for t in (data.get("data") or []) for s in t.get("spans", [])]
+print("1" if all(n in names for n in ("nervature.get_trace", "nervature.ingest_event")) else "0")
+')"
+    if [ "$found" = "1" ]; then
+      exported=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$exported" -ne 1 ]; then
+    echo "FALHA: spans não chegaram ao Jaeger em 15s" >&2
+    cat "$TMPDIR/hub.log" >&2
+    exit 1
+  fi
+else
+  sleep 2
+fi
+rss_after="$(ps -o rss= -p "$HUB_PID" | tr -d ' ')"
+after_trace_ms="$(curl -sS -o /dev/null -w '%{time_total}' "http://127.0.0.1:$PORT/trace?tvdb=371310")"
+after_event_ms="$(curl -sS -o /dev/null -w '%{time_total}' -X POST \
+  -H 'content-type: application/json' -d '{"text":"otel poc after"}' \
+  "http://127.0.0.1:$PORT/events/probe")"
+
+python3 - "$MODE" "$TMPDIR/latency.txt" "$rss_before" "$rss_during" "$rss_after" "$after_trace_ms" "$after_event_ms" <<'PY'
+import json, re, statistics, sys, urllib.request
+
+mode, path, rss_before, rss_during, rss_after, after_trace, after_event = sys.argv[1:]
+after_ms = (float(after_trace) + float(after_event)) / 2
+samples = [float(value) for line in open(path) for value in line.split()]
+payload = json.load(
+    urllib.request.urlopen(
+        "http://127.0.0.1:16686/api/traces?service=nervature", timeout=5
+    )
+)
+traces = payload.get("data") or []
+spans = [span for trace in traces for span in trace.get("spans", [])]
+names = [span.get("operationName") for span in spans]
+trace_ids = {span.get("traceID", "") for span in spans}
+span_ids = [span.get("spanID", "") for span in spans]
+valid_trace = all(re.fullmatch(r"[0-9a-f]{16,32}", tid or "") for tid in trace_ids)
+
+if mode == "off":
+    assert not any(name in names for name in ("nervature.get_trace", "nervature.ingest_event")), names
+    print(json.dumps({
+        "RED": True,
+        "rss_kb": {"antes": int(rss_before), "durante": int(rss_during), "depois": int(rss_after)},
+        "latencia_s_mediana": round(statistics.median(samples), 6),
+        "latencia_s_depois": round(after_ms, 6),
+        "amostras": len(samples),
+    }))
+else:
+    for name in ("nervature.get_trace", "nervature.ingest_event"):
+        assert name in names, f"span {name} ausente: {names}"
+    assert valid_trace and len(trace_ids) >= 2, trace_ids
+    assert len(set(span_ids)) == len(span_ids), "span_ids repetidos"
+    print(
+        json.dumps(
+            {
+                "GREEN": True,
+                "spans": len(spans),
+                "trace_ids": len(trace_ids),
+                "span_ids_distintos": len(set(span_ids)),
+                "rss_kb": {"antes": int(rss_before), "durante": int(rss_during), "depois": int(rss_after)},
+                "latencia_s_mediana": round(statistics.median(samples), 6),
+                "latencia_s_depois": round(after_ms, 6),
+                "amostras": len(samples),
+            }
+        )
+    )
+PY
