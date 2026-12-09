@@ -26,6 +26,45 @@ Regras: não tocar `src/main.rs`, mDNS, chat, `/stream`, pipelines, mesh, config
 
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Review whole-branch — hub-backend: dono único do span do executor (lane `feat/hub-backend`, HEAD `c7f7727`)
+
+RB. [in progress] Corrigir os findings do review sem merge, push, deploy, recreate ou produção.
+   - Ruling do controller: o **executor é o dono único** de `nervature.executor.task` via `POST /trace/spans/ingest`. O hub não cria nem insere esse span no `docker run`. Risco se errado: spans duplicados no trace e `phases_ms.executor` dobrado em `/wide`.
+   - BAN-LIST: `main`, `develop`, push, deploy, plex, host 8097, recreate de container, porta nova, backend externo, `.env`.
+   - [x] Step 1 (done): escrever testes focados que falham antes do fix: (a) `/run` não pode gravar span `nervature.executor.task`; (b) entrypoint sobrevive a URL/header inválidos e a `TRACEPARENT` vazio sem aviso de malformado; (c) resposta 2xx `{"enabled":false,"accepted":0}` conta como drop; (d) E2E pelo `/run` real prova exatamente um span de executor por run.
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore_ingest ingest_and_executor_child_cover_all_states` EXIT=101; test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s; primeiro failing: thread 'ingest_and_executor_child_cover_all_states' (892176) panicked at tests/spanstore_ingest.rs:225:5:. Primeira tentativa inválida (tabela `spans` ainda não criada) corrigida no helper do teste antes de re-medir. Registrado no TODO na mesma ação. Entrypoint RED na mesma ação: `bash -n` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=1 (45 PASS / 8 FAIL). E2E RED na mesma ação: `bash -n scripts/hub-backend-e2e.sh` EXIT=0; `bash scripts/hub-backend-e2e.sh` EXIT=1 (falha no /run real, span duplicado).
+   - [x] Step 3 (done): GREEN — remover criação/insert do hub, endurecer `post_batch`, tratar `TRACEPARENT` vazio, atualizar spec/plano/comentários/docs.
+   - [x] Step 4 (done): GREEN focado 1/0 (Rust) e 53 PASS/0 FAIL (entrypoint); suíte completa 608/0 e 609/0 com `otel-mock`; E2E real `/run` `run_task_spans=1 run_trace_spans=1`; `git diff --check`, `bash -n` e `py_compile` EXIT=0; self-review do diff; relatório em `docs/superpowers/reports/2026-12-09-hub-backend-fix.md`.
+
+## Hub as Trace Backend — Task 3: integração, build, E2E e fechamento (lane `feat/hub-backend`)
+
+H3. [in progress] Integrar as duas frentes e fechar o backend de traces sem tocar em produção.
+   - BAN-LIST: main, push, deploy, plex, host 8097, recriação de `anime2-hub`, compose real além da frente W2, `.env`, `src/`, chat/stream/pipelines/mesh/config/protocolo. Merge apenas na lane de integração; rollout final é decisão do operador.
+   - [x] Step 1 (done): merge `--no-ff` de `feat/hub-backend-w1` (525e62e) e `feat/hub-backend-w2` (f460f0a) na lane `feat/hub-backend`, com paths explíticos e conflitos de `TODO.md`/roadmap resolvidos preservando as duas frentes. Prova: merges `062e1cc` e `d2f2db8`, `git status --short` vazio.
+   - [x] Step 2 (done): `git diff --check 557b4b3..HEAD` EXIT=0; `bash -n tests/hub-backend-entrypoint.sh` EXIT=0; `python3 -m py_compile docker/hub-executor-ingest.py` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=0 com `RESULT PASS checks=36`, 36 PASS / 0 FAIL. `git status --short` limpo (pycache ignorado).
+   - [x] Step 3 (done): `docker build -t hub-executor:local-otel -f docker/Dockerfile.hub-executor-otel .` EXIT=0; imagem antiga `882bd83e39fb` 672 MB (~641 MiB) → nova `d6e7c1f41af2` 618 MB (617.521.563 bytes, ~589 MiB), -54 MB. `pip list | grep -i opentelemetry` → 0, `find /usr/local/lib -iname '*opentelemetry*'` → 0; `/otel-entrypoint.py` presente, 5102 bytes, idêntico a `docker/hub-executor-ingest.py` (`diff` EXIT=0), imports apenas stdlib.
+   - [x] Step 4 (done): `scripts/hub-backend-e2e.sh` executado com `E2E_OK flags01_db_rows=1 flags00_spans=0 flags00_db_rows=0 port=42087 token_leak=no` — hub local `--otel-enabled` em DB/porta temporários, entrypoint real da imagem, `/spans` e `/wide` autenticados com `x-mesh-token`, `flags=00` sem linha. Primeira rodada falhou por asserção errada do teste (`parent_id` vs `parent_span_id`), corrigida em `5f83b68`; nenhum container de produção tocado.
+   - [x] Step 5 (done): `git diff --check 557b4b3..HEAD` EXIT=0 nas três lanes, `git status --short` limpo, sem push/deploy/merge na main/recriate. Relatório enviado ao canal `hub-backend-orch` e ao operador; presença encerrada e listener morto. Pendências entregues ao operador: reviewer separado, recreate do `hub`, rollout final e `cargo clean`/remoção das worktrees.
+
+## Hub as Trace Backend — Task 1 (lane `nrv-backend-w1`, branch `feat/hub-backend-w1`)
+
+HB1. [done] Entrypoint stdlib postando spans no hub ingest, sem SDK OTel.
+   - BAN-LIST: `/opt/stacks`, compose, `main`, worktree W2, `src/`, chat/stream/pipelines/mesh/config/protocolo; sem merge, deploy, push ou build de imagem.
+   - [x] Step 1 (done): escrever `tests/hub-backend-entrypoint.sh` com ANTES/DURANTE/DEPOIS e asserção positiva e negativa para `flags=01`, `flags=00`, malformado, erro do runner, token ausente, retry e 401.
+   - [x] Step 2 (done): RED medido na mesma ação — `bash -n tests/hub-backend-entrypoint.sh` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=1 com 13 PASS / 23 FAIL; primeiro failing: `FAIL modulo docker/hub-executor-ingest.py existe`. Registrado no mesmo comando da medição.
+   - [x] Step 3 (done): remover `pip install opentelemetry-*` do Dockerfile; escrever `docker/hub-executor-ingest.py` (stdlib) e embutir como `/otel-entrypoint.py`.
+   - [x] Step 4 (done): GREEN focado medido na mesma ação — `bash tests/hub-backend-entrypoint.sh` EXIT=0 (36 PASS / 0 FAIL, `RESULT PASS checks=36`); `python3 -m py_compile` EXIT=0; `bash -n` EXIT=0; `git diff --check` EXIT=0; ban-list paths tocados: nenhum. Commit `feat(hub-backend): post executor spans to hub ingest` emitido nesta mesma ação, com 4 paths explícitos.
+
+## Hub as Trace Backend — Task 2 (lane `feat/hub-backend-w2`)
+
+T2. [done] Compose do anime2 preparado para repassar token e URL do hub ao executor, sem expor o segredo.
+   - BAN-LIST: `.env`, host 8097, Dockerfile, `src/`, plex, worktree W1; sem recreate de container, merge, deploy ou push — rollout final é decisão do operador.
+   - [x] Step 1 (done): backup com timestamp `/opt/stacks/anime2/docker-compose.hub.yml.bak-20261209T225929Z`, idêntico ao original no momento da cópia (`BACKUP_IDENTICAL=yes`), SHA256 `53bf3c7266fc8e1595415d0ba59f7fadf3536d7fcd78a8acc0f78d5ed7a66e61`.
+   - [x] Step 2 (done): `environment` do service `hub` ganhou `NERVATURE_TOKEN=${MESH_TOKEN:-}` e `NERVATURE_HUB_URL=${NERVATURE_HUB_URL:-http://hub:8095}`; `command` ganhou `--executor-env NERVATURE_TOKEN` e `--executor-env NERVATURE_HUB_URL`. Diff vs backup: só 2 blocos adicionados, 0 remoções.
+   - [x] Step 3 (done): PyYAML `PY_YAML_OK services=1 env_entries=49 cmd_tokens=102`; `MESH_TOKEN= docker compose -p anime2 -f docker-compose.yml -f docker-compose.hub.yml config` → `COMPOSE_CONFIG_RC=0`, `TOKEN_LEAK=no`, `ENV_TOKEN_EMPTY=yes`, `ENV_HUB_URL_OK=yes`, `CMD_FORWARD_OK=yes`, 4 refs `NERVATURE_` no output. O token de `/home/ravi/.config/event-hub/mesh-token` foi usado só como alvo de `grep -F` redactado, nunca impresso; `MESH_TOKEN=` vazio no shell evitou interpolação do `.env` sem perder `MEDIA_DIR`/`DOWNLOAD_DIR`.
+   - [x] Step 4 (done): `TODO.md` e `docs/roadmap-next.md` atualizados com estado real e pendência de rollout; commit `docs: record hub as trace backend` com paths explícitos; `git diff --check` exit 0.
+   - Pendência de rollout: build da imagem da Task 1 (frente W1), recreate do `hub`, `--otel-enabled`/sampling e E2E `flags=01`/`00` da Task 3. A validação do compose foi feita com `MESH_TOKEN=` vazio; o valor real entra no recreate, decidido pelo operador.
+
 ## Hub Span Store — final review: onda única de minors
 
 FR. [done] Fechar a lista completa do review final do branch.
@@ -270,3 +309,8 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 - Imagem `nervature:local` rebuildada; `hub` e `anime2-hub` recriados um de cada vez com `--no-deps --force-recreate`, ambos `healthy` e com `/metrics/prometheus` 200.
 - Verificado nos três: `/health` 200 e `/metrics/prometheus` 200; `nrv chat ping` 0 ms no host; mesh sync `ok=true peers=1 namespaces=2` após o recreate.
 - Rollback disponível: `nervature-bin.bak` no host e imagem anterior identificada por digest no log do build. Sem push.
+
+## Ruling final (review do hub-as-backend)
+
+- Ruling — o check de `phases_ms.executor` no E2E deriva `expected` da mesma soma que compara; ele é fraco, mas a prova real é a contagem de exatamente um `nervature.executor.task` no DB e em `/spans` via `/run`. Aceitar o minor: o custo se errado é um check de fase redundante, não um trace duplicado.
+- Ruling — teste com nome antigo `..._executor_child_...` e checkbox de plano não atualizado são cosméticos; não bloqueiam o merge local.

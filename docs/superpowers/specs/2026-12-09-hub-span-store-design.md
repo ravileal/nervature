@@ -180,6 +180,12 @@ não existe. Lote de até 256 spans; payload canônico:
 
 ### 4.2 Executor: span filho criado pelo hub no `docker run`
 
+> **Ruling supersedido pelo review whole-branch (2026-12-09):** o dono único de
+> `nervature.executor.task` é agora o entrypoint do executor, via
+> `POST /trace/spans/ingest`. O hub só propaga o `TRACEPARENT` e não cria nem
+> insere esse span no `docker run`. O texto abaixo registra a decisão original
+> da fase de span store e não descreve mais o comportamento atual.
+
 Ruling do controller: o **hub** cria o span filho **no ato do `docker run`** e o grava **direto no
 SQLite** via `SpanStore::insert_batch`. **Não** há SDK nem HTTP dentro da imagem do executor e
 **nenhuma stack é alterada**. A imagem não recebe código de instrumentação novo.
