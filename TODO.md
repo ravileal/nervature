@@ -2,7 +2,11 @@
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
-3. [in progress] Task 1 (expansão traceparent) — propagator, `inject_current`, client span no proxy e mock `/child`/`/echo`. Sem merge/deploy/push/produção.
+4. [done] Fix round 1/5 (traceparent) — remover `traceparent`/`tracestate` inbound do repasse quando o POC propaga, deixando a injeção como única cópia. Sem merge/deploy/push/produção.
+   - Provas: `cargo test --lib inbound_trace_headers` → 2/0; `cargo test --test otel_poc` → 8/0; `cargo test --bin otel-poc-mock` → 1/0; suíte serial 585/0; verificação manual com traceparent inbound mostrou `/echo` devolvendo o trace_id injetado e não o inbound; fmt sem diffs novos em `src/proxy_server.rs`.
+   - RED medido ANTES do fix: `cargo test --lib inbound_trace_headers` → `1 passed; 1 failed`: `o traceparent inbound não pode sobreviver ao repasse` (`get_all("traceparent").iter().count() == 1`, esperado 0).
+
+3. [done] Task 1 (expansão traceparent) — propagator, `inject_current`, client span no proxy e mock `/child`/`/echo`. Sem merge/deploy/push/produção.
    - [x] Step 1: escrever teste RED (sem propagator não há `traceparent` válido; com propagator, `extract` devolve o mesmo `trace_id` e `parent_id == span_id` do client). Prova: RED #1 e #2 medidos abaixo.
    - [x] Step 2: confirmar RED e registrar a saída neste arquivo na mesma ação.
    - RED #1 medido ANTES da implementação: `cargo test --test otel_poc` → erro de compilação `unresolved import nervature::otel_poc::inject_current`.

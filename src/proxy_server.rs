@@ -32,6 +32,37 @@ use crate::proxy::ProxyConfig;
 /// memoria: o proxy e' de **metadados** — nao e' caminho para trafego pesado (midia).
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
+/// Copia os headers do cliente para o request outbound. `propagar` indica que o POC OTel
+/// vai injetar o contexto: nesse caso os headers W3C recebidos não podem ser copiados.
+fn repassar_headers(
+    headers: &HeaderMap,
+    mut pedido: reqwest::RequestBuilder,
+    origem: &str,
+    esquema: &str,
+    propagar: bool,
+) -> reqwest::RequestBuilder {
+    for (nome, valor) in headers.iter() {
+        let n = nome.as_str().to_lowercase();
+        if matches!(
+            n.as_str(),
+            "host" | "connection" | "content-length" | "transfer-encoding"
+        ) {
+            continue;
+        }
+        // Com o POC ligado o proxy é a borda de trace: copiar o W3C recebido e depois
+        // injetar o contexto gerado aqui deixaria DOIS traceparent; o mock leria o primeiro.
+        if propagar && matches!(n.as_str(), "traceparent" | "tracestate") {
+            continue;
+        }
+        if let Ok(v) = valor.to_str() {
+            pedido = pedido.header(nome.as_str(), v);
+        }
+    }
+    pedido = pedido.header("X-Forwarded-For", origem);
+    pedido = pedido.header("X-Forwarded-Proto", esquema);
+    pedido
+}
+
 #[derive(Clone)]
 pub struct ProxyState {
     pub pool: SqlitePool,
@@ -152,24 +183,18 @@ async fn encaminhar(
     // quando a rota esta' declarada em `capture_body`.
     let (cap_req, cap_resp) = state.config.captura_corpo(&destino_logico, &caminho);
     let captura_request = cap_req.then(|| state.config.preparar_corpo(&corpo));
-    let mut pedido = state.client.request(
+    let pedido = state.client.request(
         reqwest::Method::from_bytes(metodo.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
         &url,
     );
 
-    // Repassa os headers, menos os que quebram o encaminhamento (hop-by-hop) e o Host
-    // (o alvo tem o proprio). O `X-Forwarded-For` preserva a origem real para o destino.
-    for (nome, valor) in partes.headers.iter() {
-        let n = nome.as_str().to_lowercase();
-        if matches!(n.as_str(), "host" | "connection" | "content-length" | "transfer-encoding") {
-            continue;
-        }
-        if let Ok(v) = valor.to_str() {
-            pedido = pedido.header(nome.as_str(), v);
-        }
-    }
-    pedido = pedido.header("X-Forwarded-For", &origem);
-    pedido = pedido.header("X-Forwarded-Proto", esquema);
+    let mut pedido = repassar_headers(
+        &partes.headers,
+        pedido,
+        &origem,
+        esquema,
+        crate::otel_poc::enabled(),
+    );
 
     // POC OTel: span client cobre o request externo e injeta o contexto no outbound.
     // Sem opt-in o span é `none()` e o propagator global é noop — nenhum header muda.
@@ -381,4 +406,56 @@ fn registrar_log(
             warn!(erro = %e, "proxy: falha ao registrar a transacao (encaminhamento nao afetado)");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    const INBOUND_TRACEPARENT: &str = "00-11111111111111111111111111111111-2222222222222222-01";
+
+    fn inbound_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("traceparent", HeaderValue::from_static(INBOUND_TRACEPARENT));
+        headers.insert("tracestate", HeaderValue::from_static("vendor=abc"));
+        headers.insert("x-custom", HeaderValue::from_static("ok"));
+        headers
+    }
+
+    fn builder() -> reqwest::RequestBuilder {
+        reqwest::Client::new().get("http://127.0.0.1:1/")
+    }
+
+    #[test]
+    fn inbound_trace_headers_are_dropped_when_poc_propagates() {
+        let pedido = repassar_headers(&inbound_headers(), builder(), "10.0.0.1", "http", true)
+            .build()
+            .expect("request build");
+        let headers = pedido.headers();
+        assert_eq!(
+            headers.get_all("traceparent").iter().count(),
+            0,
+            "o traceparent inbound não pode sobreviver ao repasse: {headers:?}"
+        );
+        assert_eq!(headers.get_all("tracestate").iter().count(), 0);
+        assert_eq!(headers.get("x-custom").and_then(|v| v.to_str().ok()), Some("ok"));
+        assert_eq!(headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()), Some("10.0.0.1"));
+    }
+
+    #[test]
+    fn inbound_trace_headers_are_kept_when_poc_is_off() {
+        let pedido = repassar_headers(&inbound_headers(), builder(), "10.0.0.1", "http", false)
+            .build()
+            .expect("request build");
+        let headers = pedido.headers();
+        assert_eq!(
+            headers.get("traceparent").and_then(|v| v.to_str().ok()),
+            Some(INBOUND_TRACEPARENT)
+        );
+        assert_eq!(
+            headers.get("tracestate").and_then(|v| v.to_str().ok()),
+            Some("vendor=abc")
+        );
+    }
 }
