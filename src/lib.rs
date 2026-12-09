@@ -16,6 +16,7 @@ pub mod ephemeral;
 pub mod extract;
 pub mod fila;
 pub mod ingest;
+pub mod mdns;
 pub mod mesh;
 pub mod mesh_group;
 pub mod mesh_sync;

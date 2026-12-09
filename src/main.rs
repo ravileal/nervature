@@ -12,6 +12,7 @@ use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
 use nervature::fila;
+use nervature::mdns::{self, BackendKind};
 use nervature::routes::EventsConfig;
 use nervature::{
     agent_chat_config, backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server,
@@ -47,6 +48,14 @@ struct Args {
     /// Chat nativo: conexões máximas por canal
     #[arg(long, default_value_t = agent_chat_config::DEFAULT_MAX_CONNECTIONS)]
     agent_chat_max_connections_per_channel: usize,
+
+    /// mDNS: backend de descoberta (none|avahi|bonjour)
+    #[arg(long, default_value = "none")]
+    mdns_backend: String,
+
+    /// mDNS: nome anunciado (padrão: mesh.name ou hostname)
+    #[arg(long)]
+    mdns_name: Option<String>,
 
     /// Diretorio for backups periodicos of the SQLite (empty = disabled)
     /// Quantos lotes de entrega processar EM PARALELO.
@@ -203,8 +212,6 @@ async fn main() -> Result<()> {
         }
     };
 
-    let pool = db::init(&args.db).await?;
-
     let mesh_config = nervature::mesh::MeshConfig {
         name: (!args.mesh_name.trim().is_empty()).then(|| args.mesh_name.trim().to_string()),
         namespace: (!args.mesh_namespace.trim().is_empty())
@@ -228,6 +235,41 @@ async fn main() -> Result<()> {
             ..nervature::mesh::MeshGroupConfig::default()
         },
     };
+
+    // Erro de seleção/configuração do mDNS é determinístico: aborta o boot com 3
+    // antes de abrir o banco, para não depender de estado compartilhado.
+    let mdns_kind = match BackendKind::parse(&args.mdns_backend) {
+        Ok(kind) => kind,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(3);
+        }
+    };
+    let mdns_name = match mdns::resolve_name(args.mdns_name.as_deref(), mesh_config.name.as_deref())
+    {
+        Ok(name) => name,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(3);
+        }
+    };
+
+    #[cfg(feature = "mdns-fake")]
+    let fake_fail = std::env::var("NERVATURE_MDNS_FAKE_FAIL")
+        .map(|value| value == "1")
+        .unwrap_or(false);
+    #[cfg(not(feature = "mdns-fake"))]
+    let fake_fail = false;
+    let mdns = match mdns::manager_from_kind(mdns_kind, fake_fail) {
+        Ok(manager) => manager,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(3);
+        }
+    };
+
+    let pool = db::init(&args.db).await?;
+
     let mesh_identity = if mesh_config.enabled() {
         let name = mesh_config
             .name
@@ -556,6 +598,7 @@ async fn main() -> Result<()> {
     });
 
     // Env-only também precisa chegar ao loop: `current` mescla ambiente e flags.
+    #[rustfmt::skip]
     let chat_retention_task =
         retention::spawn_agent_chat_retention(pool.clone(), *agent_chat_config::AgentChatConfig::current());
 
@@ -699,6 +742,14 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&endereco).await?;
     tracing::info!("nervature ouvindo in http://{}", endereco);
 
+    // bind → announce → serve: a porta anunciada é a real do listener, não --port.
+    info!(backend = %args.mdns_backend, name = %mdns_name, "mdns configurado");
+    let announced_port = listener.local_addr()?.port();
+    if mdns.announce(&mdns_name, announced_port).is_ok() {
+        info!(backend = %args.mdns_backend, port = announced_port, "mdns anunciado");
+    }
+    // Falha de runtime já tem warn estruturado em src/mdns.rs; o serve segue.
+
     // E4 — o proxy transparente sobe JUNTO (decisao do usuario: "sempre ligado"). Ele escuta
     // numa porta propria e e' o alvo dos nomes de servico que devem ser interceptados.
     let proxy_task = if args.proxy_config.trim().is_empty() {
@@ -770,6 +821,9 @@ async fn main() -> Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await?;
+
+    // Uma única retirada explícita; Drop depois é no-op (estado Disabled).
+    mdns.withdraw();
 
     info!("servidor http encerrado; aguardando deliveries in voo (until 15s)");
     let _ = encerrar_tx.send(true);

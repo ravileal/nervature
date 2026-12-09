@@ -1,16 +1,10 @@
-# TODO — `nrv chat` (lane `nervature-cli-chat`, branch `feat/nrv-chat`)
+# TODO — submódulo `mdns` (lane `nervature-mdns`, branch `feat/mdns`)
 
-Spec: `docs/superpowers/specs/2026-12-08-nrv-chat-design.md` (contrato WS nativo, sem MCP/HTTP-SSE/endpoint novo). Plano: `docs/superpowers/plans/2026-12-08-nrv-chat.md`.
+Spec: `docs/superpowers/specs/2026-12-08-mdns-design.md`. Plano: `docs/superpowers/plans/2026-12-08-mdns.md`.
 
-1. [done] Task 1 — Dependência `tokio-tungstenite` e helpers de contrato. GREEN: contrato 4/0, lib 127/0, suíte 538/0. Commit 3003f06.
-2. [done] Task 2 — Subcomandos `join`/`send`/`announce`/`ping` + fixes de review M1/M2/B1/B2. GREEN: contrato 4/0, e2e 6/0, lib 127/0. Commits 95dd852, 66f0200.
-3. [done] Task 3 — E2E real 8097 ok (join/send mesmo id, announce, ping). `nrv` instalado em `~/.opencode/bin/nrv` (smoke ping ok). Suíte completa 0 failed. Sem push.
+1. [done] Task 1 — abstração, estados `Disabled`/`Active`/`Failed`, backends `none`/`fake`, gate com contagem nos modos padrão e feature. Provas: `mdns_lifecycle` 7/0, gate 5/0 (padrão) e 8/0 (feature), lib 127/0, suíte 559/0, fmt e `cargo check` com três features ok. Revisões A1-A6 e W1-W5 aplicadas; `InvalidState` vira warn; runtime nunca é `exit 3`; `Child::kill()` no handle (start_kill instável).
+2. [done] Task 2 — flags `--mdns-backend`/`--mdns-name`, validação pré-`db::init`, ordem `bind → announce → serve` com `listener.local_addr().port()` e `withdraw()` no shutdown. Provas: `mdns_cli` 7/0 (help, config→3, fake falho com `/health` e warn único), gate 5/0 e 8/0, lib 127/0, suíte serial 566/0, fmt e cargo check ok.
+3. [done] E2E da Task 3 — `scripts/mdns-e2e.sh`: `--mdns-backend none`, `--port 18095`, db temporário; prontidão por polling de `GET /health` (200), SIGTERM, exit 0, sem `mdns runtime failure`, `trap` limpa processo e tempdir. Medido: `port=18095 health={"ok":true,"version":"1.1.0"} exit=0`. Gate 5/0 e 8/0, suíte serial 566/0, `cargo fmt --check` ok.
+   - Pendente — controller: merge na `main`, `cargo clean`, remoção da worktree/branch. Sem push.
 
-4. [done] Task 1 — `nrv chat wait <canal> --name <agente> --since <id> [--timeout <s>] [--json] [--allow-empty]`: filtro `id > since`, seen-set, gap/`last_id < since`, códigos 0/3/4/5, `--json` estrutural, token por header. Commit 559da82.
-5. [in progress] Task 2 — E2E real 8097: done (seed id=1, nova id=2, wait --since 1 imprimiu só a nova; exatamente 1 linha com o id novo). Script endurecido com `--base-url http://127.0.0.1:8097` explícito e `bash -n` ok.
-   - Números: suíte `cargo test --no-fail-fast` 551/0; `rustfmt --check` ok nos arquivos da frente.
-   - Pendente — controller: merge na main, instalação do `nrv` no PATH, `cargo clean` e remoção da worktree/branch. Sem push.
-   - RED medido ANTES da implementação: `cargo test --test nrv_chat_wait` → `0 passed; 7 failed` (subcomando `wait` inexistente e helper `should_emit` ainda stub). Baseline 544/0.
-   - [done] GREEN: `nrv_chat_wait` 7/0; `cargo test --lib` 127/0; suíte 551/0 (544 + 7); `rustfmt --check` ok. Cobertos `since` exclusivo, seen-set, mensagens ao vivo, `--json` estrutural, token por env sem vazamento, timeout vazio (5) com `--allow-empty` (0), gap/`last_id < since` (4). Hub/protocolo/`src/main.rs`/MCP/HTTP-SSE intactos.
-
-Regras: não tocar `src/main.rs`, hub, `/stream`, `/topics`, pipelines ou skill v1.0.
+Regras: falha de runtime = `tracing::warn!` sem panic; config inválida = `exit 3`; nada de `/stream`, chat, pipelines, mesh, config, protocolo ou imagem dos hubs.
