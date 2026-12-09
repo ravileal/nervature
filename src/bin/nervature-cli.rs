@@ -527,7 +527,7 @@ async fn connect_chat(
 ) -> Result<ChatSocket, CliError> {
     let url = format!(
         "{}?name={}",
-        channel_endpoint(base, &url_encode(channel)),
+        channel_endpoint(base, channel),
         url_encode(name)
     );
     let mut request = url

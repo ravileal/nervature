@@ -100,5 +100,9 @@ pub fn ws_endpoint(base_url: &str) -> String {
 
 /// Endpoint completo do canal, usado pelos subcomandos na Task 2.
 pub fn channel_endpoint(base_url: &str, channel: &str) -> String {
-    format!("{}/agent-chat/{channel}/ws", ws_endpoint(base_url))
+    format!(
+        "{}/agent-chat/{}/ws",
+        ws_endpoint(base_url),
+        url_encode(channel)
+    )
 }

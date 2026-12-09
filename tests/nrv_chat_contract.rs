@@ -76,6 +76,10 @@ fn base_url_becomes_ws_endpoint() {
         channel_endpoint("http://127.0.0.1:8097", "geral"),
         "ws://127.0.0.1:8097/agent-chat/geral/ws"
     );
+    assert_eq!(
+        channel_endpoint("http://127.0.0.1:8097", "a b/c"),
+        "ws://127.0.0.1:8097/agent-chat/a%20b%2Fc/ws"
+    );
     assert_eq!(url_encode("a b/c?d"), "a%20b%2Fc%3Fd");
     assert_eq!(url_encode("canal-seguro_1"), "canal-seguro_1");
 }
