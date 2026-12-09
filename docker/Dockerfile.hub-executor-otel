@@ -1,0 +1,53 @@
+# Artefato de REFERÊNCIA da expansão OTel (A+C). NÃO construído nem aplicado nesta task.
+# Derivado da imagem atual do executor (hub-executor:local): mesmas dependências, mesmo runner.
+# O equivalente Rust do `tracing-opentelemetry` do hub é o SDK Python abaixo; o span filho
+# `nervature.executor.task` é criado a partir do TRACEPARENT recebido por env.
+FROM hub-executor:local
+
+# SDK OTel + exporter OTLP gRPC. service.name = nervature.
+RUN pip install --no-cache-dir \
+      opentelemetry-api==1.36.0 \
+      opentelemetry-sdk==1.36.0 \
+      opentelemetry-exporter-otlp==1.36.0
+
+# Entrypoint de referência: lê TRACEPARENT (W3C), cria o span filho e roda o runner original.
+RUN cat > /otel-entrypoint.py <<'PY'
+import os
+import subprocess
+import sys
+
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags, set_span_in_context
+
+endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317")
+provider = TracerProvider(resource=Resource.create({"service.name": "nervature"}))
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
+trace.set_tracer_provider(provider)
+
+parent = None
+traceparent = os.environ.get("TRACEPARENT", "")
+parts = traceparent.split("-")
+if len(parts) == 4 and parts[0] == "00":
+    try:
+        parent = SpanContext(
+            trace_id=int(parts[1], 16),
+            span_id=int(parts[2], 16),
+            is_remote=True,
+            trace_flags=TraceFlags(int(parts[3], 16)),
+        )
+    except ValueError:
+        parent = None
+
+context = set_span_in_context(NonRecordingSpan(parent)) if parent else None
+tracer = trace.get_tracer("nervature.executor")
+with tracer.start_as_current_span("nervature.executor.task", context=context):
+    code = subprocess.call(["python3", "/runner.py", *sys.argv[1:]])
+provider.shutdown()
+sys.exit(code)
+PY
+
+ENTRYPOINT ["python3", "/otel-entrypoint.py"]

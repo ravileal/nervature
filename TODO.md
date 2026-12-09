@@ -2,6 +2,14 @@
 
 ## Integração OTel (branch `feat/otel-integration`)
 
+5. [done] Task 3 — artefatos do executor, script de verificação e fechamento A+C. Sem merge/deploy/push/produção/containers novos.
+   - Provas: `bash -n scripts/otel-integration-check.sh` ok; script completo → `YAML_OK`, `DOCKERFILE_OK`, `STACKS_OK`, `CONTAINERS_OK`, `SEM_FEATURE 591/0`, `COM_FEATURE 592/0`, `OK`.
+   - RED medido durante a verificação: primeira execução do script reportou `COM_FEATURE 591/0` (esperado 592/0) porque a chamada não passava `--features otel-mock`; corrigida a invocação e re-medida.
+   - [x] Step 1: `docker/Dockerfile.hub-executor-otel` (SDK + TRACEPARENT + span filho) e `docker/docker-compose.hub-otel.yml` de referência.
+   - [x] Step 2: `scripts/otel-integration-check.sh` — YAML, Dockerfile, `/opt/stacks` intacto, sem containers otel/jaeger/tempo e as duas suítes.
+   - [x] Step 3: `TODO.md` e `docs/roadmap-next.md` com estado real e backend pendente.
+   - [x] Step 4: commit, self-review, relatório e checkpoint; **sem merge** (controller faz após review).
+
 4. [done] Fix round 1/5 (Task 2) — flags W3C reais no `TRACEPARENT` e teste do span do executor com status/erro. Sem backend/container/deploy/push/produção.
    - Provas: `cargo test --test otel` 9/0; `cargo test --lib otel_tests` 3/0; suíte sem feature 591/0 e com feature 592/0; fmt sem diffs novos em `api.rs` (mantém os 2 pré-existentes).
    - RED medido ANTES do fix: `cargo test --test otel` → `error[E0432]: unresolved import nervature::otel::traceparent_flags`; `cargo test --lib otel_tests` → `error[E0061]: traceparent_env takes 1 argument but 2 were supplied` e `error[E0425]: cannot find function record_executor_run`.
