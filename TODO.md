@@ -1,10 +1,16 @@
-# TODO — submódulo `mdns` (lane `nervature-mdns`, branch `feat/mdns`)
+# TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
-Spec: `docs/superpowers/specs/2026-12-08-mdns-design.md`. Plano: `docs/superpowers/plans/2026-12-08-mdns.md`.
+Status medido na `main`. Cada frente teve spec, plano, executor por subagente e reviewer separado. **Sem push** em todas.
 
-1. [done] Task 1 — abstração, estados `Disabled`/`Active`/`Failed`, backends `none`/`fake`, gate com contagem nos modos padrão e feature. Provas: `mdns_lifecycle` 7/0, gate 5/0 (padrão) e 8/0 (feature), lib 127/0, suíte 559/0, fmt e `cargo check` com três features ok. Revisões A1-A6 e W1-W5 aplicadas; `InvalidState` vira warn; runtime nunca é `exit 3`; `Child::kill()` no handle (start_kill instável).
-2. [done] Task 2 — flags `--mdns-backend`/`--mdns-name`, validação pré-`db::init`, ordem `bind → announce → serve` com `listener.local_addr().port()` e `withdraw()` no shutdown. Provas: `mdns_cli` 7/0 (help, config→3, fake falho com `/health` e warn único), gate 5/0 e 8/0, lib 127/0, suíte serial 566/0, fmt e cargo check ok.
-3. [done] E2E da Task 3 — `scripts/mdns-e2e.sh`: `--mdns-backend none`, `--port 18095`, db temporário; prontidão por polling de `GET /health` (200), SIGTERM, exit 0, sem `mdns runtime failure`, `trap` limpa processo e tempdir. Medido: `port=18095 health={"ok":true,"version":"1.1.0"} exit=0`. Gate 5/0 e 8/0, suíte serial 566/0, `cargo fmt --check` ok.
-   - Pendente — controller: merge na `main`, `cargo clean`, remoção da worktree/branch. Sem push.
+1. [done] `nrv chat wait` — `nrv chat wait <canal> --name <agente> --since <id> [--timeout <s>] [--json] [--allow-empty]`. Cursor `id > since`, seen-set, `--json` estrutural, códigos 0/3/4/5. Provas: E2E real no hub 8097 com `send`/`wait` no mesmo `id`; suíte **551/0**; gate de nomes 0; `nrv` com `wait` instalado no PATH. Merge `663dbc8`. Spec/plano em `docs/superpowers/specs|plans/2026-12-08-nrv-chat-wait*`.
+2. [done] Submódulo `mdns/` — trait `Backend`, estados `Disabled`/`Active`/`Failed`, backends `none`/`fake`, feature flags, `bind → announce → serve` com `listener.local_addr().port()`, `withdraw()` no shutdown, config inválida = `exit 3`, runtime = warn sem abortar. Provas: gate default 5/0 e feature 8/0; suíte **562/0** no merge; E2E `--mdns-backend none` na porta 18095 com `/health` 200, `exit=0`, sem warn. Merge `35c66a1`; `cargo clean` liberou 22,9 GiB.
+3. [done] Rename de CI — somente `.github/workflows/ci.yml` → `ci.local.yml`, badge do README atualizado; `release.yml` **preservado** porque os pending publishers da PyPI registraram esse nome de arquivo (OIDC). Provas: `scripts/ci-rename-check.sh` verde (ci.local.yml presente, ci.yml ausente, release.yml intacto, sem refs pendentes, YAML válido); sondas de PyYAML ausente e `git ls-files` falho fecham o gate com EXIT=1. Merge `741b66a`.
+4. [done] Métricas Prometheus — `GET /metrics/prometheus` em texto, reaproveitando `coletar_metrics` sem nova SQL; prefixo `nervature_`, `# TYPE`, labels só de baixa cardinalidade (`status` escapado/ordenado; `destino` omitido por cardinalidade arbitrária); escapes válidos `\\`/`\"`/`\n`; `/metrics` JSON byte-idêntico. Provas: formatter RED 1/6 → GREEN 8/0; rota RED 1/3 → GREEN 4/0; E2E local na porta 18096 com 200 e content-type `text/plain; version=0.0.4; charset=utf-8`; suíte **563/0**; `rustfmt --check` nos arquivos da frente ok (`cargo fmt --check` global falha em 478 diffs pré-existentes com rustfmt 1.9). Merge pendente.
 
-Regras: falha de runtime = `tracing::warn!` sem panic; config inválida = `exit 3`; nada de `/stream`, chat, pipelines, mesh, config, protocolo ou imagem dos hubs.
+## Regras das frentes
+
+- WS-only no chat de agentes: sem MCP, HTTP/SSE, `correlation_id` ou ack manual. `nrv chat join >> arquivo` é convenção do harness, não da CLI; `wait` é o caminho nativo do agente; `live` fica para humano com TTY.
+- mDNS: falha de runtime é aviso, nunca queda do hub; config inválida aborta com 3.
+- CI: nenhuma mudança em `src/`; nenhum workflow de release renomeado.
+- Prometheus: `/metrics` JSON inalterado; sem novas dependências, OTel ou mudança de DB.
+- Worktrees temporárias removidas ao final; `cargo clean` quando a frente termina. **Nenhum push** salvo autorização explícita.

@@ -20,6 +20,7 @@ pub mod mdns;
 pub mod mesh;
 pub mod mesh_group;
 pub mod mesh_sync;
+pub mod metrics_prometheus;
 pub mod models;
 pub mod nrv_chat;
 pub mod outputs;
