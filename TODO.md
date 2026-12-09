@@ -1,5 +1,14 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Hub Span Store — Fix round 3/5 (Important não endereçado)
+
+F3. [done] Medir teto/alvo por bytes vivos estimados, não por `page_count`.
+   - Ruling do controller: `estimated_live_bytes()` = `SUM(length(...))` com `COALESCE(...,0)` sobre as 10 colunas de `spans`; substitui `page_count*page_size` (que nunca encolhe após DELETE). Spec §3.4 fica superada por este ruling — documentar no código e aqui. Custo aceito: estimativa subestima o tamanho físico, mas é monotonicamente verificável.
+   - BAN-LIST: merge, deploy, push, produção, subagentes. Não refazer I2/I3/I4/C1 (ADDRESSED). Minors deferidos: target global, histerese em linhas/bytes, arredondamento com 1 linha, DDL em toda leitura, shutdown na falha, contador de insert failures.
+   - [x] Step 1 (done): RED — `retention_deletes_old_rows_and_cap_evicts_oldest` discriminante: oracle independente `live_bytes()` via `SUM(length(...))`, tick que resolve o teto, insert de span compacto, segundo tick, depois volume acima do teto. `cargo test --test spanstore retention_deletes_old_rows_and_cap_evicts_oldest` → `EXIT=101`, `left: 1 / right: 2` em `tests/spanstore.rs:520`: o insert abaixo do teto disparou evicção. Registrado na mesma ação da medição.
+   - [x] Step 2 (done): `src/spanstore.rs` — `should_evict` compara `estimated_live_bytes()` (SUM dos `length()` das 10 colunas, `COALESCE`) com `cap_bytes`; `evict_to_target` apaga os mais antigos até `target_bytes = 0.9*cap_bytes`, alvo fixo pelo teto; removeram-se `db_size_bytes`, `checkpoint`, `span_count`, o estado global `CAP_EVICTION_TARGET_ROWS` e todo uso de `page_count` no critério. Ruling documentado no topo do módulo e aqui (Spec §3.4 superada). Prova: `cargo test --test spanstore` 9/0.
+   - [x] Step 3 (done): `cargo test --test spanstore` 9/0; `cargo test` 601/0; `cargo test --features otel-mock` 602/0 (1ª execução falhou em `nrv_chat_wait::wait_filters_history_by_since`, E2E contra hub 8097; binário repetido 7/0 e suíte repetida 602/0); `rustfmt --check` e `git diff --check` exit 0; commit `fix(spanstore): use live-byte estimate for cap and eviction`; fix report appendado ao `task-1-report.md`. Sem merge/deploy/push.
+
 ## Hub Span Store — Fix round 2/5 (C1 não endereçado + nova breakage)
 
 F2. [done] Fazer a evicção parar no alvo e preservar spans frescos.

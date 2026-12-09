@@ -56,6 +56,35 @@ async fn object_count(pool: &SqlitePool, kind: &str, name: &str) -> i64 {
         .expect("consulta sqlite_master")
 }
 
+/// Oracle independente da implementação: bytes vivos estimados por `length()`.
+async fn live_bytes(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(SUM(
+            length(trace_id) + length(span_id) + COALESCE(length(parent_span_id), 0)
+            + length(name) + length(CAST(start_ns AS TEXT)) + length(CAST(duration_ns AS TEXT))
+            + length(status) + length(attributes_json) + length(service) + length(created_at)
+        ), 0) FROM spans",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("bytes vivos estimados")
+}
+
+fn compact_row(span_id: &str, start_ns: i64) -> SpanRow {
+    SpanRow {
+        trace_id: TRACE.to_string(),
+        span_id: span_id.to_string(),
+        parent_span_id: None,
+        name: "x".to_string(),
+        start_ns,
+        duration_ns: 1,
+        status: "ok".to_string(),
+        attributes_json: "{}".to_string(),
+        service: String::new(),
+        created_at: "2099-01-01T00:00:00Z".to_string(),
+    }
+}
+
 #[tokio::test]
 async fn spans_schema_has_ten_columns_and_trace_index() {
     let dir = tempfile::tempdir().expect("tmpdir");
@@ -438,10 +467,11 @@ async fn retention_deletes_old_rows_and_cap_evicts_oldest() {
         .expect("count");
     assert_eq!(count, 2, "retention_days <= 0 não pode apagar por idade");
 
-    // Teto: `page_count*page_size` decide que o DB está acima do limite; o
-    // progresso da evicção NÃO pode usar page_count (não encolhe com DELETE).
+    // Teto por bytes vivos estimados (ruling round 3), não page_count.
     let evicted_before = spans_evicted_total();
-    let cap = store.db_size_bytes().await.expect("medição do DB") - 1;
+    let live = live_bytes(&pool).await;
+    let cap = live - 1;
+    let target = (cap as f64 * 0.9) as i64;
     std::env::set_var("NERVATURE_SPAN_DB_MAX_BYTES", cap.to_string());
     store.retention_tick().await.expect("tick de teto");
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
@@ -452,6 +482,10 @@ async fn retention_deletes_old_rows_and_cap_evicts_oldest() {
     assert_eq!(
         after, 1,
         "evicção deve parar no alvo, não esvaziar a tabela"
+    );
+    assert!(
+        live_bytes(&pool).await <= target,
+        "estimado deve ficar no alvo"
     );
 
     let survivors: Vec<(String, String)> =
@@ -470,19 +504,90 @@ async fn retention_deletes_old_rows_and_cap_evicts_oldest() {
         "contador de evicção deve refletir as linhas removidas"
     );
 
-    // Segundo tick imediato: o arquivo ainda mede acima do teto, mas não há
-    // linha nova a remover — spans frescos precisam permanecer.
+    // Discriminante: inserir um span e rodar outro tick com o estimado abaixo
+    // do teto. O alvo é fixo pelo teto, não recalculado da contagem atual.
     let evicted_after_first = spans_evicted_total();
-    store.retention_tick().await.expect("segundo tick de teto");
-    let second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+    store
+        .insert_batch(vec![compact_row(SPAN_C, 3_000)])
+        .await
+        .expect("insert abaixo do teto");
+    assert!(
+        live_bytes(&pool).await <= cap,
+        "a nova linha cabe no teto: não pode haver evicção"
+    );
+    store.retention_tick().await.expect("tick após insert");
+    let after_insert: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
         .fetch_one(&pool)
         .await
         .expect("count");
-    assert_eq!(second, after, "segundo tick não pode apagar span recente");
+    assert_eq!(
+        after_insert, 2,
+        "insert abaixo do teto não pode disparar evicção"
+    );
+    let ids: Vec<String> = sqlx::query_scalar("SELECT span_id FROM spans ORDER BY start_ns ASC")
+        .fetch_all(&pool)
+        .await
+        .expect("ids");
+    assert_eq!(ids, vec![SPAN_B, SPAN_C], "spans recentes devem permanecer");
     assert_eq!(
         spans_evicted_total(),
         evicted_after_first,
-        "segundo tick não pode contar nova evicção"
+        "tick abaixo do teto não pode contar evicção"
+    );
+
+    // Volume acima do teto: só o excesso mais antigo sai; o estimado para no alvo.
+    let bulk_ids = [
+        "1111111111111111",
+        "2222222222222222",
+        "3333333333333333",
+        "4444444444444444",
+    ];
+    let blob = "x".repeat(200);
+    let mut bulk = Vec::new();
+    for (index, span_id) in bulk_ids.iter().enumerate() {
+        let mut entry = row(
+            span_id,
+            100 + index as i64,
+            "nervature.proxy.client",
+            "ok",
+            &format!(r#"{{"blob":"{blob}"}}"#),
+        );
+        entry.created_at = "2099-01-01T00:00:00Z".to_string();
+        bulk.push(entry);
+    }
+    store
+        .insert_batch(bulk)
+        .await
+        .expect("insert acima do teto");
+    let before_excess: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert!(
+        live_bytes(&pool).await > cap,
+        "volume precisa passar do teto"
+    );
+    store.retention_tick().await.expect("tick de excesso");
+    assert!(
+        live_bytes(&pool).await <= target,
+        "evicção deve parar em 90% do teto"
+    );
+    let final_ids: Vec<String> =
+        sqlx::query_scalar("SELECT span_id FROM spans ORDER BY start_ns ASC")
+            .fetch_all(&pool)
+            .await
+            .expect("ids");
+    assert!(
+        final_ids.len() < before_excess as usize,
+        "excesso precisa ser removido"
+    );
+    assert!(
+        final_ids.contains(&SPAN_B.to_string()) && final_ids.contains(&SPAN_C.to_string()),
+        "spans recentes não podem ser apagados: {final_ids:?}"
+    );
+    assert!(
+        spans_evicted_total() > evicted_after_first,
+        "evicção do excesso precisa ser contada"
     );
 
     match previous_days {
