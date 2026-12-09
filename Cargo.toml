@@ -23,6 +23,10 @@ path = "src/bin/nervature-cli.rs"
 name = "nrv"
 path = "src/bin/nervature-cli.rs"
 
+[features]
+mdns-avahi = []
+mdns-bonjour = []
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["ws"] }
