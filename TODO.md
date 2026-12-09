@@ -2,6 +2,10 @@
 
 ## Integração OTel (branch `feat/otel-integration`)
 
+2. [done] Fix round 1/5 (Task 1) — `configure(false)` inerte e `try_init` falho retornando Err. Sem backend/container/deploy/push/produção.
+   - Provas: `cargo test --test otel` 10/0 (inclui sentinela), `cargo test --test otel_configure_failure` 1/0; suíte sem feature 589/0 e com feature 590/0; fmt ok.
+   - RED medido ANTES do fix: `cargo test --test otel configure_false_preserves_caller_propagator` → `0 passed; 1 failed` (`configure(false) não pode substituir o propagator instalado pelo chamador: {}`); `cargo test --test otel_configure_failure` → `0 passed; 1 failed` (`try_init falho não pode virar Ok com provider destacado`).
+
 1. [done] Task 1 — módulo `otel`, flags e mock feature-gated. Sem backend/container/deploy/push/produção.
    - Provas: suíte sem feature `589/0`, com `--features otel-mock` `590/0`; `cargo test --test otel` 11/0; `cargo test --lib` 139/0; `cargo build --release` sem mock e `--bin otel-poc-mock` sem feature falha com `requires the features: otel-mock`; fmt ok nos arquivos novos, sem diffs novos em `api.rs`/`proxy_server.rs`.
    - [x] Step 1: testes RED para precedência flag > env, `configure(false)` sem propagator/exporter, `configure(true, None, …)` sem `with_endpoint`, sample inválido → 0.01 e `traceparent_pair`. Prova: falha medida antes do GREEN.

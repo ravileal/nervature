@@ -55,17 +55,12 @@ fn with_env<F: FnOnce()>(key: &str, value: Option<&str>, test: F) {
     with_envs(&[(key, value)], test);
 }
 
-/// Serializa os testes que mexem no estado global do OTel; cada um configura e desfaz.
-fn with_configured<F: FnOnce()>(on: bool, test: F) {
+/// Serializa os testes que mexem no estado global do OTel.
+fn with_state_lock<F: FnOnce()>(test: F) {
     let _lock = OTEL_STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter OTLP");
-    let _runtime = runtime.enter();
-    let guard = configure(on, None, 1.0).expect("configure");
-    assert_eq!(enabled(), on);
     test();
-    drop(guard);
 }
 
 #[test]
@@ -326,31 +321,14 @@ fn canonical_events(events: &[Observed]) -> Vec<&Observed> {
 
 #[test]
 fn no_spans_are_emitted_when_poc_is_off() {
-    with_configured(false, || {
+    with_state_lock(|| {
+        configure(false, None, 1.0).expect("configure");
         let events = captured_events();
         let canonical = canonical_events(&events);
         assert!(
             canonical.is_empty(),
             "sem opt-in não pode emitir spans nervature.*: {canonical:?}"
         );
-    });
-}
-
-#[test]
-fn both_handler_spans_cover_the_work_when_poc_is_on() {
-    with_configured(true, || {
-        let events = captured_events();
-        assert_full_duration(&events, "nervature.get_trace");
-        assert_full_duration(&events, "nervature.ingest_event");
-    });
-}
-
-#[test]
-fn handler_spans_are_entered_when_poc_is_on() {
-    with_configured(true, || {
-        let events = captured_events();
-        assert_entered(&events, "nervature.get_trace");
-        assert_entered(&events, "nervature.ingest_event");
     });
 }
 
@@ -387,12 +365,12 @@ fn with_client_span<F: FnOnce(&tracing::Span)>(f: F) {
 }
 
 #[test]
-fn traceparent_links_proxy_client_to_extracted_context() {
+fn otel_on_spans_and_traceparent() {
     let _lock = OTEL_STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    // ANTES: sem init() o propagator global é noop — nenhum traceparent é emitido.
+    // ANTES: sem configure(true) o propagator global é noop — nenhum traceparent é emitido.
     with_client_span(|_span| {
         let mut map = HashMap::new();
         inject_current(&mut MapInjector(&mut map));
@@ -402,17 +380,20 @@ fn traceparent_links_proxy_client_to_extracted_context() {
         );
     });
 
-    // DEPOIS: init() com opt-in instala o TraceContextPropagator.
+    // DEPOIS: configure(true) com opt-in instala o TraceContextPropagator.
     let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter OTLP");
     let _runtime_guard = runtime.enter();
-    let mut guard = None;
-    with_env("NERVATURE_OTEL_POC", Some("1"), || {
-        guard = Some(
-            configure(true, None, 1.0)
-                .expect("configure do POC")
-                .expect("guard do POC"),
-        );
-    });
+    let guard = configure(true, None, 1.0)
+        .expect("configure do POC")
+        .expect("guard do POC");
+    assert!(enabled());
+
+    let events = captured_events();
+    assert_full_duration(&events, "nervature.get_trace");
+    assert_full_duration(&events, "nervature.ingest_event");
+    assert_entered(&events, "nervature.get_trace");
+    assert_entered(&events, "nervature.ingest_event");
+
     with_client_span(|span| {
         let span_context = span.context().span().span_context().clone();
         let trace_id = span_context.trace_id().to_string();
@@ -498,6 +479,9 @@ fn configure_false_installs_neither_propagator_nor_state() {
     let _lock = OTEL_STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry::trace::noop::NoopTextMapPropagator::new(),
+    );
     assert!(configure(false, None, 1.0).expect("configure").is_none());
     assert!(!enabled());
     with_client_span(|_span| {
@@ -508,6 +492,26 @@ fn configure_false_installs_neither_propagator_nor_state() {
             "configure(false) não pode instalar propagator: {map:?}"
         );
     });
+}
+
+#[test]
+fn configure_false_preserves_caller_propagator() {
+    let _lock = OTEL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+    assert!(configure(false, None, 1.0).expect("configure").is_none());
+    with_client_span(|_span| {
+        let mut map = HashMap::new();
+        inject_current(&mut MapInjector(&mut map));
+        assert!(
+            map.get("traceparent").is_some(),
+            "configure(false) não pode substituir o propagator instalado pelo chamador: {map:?}"
+        );
+    });
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry::trace::noop::NoopTextMapPropagator::new(),
+    );
 }
 
 #[test]

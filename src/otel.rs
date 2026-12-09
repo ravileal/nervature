@@ -145,10 +145,8 @@ pub fn configure(
     sample: f64,
 ) -> anyhow::Result<Option<OtelGuard>> {
     if !enabled {
+        // Caminho desligado é inerte: não mexe no propagator nem no subscriber do chamador.
         ENABLED.store(false, Ordering::Relaxed);
-        opentelemetry::global::set_text_map_propagator(
-            opentelemetry::trace::noop::NoopTextMapPropagator::new(),
-        );
         return Ok(None);
     }
 
@@ -192,7 +190,16 @@ pub fn configure(
         .try_init()
         .is_err()
     {
-        tracing::warn!("otel subscriber já instalado; reutilizando o anterior");
+        if let Err(err) = provider.shutdown() {
+            tracing::warn!(error = %err, "otel shutdown after install failure failed");
+        }
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry::trace::noop::NoopTextMapPropagator::new(),
+        );
+        ENABLED.store(false, Ordering::Relaxed);
+        anyhow::bail!(
+            "subscriber de tracing já instalado; configure do OTel não pode substituí-lo"
+        );
     }
     ENABLED.store(true, Ordering::Relaxed);
     Ok(Some(OtelGuard { provider }))
