@@ -465,7 +465,9 @@ impl MdnsManager {
 #[cfg(feature = "mdns-fake")]
 pub fn manager_from_kind(kind: BackendKind, fake_fail: bool) -> Result<MdnsManager, MdnsError> {
     if kind == BackendKind::Fake {
-        Ok(MdnsManager::with_backend(Box::new(FakeBackend::new(fake_fail))))
+        Ok(MdnsManager::with_backend(Box::new(FakeBackend::new(
+            fake_fail,
+        ))))
     } else {
         MdnsManager::new(kind)
     }
