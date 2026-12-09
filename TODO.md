@@ -13,7 +13,7 @@
    - [x] Step 4a: frentes entregues — hub `58a91d7` + fix `7a8b4e8`, executor `0c2d4f2`, 2 paths por commit, `--check` 0, worktrees limpas. Prova: `git show --stat` e PyYAML 6/11 e 4/8.
    - [x] Step 4b: review separado em `/tmp/opencode/anime2-final-review.md` → REPROVADO no item 4 (default `127.0.0.1:4317` no override do hub); w1 corrigiu em `7a8b4e8`; re-review em `/tmp/opencode/anime2-final-rereview.md` → **APROVADO** (default `http://otel-collector:4317`, sem loopback, 6/11 preservado).
    - [x] Step 4c: três commits integrados na lane (`f223529` hub, `eb26b94` executor) com reconciliação de conflitos preservando gRPC/4317, default `otel-collector:4317`, equivalência das formas de `--executor-env` e 6/11 + 4/8. Manifesto mantido em `1356034`. Prova: PyYAML 11/6 e 8/4, `git diff --check` exit 0, 9 asserções de doc/manifesto PASS, `git status` limpo.
-   - [ ] Step 5: merge `--no-ff` na main, validar status/YAML/suíte, remover 3 worktrees/branches, `cargo clean` se houver `target/`, encerrar listener e reportar ao operador.
+   - [x] Step 5: merge `--no-ff` na main em `55c51db` (2 pais: `bf1f462` + `fbfe4a4`). Prova: `git diff --check bf1f462..HEAD` exit 0; 6 paths apenas docs/TODO; `src/` intacto; PyYAML 11/6 e 8/4; `git status` com só `.env` e `AGENTS.md` pré-existentes; `target/` ausente (sem `cargo clean`); `/opt/stacks/anime2/docker-compose.hub.yml` com mtime 2026-12-08, 0 refs OTel e default `hub-executor:local` em `:21`; sem push. Worktrees/branches removidas e listener encerrado ao final.
 
 ## Rollout OTel anime2 — frente executor (branch `feat/anime2-otel-exec`)
 
