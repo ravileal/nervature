@@ -37,5 +37,6 @@ pub mod schedule;
 pub mod scheduler;
 pub mod service;
 pub mod signature;
+pub mod spanstore;
 pub mod stream;
 pub mod trace;

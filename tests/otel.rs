@@ -392,11 +392,13 @@ fn otel_on_spans_and_traceparent() {
     });
 
     // DEPOIS: configure(true) com opt-in instala o TraceContextPropagator.
-    let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter OTLP");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter SQLite");
     let _runtime_guard = runtime.enter();
     let guard = configure(true, None, 1.0)
         .expect("configure do POC")
         .expect("guard do POC");
+    // Acionar o runtime: o writer precisa estar escalado para responder ao ACK do shutdown.
+    runtime.block_on(async { tokio::task::yield_now().await });
     assert!(enabled());
 
     let executor = executor_span("echo").expect("span do executor com opt-in");

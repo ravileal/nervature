@@ -1,6 +1,6 @@
 use crate::trace;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -15,9 +15,9 @@ use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
-use tracing::{error, Instrument};
+use tracing::{error, warn, Instrument};
 
 use crate::cache::SubscriberCache;
 use crate::db;
@@ -25,8 +25,13 @@ use crate::destinations::command;
 use crate::destinations::{DeliveryContext, Executor};
 use crate::ingest::{self, ErrorIngest};
 use crate::models::{NewSubscriberRequest, NewTipoRequest};
+use crate::otel;
 use crate::routes::{comando_valido, EventsConfig};
 use crate::service::{self, ErrorIngestao};
+use crate::spanstore::{
+    is_valid_span_id, is_valid_trace_id, SpanRow, SpanStore, WideEvent, MAX_ATTRIBUTES,
+    MAX_ATTRIBUTE_VALUE_BYTES,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -104,6 +109,15 @@ pub fn router(state: AppState) -> Router {
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
         .route("/proxied", get(list_proxied))
         .route("/trace", get(get_trace))
+        // Spans técnicos da request e wide event derivado da mesma tabela `spans`.
+        .route("/trace/{trace_id}/spans", get(get_trace_spans))
+        .route("/trace/{trace_id}/wide", get(get_trace_wide))
+        // Ruling aceito: o limite de corpo do axum responde 413 antes do handler,
+        // portanto antes da checagem de token (401); sem vazamento de token no erro.
+        .route(
+            "/trace/spans/ingest",
+            post(post_trace_spans_ingest).layer(DefaultBodyLimit::max(INGEST_MAX_BODY_BYTES)),
+        )
         // Visao de sequencia do dashboard: events recentes com o fan-out de cada um.
         .route("/flow", get(get_flow))
         // Stream ao vivo (SSE): produto separado das deliveries — sem banco, sem retry.
@@ -1168,17 +1182,28 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
 
     // Span do cliente cobrindo a chamada Docker; o par W3C vem do contexto dele.
     let executor_span = crate::otel::executor_span(&validado.command);
+    let mut traceparent_for_child = None;
     if let Some(span) = &executor_span {
         span.record("executor.image", ctx.config.image.as_str());
         let entered = span.enter();
         let pair = crate::otel::traceparent_pair();
         let flags = crate::otel::traceparent_flags();
         if let Some(env_pair) = traceparent_env(pair, flags) {
+            traceparent_for_child = Some(env_pair.1.clone());
             env.push(env_pair);
         }
         drop(entered);
     }
 
+    // Ruling: o HUB cria o child span no ato do docker run. A imagem do executor
+    // não recebe SDK nem HTTP; flags 00 não gera linha. A linha fica pendente até
+    // o `execute` terminar, para carregar duração e status medidos.
+    let mut child_pending = None;
+    if let Some(traceparent) = traceparent_for_child {
+        child_pending = crate::otel::executor_child_span(&traceparent);
+    }
+
+    let started = Instant::now();
     let run = command::execute(
         &ctx.executor,
         &ctx.config,
@@ -1195,6 +1220,37 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
     .await;
 
     record_executor_run(executor_span.as_ref(), &run);
+
+    // Exceção documentada (ruling do controller): um único insert síncrono por
+    // `docker run`, não tráfego de spans. Medir latência no E2E (Task 4).
+    if let Some(mut child) = child_pending {
+        let status = executor_run_status(&run);
+        child.duration_ns = i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
+        child.status = status.to_string();
+        if status == "error" {
+            let reason = run.error.as_deref().unwrap_or(&run.detail);
+            let message = if reason.trim().is_empty() {
+                format!(
+                    "executor command failed: code={:?}, timed_out={}",
+                    run.code, run.timed_out
+                )
+            } else {
+                reason.to_string()
+            };
+            child.attributes_json = json!({"error.message": message}).to_string();
+        }
+        let inserted_at = Instant::now();
+        match SpanStore::new(state.pool.clone())
+            .insert_batch(vec![child])
+            .await
+        {
+            Ok(()) => tracing::debug!(
+                elapsed_ns = inserted_at.elapsed().as_nanos() as u64,
+                "child span do executor gravado"
+            ),
+            Err(_) => tracing::warn!("falha ao gravar child span do executor"),
+        }
+    }
 
     tracing::info!(
         command = %validado.command,
@@ -1952,6 +2008,328 @@ async fn get_trace(
     }
     .instrument(poc_span)
     .await
+}
+
+/// Decodifica `%XX` na query crua, sem dependência extra.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high << 4 | low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse manual da query cru: axum não pode rejeitar `?limit=abc` antes da autenticação.
+fn parse_spans_limit(raw: Option<&str>) -> Result<usize, ()> {
+    let Some(raw) = raw else {
+        return Ok(1000);
+    };
+    for pair in raw.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        if percent_decode(parts.next().unwrap_or("")) == "limit" {
+            let value = percent_decode(parts.next().unwrap_or(""));
+            return value.parse::<usize>().map_err(|_| ());
+        }
+    }
+    Ok(1000)
+}
+
+/// `GET /trace/<trace_id>/spans` — detalhe técnico da request (waterfall).
+/// Autenticação única por `x-mesh-token`; `trace_id` inválido nunca é ecoado.
+fn span_json(row: &SpanRow) -> Value {
+    let attributes = match serde_json::from_str::<Value>(&row.attributes_json) {
+        Ok(Value::Object(map)) => {
+            // Mesmo teto da ingestão: 32 chaves e 4 KiB por valor na leitura.
+            let mut capped = Map::new();
+            for (key, value) in map {
+                if capped.len() >= MAX_ATTRIBUTES {
+                    break;
+                }
+                if value.to_string().len() > MAX_ATTRIBUTE_VALUE_BYTES {
+                    continue;
+                }
+                capped.insert(key, value);
+            }
+            Value::Object(capped)
+        }
+        Ok(_) => {
+            warn!("attributes_json de span não é objeto");
+            Value::Null
+        }
+        Err(_) => {
+            warn!("attributes_json de span inválido");
+            Value::Null
+        }
+    };
+    json!({
+        "span_id": row.span_id,
+        "parent_span_id": row.parent_span_id,
+        "name": row.name,
+        "start_ns": row.start_ns,
+        "duration_ns": row.duration_ns,
+        "status": row.status,
+        "attributes": attributes,
+        "service": row.service,
+        "created_at": row.created_at,
+    })
+}
+
+async fn get_trace_spans(
+    State(state): State<AppState>,
+    Path(trace_id): Path<String>,
+    RawQuery(raw): RawQuery,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let label = "Spans da request";
+    // Validar antes do estado desligado: id inválido é 400 mesmo sem opt-in.
+    if !is_valid_trace_id(&trace_id) {
+        return json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":"invalid_trace_id"}),
+        );
+    }
+    if !otel::enabled() {
+        return json_status(
+            StatusCode::OK,
+            &json!({
+                "trace_id": trace_id,
+                "label": label,
+                "otel_enabled": false,
+                "spans": [],
+                "truncated": false,
+            }),
+        );
+    }
+
+    let limit = match parse_spans_limit(raw.as_deref()) {
+        Ok(limit) => limit.clamp(1, 1000),
+        Err(_) => {
+            return json_status(StatusCode::BAD_REQUEST, &json!({"error":"invalid_limit"}));
+        }
+    };
+    let store = SpanStore::new(state.pool.clone());
+    match store.by_trace_id_limited(&trace_id, limit).await {
+        Ok(rows) => {
+            let spans: Vec<Value> = rows.into_iter().map(|row| span_json(&row)).collect();
+            // Contrato da spec: `truncated` é true quando o retorno iguala `limit`.
+            let truncated = spans.len() == limit;
+            json_status(
+                StatusCode::OK,
+                &json!({
+                    "trace_id": trace_id,
+                    "label": label,
+                    "otel_enabled": true,
+                    "spans": spans,
+                    "truncated": truncated,
+                }),
+            )
+        }
+        Err(_) => {
+            error!("falha ao ler spans do trace");
+            json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error":"spanstore_unavailable"}),
+            )
+        }
+    }
+}
+
+/// `GET /trace/<trace_id>/wide` — projeção derivada na leitura, um objeto por trace.
+async fn get_trace_wide(
+    State(state): State<AppState>,
+    Path(trace_id): Path<String>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    if !is_valid_trace_id(&trace_id) {
+        return json_status(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":"invalid_trace_id"}),
+        );
+    }
+    if !otel::enabled() {
+        let empty = WideEvent {
+            trace_id: trace_id.clone(),
+            started_at: String::new(),
+            duration_ms: 0.0,
+            status: "ok".to_string(),
+            error: None,
+            span_count: 0,
+            phases_ms: Map::new(),
+            attributes: Map::new(),
+            spans: format!("/trace/{trace_id}/spans"),
+        };
+        return json_status(StatusCode::OK, &empty);
+    }
+
+    let store = SpanStore::new(state.pool.clone());
+    match store.wide(&trace_id).await {
+        Ok(wide) => json_status(StatusCode::OK, &wide),
+        Err(_) => {
+            error!("falha ao derivar wide event");
+            json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error":"spanstore_unavailable"}),
+            )
+        }
+    }
+}
+
+const INGEST_MAX_BODY_BYTES: usize = 512 * 1024;
+const INGEST_MAX_SPANS: usize = 256;
+const INGEST_MAX_NAME_BYTES: usize = 256;
+const INGEST_MAX_SERVICE_BYTES: usize = 128;
+const INGEST_MAX_ATTRIBUTE_KEY_BYTES: usize = 128;
+
+#[derive(Debug, Deserialize)]
+struct IngestSpanPayload {
+    trace_id: String,
+    span_id: String,
+    parent_id: Option<String>,
+    name: String,
+    start_ns: Value,
+    duration_ns: Value,
+    status: String,
+    #[serde(default)]
+    attributes: Map<String, Value>,
+    service: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct IngestBatchPayload {
+    spans: Vec<IngestSpanPayload>,
+}
+
+fn invalid_span(index: usize, field: &str) -> (StatusCode, Json<Value>) {
+    json_status(
+        StatusCode::BAD_REQUEST,
+        &json!({"error":"invalid_span","index":index,"field":field}),
+    )
+}
+
+/// `u64` do payload → `i64` do banco por conversão checked; nunca ecoa o valor.
+fn ingest_i64(value: &Value) -> Option<i64> {
+    value.as_u64().and_then(|number| i64::try_from(number).ok())
+}
+
+/// `POST /trace/spans/ingest` — produtor genérico opcional. O executor não usa
+/// este caminho: o hub cria o child span diretamente no `docker run`.
+/// Ruling: fila/retry/drop do produtor genérico são **não aplicáveis** nesta
+/// frente (sem SDK/HTTP na imagem); não é pendência.
+async fn post_trace_spans_ingest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    if !otel::enabled() {
+        return json_status(StatusCode::OK, &json!({"enabled":false,"accepted":0}));
+    }
+    // O limite de 512 KiB é aplicado pelo `DefaultBodyLimit` da rota, antes do
+    // buffering; não há checagem pós-fato (o body nunca passa do limite).
+    let batch: IngestBatchPayload = match serde_json::from_slice(&body) {
+        Ok(batch) => batch,
+        Err(_) => return json_status(StatusCode::BAD_REQUEST, &json!({"error":"invalid_json"})),
+    };
+    if batch.spans.len() > INGEST_MAX_SPANS {
+        return json_status(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({"error":"too_many_spans"}),
+        );
+    }
+
+    // Validação completa antes de tocar no DB: lote inválido não grava parcialmente.
+    let mut rows = Vec::with_capacity(batch.spans.len());
+    for (index, span) in batch.spans.iter().enumerate() {
+        if !is_valid_trace_id(&span.trace_id) {
+            return invalid_span(index, "trace_id");
+        }
+        if !is_valid_span_id(&span.span_id) {
+            return invalid_span(index, "span_id");
+        }
+        if span
+            .parent_id
+            .as_deref()
+            .is_some_and(|id| !is_valid_span_id(id))
+        {
+            return invalid_span(index, "parent_id");
+        }
+        if span.name.is_empty() || span.name.len() > INGEST_MAX_NAME_BYTES {
+            return invalid_span(index, "name");
+        }
+        if span.service.is_empty() || span.service.len() > INGEST_MAX_SERVICE_BYTES {
+            return invalid_span(index, "service");
+        }
+        if !matches!(span.status.as_str(), "ok" | "error" | "unset") {
+            return invalid_span(index, "status");
+        }
+        let start_ns = match ingest_i64(&span.start_ns) {
+            Some(value) => value,
+            None => return invalid_span(index, "start_ns"),
+        };
+        let duration_ns = match ingest_i64(&span.duration_ns) {
+            Some(value) => value,
+            None => return invalid_span(index, "duration_ns"),
+        };
+        if span.attributes.len() > MAX_ATTRIBUTES {
+            return invalid_span(index, "attributes");
+        }
+        if span.attributes.iter().any(|(key, value)| {
+            key.len() > INGEST_MAX_ATTRIBUTE_KEY_BYTES
+                || value.to_string().len() > MAX_ATTRIBUTE_VALUE_BYTES
+        }) {
+            return invalid_span(index, "attributes");
+        }
+
+        rows.push(SpanRow {
+            trace_id: span.trace_id.clone(),
+            span_id: span.span_id.clone(),
+            parent_span_id: span.parent_id.clone(),
+            name: span.name.clone(),
+            start_ns,
+            duration_ns,
+            status: span.status.clone(),
+            attributes_json: Value::Object(span.attributes.clone()).to_string(),
+            service: span.service.clone(),
+            created_at: db::now(),
+        });
+    }
+
+    // Ruling aceito: payload `{"spans":[]}` é válido e responde 202 com `accepted:0`.
+    let accepted = rows.len();
+    match SpanStore::new(state.pool.clone()).insert_batch(rows).await {
+        Ok(()) => json_status(StatusCode::ACCEPTED, &json!({"accepted":accepted})),
+        Err(_) => {
+            error!("falha ao inserir spans ingeridos");
+            json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error":"ingest_unavailable"}),
+            )
+        }
+    }
 }
 
 /// E14 — reprocessa em LOTE as deliveries com falha permanente.
