@@ -193,16 +193,16 @@ async fn encaminhar(
         pedido,
         &origem,
         esquema,
-        crate::otel_poc::enabled(),
+        crate::otel::enabled(),
     );
 
     // POC OTel: span client cobre o request externo e injeta o contexto no outbound.
     // Sem opt-in o span é `none()` e o propagator global é noop — nenhum header muda.
-    let client_span = crate::otel_poc::proxy_client_span();
+    let client_span = crate::otel::proxy_client_span();
     if client_span.is_some() {
         let _entered = client_span.as_ref().expect("span do proxy").enter();
         let mut injected: HashMap<String, String> = HashMap::new();
-        crate::otel_poc::inject_current(&mut injected);
+        crate::otel::inject_current(&mut injected);
         for (nome, valor) in injected {
             pedido = pedido.header(&nome, valor);
         }
@@ -470,13 +470,15 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("runtime para o exporter OTLP");
         let _runtime = runtime.enter();
         std::env::set_var("NERVATURE_OTEL_POC", "1");
-        let guard = crate::otel_poc::init().expect("init do POC");
+        let guard = crate::otel::configure(true, None, 1.0)
+            .expect("configure do POC")
+            .expect("guard do POC");
         std::env::remove_var("NERVATURE_OTEL_POC");
 
         let span = tracing::info_span!("nervature.proxy.client");
         let entered = span.enter();
         let mut injected: HashMap<String, String> = HashMap::new();
-        crate::otel_poc::inject_current(&mut injected);
+        crate::otel::inject_current(&mut injected);
         drop(entered);
         assert!(
             injected.contains_key("traceparent"),

@@ -1,5 +1,46 @@
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
 
+## Integração OTel (branch `feat/otel-integration`)
+
+6. [done] Fix round 1/5 (Task 3) — gate de verificação não vacuo e documentação do endpoint do executor. Sem merge/deploy/push/produção/containers novos.
+   - Provas: `bash -n` ok; script completo `YAML_OK`, `DOCKERFILE_OK`, `STACKS_OK`, `CONTAINERS_OK`, `SEM_FEATURE 591/0`, `COM_FEATURE 592/0`, `OK`; sonda com Dockerfile sem corpo → exit 1; sonda com `STACKS_ROOT` inexistente → exit 1.
+   - RED medido ANTES do fix: (1) Dockerfile sem corpo Python ainda casava `TRACEPARENT` (`RED_1`); (2) `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT` ausente nos dois artefatos (`RED_2`); (3) `STACKS_OK` com paths de stack inexistentes (`RED_3`).
+
+5. [done] Task 3 — artefatos do executor, script de verificação e fechamento A+C. Sem merge/deploy/push/produção/containers novos.
+   - Provas: `bash -n scripts/otel-integration-check.sh` ok; script completo → `YAML_OK`, `DOCKERFILE_OK`, `STACKS_OK`, `CONTAINERS_OK`, `SEM_FEATURE 591/0`, `COM_FEATURE 592/0`, `OK`.
+   - RED medido durante a verificação: primeira execução do script reportou `COM_FEATURE 591/0` (esperado 592/0) porque a chamada não passava `--features otel-mock`; corrigida a invocação e re-medida.
+   - [x] Step 1: `docker/Dockerfile.hub-executor-otel` (SDK + TRACEPARENT + span filho) e `docker/docker-compose.hub-otel.yml` de referência.
+   - [x] Step 2: `scripts/otel-integration-check.sh` — YAML, Dockerfile, `/opt/stacks` intacto, sem containers otel/jaeger/tempo e as duas suítes.
+   - [x] Step 3: `TODO.md` e `docs/roadmap-next.md` com estado real e backend pendente.
+   - [x] Step 4: commit, self-review, relatório e checkpoint; **sem merge** (controller faz após review).
+
+4. [done] Fix round 1/5 (Task 2) — flags W3C reais no `TRACEPARENT` e teste do span do executor com status/erro. Sem backend/container/deploy/push/produção.
+   - Provas: `cargo test --test otel` 9/0; `cargo test --lib otel_tests` 3/0; suíte sem feature 591/0 e com feature 592/0; fmt sem diffs novos em `api.rs` (mantém os 2 pré-existentes).
+   - RED medido ANTES do fix: `cargo test --test otel` → `error[E0432]: unresolved import nervature::otel::traceparent_flags`; `cargo test --lib otel_tests` → `error[E0061]: traceparent_env takes 1 argument but 2 were supplied` e `error[E0425]: cannot find function record_executor_run`.
+
+3. [done] Task 2 — span `nervature.executor.run` e env `TRACEPARENT` no container. Sem backend/container/deploy/push/produção.
+   - Provas pré-commit: `cargo test --test otel` 9/0, `cargo test --lib otel_tests` 2/0, suíte sem feature 590/0 e com feature 590/0 em três execuções consecutivas; fmt ok sem diffs novos.
+   - [x] Step 1: RED — sem opt-in `traceparent_pair()`/`executor_span()` retornam `None`; com opt-in par válido e span com duração/atributos; status de erro vem de `run.code`/`run.timed_out`/`run.error`.
+   - [x] Step 2: confirmar RED e registrar.
+   - RED medido ANTES do GREEN: `cargo test --test otel` → `error[E0432]: unresolved import nervature::otel::executor_span`; `cargo test --lib executor_status_reflects_run_outcome` → `error[E0425]: cannot find function executor_run_status in this scope`.
+   - [x] Step 3: `executor_span(command)`, span envolvendo `command::execute().await`, atributos e `TRACEPARENT` no env.
+   - [x] Step 4: suíte sem e com `otel-mock` e fmt.
+   - [x] Step 5: commit `feat(otel): trace executor runs and propagate traceparent` com paths explícitos.
+
+2. [done] Fix round 1/5 (Task 1) — `configure(false)` inerte e `try_init` falho retornando Err. Sem backend/container/deploy/push/produção.
+   - Provas: `cargo test --test otel` 10/0 (inclui sentinela), `cargo test --test otel_configure_failure` 1/0; suíte sem feature 589/0 e com feature 590/0; fmt ok.
+   - RED medido ANTES do fix: `cargo test --test otel configure_false_preserves_caller_propagator` → `0 passed; 1 failed` (`configure(false) não pode substituir o propagator instalado pelo chamador: {}`); `cargo test --test otel_configure_failure` → `0 passed; 1 failed` (`try_init falho não pode virar Ok com provider destacado`).
+
+1. [done] Task 1 — módulo `otel`, flags e mock feature-gated. Sem backend/container/deploy/push/produção.
+   - Provas: suíte sem feature `589/0`, com `--features otel-mock` `590/0`; `cargo test --test otel` 11/0; `cargo test --lib` 139/0; `cargo build --release` sem mock e `--bin otel-poc-mock` sem feature falha com `requires the features: otel-mock`; fmt ok nos arquivos novos, sem diffs novos em `api.rs`/`proxy_server.rs`.
+   - [x] Step 1: testes RED para precedência flag > env, `configure(false)` sem propagator/exporter, `configure(true, None, …)` sem `with_endpoint`, sample inválido → 0.01 e `traceparent_pair`. Prova: falha medida antes do GREEN.
+   - [x] Step 2: confirmar RED e registrar no TODO na mesma ação.
+   - RED medido ANTES da implementação: `cargo test --test otel_poc` → `error[E0432]: unresolved import nervature::otel` (módulo e API novos ainda não existem).
+   - [x] Step 3: `git mv` de `otel_poc.rs`/`tests/otel_poc.rs`, `configure(...)` com `AtomicBool`, flags em `src/main.rs`, precedência flag > env.
+   - [x] Step 4: feature `otel-mock` com `[[bin]] required-features`.
+   - [x] Step 5: suíte sem e com feature, `cargo fmt --check`, `cargo build --release` sem feature sem mock.
+   - [ ] Step 6: commit `feat(otel): promote poc module to opt-in feature` com paths explícitos.
+
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
 7. [done] Onda única do review final — hash stale no TODO, reset do propagator no drop do guard, teste do caminho composto strip+inject e CPU amostrado depois do warmup. Sem merge/deploy/push/produção.

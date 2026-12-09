@@ -67,7 +67,10 @@ fn router() -> axum::Router {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _guard = nervature::otel_poc::init()?;
+    let enabled = nervature::otel::resolve_enabled(false);
+    let endpoint = nervature::otel::resolve_endpoint(None);
+    let sample = nervature::otel::resolve_sample(None);
+    let _guard = nervature::otel::configure(enabled, endpoint, sample)?;
     let port: u16 = std::env::var("OTEL_POC_MOCK_PORT")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -117,7 +120,9 @@ mod tests {
         std::env::set_var("NERVATURE_OTEL_POC", "1");
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         let _runtime = runtime.enter();
-        let _guard = nervature::otel_poc::init().expect("init do mock");
+        let _guard = nervature::otel::configure(true, None, 1.0)
+            .expect("configure do mock")
+            .expect("guard do mock");
         std::env::remove_var("NERVATURE_OTEL_POC");
 
         let provider = SdkTracerProvider::builder()
@@ -131,7 +136,7 @@ mod tests {
             let span = tracing::info_span!("nervature.proxy.client");
             let _entered = span.enter();
             let mut headers: HashMap<String, String> = HashMap::new();
-            nervature::otel_poc::inject_current(&mut headers);
+            nervature::otel::inject_current(&mut headers);
             let traceparent = headers
                 .get("traceparent")
                 .expect("traceparent injetado pelo client")

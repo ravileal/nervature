@@ -1,0 +1,19 @@
+# Compose de REFERÊNCIA — mostra apenas a troca da tag do executor.
+# NÃO executar `docker compose up` com este arquivo nesta task.
+# Os stacks reais (/opt/stacks/anime2, /opt/stacks/plex) continuam com hub-executor:local.
+# O hub injeta apenas TRACEPARENT no container; o endpoint NAO chega por aqui. A stack real
+# precisa repassar --executor-env OTEL_EXPORTER_OTLP_ENDPOINT, senão o exporter do executor
+# tenta 127.0.0.1:4317 dentro do container e falha. Nada foi aplicado a /opt/stacks.
+services:
+  hub:
+    image: nervature:local
+    command:
+      - --db
+      - /data/nervature.db
+      - --port
+      - "8095"
+      - --executor-image
+      - hub-executor:local-otel
+      - --otel-enabled
+      - --otel-endpoint
+      - ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}
