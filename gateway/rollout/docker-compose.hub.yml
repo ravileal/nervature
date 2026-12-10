@@ -1,0 +1,132 @@
+# Overlay de rollout A (gateway sidecar + rotas /32) para o stack anime2.
+#
+# Nao e um compose autonomo: e o terceiro arquivo de uma cadeia `docker compose -f`.
+# O `gateway/rollout/rollout.sh` funde este overlay com o compose real do stack,
+# renderiza os valores concretos e grava o resultado em
+# `<stack>/docker-compose.gateway.yml` (backup timestampado do estado anterior).
+#
+# Topologia:
+#   - `gateway` compartilha o netns do servico `hub` (network_mode: service:hub):
+#     e nele que as rotas /32 dos alvos entregam o trafego para o TPROXY;
+#     a imagem do hub nao muda, o gateway e um sidecar.
+#   - `route-init-<alvo>` compartilha o netns do alvo (network_mode: service:<alvo>)
+#     e injeta `<vip>/32 via <hub_ip>`, nunca default.
+#   - NET_ADMIN existe SOMENTE no gateway e nos route-init.
+#
+# GATEWAY_TARGETS (contrato da F1): JSON com um item por alvo,
+#   {"vip": "10.99.0.100", "dport": 80, "backend_host": "172.23.0.3", "backend_port": 80}
+# Nada de dport/VIP fixos no proxy: a lista e a unica fonte.
+services:
+  gateway:
+    image: ${GATEWAY_IMAGE:-python:3.12-alpine}
+    container_name: ${NAME_PREFIX:-}gateway
+    # Netns do hub real: as rotas /32 apontam para o hub, entao o TPROXY tem
+    # que enxergar o pacote no mesmo netns em que ele chega.
+    network_mode: "service:${GATEWAY_NETNS_SERVICE:-hub}"
+    cap_add:
+      - NET_ADMIN
+    restart: "no"
+    environment:
+      GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
+      HUB_IP: "${HUB_IP:-172.23.0.2}"
+      LISTEN_PORT: "${GATEWAY_LISTEN_PORT:-18081}"
+      INGEST_PORT: "${GATEWAY_INGEST_PORT:-18082}"
+      INGEST_URL: "${GATEWAY_INGEST_URL:-http://172.23.0.2:8095/trace/spans/ingest}"
+      MESH_TOKEN: "${MESH_TOKEN:-}"
+      # Legado de 1 alvo (proxy da develop): o rollout exporta o primeiro alvo
+      # ativo para manter a compatibilidade ate a F1 generalizada entrar.
+      VIP: "${GATEWAY_VIP_LEGACY:-10.99.0.100}"
+      ALVO_HOST: "${GATEWAY_ALVO_HOST_LEGACY:-172.23.0.3}"
+      ALVO_PORT: "${GATEWAY_ALVO_PORT_LEGACY:-80}"
+    volumes:
+      - "${GATEWAY_CODE_DIR:-./gateway}:/gateway:ro"
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache nftables iproute2 >/dev/null 2>&1 || true; exec python3 -u /gateway/hub-proxy.py"
+
+  # Um sidecar por alvo. O nome do servico no compose real e configuravel para
+  # nao acoplar o template a um stack especifico.
+  route-init-nginx:
+    image: ${GATEWAY_ROUTE_INIT_IMAGE:-python:3.12-alpine}
+    container_name: ${NAME_PREFIX:-}gateway-route-init-nginx
+    network_mode: "service:${ROUTE_TARGET_NGINX:-nginx}"
+    cap_add:
+      - NET_ADMIN
+    restart: "no"
+    environment:
+      ROUTES: "${ROUTES_NGINX:-}"
+      GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
+      TARGET_HOST: "${TARGET_IP_NGINX:-172.23.0.3}"
+      HUB_IP: "${HUB_IP:-172.23.0.2}"
+      VIP: "${VIP_NGINX:-10.99.0.100}"
+      ROUTE_ENABLE: "${ROUTE_ENABLE:-1}"
+    volumes:
+      - "${GATEWAY_CODE_DIR:-./gateway}:/gateway:ro"
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache iproute2 >/dev/null 2>&1 || true; exec sh /gateway/route-init.sh"
+
+  route-init-translator:
+    image: ${GATEWAY_ROUTE_INIT_IMAGE:-python:3.12-alpine}
+    container_name: ${NAME_PREFIX:-}gateway-route-init-translator
+    network_mode: "service:${ROUTE_TARGET_TRANSLATOR:-translator}"
+    cap_add:
+      - NET_ADMIN
+    restart: "no"
+    environment:
+      ROUTES: "${ROUTES_TRANSLATOR:-}"
+      GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
+      TARGET_HOST: "${TARGET_IP_TRANSLATOR:-172.23.0.6}"
+      HUB_IP: "${HUB_IP:-172.23.0.2}"
+      VIP: "${VIP_TRANSLATOR:-10.99.0.101}"
+      ROUTE_ENABLE: "${ROUTE_ENABLE:-1}"
+    volumes:
+      - "${GATEWAY_CODE_DIR:-./gateway}:/gateway:ro"
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache iproute2 >/dev/null 2>&1 || true; exec sh /gateway/route-init.sh"
+
+  route-init-transmission:
+    image: ${GATEWAY_ROUTE_INIT_IMAGE:-python:3.12-alpine}
+    container_name: ${NAME_PREFIX:-}gateway-route-init-transmission
+    network_mode: "service:${ROUTE_TARGET_TRANSMISSION:-transmission}"
+    cap_add:
+      - NET_ADMIN
+    restart: "no"
+    environment:
+      ROUTES: "${ROUTES_TRANSMISSION:-}"
+      GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
+      TARGET_HOST: "${TARGET_IP_TRANSMISSION:-172.23.0.7}"
+      HUB_IP: "${HUB_IP:-172.23.0.2}"
+      VIP: "${VIP_TRANSMISSION:-10.99.0.102}"
+      ROUTE_ENABLE: "${ROUTE_ENABLE:-1}"
+    volumes:
+      - "${GATEWAY_CODE_DIR:-./gateway}:/gateway:ro"
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache iproute2 >/dev/null 2>&1 || true; exec sh /gateway/route-init.sh"
+
+  route-init-anime-tracker:
+    image: ${GATEWAY_ROUTE_INIT_IMAGE:-python:3.12-alpine}
+    container_name: ${NAME_PREFIX:-}gateway-route-init-anime-tracker
+    network_mode: "service:${ROUTE_TARGET_ANIME_TRACKER:-anime-tracker}"
+    cap_add:
+      - NET_ADMIN
+    restart: "no"
+    environment:
+      ROUTES: "${ROUTES_ANIME_TRACKER:-}"
+      GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
+      TARGET_HOST: "${TARGET_IP_ANIME_TRACKER:-172.23.0.9}"
+      HUB_IP: "${HUB_IP:-172.23.0.2}"
+      VIP: "${VIP_ANIME_TRACKER:-10.99.0.103}"
+      ROUTE_ENABLE: "${ROUTE_ENABLE:-1}"
+    volumes:
+      - "${GATEWAY_CODE_DIR:-./gateway}:/gateway:ro"
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache iproute2 >/dev/null 2>&1 || true; exec sh /gateway/route-init.sh"

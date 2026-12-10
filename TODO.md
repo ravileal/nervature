@@ -447,3 +447,20 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 
 - Ruling — o check de `phases_ms.executor` no E2E deriva `expected` da mesma soma que compara; ele é fraco, mas a prova real é a contagem de exatamente um `nervature.executor.task` no DB e em `/spans` via `/run`. Aceitar o minor: o custo se errado é um check de fase redundante, não um trace duplicado.
 - Ruling — teste com nome antigo `..._executor_child_...` e checkbox de plano não atualizado são cosméticos; não bloqueiam o merge local.
+
+---
+
+# Frente F2 — rollout A + rollback anime2 (run gw-anime2, executor-2, lane `nervature-gw-f2`)
+
+GW-F2. [in progress] Compose de rollout A, route-init multi-rota e rollback adaptado, provados so em topologia sintetica `gw-f2-*`.
+   - BAN-LIST: `gateway/hub-proxy.py`, `gateway/nftables.conf`, `gateway/docker-compose.yml`, `gateway/run.sh` (F1), `/opt/stacks`, containers/rede anime2, plex, 8097, push, merge.
+   - [done] Step 1: inventario read-only dos alvos reais via `docker inspect`/`ps` no `gateway/rollout/README.md`, com health verificado e marco confirmar-com-operador em nginx/transmission.
+   - [done] Step 2: `gateway/rollout/targets.anime2.json` + `gateway/rollout/env.example` como fonte unica dos alvos; `python3 -m json.tool` EXIT=0.
+   - [done] Step 3: overlay `gateway/rollout/docker-compose.hub.yml` com `gateway` no netns do hub e 4 `route-init-<alvo>` com `network_mode: service:<alvo>`; `docker compose config` EXIT=0 no fixture.
+   - [done] Step 4: `gateway/route-init.sh` aceita `ROUTES <vip>=<hub_ip>` multi-par, deriva de `GATEWAY_TARGETS`+`TARGET_HOST`, preserva `VIP/HUB_IP/ROUTE_ENABLE` e rejeita par malformado/nao-IPv4.
+   - [done] Step 5: `gateway/rollout/rollout.sh` funde compose real + overlay, grava backup timestampado + marker, aplica `--only`/`--all` com gate de health via VIP e `--dry-run`; so `up --no-deps`.
+   - [done] Step 6: `gateway/rollback.sh` verifica marker+backup (ausente/vazio/ilegivel) antes de mutar, remove rotas `/32`, tabela nft, gateway/route-init, sanitiza compose, valida health + URL direta e confere residuos.
+   - [done] Step 7: `tests/rollback_anime2.sh` + `tests/fixtures/rollout/` com 4 alvos em `gw-f2-rollout`/`gw-f2-net`.
+   - [done] Step 8: prova medida duas vezes: `RESULT PASS=40 FAIL=0` EXIT=0, log `/tmp/opencode/gw-f2-test.log`; com o snapshot do proxy generalizado da F1: `RESULT PASS=38 FAIL=0`, 4/4 VIPs com health via VIP, log `/tmp/opencode/gw-f2-test-f1probe.log`.
+   - [in progress] Step 9: reviewer separado read-only (spec `/tmp/opencode/spec-gw-f2-review.md`).
+   - [pending] Step 10: commit com paths explicitos e reporte do hash ao manager.

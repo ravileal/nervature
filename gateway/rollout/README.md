@@ -1,0 +1,141 @@
+# Rollout A — gateway sidecar + rotas /32 (anime2)
+
+Caminho intermediario ate o TPROXY dentro do hub (objetivo B). Aqui o hub nao muda:
+um **sidecar gateway** divide o netns do `hub`, recebe o trafego dos VIPs via rotas
+`/32` injetadas por um **route-init por alvo** e entrega ao backend real.
+
+O que este diretorio entrega:
+
+| Arquivo | Papel |
+|---------|-------|
+| `docker-compose.hub.yml` | overlay (nao autonomo) com `gateway` + um `route-init-<alvo>` por alvo |
+| `targets.anime2.json` | fonte unica dos alvos: nome, IP, VIP, dport, porta/path de health |
+| `rollout.sh` | funde overlay + compose real, cria backup/marker e aplica 1 alvo por vez com gate de health |
+| `env.example` | variaveis de deploy (imagem, portas, timeouts) |
+| `../../tests/rollback_anime2.sh` | prova sintetica completa (ANTES/DURANTE/DEPOIS + fail-closed) |
+
+Nenhum arquivo de `/opt/stacks/anime2` e alterado por este repositorio; o rollout
+escreve `<stack>/docker-compose.gateway.yml` + marker e sempre cria backup antes.
+
+## Inventario dos alvos reais (somente leitura)
+
+Coletado com `docker inspect`/`docker ps` em 2026-12-10, stack `anime2`,
+rede `anime2_media_net` (`172.23.0.0/16`). Nada foi reiniciado ou alterado.
+
+| Servico compose | Container | IP | Porta | Health |
+|-----------------|-----------|----|-------|--------|
+| `hub` | `anime2-hub` | `172.23.0.2` | `8095` | `GET /health` (healthcheck do container, 200) |
+| `nginx` | `anime2-nginx` | `172.23.0.3` | `80` | `GET /` — **confirmar-com-operador**: nao ha healthcheck no container; status pode ser 200/301/302 conforme host |
+| `translator` | `anime2-translator` | `172.23.0.6` | `8080` | `GET /health` (healthcheck do container, 200) |
+| `transmission` | `anime2-transmission` | `172.23.0.7` | `9091` | `GET /transmission/web/` — **confirmar-com-operador**: sem healthcheck; pode exigir auth (401 conta como alcancavel) |
+| `anime-tracker` | `anime2-anime-tracker` | `172.23.0.9` | `8481` | `GET /health` (healthcheck do container, 200) |
+
+VIPs propostos (fora da subnet do stack, para a rota `/32` ser o discriminador):
+`10.99.0.100` nginx, `10.99.0.101` translator, `10.99.0.102` transmission,
+`10.99.0.103` anime-tracker. O operador decide se amplia a lista.
+
+As duas linhas marcadas **confirmar-com-operador** so podem ser verificadas
+batendo no servico real; o rollout nao faz isso enquanto nao houver autorizacao
+explicita. O teste sintetico usa `health_path`/`health_accept` do mesmo JSON.
+
+## Contrato com a F1
+
+O gateway consome `GATEWAY_TARGETS` como JSON:
+
+```json
+[{"vip":"10.99.0.100","dport":80,"backend_host":"172.23.0.3","backend_port":80}]
+```
+
+- `vip`/`dport` = destino que o cliente usa (regra TPROXY + `original_dst`).
+- `backend_host`/`backend_port` = alvo real na rede do stack (DNAT do relay).
+- Nada de dport fixo: a lista e a unica fonte. O rollout passa a lista ja
+  filtrada por alvo para `ROUTES_<ALVO>` (`<vip>=<hub_ip>`) e mantem
+  `VIP/HUB_IP/ROUTE_ENABLE` legados para o proxy de 1 alvo da `develop`.
+
+O compose nao sobe os alvos: `rollout.sh` usa `up -d --no-deps gateway` e
+`up -d --no-deps route-init-<alvo>`, entao nenhum container real e recriado.
+
+## Uso
+
+```bash
+# 1. inspecionar o plano, sem tocar em nada
+gateway/rollout/rollout.sh --stack /opt/stacks/anime2 \
+  --base docker-compose.yml --base docker-compose.translator.yml \
+  --base docker-compose.hub.yml --base docker-compose.anime.yml \
+  --only translator --dry-run
+
+# 2. aplicar UM alvo e validar o health via VIP
+gateway/rollout/rollout.sh --stack /opt/stacks/anime2 --base ... --only translator
+
+# 3. ampliar (cada alvo validado antes do proximo)
+gateway/rollout/rollout.sh --stack /opt/stacks/anime2 --base ... --all
+
+# 4. desfazer
+ROLLBACK_STACK_DIR=/opt/stacks/anime2 \
+ROLLBACK_HEALTH_SERVICE=translator ROLLBACK_HEALTH_PORT=8080 \
+ROLLBACK_HEALTH_PATH=/health \
+ROLLBACK_DIRECT_URL=http://172.23.0.9:8481/health \
+gateway/rollback.sh
+```
+
+Passar todos os `-f` do deploy real e obrigatorio: `translator` e `anime-tracker`
+vivem em overrides, nao no `docker-compose.yml` base.
+
+### O que o rollout grava
+
+- `<stack>/docker-compose.gateway.yml` — compose fundido com valores resolvidos;
+- `<stack>/docker-compose.gateway.yml.rollback-<ts>.bak` — estado **sem** gateway
+  (o que o rollback restaura); reutilizado nas ampliacoes;
+- `<stack>/.gateway-rollout.json` — marker com backup, projeto, rede, alvos e VIPs;
+- `<stack>/gateway/` — copia de `hub-proxy.py`, `nftables.conf`, `route-init.sh`
+  (backup `gateway.rollback-<ts>.bak` se o diretorio ja existia).
+
+## Gate de health (1 alvo antes de ampliar)
+
+Com `--only <alvo>` o rollout instala a rota e valida
+`http://<vip>:<health_port><health_path>` de dentro do netns do alvo. Com `--all`
+a sequencia e a mesma alvo a alvo: o primeiro que falhar aborta com
+`ROLLOUT_FAIL health ...` e os seguintes nem sobem. O gateway sobe antes, mas
+nenhum alvo e dado como pronto sem health 200 (ou status aceito em
+`health_accept`).
+
+Nota de dependencia: o health 4/4 dos VIPs so fecha quando o proxy generalizado
+da F1 estiver presente. Com o proxy de 1 alvo da `develop`, o teste sintetico
+prova o gate: translator valida, o alvo seguinte falha e a ampliacao para.
+`tests/rollback_anime2.sh` detecta `GATEWAY_TARGETS` no `hub-proxy.py` e passa a
+exigir 4/4 automaticamente.
+
+## Rollback e fail-closed
+
+- Marker ausente: nada foi aplicado, sai com `ROLLBACK_OK skip=no-marker`.
+- Marker presente e backup **ausente, vazio ou ilegivel**: `ROLLBACK_FAIL` antes
+  de remover container, rota ou nft. Nao existe rollback pela metade.
+- Sucesso: rota `/32` removida de cada netns (via sidecar; helper com NET_ADMIN
+  se o sidecar ja nao existir), `ip rule iif eth0 to <vip>/32 lookup 100` e
+  `ip route local <vip>/32 dev lo table 100` removidos do netns do hub (o hub
+  NAO e recriado), tabela `ip hub_gateway` removida, gateway e route-init
+  removidos, compose restaurado e sanitizado (sem `NET_ADMIN`, sem sidecars),
+  health do servico e URL direta em 200, alvos e hub preservados. O estado do
+  netns do hub e re-verificado depois da remocao dos containers (helper efemero)
+  e qualquer `ip rule`/rota da tabela 100/tabela nft residual falha o rollback.
+
+## Prova sintetica
+
+`tests/rollback_anime2.sh` sobe uma copia da **forma** do stack (hub + 4 alvos)
+em `gw-f2-*` (`172.31/172.32`), nunca em `anime2_*`. Cobre:
+
+- ANTES: direto nos alvos, sem gateway, sem rota, sem NET_ADMIN, VIP inacessivel;
+- DURANTE (`--only translator`): rota so no alvo aplicado, health via VIP 200,
+  alvos nao aplicados sem rota e sem sidecar, alvos/hub com o mesmo container id;
+- gate: ampliacao sem health bloqueia antes do proximo alvo;
+- DEPOIS: backup ausente/ilegivel falha fechado; rollback limpo remove rotas,
+  containers e nft, mantem alvos com o mesmo id e remove o marker;
+- residuos: nenhum container `gw-f2-*`, rede removida, `anime2-*` intacto.
+
+Saida: `PASS n FAIL m` e exit code 0 so com `FAIL=0`.
+
+## Limites declarados
+
+- Nada de push, merge, `/opt/stacks` ou rede/containers do anime2 nesta frente.
+- Rollout real no anime2 depende de autorizacao do operador e da F1 mergeada.
+- O proxy da `develop` e de 1 alvo; multi-VIP/multi-porta e a F1.
