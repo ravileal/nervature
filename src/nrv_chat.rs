@@ -24,7 +24,37 @@ fn string_field<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
 
 /// Entrada aceita pelo handler do hub: `text` no topo, sem `payload`.
 pub fn message_input(text: &str) -> Value {
-    json!({ "type": "msg", "text": text })
+    message_frame(text, None)
+}
+
+/// Frame `msg` client→server. `to` é anotação opcional (nunca roteamento);
+/// sem `to` o frame é byte-idêntico ao v1.
+pub fn message_frame(text: &str, to: Option<&str>) -> Value {
+    let mut frame = json!({ "type": "msg", "text": text });
+    if let Some(to) = to {
+        frame["to"] = json!(to);
+    }
+    frame
+}
+
+/// Frame `ack` proto2: só `type` e `id`, como o servidor espera.
+pub fn ack_frame(id: i64) -> Value {
+    json!({ "type": "ack", "id": id })
+}
+
+/// Linha de stdin do `stream --ack` (`{"type":"ack","id":N}`) → id validado.
+/// Linha vazia, JSON inválido, `type` diferente ou `id` não-inteiro é erro.
+pub fn parse_ack_line(line: &str) -> Result<i64, String> {
+    let value: Value =
+        serde_json::from_str(line.trim()).map_err(|err| format!("JSON inválido: {err}"))?;
+    let object = value.as_object().ok_or("linha não é objeto")?;
+    if object.get("type").and_then(Value::as_str) != Some("ack") {
+        return Err("type deve ser ack".to_string());
+    }
+    object
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "id ausente ou não-inteiro".to_string())
 }
 
 /// Saída do hub: exatamente seis chaves, com `payload.text`.
