@@ -1,3 +1,12 @@
+# Fix round 2/5 — Task 2 do hub gateway (base `1733001`)
+
+GW2F2. [in progress] Corrigir breakage nova da tabela e commitar o plano da Task 3 pendente.
+   - Finding Important (docs, `report.md:25`): delimiter da tabela principal com 14 células contra 15 no cabeçalho e nas linhas de dados; Markdown não renderiza. Não reabrir findings aprovados do round 1.
+   - [x] Step 1 (done): delimiter corrigido com `---:|` na última coluna; validação por script: uma tabela, 8 linhas, `[15, 15, 15, 15, 15, 15, 15, 15]` → `TABLE_CELLS_OK`. Findings aprovados do round 1 não reabertos; suíte não reexecutada.
+   - [x] Step 2 (done): `git diff --check` EXIT=0; fix report appendado em `task-2-report.md`; plano da Task 3 commitado na mesma ação com path explícito e mensagem `docs(gateway): add authorized rollout with rollback task`; suíte não reexecutada; sem produção/push/deploy/merge.
+
+---
+
 # Fix round 1/5 — Task 2 do hub gateway (base `fc5b00a`)
 
 GW2F1. [in progress] Corrigir os dois findings Important do review do relatório de custo.

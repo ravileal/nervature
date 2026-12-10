@@ -22,7 +22,7 @@ A célula via gateway da execução A registrou 747 ticks (7,47 s de CPU) em 1,0
 ## Tabela comparativa
 
 | Execução | Cenário | Uso | Requests | Erros | p50 (ms) | p99 (ms) | Wall (s) | Δ CPU hub (ticks / s) | RSS antes→durante→depois (kB) | Threads antes→durante→depois | Conntrack | nft packets | Drops | Spans |
-|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+|---|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|
 | A | direto | p50 válido | 240 | 0 | 0,492938 | 0,653857 | 0,512 | 0 / 0,00 | 23048 → 23048 → 23048 | não instrumentado | 2 | 0 | 0 | 0 |
 | A | via gateway | **CPU/RSS/p99 inválidos** | 240 | 0 | 1,092195 | **descartada** | 1,049 | **descartado** | **descartada** | não instrumentado | 722 | 1688 | 0 | 240 |
 | B | direto | válido | 240 | 0 | 0,491298 | 0,608178 | 0,505 | 0 / 0,00 | 22992 → 22992 → 22992 | não instrumentado | 2 | 0 | 0 | 0 |
