@@ -396,9 +396,10 @@ OUT_RB="$(RB_PROBE_IMAGE=scratch rollback 2>&1)"
 RC=$?
 [ "$RC" -ne 0 ] && pass "DEPOIS medicao quebrada EXIT!=0" || fail "DEPOIS medicao quebrada foi aceita"
 printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_FAIL' &&
-  pass "DEPOIS medicao quebrada falha fechado" || fail "DEPOIS medicao quebrada sem ROLLBACK_FAIL"
+  printf '%s\n' "$OUT_RB" | grep -q 'nao foi possivel medir a rota' &&
+  pass "DEPOIS medicao quebrada falha fechado na medicao da rota" || fail "DEPOIS medicao quebrada sem ROLLBACK_FAIL na medicao"
 [ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] &&
-  pass "DEPOIS medicao quebrada nao alterou estado" || fail "DEPOIS medicao quebrada desmontou o gateway"
+  pass "DEPOIS medicao quebrada nao desmontou o gateway" || fail "DEPOIS medicao quebrada desmontou o gateway"
 
 # --- 5. DEPOIS: rollback limpo. -----------------------------------------------
 OUT_RB="$(rollback 2>&1)"
