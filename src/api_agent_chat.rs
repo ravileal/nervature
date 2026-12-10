@@ -142,6 +142,25 @@ enum Proto2Outcome {
     Gap,
 }
 
+/// A retenção cortou o trecho `(position, last_id]` quando o primeiro id ainda
+/// retido salta além de `position + 1`, ou quando o canal foi esvaziado e ainda
+/// havia mensagens a entregar. Fonte única da regra: handshake e catch-up pós-lag
+/// precisam declarar a mesma perda.
+fn retention_gap(position: i64, oldest_id: i64, last_id: i64) -> bool {
+    if oldest_id == 0 {
+        last_id > 0 && position < last_id
+    } else {
+        position.saturating_add(1) < oldest_id
+    }
+}
+
+/// A query de replay só cobre `(position, last_id]` sem buraco quando o
+/// primeiro frame é exatamente `position + 1` (vazio só é seguro se não havia
+/// nada a entregar). Detecta a poda que acontece ENTRE o snapshot e a query.
+fn replay_skips_gap(first_id: Option<i64>, position: i64, last_id: i64) -> bool {
+    position < last_id && first_id.map_or(true, |id| id > position.saturating_add(1))
+}
+
 /// Lê o snapshot e monta o replay `since < id <= last_id`, em ordem crescente.
 /// A inscrição no broadcast acontece antes desta função (em `get_ws`), então o
 /// que for publicado durante o replay chega pelo caminho live e é filtrado.
@@ -162,16 +181,16 @@ async fn proto2_handshake(
     if since.is_some() && requested > last_id {
         return Ok(Proto2Outcome::Gap);
     }
-    let (replay_start, boundary_truncated) = if requested > last_id {
-        (oldest_id.saturating_sub(1), true)
-    } else if oldest_id == 0 {
-        // Sentinela: canal esvaziado pela retenção (high-water preservado).
-        // `since` atrás do high-water perdeu mensagens, mesmo sem linha retida.
-        (requested, last_id > 0 && requested < last_id)
-    } else if requested.saturating_add(1) < oldest_id {
-        (oldest_id - 1, true)
+    // Truncamento por retenção pela mesma regra do catch-up pós-lag; ack
+    // gravado adiantado também perdeu o trecho do retido mais antigo.
+    let boundary_truncated =
+        requested > last_id || retention_gap(requested, oldest_id, last_id);
+    let replay_start = if requested > last_id {
+        oldest_id.saturating_sub(1)
+    } else if oldest_id > 0 && boundary_truncated {
+        oldest_id - 1
     } else {
-        (requested, false)
+        requested
     };
     if channel == "racesync" {
         let delay = PROTO2_HANDSHAKE_DELAY_MS.load(Ordering::SeqCst);
@@ -190,10 +209,7 @@ async fn proto2_handshake(
     // snapshot), houve perda — declarar `truncated` evita o cliente avançar o
     // ack sobre um buraco silencioso.
     let truncated = boundary_truncated
-        || (requested < last_id
-            && replay
-                .first()
-                .map_or(true, |row| row.id > requested.saturating_add(1)));
+        || replay_skips_gap(replay.first().map(|row| row.id), requested, last_id);
     // Posição efetiva do replay, não o valor pedido/ack: o cliente retoma do
     // último id que realmente recebeu.
     let effective_since = replay.first().map_or(last_id, |row| row.id - 1);
@@ -303,6 +319,9 @@ async fn get_ws(
         let (mut sink, mut source) = socket.split();
         // Maior id já enviado nesta conexão: snapshot do handshake no proto2.
         let mut sent: i64 = 0;
+        // Perda declarada nesta conexão (handshake + rodadas de catch-up): o
+        // cliente nunca avança o ack sobre um buraco silencioso.
+        let mut connection_truncated = false;
         let mut v1_last_id: i64 = 0;
         if let Some(outcome) = proto2_outcome {
             match outcome {
@@ -331,6 +350,7 @@ async fn get_ws(
                 }
                 Ok(Proto2Outcome::Ready(handshake)) => {
                     sent = handshake.last_id;
+                    connection_truncated = handshake.truncated;
                     let hello = transport_message(
                         &channel,
                         &name,
@@ -527,13 +547,97 @@ async fn get_ws(
                         let _ = sink.send(Message::Text(value.to_string().into())).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let message = transport_message(
-                            &channel,
-                            &name,
-                            "error",
-                            0,
-                            json!({ "error": "limit_exceeded", "message": "assinante atrasado" }),
-                        );
+                        if !proto2 {
+                            // v1 mantém o contrato antigo: erro explícito, sem
+                            // catch-up (o replay da reconexão cobre o buraco).
+                            let message = transport_message(
+                                &channel,
+                                &name,
+                                "error",
+                                0,
+                                json!({ "error": "limit_exceeded", "message": "assinante atrasado" }),
+                            );
+                            let _ = sink.send(Message::Text(message.to_string().into())).await;
+                            continue;
+                        }
+                        // proto2: nada de `limit_exceeded`. Relê do DB a partir
+                        // da posição da conexão, reemite em ordem crescente e
+                        // fecha com novo `synced` (com a perda já declarada se
+                        // a retenção apagou o trecho). Repete enquanto o
+                        // high-water avançar durante a própria rodada.
+                        let mut db_failed = false;
+                        let mut sink_broken = false;
+                        loop {
+                            let target = match store.last_id(&channel).await {
+                                Ok(id) => id,
+                                Err(_) => {
+                                    db_failed = true;
+                                    break;
+                                }
+                            };
+                            if target <= sent {
+                                break;
+                            }
+                            let oldest = match store.oldest_id(&channel).await {
+                                Ok(id) => id,
+                                Err(_) => {
+                                    db_failed = true;
+                                    break;
+                                }
+                            };
+                            if retention_gap(sent, oldest, target) {
+                                connection_truncated = true;
+                            }
+                            let batch = match store.replay_after(&channel, sent, target).await {
+                                Ok(rows) => rows,
+                                Err(_) => {
+                                    db_failed = true;
+                                    break;
+                                }
+                            };
+                            // Mesma derivação do handshake: a poda acontece
+                            // ENTRE as leituras, então o buraco é detectado
+                            // pelo primeiro id do próprio replay — inclusive
+                            // quando a retenção apagou todo o trecho.
+                            if replay_skips_gap(batch.first().map(|row| row.id), sent, target) {
+                                connection_truncated = true;
+                            }
+                            for row in batch {
+                                let value = stored_value(row);
+                                if sink
+                                    .send(Message::Text(value.to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
+                                    sink_broken = true;
+                                    break;
+                                }
+                            }
+                            if sink_broken {
+                                break;
+                            }
+                            sent = target;
+                        }
+                        if sink_broken {
+                            break;
+                        }
+                        let message = if db_failed {
+                            transport_message(
+                                &channel,
+                                &name,
+                                "error",
+                                0,
+                                json!({ "error": "internal", "message": "falha ao reler o canal" }),
+                            )
+                        } else {
+                            transport_message(
+                                &channel,
+                                "server",
+                                "synced",
+                                sent,
+                                json!({ "last_id": sent, "truncated": connection_truncated }),
+                            )
+                        };
                         let _ = sink.send(Message::Text(message.to_string().into())).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

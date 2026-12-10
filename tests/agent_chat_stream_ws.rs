@@ -16,7 +16,9 @@ use tower::ServiceExt;
 use nervature::agent_chat::AgentChatHub;
 use nervature::agent_chat_config::AgentChatConfig;
 use nervature::api::{self, AppState};
-use nervature::api_agent_chat::set_proto2_handshake_delay_for_tests;
+use nervature::api_agent_chat::{
+    set_lag_delay_for_tests, set_proto2_handshake_delay_for_tests,
+};
 use nervature::cache::SubscriberCache;
 use nervature::db::{self, agent_chat::AgentChatStore};
 use nervature::mesh;
@@ -225,6 +227,42 @@ async fn read_handshake(stream: &mut TcpStream, label: &str) -> (Value, Vec<i64>
 
 fn ascending(ids: &[i64]) -> bool {
     ids.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// Atrasos injetados são estáticos do processo: os testes que os usam precisam
+/// de exclusividade mesmo com o libtest rodando os casos em paralelo.
+static LAG_DELAY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static HANDSHAKE_DELAY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Lê frames até fechar no `synced` do catch-up com `expected_last_id`. Um
+/// `error` no caminho reprova na hora: o lag proto2 não pode virar
+/// `limit_exceeded` (nem silêncio sobre o buraco).
+async fn read_catch_up(
+    stream: &mut TcpStream,
+    label: &str,
+    expected_last_id: i64,
+) -> (Vec<i64>, Value) {
+    let mut ids = Vec::new();
+    loop {
+        let frame = read_json(stream, label).await;
+        assert_ne!(
+            frame["type"], "error",
+            "{label}: catch-up não pode emitir error: {frame}"
+        );
+        if frame["type"] == "synced" {
+            assert_exact_contract(&frame, label);
+            assert_eq!(frame["from"], "server", "{label}: {frame}");
+            assert_eq!(frame["id"], expected_last_id, "{label}: {frame}");
+            assert_eq!(
+                frame["payload"]["last_id"], expected_last_id,
+                "{label}: {frame}"
+            );
+            return (ids, frame);
+        }
+        assert_eq!(frame["type"], "msg", "{label}: frame fora do contrato: {frame}");
+        assert_exact_contract(&frame, label);
+        ids.push(frame["id"].as_i64().expect("id do catch-up"));
+    }
 }
 
 async fn read_presence(stream: &mut TcpStream, label: &str) -> Value {
@@ -479,6 +517,7 @@ async fn proto2_retention_emptied_channel_is_truncated_for_old_cursor() {
 
 #[tokio::test]
 async fn proto2_retention_prune_during_handshake_is_declared_truncated() {
+    let _delay_guard = HANDSHAKE_DELAY_LOCK.lock().await;
     // TOCTOU: a retenção pode podar entre a leitura do snapshot e a query de
     // replay. O `truncated` precisa vir do próprio replay; sem isso o cliente
     // avançaria o ack sobre um buraco silencioso.
@@ -796,5 +835,165 @@ async fn proto2_duplicate_connection_kicks_previous_and_keeps_new() {
     assert_eq!(
         presence["payload"],
         json!({ "name": "gamma", "state": "online" })
+    );
+}
+
+#[tokio::test]
+async fn proto2_lagged_live_catches_up_from_db_without_limit_error() {
+    let _lag_guard = LAG_DELAY_LOCK.lock().await;
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool);
+    seed(&store, "lagtest", 5).await;
+
+    set_lag_delay_for_tests(50);
+    let mut stream = connect_proto2(&app, "lagtest", Some(0)).await;
+    let (hello, replay, synced) = read_handshake(&mut stream, "lagtest").await;
+    assert_eq!(hello["payload"]["last_id"], 5);
+    assert_eq!(replay, vec![1, 2, 3, 4, 5]);
+    assert_eq!(synced["payload"]["last_id"], 5);
+
+    // Rajada maior que a capacidade do broadcast (256) com o loop consumindo
+    // devagar: o receiver fica `Lagged`.
+    for index in 1..=300 {
+        send_ws_text(
+            &mut stream,
+            &format!(r#"{{"type":"msg","text":"m{index}"}}"#),
+        )
+        .await;
+    }
+    send_ws_text(&mut stream, r#"{"type":"ping"}"#).await;
+    let pong = read_json(&mut stream, "pong após a rajada").await;
+    assert_eq!(pong["type"], "pong", "barreira FIFO depois da rajada: {pong}");
+
+    let (ids, caught_up) = read_catch_up(&mut stream, "catch-up live", 305).await;
+    set_lag_delay_for_tests(0);
+
+    let expected: Vec<i64> = (6..=305).collect();
+    assert_eq!(ids, expected, "catch-up reemite do DB em ordem, sem buraco");
+    assert!(ascending(&ids), "catch-up precisa sair em id crescente");
+    assert_eq!(
+        caught_up["payload"]["truncated"], false,
+        "nada foi podado: {caught_up}"
+    );
+    assert_eq!(store.last_id("lagtest").await.expect("last"), 305);
+    assert_eq!(
+        store.count_messages("lagtest").await.expect("count"),
+        305,
+        "nenhuma mensagem da rajada pode sumir"
+    );
+}
+
+#[tokio::test]
+async fn proto2_lagged_during_initial_replay_catches_up_and_syncs() {
+    let _delay_guard = HANDSHAKE_DELAY_LOCK.lock().await;
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool.clone());
+    seed(&store, "racesync", 1).await;
+
+    // Escritor v1 no mesmo canal/hub: publica a rajada na janela do replay.
+    let mut writer = connect_v1_as(&app, "racesync", "writer").await;
+    let _ = read_json(&mut writer, "writer hello").await;
+    let _ = read_json(&mut writer, "writer history").await;
+
+    set_proto2_handshake_delay_for_tests(1500);
+    let app2 = app.clone();
+    let handle = tokio::spawn(async move {
+        let mut stream = connect_proto2(&app2, "racesync", Some(1)).await;
+        let handshake = read_handshake(&mut stream, "replay-lag").await;
+        (stream, handshake)
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // >256 mensagens enquanto o replay inicial ainda não saiu: o snapshot já
+    // foi lido (last_id=1) e a rajada só pode chegar pelo catch-up. Publica
+    // uma por vez para o writer (v1) não ficar `Lagged` no próprio eco.
+    let mut written = Vec::new();
+    for index in 1..=300 {
+        send_ws_text(
+            &mut writer,
+            &format!(r#"{{"type":"msg","text":"r{index}"}}"#),
+        )
+        .await;
+        let echo = read_json(&mut writer, "writer echo").await;
+        assert_eq!(echo["type"], "msg", "writer echo: {echo}");
+        written.push(echo["id"].as_i64().expect("id do writer"));
+    }
+    assert_eq!(
+        written,
+        (2..=301).collect::<Vec<_>>(),
+        "rajada persistida em ordem crescente"
+    );
+
+    let (mut consumer, (hello, replay, synced)) = handle.await.expect("handshake do consumer");
+    assert_eq!(
+        hello["payload"]["last_id"], 1,
+        "snapshot precisa ser anterior à rajada: {hello}"
+    );
+    assert!(
+        replay.is_empty(),
+        "a rajada não faz parte do snapshot: {replay:?}"
+    );
+    assert_eq!(synced["payload"]["last_id"], 1);
+
+    let (ids, caught_up) = read_catch_up(&mut consumer, "catch-up do replay", 301).await;
+    set_proto2_handshake_delay_for_tests(0);
+
+    assert_eq!(
+        ids,
+        (2..=301).collect::<Vec<_>>(),
+        "lag durante o replay recuperado do DB, sem buraco"
+    );
+    assert_eq!(
+        caught_up["payload"]["truncated"], false,
+        "rajada só no broadcast não trunca: {caught_up}"
+    );
+    assert_eq!(store.last_id("racesync").await.expect("last"), 301);
+}
+
+#[tokio::test]
+async fn proto2_lagged_catch_up_declares_retention_truncation() {
+    let _lag_guard = LAG_DELAY_LOCK.lock().await;
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool.clone());
+    seed(&store, "lagtest", 5).await;
+
+    set_lag_delay_for_tests(400);
+    let mut stream = connect_proto2(&app, "lagtest", Some(0)).await;
+    let (_hello, replay, _synced) = read_handshake(&mut stream, "lagtest truncado").await;
+    assert_eq!(replay, vec![1, 2, 3, 4, 5]);
+
+    for index in 1..=300 {
+        send_ws_text(
+            &mut stream,
+            &format!(r#"{{"type":"msg","text":"t{index}"}}"#),
+        )
+        .await;
+    }
+    send_ws_text(&mut stream, r#"{"type":"ping"}"#).await;
+    let pong = read_json(&mut stream, "pong antes da poda").await;
+    assert_eq!(pong["type"], "pong", "toda a rajada foi publicada: {pong}");
+    assert_eq!(store.last_id("lagtest").await.expect("last"), 305);
+
+    // Retenção de outro hub (cap. 5) poda o miolo: o catch-up só consegue
+    // reemitir o trecho retido e precisa declarar a perda no `synced` final.
+    let _ = seed_with_cap(&pool, "lagtest", 1, 5).await;
+    assert_eq!(
+        store.oldest_id("lagtest").await.expect("oldest"),
+        302,
+        "poda determinística deixa 302..306"
+    );
+    assert_eq!(store.last_id("lagtest").await.expect("last"), 306);
+
+    let (ids, caught_up) = read_catch_up(&mut stream, "catch-up truncado", 306).await;
+    set_lag_delay_for_tests(0);
+
+    assert_eq!(
+        ids,
+        (302..=306).collect::<Vec<_>>(),
+        "só o trecho ainda retido volta, em ordem"
+    );
+    assert_eq!(
+        caught_up["payload"]["truncated"], true,
+        "perda pela retenção precisa ser declarada: {caught_up}"
     );
 }
