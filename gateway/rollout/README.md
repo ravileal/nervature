@@ -242,8 +242,12 @@ Regras fail-closed:
 - backup ausente/vazio/ilegivel: `ROLLBACK_FAIL`, nada e tocado;
 - alvo nao listado no marker: `skip=not-applied` (idempotente); com
   `ROLLBACK_TARGETS_FILE`, nome fora do JSON e `ROLLBACK_FAIL alvo desconhecido`;
-- ultimo alvo aplicado: recusa (`use o rollback global`), porque nao ha conjunto
-  restante para o gateway servir;
+- alvo declarado no marker mas sem rota `/32` medida (nunca aplicado):
+  `skip=not-applied`, sem recriar gateway nem reescrever compose/marker;
+- unico alvo com rota `/32` medida: recusa (`use o rollback global`), porque nao
+  ha conjunto restante para o gateway servir. A decisao vem da rota medida, nao
+  do marker — o rollout grava todos os alvos declarados no marker mesmo
+  aplicando um so;
 - medicao de rota com falha (rc=2): aborta antes de qualquer mutacao; rota ainda
   presente depois da limpeza tambem falha;
 - com `ROLLBACK_TARGETS_FILE`, todo alvo restante com rota medida (aplicado)
@@ -254,8 +258,10 @@ O marker lista os alvos **declarados** (o rollout grava a lista inteira mesmo
 com `--only`), nao um historico por alvo; o `applied_at` original e preservado
 e cada remocao grava `updated_at`.
 
-Numeros medidos em 2026-12-10 na lane propria (`gw-f9-*`, 172.33/172.34):
-`RESULT PASS=101 FAIL=0` EXIT=0 em duas execucoes; RED antes do fix
-`PASS=84 FAIL=17` (so asserts novos); regressao da suite com o proxy legado de
-`a7d9f97` `PASS=68 FAIL=0`; suite com o proxy generalizado sem a fase F9
-`PASS=66 FAIL=0`.
+Numeros medidos em 2026-12-10 na lane propria (`gw-f9b-*`, 172.35/172.36):
+`RESULT PASS=105 FAIL=0` EXIT=0 em janela limpa; RED antes do fix da review
+`PASS=99 FAIL=6` (so asserts novos: menor 1, menor 2 e blocker do ultimo alvo);
+regressao da suite com o proxy legado de `a7d9f97` `PASS=68 FAIL=0`; suite com o
+proxy generalizado sem a fase F9 `PASS=66 FAIL=0`. Repeticoes durante o rollout
+real podem fechar `104/1` com o unico FAIL sendo o assert de evento externo
+(`anime2-*` recriado por fora), que falha de proposito nesse caso.

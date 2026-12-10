@@ -527,5 +527,6 @@ Base: `96a029c` + cherry-pick local de `e56879d` (F1), sem push/merge.
 ### GW-F9 — resultado medido (2026-12-10)
 
 - `rollback.sh --only <alvo>`: rota /32 do alvo, route-init, entrada no `GATEWAY_TARGETS` do compose gerado, marker reduzido e gateway recriado para o conjunto restante; `--only` sem alvo aplicado = `skip=not-applied`; ultimo alvo = recusa (rollback global); marker ausente = `skip=no-marker`; medicao tri-state falhando aborta antes de mutar.
+- Review do executor-2 (REPROVADO com 1 blocker + 2 menores) corrigida no commit `f9fix`: "ultimo alvo" passa a ser decidido pela rota /32 medida (nao pelo marker, que lista declarados), alvo declarado sem rota vira `skip=not-applied` sem mutar nada, e rerun sem `ROLLBACK_TARGETS_FILE` nao vira alvo desconhecido. RED `99/6` contra `5b1b0a1`; GREEN `105/0`; regressao legado `68/0` e generalizado sem F9 `66/0`.
 - Lane da suite configuravel (`GW_LANE_PROJECT/NETWORK/PREFIX/SUBNETS`), defaults `gw-f2-*` preservados; fixture usa `${NAME_PREFIX:-gw-f2-}`.
 - Numeros: GREEN `101/0` duas vezes; RED `84/17` (so asserts F9); regressao proxy legado `68/0`; generalizado sem F9 `66/0`. Zero container/rede `gw-*` residual; nenhum apply em anime2.

@@ -145,6 +145,16 @@ rollback() {
     bash "${F9_ROLLBACK_SH:-$ROOT/gateway/rollback.sh}"
 }
 
+rollback_only_nofile() { # <alvo>, sem ROLLBACK_TARGETS_FILE
+  env ROLLBACK_STACK_DIR="$STACK" \
+    ROLLBACK_HEALTH_SERVICE=translator \
+    ROLLBACK_HEALTH_PORT=8080 \
+    ROLLBACK_HEALTH_PATH=/health \
+    ROLLBACK_DIRECT_URL="http://${TRACKER_IP}:8481/health" \
+    ROLLBACK_PROBE_IMAGE="${RB_PROBE_IMAGE:-$PROBE_IMAGE}" \
+    bash "${F9_ROLLBACK_SH:-$ROOT/gateway/rollback.sh}" --only "$1"
+}
+
 rollback_only() { # <alvo>
   env ROLLBACK_STACK_DIR="$STACK" \
     ROLLBACK_HEALTH_SERVICE=translator \
@@ -213,6 +223,7 @@ VIP_NGINX="10.99.0.101"
 VIP_TRANSMISSION="10.99.0.102"
 VIP_TRACKER="10.99.0.103"
 
+export NAME_PREFIX="$LANE_PREFIX"
 export F2_SUBNET="${PREFIX}.0.0/16"
 export F2_GATEWAY="${PREFIX}.0.1"
 export F2_NETWORK="$NETWORK"
@@ -291,8 +302,12 @@ R_OUT="$(timeout 45 docker run --rm -v "$ROOT/gateway:/gateway:ro" \
 purge >/dev/null 2>&1
 
 # --- 1. ANTES: stack de pe, direto nos alvos, sem gateway. ---------------------
-dcb up -d hub nginx translator transmission anime-tracker >/dev/null 2>&1 ||
-  { fail "stack fixture nao subiu"; finish; exit 1; }
+if ! dcb up -d hub nginx translator transmission anime-tracker >"$TMP/stack-up.log" 2>&1; then
+  tail -6 "$TMP/stack-up.log"
+  fail "stack fixture nao subiu"
+  finish
+  exit 1
+fi
 
 ready=1
 for svc_port in "translator 8080" "nginx 80" "transmission 9091" "anime-tracker 8481"; do
@@ -843,23 +858,43 @@ if [ "$RUN_TARGET_ROLLBACK" -eq 1 ]; then
       pass "F9 negativo: medicao falhando nao mutou nada" ||
       fail "F9 negativo: medicao falhando alterou o estado"
 
-    # Negativo: ultimo alvo aplicado recusa --only (rollback global e o caminho).
-    cp "$MARKER" "$MARKER.full"
-    python3 - "$MARKER" <<'PY'
-import json, sys
-doc = json.load(open(sys.argv[1], encoding="utf-8"))
-doc["targets"] = ["nginx"]
-doc["vips"] = {"nginx": doc["vips"]["nginx"]}
-json.dump(doc, open(sys.argv[1], "w", encoding="utf-8"), indent=2)
-PY
+    # Menor 1: alvo declarado e nunca aplicado (sem rota) nao muta nada.
+    HASH_NOW="$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)"
+    MARKER_NOW="$(marker_targets)"
+    OUT_RB="$(rollback_only transmission 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'skip=not-applied' &&
+      pass "F9 menor: alvo declarado sem rota sai skip=not-applied" ||
+      fail "F9 menor: alvo declarado sem rota nao foi skip (rc=$RC)"
+    [ "$(dcr ps -q gateway 2>/dev/null | head -1)" = "$GW_CID_AFTER" ] &&
+      [ "$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)" = "$HASH_NOW" ] &&
+      [ "$(marker_targets)" = "$MARKER_NOW" ] &&
+      pass "F9 menor: alvo sem rota nao recria gateway nem reescreve compose/marker" ||
+      fail "F9 menor: alvo sem rota mutou gateway/compose/marker"
+
+    # Menor 2: repetir --only sem ROLLBACK_TARGETS_FILE nao vira alvo desconhecido.
+    OUT_RB="$(rollback_only_nofile translator 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'skip=not-applied' &&
+      pass "F9 menor: rerun sem arquivo de alvos sai skip=not-applied" ||
+      fail "F9 menor: rerun sem arquivo virou erro (rc=$RC)"
+
+    # BLOCKER do reviewer: marker real lista os alvos declarados e so o nginx
+    # esta roteado. --only no unico alvo com rota tem de recusar (caminho global).
+    [ "$(marker_targets)" = "nginx transmission anime-tracker" ] &&
+      pass "F9 BLOCKER: pre-condicao marker 3 declarados/1 roteado" ||
+      fail "F9 BLOCKER: pre-condicao do marker nao bate ($(marker_targets))"
+    HASH_NOW="$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)"
+    MARKER_NOW="$(marker_targets)"
+    BW_CID="$(dcr ps -q gateway 2>/dev/null | head -1)"
     OUT_RB="$(rollback_only nginx 2>&1)"; RC=$?
-    [ "$RC" -ne 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'unico aplicado' &&
-      pass "F9 negativo: ultimo alvo recusa --only" ||
-      fail "F9 negativo: ultimo alvo aceitou --only (rc=$RC)"
+    [ "$RC" -ne 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'unico alvo com rota' &&
+      pass "F9 BLOCKER: marker com 4 alvos e 1 rota recusa --only" ||
+      fail "F9 BLOCKER: unico alvo roteado foi removido (rc=$RC)"
     route_present "$NGINX_CID" "$VIP_NGINX" &&
-      pass "F9 negativo: recusa do ultimo alvo nao mutou a rota" ||
-      fail "F9 negativo: recusa do ultimo alvo removeu a rota"
-    mv "$MARKER.full" "$MARKER"
+      [ "$(dcr ps -q gateway 2>/dev/null | head -1)" = "$BW_CID" ] &&
+      [ "$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)" = "$HASH_NOW" ] &&
+      [ "$(marker_targets)" = "$MARKER_NOW" ] &&
+      pass "F9 BLOCKER: recusa nao muta rota, gateway, compose nem marker" ||
+      fail "F9 BLOCKER: recusa do unico alvo roteado mutou o estado"
 
     # DEPOIS: o rollback global (sem --only) continua fechando tudo.
     OUT_RB="$(rollback 2>&1)"; RC=$?

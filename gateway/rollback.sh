@@ -263,22 +263,28 @@ PY
 # sem declarar limpo. O gateway so e recriado porque o conjunto de alvos muda.
 target_rollback() {
   local target="$1" vip tc rc cid sidecar_cid gw_cid remaining line
+  local other ovip ocid rrc routed_others
   case " $M_TARGETS " in
     *" $target "*)
       ;;
     *)
+      # Fora do marker: idempotente (ja removido). Sem ROLLBACK_TARGETS_FILE nao
+      # ha como distinguir nome inexistente de alvo ja removido, entao skip;
+      # com o arquivo, nome fora dele e erro explicito.
       if target_known_in_file "$target"; then
         ok "skip=not-applied target=$target applied=[$M_TARGETS]"
         return 0
       fi
-      fail "alvo desconhecido em --only: $target (aplicados: [$M_TARGETS])"
+      if [ -n "${ROLLBACK_TARGETS_FILE:-}" ]; then
+        fail "alvo desconhecido em --only: $target (declarados: [$M_TARGETS])"
+      fi
+      ok "skip=not-applied target=$target applied=[$M_TARGETS]"
+      return 0
       ;;
   esac
 
   remaining="$(printf '%s\n' $M_TARGETS | grep -vx "$target" | tr '\n' ' ')"
   remaining="${remaining% }"
-  [ -n "$remaining" ] ||
-    fail "alvo $target e o unico aplicado; use o rollback global (sem --only)"
 
   vip=""
   for pair in $VIPS; do
@@ -294,6 +300,31 @@ target_rollback() {
   probe_route "$tc" "$vip"
   rc=$?
   [ "$rc" -eq 2 ] && fail "nao foi possivel medir a rota ${vip}/32 em $target"
+  if [ "$rc" -eq 1 ]; then
+    # Declarado mas nunca aplicado: sem rota nao ha nada a desfazer. Nao recria
+    # gateway nem reescreve compose/marker (decisao vem da medicao, nao do marker).
+    ok "skip=not-applied target=$target (sem rota ${vip}/32; nada mutado)"
+    return 0
+  fi
+
+  # "Ultimo alvo" e medido por rota, nao pelo marker: o rollout grava todos os
+  # alvos declarados no marker mesmo aplicando um so. So recusa se nenhum outro
+  # alvo tiver rota /32 (sem conjunto restante, o caminho e o rollback global).
+  routed_others=0
+  for pair in $VIPS; do
+    other="${pair%%=*}"
+    [ "$other" = "$target" ] && continue
+    ovip="${pair#*=}"
+    ocid="$(dcs ps -q "$other" 2>/dev/null | head -1)"
+    [ -n "$ocid" ] || continue
+    probe_route "$ocid" "$ovip"
+    rrc=$?
+    [ "$rrc" -eq 2 ] && fail "nao foi possivel medir a rota ${ovip}/32 em $other"
+    [ "$rrc" -eq 0 ] && routed_others=$((routed_others + 1))
+  done
+  [ "$routed_others" -gt 0 ] ||
+    fail "alvo $target e o unico alvo com rota; use o rollback global (sem --only)"
+
   if [ "$rc" -eq 0 ]; then
     if [ -n "$sidecar_cid" ]; then
       docker exec "$sidecar_cid" ip route del "${vip}/32" >/dev/null 2>&1 ||
