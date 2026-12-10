@@ -1,3 +1,19 @@
+# Frente F1 — generalizar hub gateway (branch `feat/gw-f1-generalize`, base `405e9d3`)
+
+GW-F1. [done] Eliminar dport/VIP fixos e configurar alvos por `GATEWAY_TARGETS` JSON `{vip,dport,backend_host,backend_port}`, com default de 1 item preservando o comportamento atual.
+   - [done] Step 1: `gateway/hub-proxy.py` parse/valida `GATEWAY_TARGETS`, default single item, mapa `(vip,dport)->backend`; prova: `python3 -m py_compile` + import com env vazio e com 2 itens.
+   - [done] Step 2: `gateway/nftables.conf` vira template com marcadores; `render_nftables()` gera drop/loop por VIP, tproxy por dport e DNAT por item; prova: nft aplicado no hub de teste e `nft list ruleset` com 2 dports.
+   - [done] Step 3: `setup_network()` por VIP (ip rule/route por destino); prova: 2 VIPs (se houver) ou 1 VIP 2 dports roteados.
+   - [done] Step 4: relay usa alvo mapeado quando `SO_ORIGINAL_DST` bate no mapa; fallback só sem original_dst e exatamente 1 alvo; span registra original_dst e backend; prova: logs com `via=original_dst backend=<alvo>` e span com `backend`.
+   - [done] Step 5: manter fix de pile-up (fila 2048, 1 worker, ingest single-thread) e adicionar regressão de threads: N concorrentes e `Threads` volta ao baseline.
+   - [done] Step 6: `gateway/docker-compose.yml` expõe `GATEWAY_TARGETS`; fixture `gateway/docker-compose.multi.yml` com 2 backends (8481/9091) atrás de 1 VIP com 2 dports.
+   - [done] Step 7: `tests/hub_gateway_multi.sh` com ANTES/DURANTE/DEPOIS, asserção positiva e negativa (dport não listado não interceptado; sem rota /32 expira; sem NET_ADMIN nft não aplica) e contagem PASS/FAIL.
+   - [done] Step 8: regressão pinada `tests/hub_gateway.sh` 21 PASS/0 FAIL e `gateway/run.sh` N=240 EXIT=0 com p50/p99 medidos.
+   - [in progress] Step 9: commit único com paths explícitos, report ao manager e status.md.
+   - BAN-LIST: push, merge, containers/rede/arquivos anime2, `/opt/stacks`, plex, 8097, `gateway/rollback.sh`, `gateway/route-init.sh`, `gateway/rollout/`.
+
+---
+
 # Final review wave — branch hub-gateway (base `15e23dd`)
 
 GW-FINAL. [done] Fechar os minors do review final sem reabrir findings aprovados.
