@@ -184,6 +184,13 @@ cp "$ROOT/tests/fixtures/rollout/target_health.py" "$STACK/health/target_health.
 export F2_LEGACY_TOKEN="$TOKEN"
 export F2_LEGACY_IP="${PREFIX}.0.10"
 
+# M9: o compose gerado preserva tokens literais de servicos legados; ele (e o
+# backup com o mesmo conteudo) nao podem ficar legiveis por grupo/outros.
+BASE_COMPOSE="$STACK/docker-compose.yml"
+GW_COMPOSE="$STACK/docker-compose.gateway.yml"
+BASE_MODE_BEFORE="$(stat -c '%a' "$BASE_COMPOSE")"
+BASE_HASH_BEFORE="$(sha256sum "$BASE_COMPOSE" | cut -d' ' -f1)"
+
 python3 - "$TARGETS_JSON" "$HUB_IP" "$NGINX_IP" "$TRANSLATOR_IP" "$TRANSMISSION_IP" "$TRACKER_IP" <<'PY'
 import json
 import sys
@@ -291,6 +298,7 @@ printf "%s\n" "$n"')" || return 1
 
 [ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] &&
   pass "ANTES sem container gateway" || fail "ANTES gateway ja existia"
+[ ! -e "$GW_COMPOSE" ] && pass "ANTES compose gerado ausente" || fail "ANTES compose gerado ja existia"
 route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR"
 rrc=$?
 if [ "$rrc" -eq 2 ]; then
@@ -419,6 +427,32 @@ except Exception:
 PY
 )"
 [ -s "$BACKUP" ] && pass "DURANTE backup timestampado existe" || fail "DURANTE backup timestampado ausente"
+
+# M9: compose gerado e backup carregam tokens literais de servicos legados.
+if [ -f "$GW_COMPOSE" ]; then
+  GW_MODE="$(stat -c '%a' "$GW_COMPOSE")"
+  [ "$GW_MODE" = "600" ] &&
+    pass "M9 compose gerado modo 600" || fail "M9 compose gerado modo $GW_MODE != 600"
+  [ $(( 0$GW_MODE & 077 )) -eq 0 ] &&
+    pass "M9 compose gerado sem bits de grupo/outros" ||
+    fail "M9 compose gerado legivel por grupo/outros (modo $GW_MODE)"
+  dcr config -q >/dev/null 2>&1 &&
+    pass "M9 compose gerado 0600 continua valido no compose config" ||
+    fail "M9 compose 0600 invalido no compose config"
+else
+  fail "M9 compose gerado ausente para medir modo"
+fi
+if [ -s "$BACKUP" ]; then
+  BK_MODE="$(stat -c '%a' "$BACKUP")"
+  [ "$BK_MODE" = "600" ] &&
+    pass "M9 backup do rollout modo 600" || fail "M9 backup do rollout modo $BK_MODE != 600"
+else
+  fail "M9 backup ausente para medir modo"
+fi
+[ "$(stat -c '%a' "$BASE_COMPOSE")" = "$BASE_MODE_BEFORE" ] &&
+  [ "$(sha256sum "$BASE_COMPOSE" | cut -d' ' -f1)" = "$BASE_HASH_BEFORE" ] &&
+  pass "M9 rollout nao tocou o compose original (modo $BASE_MODE_BEFORE, hash)" ||
+  fail "M9 rollout alterou o compose original do stack"
 
 [ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] && pass "DURANTE gateway rodando" || fail "DURANTE gateway nao subiu"
 dcr logs --no-color gateway 2>&1 | grep -q 'READY hub proxy' &&
@@ -565,7 +599,7 @@ OUT_RB="$(rollback 2>&1)"
 RC=$?
 [ "$RC" -ne 0 ] && pass "DEPOIS rollback com backup ilegivel EXIT!=0" || fail "DEPOIS backup ilegivel foi aceito"
 [ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] && pass "DEPOIS backup ilegivel nao alterou estado" || fail "DEPOIS backup ilegivel alterou estado"
-chmod 644 "$BACKUP"
+chmod 600 "$BACKUP"   # modo contratual do backup gerado pelo rollout (M9)
 
 # Regressao do caminho "medicao falhou" (rc=2): helper sem python nao pode
 # virar "sem residuo"; o rollback tem de falhar fechado e nao desmontar nada.
@@ -579,6 +613,7 @@ printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_FAIL' &&
   pass "DEPOIS medicao quebrada nao desmontou o gateway" || fail "DEPOIS medicao quebrada desmontou o gateway"
 
 # --- 5. DEPOIS: rollback limpo. -----------------------------------------------
+RESTORE_MODE_BEFORE="$(stat -c '%a' "$GW_COMPOSE" 2>/dev/null || echo ausente)"
 OUT_RB="$(rollback 2>&1)"
 RC=$?
 [ "$RC" -eq 0 ] && pass "DEPOIS rollback EXIT=0" || { fail "DEPOIS rollback rc=$RC"; printf '%s\n' "$OUT_RB" | tail -5; }
@@ -586,6 +621,18 @@ RC=$?
 docker compose -p "$PROJECT" -f "$STACK/docker-compose.gateway.yml" config --services 2>/dev/null |
   grep -qE '^(gateway|route-init-)' &&
   fail "DEPOIS compose restaurado ainda tem gateway/route-init" || pass "DEPOIS compose restaurado sem sidecars"
+
+# M9: o rollback restaura o conteudo sem mexer no modo do compose que estava la.
+[ "$(stat -c '%a' "$GW_COMPOSE" 2>/dev/null || echo ausente)" = "$RESTORE_MODE_BEFORE" ] &&
+  pass "DEPOIS rollback preservou o modo do compose restaurado ($RESTORE_MODE_BEFORE)" ||
+  fail "DEPOIS rollback alterou o modo do compose restaurado"
+dcr config -q >/dev/null 2>&1 &&
+  pass "DEPOIS compose restaurado segue valido no compose config" ||
+  fail "DEPOIS compose restaurado invalido no compose config"
+[ "$(stat -c '%a' "$BASE_COMPOSE")" = "$BASE_MODE_BEFORE" ] &&
+  [ "$(sha256sum "$BASE_COMPOSE" | cut -d' ' -f1)" = "$BASE_HASH_BEFORE" ] &&
+  pass "DEPOIS compose original do stack segue intocado" ||
+  fail "DEPOIS compose original do stack mudou"
 
 [ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] &&
   [ -z "$(docker ps -aq --filter name=gw-f2-gateway-route-init)" ] &&

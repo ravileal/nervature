@@ -290,11 +290,13 @@ PY
 fi
 if [ -z "$backup" ] || [ ! -s "$backup" ]; then
   backup="$COMPOSE_FILE.rollback-$ts.bak"
-  cp "$TMP/plain.yml" "$backup" || die "backup falhou: $backup"
+  # M9: o plain preserva tokens literais de servicos legados; cria ja em 0600.
+  install -m 0600 "$TMP/plain.yml" "$backup" || die "backup falhou: $backup"
   info "backup criado $(basename "$backup")"
 else
   info "backup existente reutilizado $(basename "$backup")"
 fi
+chmod 0600 "$backup" || die "chmod do backup falhou: $backup"
 
 # Codigo do gateway dentro do stack: uma vez por rollout, com backup do que havia.
 code_dir="$STACK_DIR/gateway"
@@ -362,10 +364,14 @@ PY
 
 # Marker antes do compose: se a escrita do compose falhar, o rollback ainda
 # encontra backup+marker e desfaz o estado em vez de responder skip=no-marker.
-install -m 0644 "$TMP/merged.yml" "$COMPOSE_FILE.tmp.$$" ||
+# M9: o compose gerado preserva tokens literais de servicos pre-existentes, entao
+# nasce 0600 (nunca ha janela legivel por grupo/outros) e o mv preserve o modo.
+install -m 0600 "$TMP/merged.yml" "$COMPOSE_FILE.tmp.$$" ||
   die "escrita do compose falhou"
+chmod 0600 "$COMPOSE_FILE.tmp.$$" || die "chmod do compose falhou"
 mv "$COMPOSE_FILE.tmp.$$" "$COMPOSE_FILE" || die "mv do compose falhou"
-info "compose gravado $COMPOSE_NAME"
+chmod 0600 "$COMPOSE_FILE" || die "chmod do compose falhou"
+info "compose gravado $COMPOSE_NAME (modo 0600)"
 
 # --- 5. Aplicacao: gateway primeiro, depois um alvo por vez com gate. -----------
 hub_cid="$(compose_rollout ps -q "$TARGET_HUB_SERVICE" 2>/dev/null | head -1)"

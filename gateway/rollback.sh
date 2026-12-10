@@ -247,7 +247,15 @@ done
 info "containers gateway/route-init removidos"
 
 # --- 4. Compose restaurado e sanitizado. ---------------------------------------
+# M9: o restore nao muda o modo do compose que estava no stack; se o arquivo nao
+# existir, assume 0600 (o mesmo modo do compose gerado pelo rollout).
+COMPOSE_MODE_BEFORE="$(stat -c '%a' "$COMPOSE_FILE" 2>/dev/null || true)"
 cp "$M_BACKUP" "$COMPOSE_FILE" || fail "restore do compose falhou"
+if [ -n "$COMPOSE_MODE_BEFORE" ]; then
+  chmod "$COMPOSE_MODE_BEFORE" "$COMPOSE_FILE" || fail "chmod do compose restaurado falhou"
+else
+  chmod 0600 "$COMPOSE_FILE" || fail "chmod do compose restaurado falhou"
+fi
 if ! SIDECARS="$SIDECARS $GATEWAY_SERVICE" COMPOSE_FILE="$COMPOSE_FILE" python3 - <<'PY'
 import os
 import re

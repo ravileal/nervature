@@ -173,6 +173,9 @@ em `gw-f2-*` (`172.31/172.32`), nunca em `anime2_*`. Cobre:
   com `token_sha256` no log e valor ausente; `INGEST_URL` default do hub e da
   lane no gateway; compose gerado com placeholder, sem o token; POST no sink
   com token do hub -> 200 e com token errado -> 401;
+- M9: compose gerado e backup nascem 0600 (sem bits de grupo/outros) e seguem
+  validos no `docker compose config`; o compose original do stack mantem modo e
+  hash; o rollback preserva o modo do compose que restaura;
 - DURANTE (`--only translator`): rota so no alvo aplicado, health via VIP 200,
   alvos nao aplicados sem rota e sem sidecar, alvos/hub com o mesmo container id;
 - gate: ampliacao sem health bloqueia antes do proximo alvo;
@@ -181,14 +184,24 @@ em `gw-f2-*` (`172.31/172.32`), nunca em `anime2_*`. Cobre:
 - residuos: nenhum container `gw-f2-*`, rede removida, `anime2-*` intacto.
 
 Saida: `PASS n FAIL m` e exit code 0 so com `FAIL=0`. Medido em 2026-12-10:
-`RESULT PASS=59 FAIL=0` EXIT=0 com o proxy do repo em duas execucoes limpas;
-`RESULT PASS=57 FAIL=0` cross-lane com o proxy generalizado da F1 (o ramo da F1
+`RESULT PASS=68 FAIL=0` EXIT=0 com o proxy do repo em duas execucoes limpas;
+`RESULT PASS=66 FAIL=0` cross-lane com o proxy generalizado da F1 (o ramo da F1
 prova 4/4 VIPs no lugar do gate bloqueado, por isso dois asserts a menos). O
 fixture inclui um servico legado com o token literal: prova que o render preserva
-ocorrencia alheia e so exige o bloco `gateway` limpo.
+ocorrencia alheia e so exige o bloco `gateway` limpo. Para o M9, o teste pina
+modo `600` do compose gerado e do backup em DURANTE, e confere que o rollback
+nao muda o modo do compose restaurado nem toca o compose original do stack.
 
 ## Ressalvas conhecidas
 
+- **M9 — segredo em claro nos arquivos gerados.** O compose gerado preserva os
+  tokens literais de servicos pre-existentes do stack (item M8) e o backup
+  timestampado carrega o mesmo conteudo; ambos sao gravados com modo `0600`
+  pelo rollout. O compose original do stack nao e tocado (modo e hash
+  preservados) e o rollback restaura o conteudo mantendo o modo que o arquivo
+  tinha; se o arquivo nao existir no restore, assume `0600`. Ainda assim, quem
+  tiver leitura como root (ou dono) ve o token: rotacao pelo operador continua
+  sendo a unica correcao definitiva para o compose real.
 - **M1 — nomes fixos na lane.** Teste e debug usam `gw-f2-rollout`/`gw-f2-net`/
   `gw-f2-*`; duas execucoes simultaneas colidem. A lane e exclusiva: debug
   concorrente precisa de projeto/rede/prefixo proprios.
