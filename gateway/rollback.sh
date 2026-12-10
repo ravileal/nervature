@@ -134,6 +134,42 @@ hub_netns() { # <script sh>
   fi
 }
 
+# Leitura do netns do hub com marcadores: helper/gateway sem `ip`/`nft` NAO
+# pode ser confundido com "sem residuo". Tabela 100/nft ausentes tem erro
+# esperado ("FIB table does not exist" / "No such file or directory"); qualquer
+# outro erro vira marcador *_FAIL e a verificacao falha.
+hub_measure() {
+  hub_netns '
+r="$(ip rule show 2>&1)" || { echo RULES_FAIL; }
+printf "%s\n" "$r"
+echo T100
+t="$(ip route show table 100 2>&1)"; trc=$?
+if [ "$trc" -ne 0 ] && ! printf "%s" "$t" | grep -q "FIB table does not exist"; then
+  echo T100_FAIL
+fi
+printf "%s\n" "$t"
+echo NFT
+n="$(nft list table ip hub_gateway 2>&1)"; nrc=$?
+if [ "$nrc" -ne 0 ] && ! printf "%s" "$n" | grep -q "No such file or directory"; then
+  echo NFT_FAIL
+fi
+printf "%s\n" "$n"'
+}
+
+hub_verify_clean() { # 0 limpo, 1 residuo, 2 medicao invalida
+  local state pair vip
+  state="$(hub_measure)" || return 2
+  printf '%s\n' "$state" | grep -q '^T100$' || return 2
+  printf '%s\n' "$state" | grep -q '^NFT$' || return 2
+  printf '%s\n' "$state" | grep -q '_FAIL' && return 2
+  for pair in $VIPS; do
+    vip="${pair#*=}"
+    printf '%s\n' "$state" | grep -q "$vip" && return 1
+  done
+  printf '%s\n' "$state" | grep -q '^table ip hub_gateway' && return 1
+  return 0
+}
+
 # --- 1. Rota /32 de cada alvo: some do netns do alvo, sem recriar o alvo. ------
 # 0 = presente, 1 = ausente medido, 2 = nao foi possivel medir (helper falhou).
 probe_route() { # <cid> <vip>
@@ -192,21 +228,13 @@ done
 hub_netns "nft delete table ip hub_gateway 2>/dev/null || true" >/dev/null 2>&1 ||
   fail "remocao da tabela nft do hub falhou"
 
-for pair in $VIPS; do
-  vip="${pair#*=}"
-  RULES="$(hub_netns "ip rule show")" ||
-    fail "nao foi possivel ler ip rule no netns do hub"
-  printf '%s\n' "$RULES" | grep -q "to ${vip} " &&
-    fail "ip rule residual para ${vip} no netns do hub"
-  T100="$(hub_netns "ip route show table 100 2>/dev/null || true")" ||
-    fail "nao foi possivel ler a tabela 100 no netns do hub"
-  printf '%s\n' "$T100" | grep -q "${vip}" &&
-    fail "rota local residual para ${vip} na tabela 100 do hub"
-done
-NFT_STATE="$(hub_netns "nft list table ip hub_gateway 2>/dev/null || true")" ||
-  fail "nao foi possivel ler a tabela nft no netns do hub"
-printf '%s\n' "$NFT_STATE" | grep -q 'table ip hub_gateway' &&
-  fail "tabela ip hub_gateway ainda existe no netns do hub"
+hub_verify_clean
+rc=$?
+case "$rc" in
+  0) ;;
+  1) fail "residuo de gateway no netns do hub apos a limpeza" ;;
+  *) fail "medicao do netns do hub invalida apos a limpeza" ;;
+esac
 info "netns do hub limpo: ip rule/table 100/nft sem residuo"
 
 # --- 3. Containers gateway + sidecars fora do ar. ------------------------------
@@ -316,23 +344,21 @@ for pair in $VIPS; do
   vip="${pair#*=}"
   target_cid="$(dcs ps -q "$target" 2>/dev/null | head -1)"
   [ -n "$target_cid" ] || continue
-  probe_route "$target_cid" "$vip" && fail "rota ${vip}/32 ainda presente em ${target}"
+  probe_route "$target_cid" "$vip"
+  rc=$?
+  [ "$rc" -eq 2 ] && fail "nao foi possivel medir a rota ${vip}/32 em ${target}"
+  [ "$rc" -eq 0 ] && fail "rota ${vip}/32 ainda presente em ${target}"
 done
 
 # Netns do hub de novo, agora com o gateway ja removido (helper efemero):
 # nenhuma ip rule, rota da tabela 100 ou tabela nft pode sobrar no hub.
-HUB_STATE="$(hub_netns "ip rule show; echo T100; ip route show table 100 2>/dev/null || true; echo NFT; nft list table ip hub_gateway 2>/dev/null || true")" ||
-  fail "nao foi possivel verificar o netns do hub"
-printf '%s\n' "$HUB_STATE" | grep -q '^T100$' &&
-  printf '%s\n' "$HUB_STATE" | grep -q '^NFT$' ||
-  fail "medicao do netns do hub incompleta"
-for pair in $VIPS; do
-  vip="${pair#*=}"
-  printf '%s\n' "$HUB_STATE" | grep -q "$vip" &&
-    fail "residuo de ${vip} no netns do hub"
-done
-printf '%s\n' "$HUB_STATE" | grep -q 'table ip hub_gateway' &&
-  fail "tabela nft residual no netns do hub"
+hub_verify_clean
+rc=$?
+case "$rc" in
+  0) ;;
+  1) fail "residuo de gateway no netns do hub apos remover os containers" ;;
+  *) fail "medicao do netns do hub invalida apos remover os containers" ;;
+esac
 docker network inspect "$NETWORK" >/dev/null 2>&1 || fail "rede ${NETWORK} ausente apos o rollback"
 
 # --- 7. Codigo do gateway dentro do stack: restaura ou remove o que foi staged. -

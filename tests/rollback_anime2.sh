@@ -105,7 +105,7 @@ rollback() {
     ROLLBACK_HEALTH_PORT=8080 \
     ROLLBACK_HEALTH_PATH=/health \
     ROLLBACK_DIRECT_URL="http://${TRACKER_IP}:8481/health" \
-    ROLLBACK_PROBE_IMAGE="$PROBE_IMAGE" \
+    ROLLBACK_PROBE_IMAGE="${RB_PROBE_IMAGE:-$PROBE_IMAGE}" \
     bash "$ROOT/gateway/rollback.sh"
 }
 
@@ -232,9 +232,24 @@ hub_netns_sh() { # <script> roda no netns do hub com o que o rollback precisa
 }
 hub_state() {
   local out
-  out="$(hub_netns_sh "ip rule show; echo T100; ip route show table 100 2>/dev/null || true; echo NFT; nft list table ip hub_gateway 2>/dev/null || true")" || return 1
+  out="$(hub_netns_sh '
+r="$(ip rule show 2>&1)" || { echo RULES_FAIL; }
+printf "%s\n" "$r"
+echo T100
+t="$(ip route show table 100 2>&1)"; trc=$?
+if [ "$trc" -ne 0 ] && ! printf "%s" "$t" | grep -q "FIB table does not exist"; then
+  echo T100_FAIL
+fi
+printf "%s\n" "$t"
+echo NFT
+n="$(nft list table ip hub_gateway 2>&1)"; nrc=$?
+if [ "$nrc" -ne 0 ] && ! printf "%s" "$n" | grep -q "No such file or directory"; then
+  echo NFT_FAIL
+fi
+printf "%s\n" "$n"')" || return 1
   printf '%s\n' "$out" | grep -q '^T100$' || return 1
   printf '%s\n' "$out" | grep -q '^NFT$' || return 1
+  printf '%s\n' "$out" | grep -q '_FAIL' && return 1
   printf '%s\n' "$out"
 }
 
@@ -255,7 +270,7 @@ ANTES_HUB_OK=1
 for vip in "$VIP_TRANSLATOR" "$VIP_NGINX" "$VIP_TRANSMISSION" "$VIP_TRACKER"; do
   printf '%s\n' "$HUB_STATE" | grep -q "$vip" && ANTES_HUB_OK=0
 done
-printf '%s\n' "$HUB_STATE" | grep -q 'table ip hub_gateway' && ANTES_HUB_OK=0
+printf '%s\n' "$HUB_STATE" | grep -q '^table ip hub_gateway' && ANTES_HUB_OK=0
 [ "$HUB_MEASURED" -eq 1 ] && [ "$ANTES_HUB_OK" -eq 1 ] &&
   pass "ANTES netns do hub sem ip rule/table 100/nft" || fail "ANTES residuo de gateway no netns do hub (medido=$HUB_MEASURED)"
 http_in_netns "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 2 &&
@@ -302,7 +317,7 @@ HUB_STATE="$(hub_state)" || HUB_MEASURED=0
 HUB_OK=1
 printf '%s\n' "$HUB_STATE" | grep -q "to ${VIP_TRANSLATOR} " || HUB_OK=0
 printf '%s\n' "$HUB_STATE" | sed -n '/^T100$/,/^NFT$/p' | grep -q "$VIP_TRANSLATOR" || HUB_OK=0
-printf '%s\n' "$HUB_STATE" | grep -q 'table ip hub_gateway' || HUB_OK=0
+printf '%s\n' "$HUB_STATE" | grep -q '^table ip hub_gateway' || HUB_OK=0
 [ "$HUB_MEASURED" -eq 1 ] && [ "$HUB_OK" -eq 1 ] &&
   pass "DURANTE hub com ip rule, tabela 100 e nft do VIP" || fail "DURANTE hub sem efeito do gateway (medido=$HUB_MEASURED)"
 
@@ -375,6 +390,16 @@ RC=$?
 [ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] && pass "DEPOIS backup ilegivel nao alterou estado" || fail "DEPOIS backup ilegivel alterou estado"
 chmod 644 "$BACKUP"
 
+# Regressao do caminho "medicao falhou" (rc=2): helper sem python nao pode
+# virar "sem residuo"; o rollback tem de falhar fechado e nao desmontar nada.
+OUT_RB="$(RB_PROBE_IMAGE=scratch rollback 2>&1)"
+RC=$?
+[ "$RC" -ne 0 ] && pass "DEPOIS medicao quebrada EXIT!=0" || fail "DEPOIS medicao quebrada foi aceita"
+printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_FAIL' &&
+  pass "DEPOIS medicao quebrada falha fechado" || fail "DEPOIS medicao quebrada sem ROLLBACK_FAIL"
+[ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] &&
+  pass "DEPOIS medicao quebrada nao alterou estado" || fail "DEPOIS medicao quebrada desmontou o gateway"
+
 # --- 5. DEPOIS: rollback limpo. -----------------------------------------------
 OUT_RB="$(rollback 2>&1)"
 RC=$?
@@ -407,7 +432,7 @@ HUB_CLEAN=1
 for vip in "$VIP_TRANSLATOR" "$VIP_NGINX" "$VIP_TRANSMISSION" "$VIP_TRACKER"; do
   printf '%s\n' "$HUB_STATE" | grep -q "$vip" && HUB_CLEAN=0
 done
-printf '%s\n' "$HUB_STATE" | grep -q 'table ip hub_gateway' && HUB_CLEAN=0
+printf '%s\n' "$HUB_STATE" | grep -q '^table ip hub_gateway' && HUB_CLEAN=0
 [ "$HUB_MEASURED" -eq 1 ] && [ "$HUB_CLEAN" -eq 1 ] &&
   pass "DEPOIS netns do hub sem ip rule/table 100/nft residual" || fail "DEPOIS residuo de gateway no hub (medido=$HUB_MEASURED)"
 
