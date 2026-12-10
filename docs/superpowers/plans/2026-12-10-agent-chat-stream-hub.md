@@ -39,7 +39,7 @@
 **Interfaces:**
 - Produces: `AgentChatStore::get_ack(channel, name) -> Result<i64>` (0 se ausente),
   `set_ack(channel, name, ack_id) -> Result<()>` (grava o valor dado; monotonicidade é regra do hub, Task 3),
-  `oldest_id(channel) -> Result<i64>` (0 se vazio), `last_id(channel) -> Result<i64>` (0 se vazio).
+  `oldest_id(channel) -> Result<i64>` (0 se vazio), `last_id(channel) -> Result<i64>` (0 somente se o canal nunca teve mensagem; canal esvaziado pela retenção devolve o high-water — ruling do review da Task 1).
 
 - [ ] **Step 1: Write failing tests** — insert após `delete_excess` esvaziar o canal continua `id` maior que o anterior (nunca 1 de novo); rodar a migração/init **duas vezes** com o canal já esvaziado mantém o próximo id maior que o máximo anterior (backfill nunca regride); `set_ack`/`get_ack` round-trip por `(channel, name)` independentes por nome; `oldest_id`/`last_id` em canal vazio = 0.
 - [ ] **Step 2: Run to verify fail** — `cargo test --test agent_chat_stream_db` → FAIL (funções/tabelas ausentes).
@@ -61,7 +61,7 @@
 - [ ] **Step 1: Write failing tests (connect)** — connect `?proto=2&since=2` recebe hello com snapshot, replay dos ids >2 em ordem, `synced` com mesmo `last_id` do hello, depois live; canal vazio: `oldest_id=0`, `truncated=false`, `synced` imediato; convenções `id`/`from`: hello `id=last_id, from=<nome>`, synced `id=last_id, from="server"`, pong pós-ping `id=<last_id do canal>`; connect proto2 com `?token=` na query → 401 `unauthorized` mesmo com header válido (o extrator `WsAuth` roda antes do upgrade, agora com `WsQuery` maior); cliente v1 no mesmo canal não recebe `synced`/`presence` (Review Focus).
 - [ ] **Step 2: Write failing tests (replay longo/truncado)** — replay **não** herda o teto de 200 do history v1: semear 250 msgs e `since=0` recebe as 250 em ordem com `synced.last_id=250`; `since` abaixo do retido mais antigo responde truncado (`hello.truncated=true`, `oldest_id` correto) — semear com teto reduzido via `AgentChatConfig { max_msgs_per_channel: 5, .. }` no hub de teste, nunca depender do default de 500; ack gravado > `last_id` idem, nunca `gap` em loop.
 - [ ] **Step 3: Run to verify fail** — FAIL (frames proto2 ausentes).
-- [ ] **Step 4: Implement** — inscrever broadcast antes do replay (ordem atual em `get_ws`); snapshot `last_id` no momento do replay; live filtrado por posição da conexão; `since` ausente resolve para `get_ack` (0 se nenhum); ack gravado > `last_id` → replay do retido mais antigo com `truncated=true`; `since > last_id` explícito → `error/gap` + close.
+- [ ] **Step 4: Implement** — inscrever broadcast antes do replay (ordem atual em `get_ws`); snapshot `last_id` no momento do replay; live filtrado por posição da conexão; `since` ausente resolve para `get_ack` (0 se nenhum); ack gravado > `last_id` → replay do retido mais antigo com `truncated=true`; `since > last_id` explícito → `error/gap` + close. **Truncation com sentinela:** `oldest_id==0` com `last_id>0` significa canal esvaziado pela retenção — nesse caso `since < last_id` também é truncado (ruling do review da Task 1).
 - [ ] **Step 5: Run to verify pass** — testes novos + suíte v1 (`agent_chat_transports`, `agent_chat_hub`, `nrv_chat_wait`) PASS.
 - [ ] **Step 6: Commit** — `git add src/api_agent_chat.rs src/db/agent_chat.rs tests/agent_chat_stream_ws.rs && git commit -m "feat(agent-chat): handshake proto2 com replay e synced"`.
 
