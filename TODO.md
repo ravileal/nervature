@@ -1,3 +1,15 @@
+# Fix round 1/5 — Task 1 do spike TPROXY
+
+TP1F1. [done] Usar o `original_dst` descoberto como destino do relay, não o backend fixo.
+   - Finding Important (`spike/proxy.py:66`): o relay diala `BACKEND_HOST:BACKEND_PORT`; o destino original só é logado. Fix: `connect((dst_host, dst_port))` com fallback ao backend configurado **somente** se a descoberta falhar.
+   - BAN-LIST: produção, push, deploy, merge; rede isolada com cleanup por trap. Minors deferidos não abordar: assertion com VIP fixo, `ip daddr` na regra tproxy, fallback numérico 80, fwmark/table100 mortos.
+   - [x] Step 1 (done): teste discriminante — backend fixo deliberadamente errado no Compose; GREEN exige `backend=<destino original>` no log, nenhum uso do host errado e nenhum fallback; RED com código atual.
+   - [x] Step 2 (done): RED medido na mesma ação — `RESULT PASS=10 FAIL=5` (EXIT=1); com `BACKEND_HOST=deliberately-wrong-host` e `BACKEND_PORT=9` o cliente ficou sem resposta, o alvo nao recebeu POST e `backend=172.30.7.100:8080` nao apareceu no log. `bash -n` EXIT=0. Registrado junto com a medição.
+   - [x] Step 3 (done): `proxy.py` usa `(dst_host, dst_port)` no `socket.connect()` com fallback só na falha de descoberta; DNAT de OUTPUT escopado no proxy para entregar o relay ao alvo real (o VIP é local ao proxy). Log passou a incluir `via=original_dst|fallback`.
+   - [x] Step 4 (done): GREEN medido na mesma ação — `RESULT PASS=15 FAIL=0` (EXIT=0); `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; commit `fix(spike): forward to discovered original destination`, self-review do diff e fix report appendado ao `task-1-report.md`. Sem merge/deploy/push.
+
+---
+
 # TPROXY spike — Task 1 (lane `nervature-tproxy-spike`, branch `feat/tproxy-spike`, base `1db8361`)
 
 Spec: `docs/superpowers/specs/2026-12-09-tproxy-spike-design.md`. Plano: `docs/superpowers/plans/2026-12-09-tproxy-spike.md`.

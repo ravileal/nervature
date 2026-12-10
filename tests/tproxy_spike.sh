@@ -94,6 +94,9 @@ EXPECT_SHA="$(printf '%s\n' "$GREEN_OUT" | sed -n 's/^EXPECT_SHA=//p' | head -1)
 PROXY_LOG_GREEN="$(dc logs spike-proxy 2>&1)"
 TARGET_LOG_GREEN="$(dc logs spike-target 2>&1)"
 [ "$(count "$PROXY_LOG_GREEN" "original_dst=${VIP}:8080")" -ge 1 ] && pass "GREEN proxy registrou destino original" || fail "GREEN proxy nao registrou original_dst"
+[ "$(count "$PROXY_LOG_GREEN" "backend=${VIP}:8080")" -ge 1 ] && pass "GREEN relay usou o destino descoberto" || fail "GREEN relay ignorou o destino descoberto"
+[ "$(count "$PROXY_LOG_GREEN" 'deliberately-wrong-host')" -eq 0 ] && pass "GREEN backend fixo errado nao foi usado" || fail "GREEN relay usou o backend fixo errado"
+[ "$(count "$PROXY_LOG_GREEN" 'via=fallback')" -eq 0 ] && pass "GREEN fallback nao foi acionado" || fail "GREEN fallback foi acionado sem necessidade"
 [ "$(count "$PROXY_LOG_GREEN" 'spike-payload-intact')" -eq 0 ] && pass "GREEN proxy nao loga payload" || fail "GREEN proxy logou payload"
 [ "$(count "$TARGET_LOG_GREEN" 'request method=POST')" -ge 1 ] && pass "GREEN alvo recebeu POST" || fail "GREEN alvo nao recebeu POST"
 

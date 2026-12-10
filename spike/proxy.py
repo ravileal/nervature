@@ -59,15 +59,30 @@ def original_dst(conn):
 
 
 def relay(conn):
+    """Encaminha para o destino original; o backend configurado e so fallback.
+
+    O dono da decisao e o SO_ORIGINAL_DST: BACKEND_HOST/BACKEND_PORT entram
+    apenas quando a descoberta falha, para nao mascarar interceptacao errada.
+    """
+    dst_host, dst_port = original_dst(conn)
+    original = "unavailable" if dst_host is None else f"{dst_host}:{dst_port}"
+    if dst_host is None:
+        target_host, target_port = BACKEND_HOST, BACKEND_PORT
+        via = "fallback"
+    else:
+        target_host, target_port = dst_host, dst_port
+        via = "original_dst"
+    target = f"{target_host}:{target_port}"
+
     try:
         try:
-            dst_host, dst_port = original_dst(conn)
-            dst = "unavailable" if dst_host is None else f"{dst_host}:{dst_port}"
-            backend = socket.create_connection((BACKEND_HOST, BACKEND_PORT), timeout=5)
+            backend = socket.create_connection((target_host, target_port), timeout=5)
         except OSError as exc:
-            seen = dst if "dst" in locals() else "unavailable"
-            print(f"relay error={type(exc).__name__} original_dst={seen}", flush=True)
-            conn.close()
+            print(
+                f"relay error={type(exc).__name__} original_dst={original} "
+                f"via={via} backend={target}",
+                flush=True,
+            )
             return
 
         up = down = 0
@@ -81,8 +96,8 @@ def relay(conn):
                     chunk = sock.recv(65536)
                     if not chunk:
                         return
-                    target = backend if sock is conn else conn
-                    target.sendall(chunk)
+                    other = backend if sock is conn else conn
+                    other.sendall(chunk)
                     if sock is conn:
                         up += len(chunk)
                     else:
@@ -90,7 +105,7 @@ def relay(conn):
         finally:
             backend.close()
             print(
-                f"relay original_dst={dst} backend={BACKEND_HOST}:{BACKEND_PORT} "
+                f"relay original_dst={original} via={via} backend={target} "
                 f"up={up} down={down}",
                 flush=True,
             )
