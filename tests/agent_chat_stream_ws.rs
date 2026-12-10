@@ -396,6 +396,34 @@ async fn proto2_stored_ack_beyond_last_id_truncates_instead_of_gap_looping() {
 }
 
 #[tokio::test]
+async fn proto2_retention_emptied_channel_is_truncated_for_old_cursor() {
+    // Ruling da Task 1: canal esvaziado pela retenção mantém o high-water e
+    // `oldest_id=0`. Um `since` atrás do high-water perdeu mensagens.
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool);
+    seed(&store, "esvaziado", 5).await;
+    store.delete_excess("esvaziado", 0).await.expect("esvazia");
+    assert_eq!(store.oldest_id("esvaziado").await.expect("oldest"), 0);
+    assert_eq!(store.last_id("esvaziado").await.expect("last"), 5);
+
+    let mut stream = connect_proto2(&app, "esvaziado", Some(2)).await;
+    let (hello, replay, synced) = read_handshake(&mut stream, "esvaziado since=2").await;
+    assert_eq!(hello["payload"]["truncated"], true, "perda declarada: {hello}");
+    assert_eq!(hello["payload"]["oldest_id"], 0);
+    assert_eq!(hello["payload"]["last_id"], 5);
+    assert!(replay.is_empty(), "nada retido para reenviar: {replay:?}");
+    assert_eq!(synced["payload"]["truncated"], true);
+
+    // Em dia com o high-water não há perda: sincroniza sem truncar.
+    let mut stream = connect_proto2(&app, "esvaziado", Some(5)).await;
+    let (hello, replay, synced) = read_handshake(&mut stream, "esvaziado since=5").await;
+    assert_eq!(hello["payload"]["truncated"], false);
+    assert!(replay.is_empty());
+    assert_eq!(synced["payload"]["last_id"], 5);
+    assert_eq!(synced["payload"]["truncated"], false);
+}
+
+#[tokio::test]
 async fn proto2_explicit_since_beyond_last_id_errors_gap_and_closes() {
     let (app, _dir, pool) = setup().await;
     seed(&AgentChatStore::new(pool), "gap", 3).await;

@@ -150,9 +150,13 @@ async fn proto2_handshake(
     if since.is_some() && requested > last_id {
         return Ok(Proto2Outcome::Gap);
     }
-    let (replay_start, truncated) = if since.is_none() && requested > last_id {
+    let (replay_start, truncated) = if requested > last_id {
         (oldest_id.saturating_sub(1), true)
-    } else if oldest_id > 0 && requested.saturating_add(1) < oldest_id {
+    } else if oldest_id == 0 {
+        // Sentinela: canal esvaziado pela retenção (high-water preservado).
+        // `since` atrás do high-water perdeu mensagens, mesmo sem linha retida.
+        (requested, last_id > 0 && requested < last_id)
+    } else if requested.saturating_add(1) < oldest_id {
         (oldest_id - 1, true)
     } else {
         (requested, false)
