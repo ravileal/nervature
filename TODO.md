@@ -1,3 +1,50 @@
+# Fix round 1/5 — Task 2 do spike TPROXY
+
+TP2F1. [done] Medir drops explicitamente em vez de omitir a métrica do spec.
+   - Finding Important (`report:13-18`, `spike/run.sh:92-99`): não havia linha de drop nem declaração da omissão. Decisão: **medir**, não declarar omissão — o custo é baixo (uma regra com `counter drop` escopada ao VIP e uma coluna na tabela).
+   - BAN-LIST: produção, push, deploy, merge; rede isolada com cleanup por trap; minors deferidos não abordar (amostra `during` única, ordem fixa das células, regex de produção).
+   - [x] Step 1 (done): `counter drop` escopado na cadeia prerouting, leitura do contador em `spike/run.sh` e campo `drops` no JSONL.
+   - [x] Step 2 (done): re-medido com `N=240 bash spike/run.sh` → `RESULT PASS=15 FAIL=0`, drops = 0 nas quatro células; teste funcional Task 1 15/0; `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0.
+   - [x] Step 3 (done): coluna `Drops` na tabela do relatório com números medidos (0 em todas as células), fix report appendado ao `task-2-report.md`; commit `fix(spike): account for dropped packets`. Sem merge/deploy/push.
+
+---
+
+# Task 2 — medição e relatório do spike TPROXY (lane `feat/tproxy-spike`, base `e99de75`)
+
+TP2. [done] Medir custo de TPROXY com 200+ requests por cenário e publicar relatório comparativo.
+   - BAN-LIST: produção, push, deploy, merge, hub 8097, `/opt/stacks`, imagem `nervature:local`, containers ativos; span sintético é JSON local, sem envio externo; cleanup por trap + `down -v`.
+   - [x] Step 1 (done): `spike/run.sh` — carga de 200+ requests em direto e tproxy, com e sem span sintético local; medir p50/p99, CPU/RSS do proxy, conntrack, contadores nft, erros/drops; asserções negativas (sem regra, sem `NET_ADMIN`, sem container de produção tocado) e cleanup verificado.
+   - [x] Step 2 (done): `N=240 bash spike/run.sh` → `RESULT PASS=15 FAIL=0`; quatro células de 240 requests, 0 erros, p50/p99 medidos em `/tmp/opencode/tproxy-measure/results.jsonl`; `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; suíte funcional Task 1 15/0 sem regressão.
+   - [x] Step 3 (done): `docs/superpowers/reports/2026-12-09-tproxy-spike.md` com tabela comparativa, números medidos e seção explícita “não é extrapolação para anime2” (regra no datapath, P2P do Transmission, captura de token).
+   - [x] Step 4 (done): commit `docs(spike): measure tproxy cost` com paths explíticos, self-review do diff e relatório completo em `.superpowers/sdd/2026-12-09-tproxy-spike/task-2-report.md`. Sem merge/deploy/push.
+
+---
+
+# Fix round 1/5 — Task 1 do spike TPROXY
+
+TP1F1. [done] Usar o `original_dst` descoberto como destino do relay, não o backend fixo.
+   - Finding Important (`spike/proxy.py:66`): o relay diala `BACKEND_HOST:BACKEND_PORT`; o destino original só é logado. Fix: `connect((dst_host, dst_port))` com fallback ao backend configurado **somente** se a descoberta falhar.
+   - BAN-LIST: produção, push, deploy, merge; rede isolada com cleanup por trap. Minors deferidos não abordar: assertion com VIP fixo, `ip daddr` na regra tproxy, fallback numérico 80, fwmark/table100 mortos.
+   - [x] Step 1 (done): teste discriminante — backend fixo deliberadamente errado no Compose; GREEN exige `backend=<destino original>` no log, nenhum uso do host errado e nenhum fallback; RED com código atual.
+   - [x] Step 2 (done): RED medido na mesma ação — `RESULT PASS=10 FAIL=5` (EXIT=1); com `BACKEND_HOST=deliberately-wrong-host` e `BACKEND_PORT=9` o cliente ficou sem resposta, o alvo nao recebeu POST e `backend=172.30.7.100:8080` nao apareceu no log. `bash -n` EXIT=0. Registrado junto com a medição.
+   - [x] Step 3 (done): `proxy.py` usa `(dst_host, dst_port)` no `socket.connect()` com fallback só na falha de descoberta; DNAT de OUTPUT escopado no proxy para entregar o relay ao alvo real (o VIP é local ao proxy). Log passou a incluir `via=original_dst|fallback`.
+   - [x] Step 4 (done): GREEN medido na mesma ação — `RESULT PASS=15 FAIL=0` (EXIT=0); `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; commit `fix(spike): forward to discovered original destination`, self-review do diff e fix report appendado ao `task-1-report.md`. Sem merge/deploy/push.
+
+---
+
+# TPROXY spike — Task 1 (lane `nervature-tproxy-spike`, branch `feat/tproxy-spike`, base `1db8361`)
+
+Spec: `docs/superpowers/specs/2026-12-09-tproxy-spike-design.md`. Plano: `docs/superpowers/plans/2026-12-09-tproxy-spike.md`.
+
+TP1. [done] Compose e proxy TPROXY isolados, com RED/GREEN medidos.
+   - BAN-LIST: `anime2_media_net`, `anime-sandbox-net`, containers ativos, hub 8097, `/opt/stacks`, imagem `nervature:local`; sem deploy/push/produção; `NET_ADMIN` só no `spike-proxy`; cleanup obrigatório.
+   - [x] Step 1 (done): escrever `tests/tproxy_spike.sh` — ANTES sem regra (cliente não passa pelo proxy, alvo não recebe), DEPOIS com regra (alvo responde, proxy registra `original_dst`, payload intacto), asserções positivas e negativas, trap de cleanup.
+   - [x] Step 2 (done): RED medido na mesma ação — `RESULT PASS=7 FAIL=5` (EXIT=1); sem regra nft o cliente recebeu `STATUS=ERR`, o proxy nao registrou `original_dst` e o alvo nao recebeu payload. `bash -n` EXIT=0; `python3 -m py_compile` EXIT=0; `docker compose config` EXIT=0. Registrado junto com a medição.
+   - [x] Step 3 (done): Compose (`spike-tproxy-net`, 3 serviços, `NET_ADMIN` só no proxy), `nftables.conf` com `tproxy`, `ip rule`/rota no entrypoint, `proxy.py` com `IP_TRANSPARENT`/`SO_ORIGINAL_DST` e relay TCP, `target.py` HTTP. Decisão medida: sem `meta mark set 1` — mark na resposta era desviado via `lo` e derrubava a conexão.
+   - [x] Step 4 (done): GREEN medido na mesma ação — `RESULT PASS=12 FAIL=0` (EXIT=0); `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `docker compose config` EXIT=0, `git diff --check` EXIT=0; commit `feat(spike): add isolated tproxy environment`, self-review do diff e relatório em `.superpowers/sdd/2026-12-09-tproxy-spike/task-1-report.md`. Sem merge/deploy/push.
+
+---
+
 # TODO — gate efêmero: streaming SSE (lane `nervature-gate-sse-stream`, branch `feat/gate-sse-stream`)
 
 Spec: `spec/7.1-gate-sse-stream.md`. Diagnóstico: `media-stack` branch `docs/gate-sse-502`, `docs/gate-sse-502.md`.
