@@ -149,6 +149,31 @@ impl AgentChatStore {
         Ok(rows)
     }
 
+    /// Proto2 catch-up: como `replay_after`, mas com teto por lote. O
+    /// excedente fica para o passo seguinte, mantendo um único lote em memória
+    /// por vez mesmo com o high-water avançando durante o drenar.
+    pub async fn replay_after_batch(
+        &self,
+        channel: &str,
+        after: i64,
+        up_to: i64,
+        limit: i64,
+    ) -> Result<Vec<ChatMessage>> {
+        let rows: Vec<ChatMessage> = sqlx::query_as(
+            "SELECT id, channel, from_name, type, payload, ts
+               FROM agent_chat_messages
+              WHERE channel = ? AND id > ? AND id <= ?
+              ORDER BY id ASC LIMIT ?",
+        )
+        .bind(channel)
+        .bind(after)
+        .bind(up_to)
+        .bind(limit.max(1))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// Total de mensagens do canal.
     pub async fn count_messages(&self, channel: &str) -> Result<i64> {
         let total: i64 = sqlx::query_scalar(

@@ -17,7 +17,7 @@ use nervature::agent_chat::AgentChatHub;
 use nervature::agent_chat_config::AgentChatConfig;
 use nervature::api::{self, AppState};
 use nervature::api_agent_chat::{
-    set_lag_delay_for_tests, set_proto2_handshake_delay_for_tests,
+    set_lag_delay_for_tests, set_proto2_handshake_delay_for_tests, CATCH_UP_BATCH_LIMIT,
 };
 use nervature::cache::SubscriberCache;
 use nervature::db::{self, agent_chat::AgentChatStore};
@@ -124,6 +124,33 @@ async fn send_ws_text(stream: &mut TcpStream, text: &str) {
     frame.extend_from_slice(&mask);
     frame.extend(payload.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
     stream.write_all(&frame).await.expect("texto enviado");
+}
+
+/// Envia vários frames de texto em UM `write_all`: o socket nunca fica vazio
+/// entre eles, então o servidor processa a rajada inteira antes de um `recv`
+/// (sem a janela em que um atraso injetado deixaria o broadcast vencer).
+async fn send_ws_texts(stream: &mut TcpStream, texts: &[String]) {
+    let mask = [1u8, 2u8, 3u8, 4u8];
+    let mut buffer = Vec::new();
+    for text in texts {
+        let payload = text.as_bytes();
+        buffer.push(0x81u8);
+        if payload.len() < 126 {
+            buffer.push(0x80 | payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            buffer.push(0x80 | 126);
+            buffer.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            buffer.push(0x80 | 127);
+            buffer.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        buffer.extend_from_slice(&mask);
+        buffer.extend(payload.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
+    }
+    stream
+        .write_all(&buffer)
+        .await
+        .expect("lote de frames enviado");
 }
 
 async fn connect_ws_with(app: &Router, channel: &str, query: &str) -> TcpStream {
@@ -234,15 +261,22 @@ fn ascending(ids: &[i64]) -> bool {
 static LAG_DELAY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static HANDSHAKE_DELAY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Lê frames até fechar no `synced` do catch-up com `expected_last_id`. Um
-/// `error` no caminho reprova na hora: o lag proto2 não pode virar
-/// `limit_exceeded` (nem silêncio sobre o buraco).
+/// Teto do lote de catch-up vem do prod (`CATCH_UP_BATCH_LIMIT`), sem literal
+/// duplicado. O RED desta rodada foi medido com o valor literal 64 (idêntico)
+/// contra a implementação anterior, que não exportava a constante.
+const CATCH_UP_BATCH: usize = CATCH_UP_BATCH_LIMIT as usize;
+
+/// Lê frames até fechar no `synced` com `expected_last_id`, devolvendo os lotes
+/// (ids entre `synced`s) e todos os frames `synced` vistos. Um `error` no
+/// caminho reprova na hora: o lag proto2 não pode virar `limit_exceeded`/`internal`.
 async fn read_catch_up(
     stream: &mut TcpStream,
     label: &str,
     expected_last_id: i64,
-) -> (Vec<i64>, Value) {
-    let mut ids = Vec::new();
+) -> (Vec<Vec<i64>>, Vec<Value>) {
+    let mut batches: Vec<Vec<i64>> = Vec::new();
+    let mut syncs: Vec<Value> = Vec::new();
+    let mut current: Vec<i64> = Vec::new();
     loop {
         let frame = read_json(stream, label).await;
         assert_ne!(
@@ -252,17 +286,31 @@ async fn read_catch_up(
         if frame["type"] == "synced" {
             assert_exact_contract(&frame, label);
             assert_eq!(frame["from"], "server", "{label}: {frame}");
-            assert_eq!(frame["id"], expected_last_id, "{label}: {frame}");
             assert_eq!(
-                frame["payload"]["last_id"], expected_last_id,
-                "{label}: {frame}"
+                frame["payload"]["last_id"], frame["id"],
+                "{label}: synced.id = last_id: {frame}"
             );
-            return (ids, frame);
+            let last_id = frame["id"].as_i64().expect("synced.id");
+            assert_eq!(
+                current.last().copied(),
+                Some(last_id),
+                "{label}: synced fora do fim do lote: {frame}"
+            );
+            batches.push(std::mem::take(&mut current));
+            syncs.push(frame);
+            if last_id == expected_last_id {
+                return (batches, syncs);
+            }
+            continue;
         }
         assert_eq!(frame["type"], "msg", "{label}: frame fora do contrato: {frame}");
         assert_exact_contract(&frame, label);
-        ids.push(frame["id"].as_i64().expect("id do catch-up"));
+        current.push(frame["id"].as_i64().expect("id do catch-up"));
     }
+}
+
+fn flatten(batches: &[Vec<i64>]) -> Vec<i64> {
+    batches.iter().flatten().copied().collect()
 }
 
 async fn read_presence(stream: &mut TcpStream, label: &str) -> Value {
@@ -865,15 +913,30 @@ async fn proto2_lagged_live_catches_up_from_db_without_limit_error() {
     let pong = read_json(&mut stream, "pong após a rajada").await;
     assert_eq!(pong["type"], "pong", "barreira FIFO depois da rajada: {pong}");
 
-    let (ids, caught_up) = read_catch_up(&mut stream, "catch-up live", 305).await;
+    let (batches, syncs) = read_catch_up(&mut stream, "catch-up live", 305).await;
     set_lag_delay_for_tests(0);
 
     let expected: Vec<i64> = (6..=305).collect();
+    let ids = flatten(&batches);
     assert_eq!(ids, expected, "catch-up reemite do DB em ordem, sem buraco");
     assert!(ascending(&ids), "catch-up precisa sair em id crescente");
-    assert_eq!(
-        caught_up["payload"]["truncated"], false,
-        "nada foi podado: {caught_up}"
+    assert!(
+        syncs.len() >= 2,
+        "300 mensagens precisam sair em mais de um lote de até {CATCH_UP_BATCH}: {}",
+        syncs.len()
+    );
+    for batch in &batches {
+        assert!(
+            batch.len() <= CATCH_UP_BATCH,
+            "lote passou do teto: {} > {CATCH_UP_BATCH}",
+            batch.len()
+        );
+    }
+    assert!(
+        syncs
+            .iter()
+            .all(|synced| synced["payload"]["truncated"] == false),
+        "nada foi podado: {syncs:?}"
     );
     assert_eq!(store.last_id("lagtest").await.expect("last"), 305);
     assert_eq!(
@@ -935,17 +998,27 @@ async fn proto2_lagged_during_initial_replay_catches_up_and_syncs() {
     );
     assert_eq!(synced["payload"]["last_id"], 1);
 
-    let (ids, caught_up) = read_catch_up(&mut consumer, "catch-up do replay", 301).await;
+    let (batches, syncs) = read_catch_up(&mut consumer, "catch-up do replay", 301).await;
     set_proto2_handshake_delay_for_tests(0);
 
+    let ids = flatten(&batches);
     assert_eq!(
         ids,
         (2..=301).collect::<Vec<_>>(),
         "lag durante o replay recuperado do DB, sem buraco"
     );
-    assert_eq!(
-        caught_up["payload"]["truncated"], false,
-        "rajada só no broadcast não trunca: {caught_up}"
+    for batch in &batches {
+        assert!(
+            batch.len() <= CATCH_UP_BATCH,
+            "lote passou do teto: {} > {CATCH_UP_BATCH}",
+            batch.len()
+        );
+    }
+    assert!(
+        syncs
+            .iter()
+            .all(|synced| synced["payload"]["truncated"] == false),
+        "rajada só no broadcast não trunca: {syncs:?}"
     );
     assert_eq!(store.last_id("racesync").await.expect("last"), 301);
 }
@@ -984,16 +1057,228 @@ async fn proto2_lagged_catch_up_declares_retention_truncation() {
     );
     assert_eq!(store.last_id("lagtest").await.expect("last"), 306);
 
-    let (ids, caught_up) = read_catch_up(&mut stream, "catch-up truncado", 306).await;
+    let (batches, syncs) = read_catch_up(&mut stream, "catch-up truncado", 306).await;
     set_lag_delay_for_tests(0);
 
+    let ids = flatten(&batches);
     assert_eq!(
         ids,
         (302..=306).collect::<Vec<_>>(),
         "só o trecho ainda retido volta, em ordem"
     );
+    assert!(
+        syncs
+            .iter()
+            .all(|synced| synced["payload"]["truncated"] == true),
+        "perda pela retenção precisa ser declarada: {syncs:?}"
+    );
+}
+
+#[tokio::test]
+async fn proto2_catch_up_is_batched_and_absorbs_publication_during_drain() {
+    let _lag_guard = LAG_DELAY_LOCK.lock().await;
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool);
+    seed(&store, "lagtest", 5).await;
+
+    // (b) O teto é do store, não do timing do socket: LIMIT no lote e
+    // continuação exata a partir do último id entregue.
+    let first = store
+        .replay_after_batch("lagtest", 0, 5, 2)
+        .await
+        .expect("primeiro lote");
+    let next = store
+        .replay_after_batch("lagtest", 2, 5, 2)
+        .await
+        .expect("segundo lote");
     assert_eq!(
-        caught_up["payload"]["truncated"], true,
-        "perda pela retenção precisa ser declarada: {caught_up}"
+        first.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![1, 2],
+        "replay_after_batch precisa respeitar o LIMIT"
+    );
+    assert_eq!(
+        next.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![3, 4],
+        "continuação sem buraco"
+    );
+
+    set_lag_delay_for_tests(5);
+    let mut stream = connect_proto2(&app, "lagtest", Some(0)).await;
+    let (_hello, replay, _synced) = read_handshake(&mut stream, "lote").await;
+    assert_eq!(replay, vec![1, 2, 3, 4, 5]);
+
+    // 300 > 256 (capacidade do broadcast) e > 4x o teto do lote. Rajada em um
+    // único write: o servidor publica tudo antes do primeiro `recv`.
+    let mut burst: Vec<String> = (1..=300)
+        .map(|index| format!(r#"{{"type":"msg","text":"b{index}"}}"#))
+        .collect();
+    burst.push(r#"{"type":"ping"}"#.to_string());
+    send_ws_texts(&mut stream, &burst).await;
+    let pong = read_json(&mut stream, "pong da rajada").await;
+    assert_eq!(pong["type"], "pong", "rajada inteira publicada antes do catch-up: {pong}");
+
+    let mut ids = Vec::new();
+    let mut batches: Vec<(i64, Vec<i64>)> = Vec::new();
+    let mut syncs = Vec::new();
+    let mut current = Vec::new();
+    let mut second_burst = false;
+    loop {
+        let frame = match tokio::time::timeout(
+            Duration::from_millis(500),
+            read_json(&mut stream, "lote catch-up"),
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(_) => break, // stream drenado
+        };
+        assert_ne!(
+            frame["type"], "error",
+            "catch-up não pode emitir error: {frame}"
+        );
+        match frame["type"].as_str() {
+            Some("pong") => {}
+            Some("synced") => {
+                assert_exact_contract(&frame, "synced do lote");
+                assert_eq!(frame["from"], "server", "{frame}");
+                assert_eq!(frame["payload"]["last_id"], frame["id"], "{frame}");
+                assert_eq!(
+                    frame["payload"]["truncated"], false,
+                    "nada foi podado: {frame}"
+                );
+                let last_id = frame["id"].as_i64().expect("synced.id");
+                assert_eq!(
+                    current.last().copied(),
+                    Some(last_id),
+                    "synced fora do fim do lote: {frame}"
+                );
+                batches.push((last_id, std::mem::take(&mut current)));
+                syncs.push(frame);
+                if !second_burst {
+                    // Publica DURANTE o drenar: o primeiro lote cheio já saiu
+                    // e o backlog ainda existe (há excedente para os próximos).
+                    second_burst = true;
+                    let mut extra: Vec<String> = (1..=100)
+                        .map(|index| format!(r#"{{"type":"msg","text":"c{index}"}}"#))
+                        .collect();
+                    extra.push(r#"{"type":"ping"}"#.to_string());
+                    send_ws_texts(&mut stream, &extra).await;
+                }
+            }
+            Some("msg") => {
+                assert_exact_contract(&frame, "msg do catch-up");
+                let id = frame["id"].as_i64().expect("id do catch-up");
+                ids.push(id);
+                current.push(id);
+            }
+            other => panic!("frame inesperado no catch-up: {other:?}: {frame}"),
+        }
+    }
+    set_lag_delay_for_tests(0);
+
+    // (c) nenhum id perdido, ordem crescente, sem duplicata.
+    assert_eq!(
+        ids,
+        (6..=405).collect::<Vec<_>>(),
+        "backlog (300) + publicação durante o drenar (100), em ordem"
+    );
+    // (a) rodada múltipla: 300/64 exige vários lotes.
+    assert!(
+        batches.len() >= 5,
+        "esperava vários lotes de até {CATCH_UP_BATCH}: {}",
+        batches.len()
+    );
+    assert_eq!(
+        batches[0].1,
+        (6..=69).collect::<Vec<_>>(),
+        "primeiro lote cheio no teto e em ordem"
+    );
+    for (last_id, batch) in &batches {
+        assert!(!batch.is_empty(), "lote vazio no meio do drenar");
+        assert_eq!(batch.last().copied(), Some(*last_id));
+        assert!(
+            batch.len() <= CATCH_UP_BATCH,
+            "lote passou do teto: {} > {CATCH_UP_BATCH}",
+            batch.len()
+        );
+    }
+    // (d) `synced` coerente: a cauda depois do último `synced` é contígua
+    // (live) ou vazia — nada de buraco depois do checkpoint.
+    let last_synced_id = batches.last().map(|(id, _)| *id).unwrap_or(5);
+    assert_eq!(
+        current,
+        ((last_synced_id + 1)..=405).collect::<Vec<_>>(),
+        "cauda pós-synced contígua"
+    );
+    assert_eq!(store.last_id("lagtest").await.expect("last"), 405);
+    assert_eq!(
+        store.count_messages("lagtest").await.expect("count"),
+        405,
+        "nenhuma mensagem pode sumir no drenar"
+    );
+}
+
+#[tokio::test]
+async fn proto2_catch_up_db_failure_declares_loss_after_recovery() {
+    let _lag_guard = LAG_DELAY_LOCK.lock().await;
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool.clone());
+    seed(&store, "lagtest", 5).await;
+
+    set_lag_delay_for_tests(300);
+    let mut stream = connect_proto2(&app, "lagtest", Some(0)).await;
+    let (_hello, replay, _synced) = read_handshake(&mut stream, "falha").await;
+    assert_eq!(replay, vec![1, 2, 3, 4, 5]);
+
+    for index in 1..=300 {
+        send_ws_text(
+            &mut stream,
+            &format!(r#"{{"type":"msg","text":"f{index}"}}"#),
+        )
+        .await;
+    }
+    send_ws_text(&mut stream, r#"{"type":"ping"}"#).await;
+    let pong = read_json(&mut stream, "pong antes da falha").await;
+    assert_eq!(pong["type"], "pong", "rajada inteira publicada: {pong}");
+
+    // Injeta falha de DB dentro da janela do catch-up: sem a tabela da
+    // sequência, `last_id` falha e a rodada não reconcilia.
+    sqlx::query("DROP TABLE agent_chat_seq")
+        .execute(&pool)
+        .await
+        .expect("remove sequência");
+    let error = read_json(&mut stream, "error interno do catch-up").await;
+    assert_exact_contract(&error, "error internal");
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["id"], 0, "error.id=0: {error}");
+    assert_eq!(error["from"], "agent", "error.from=nome da conexão: {error}");
+    assert_eq!(error["payload"]["error"], "internal");
+
+    // Recupera o high-water: o próximo `synced` precisa declarar a perda que a
+    // rodada falha não conseguiu reconciliar (nunca `truncated=false` depois).
+    sqlx::query(
+        "CREATE TABLE agent_chat_seq (channel TEXT PRIMARY KEY, high_water INTEGER NOT NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("recria sequência");
+    sqlx::query("INSERT INTO agent_chat_seq(channel, high_water) VALUES ('lagtest', 305)")
+        .execute(&pool)
+        .await
+        .expect("restaura high-water");
+
+    let (batches, syncs) = read_catch_up(&mut stream, "reconciliação", 305).await;
+    set_lag_delay_for_tests(0);
+
+    assert_eq!(
+        flatten(&batches),
+        (6..=305).collect::<Vec<_>>(),
+        "trecho não reconciliado é relido inteiro, em ordem"
+    );
+    assert!(
+        syncs
+            .iter()
+            .all(|synced| synced["payload"]["truncated"] == true),
+        "perda da rodada falha precisa ser declarada: {syncs:?}"
     );
 }
