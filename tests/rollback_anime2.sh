@@ -105,6 +105,22 @@ with urllib.request.urlopen("http://127.0.0.1:%s%s" % (sys.argv[1], sys.argv[2])
 ' "$2" "$3" >/dev/null 2>&1
 }
 
+flood_gateway_logs() { # <cid do alvo> <url via VIP> <n>
+  # Regressao do readiness do rollout: com log grande, o antigo
+  # `logs | grep -q` morria por SIGPIPE sob pipefail (141), o loop esperava 90s
+  # e o rollout falhava com "gateway sem READY".
+  docker run --rm --network "container:$1" --entrypoint python3 "$PROBE_IMAGE" -c '
+import sys, urllib.request
+url, count = sys.argv[1], int(sys.argv[2])
+for _ in range(count):
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            resp.read()
+    except Exception:
+        pass
+' "$2" "$3" >/dev/null 2>&1
+}
+
 rollout() {
   env NAME_PREFIX=gw-f2- GATEWAY_SRC="${F2_GATEWAY_SRC:-$ROOT/gateway}" \
     MESH_TOKEN_FILE="${MESH_TOKEN_FILE:-$TOKEN_FILE}" \
@@ -676,6 +692,28 @@ done
   pass "DEPOIS alvos e hub preservados (sem recreate)" || fail "DEPOIS rollback recriou alvo/hub"
 docker network inspect "$NETWORK" >/dev/null 2>&1 &&
   pass "DEPOIS rede do stack preservada" || fail "DEPOIS rede do stack sumiu"
+
+# --- 5b. Readiness do rollout com log grande (SIGPIPE sob pipefail). ----------
+# O rollout espera 'READY hub proxy' em `compose logs`. Com `logs | grep -q` e
+# `set -o pipefail`, o grep que casa cedo fecha o pipe, o compose logs morre com
+# SIGPIPE (141) e o pipeline inteiro falha: o gateway esta READY mas o rollout
+# espera 90s e aborta. A regressao enche o log e reaplica o mesmo alvo (caminho
+# valido do operador) para exercitar o readiness com log grande.
+OUT_READY1="$(rollout --only translator 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] && pass "READY grande ANTES apply translator EXIT=0" ||
+  { fail "READY grande ANTES apply translator rc=$RC"; printf '%s\n' "$OUT_READY1" | tail -5; }
+flood_gateway_logs "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 1200
+GW_LOG_LINES="$(dcr logs --no-color gateway 2>&1 | wc -l)"
+[ "$GW_LOG_LINES" -gt 500 ] &&
+  pass "READY grande log do gateway com $GW_LOG_LINES linhas" ||
+  fail "READY grande log do gateway pequeno ($GW_LOG_LINES linhas)"
+OUT_READY2="$(rollout --only translator 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] && pass "READY grande reapply do alvo EXIT=0" ||
+  { fail "READY grande reapply do alvo rc=$RC (regressao SIGPIPE)"; printf '%s\n' "$OUT_READY2" | tail -6
+    dcr logs --no-color gateway 2>&1 | tail -12; }
+OUT_RB_READY="$(rollback 2>&1)"; RC=$?
+[ "$RC" -eq 0 ] && pass "READY grande rollback de limpeza EXIT=0" ||
+  { fail "READY grande rollback de limpeza rc=$RC"; printf '%s\n' "$OUT_RB_READY" | tail -5; }
 
 # --- 6. Residuos e nenhum container de producao tocado. -----------------------
 dcb down -v --remove-orphans >/dev/null 2>&1 || true

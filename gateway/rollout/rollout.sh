@@ -383,14 +383,18 @@ compose_rollout up -d --no-deps gateway >/dev/null 2>&1 ||
 
 ready=0
 for _i in $(seq 1 "${ROLLOUT_READY_TIMEOUT:-90}"); do
-  if compose_rollout logs --no-color gateway 2>&1 | grep -q 'READY hub proxy'; then
+  # Log em arquivo: `logs | grep -q` fecha o pipe no primeiro match e, sob
+  # `set -o pipefail`, o SIGPIPE do compose logs (141) derruba o pipeline; com
+  # log grande o gateway esta READY ha minutos e o rollout abortava em 90s.
+  compose_rollout logs --no-color gateway >"$TMP/gateway.log" 2>&1 || true
+  if grep -q 'READY hub proxy' "$TMP/gateway.log"; then
     ready=1
     break
   fi
   sleep 1
 done
 [ "$ready" -eq 1 ] || {
-  compose_rollout logs --no-color gateway 2>&1 | tail -5 >&2
+  tail -5 "$TMP/gateway.log" >&2
   die "gateway sem READY"
 }
 info "gateway READY"
