@@ -126,6 +126,29 @@ impl AgentChatStore {
         Ok(rows)
     }
 
+    /// Proto2: mensagens retidas com `after < id <= up_to`, em ordem crescente.
+    /// Diferente de `history`, não aplica o teto de 200 — o replay do handshake
+    /// precisa entregar todo o backlog até o snapshot.
+    pub async fn replay_after(
+        &self,
+        channel: &str,
+        after: i64,
+        up_to: i64,
+    ) -> Result<Vec<ChatMessage>> {
+        let rows: Vec<ChatMessage> = sqlx::query_as(
+            "SELECT id, channel, from_name, type, payload, ts
+               FROM agent_chat_messages
+              WHERE channel = ? AND id > ? AND id <= ?
+              ORDER BY id ASC",
+        )
+        .bind(channel)
+        .bind(after)
+        .bind(up_to)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// Total de mensagens do canal.
     pub async fn count_messages(&self, channel: &str) -> Result<i64> {
         let total: i64 = sqlx::query_scalar(

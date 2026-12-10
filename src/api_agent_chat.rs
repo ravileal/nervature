@@ -109,6 +109,66 @@ where
 struct WsQuery {
     name: Option<String>,
     limit: Option<i64>,
+    /// `proto=2` ativa o handshake estendido; ausente/qualquer outro valor = v1.
+    proto: Option<u8>,
+    /// Cursor explícito do proto2; ausente resolve para o ack gravado.
+    since: Option<i64>,
+}
+
+/// Snapshot do handshake proto2: o que o replay precisa e o que o `hello` reporta.
+struct Proto2Handshake {
+    last_id: i64,
+    since: i64,
+    oldest_id: i64,
+    truncated: bool,
+    replay: Vec<crate::db::agent_chat::ChatMessage>,
+}
+
+enum Proto2Outcome {
+    Ready(Proto2Handshake),
+    /// `since` explícito além do high-water: `error/gap` e close, sem hello.
+    Gap,
+}
+
+/// Lê o snapshot e monta o replay `since < id <= last_id`, em ordem crescente.
+/// A inscrição no broadcast acontece antes desta função (em `get_ws`), então o
+/// que for publicado durante o replay chega pelo caminho live e é filtrado.
+async fn proto2_handshake(
+    store: &AgentChatStore,
+    channel: &str,
+    name: &str,
+    since: Option<i64>,
+) -> anyhow::Result<Proto2Outcome> {
+    let last_id = store.last_id(channel).await?;
+    let oldest_id = store.oldest_id(channel).await?;
+    let requested = match since {
+        Some(id) => id.max(0),
+        None => store.get_ack(channel, name).await?.max(0),
+    };
+    // `since` explícito além do high-water é gap. Ack gravado adiantado (sem
+    // `since`) nunca vira loop: replay do retido mais antigo, truncado.
+    if since.is_some() && requested > last_id {
+        return Ok(Proto2Outcome::Gap);
+    }
+    let (replay_start, truncated) = if since.is_none() && requested > last_id {
+        (oldest_id.saturating_sub(1), true)
+    } else if oldest_id > 0 && requested.saturating_add(1) < oldest_id {
+        (oldest_id - 1, true)
+    } else {
+        (requested, false)
+    };
+    let replay = if last_id > replay_start {
+        store.replay_after(channel, replay_start, last_id).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Proto2Outcome::Ready(Proto2Handshake {
+        last_id,
+        since: requested,
+        oldest_id,
+        truncated,
+        replay,
+    }))
 }
 
 pub fn router() -> Router<AppState> {
@@ -193,37 +253,109 @@ async fn get_ws(
         Err(err) => return chat_error(err).into_response(),
     };
     let mut rx = connection.receiver();
+    // Inscrição no broadcast acontece ANTES de montar o replay: o que for
+    // publicado nesse meio-tempo chega pelo caminho live e é filtrado por
+    // posição da conexão, sem buraco entre replay e live.
+    let store = AgentChatStore::new(state.pool.clone());
+    let proto2 = query.proto == Some(2);
+    let proto2_outcome = if proto2 {
+        Some(proto2_handshake(&store, &channel, &name, query.since).await)
+    } else {
+        None
+    };
     // A falha de DB vira mensagem `error` dentro do WS, nunca detalhe cru do sqlx.
-    let history = AgentChatStore::new(state.pool.clone())
-        .history(&channel, None, limit)
-        .await;
+    let history = if proto2 {
+        None
+    } else {
+        Some(store.history(&channel, None, limit).await)
+    };
     ws.on_upgrade(move |socket| async move {
         let _connection = connection;
         let (mut sink, mut source) = socket.split();
-        let history = match history {
-            Ok(rows) => Value::Array(rows.into_iter().map(stored_value).collect()),
-            Err(_) => {
-                let message = transport_message(
-                    &channel,
-                    &name,
-                    "error",
-                    0,
-                    json!({ "error": "internal", "message": "falha ao consultar histórico" }),
-                );
-                let _ = sink.send(Message::Text(message.to_string().into())).await;
-                return;
+        // Maior id já enviado nesta conexão: snapshot do handshake no proto2.
+        let mut sent: i64 = 0;
+        let mut v1_last_id: i64 = 0;
+        if let Some(outcome) = proto2_outcome {
+            match outcome {
+                Err(_) => {
+                    let message = transport_message(
+                        &channel,
+                        &name,
+                        "error",
+                        0,
+                        json!({ "error": "internal", "message": "falha ao consultar histórico" }),
+                    );
+                    let _ = sink.send(Message::Text(message.to_string().into())).await;
+                    return;
+                }
+                Ok(Proto2Outcome::Gap) => {
+                    let message = transport_message(
+                        &channel,
+                        &name,
+                        "error",
+                        0,
+                        json!({ "error": "gap", "message": "since maior que o last_id do canal" }),
+                    );
+                    let _ = sink.send(Message::Text(message.to_string().into())).await;
+                    let _ = sink.send(Message::Close(None)).await;
+                    return;
+                }
+                Ok(Proto2Outcome::Ready(handshake)) => {
+                    sent = handshake.last_id;
+                    let hello = transport_message(
+                        &channel,
+                        &name,
+                        "hello",
+                        handshake.last_id,
+                        json!({
+                            "proto": 2,
+                            "last_id": handshake.last_id,
+                            "since": handshake.since,
+                            "oldest_id": handshake.oldest_id,
+                            "truncated": handshake.truncated,
+                        }),
+                    );
+                    let _ = sink.send(Message::Text(hello.to_string().into())).await;
+                    for row in handshake.replay {
+                        let value = stored_value(row);
+                        let _ = sink.send(Message::Text(value.to_string().into())).await;
+                    }
+                    let synced = transport_message(
+                        &channel,
+                        "server",
+                        "synced",
+                        handshake.last_id,
+                        json!({ "last_id": handshake.last_id, "truncated": handshake.truncated }),
+                    );
+                    let _ = sink.send(Message::Text(synced.to_string().into())).await;
+                }
             }
-        };
-        let last_id = history
-            .as_array()
-            .and_then(|rows| rows.last())
-            .and_then(|row| row["id"].as_i64())
-            .unwrap_or(0);
-        let hello = transport_message(&channel, &name, "hello", last_id, json!({ "last_id": last_id }));
-        for value in [&hello, &history] {
-            let _ = sink
-                .send(Message::Text(value.to_string().into()))
-                .await;
+        } else {
+            let history = match history {
+                Some(Ok(rows)) => Value::Array(rows.into_iter().map(stored_value).collect()),
+                _ => {
+                    let message = transport_message(
+                        &channel,
+                        &name,
+                        "error",
+                        0,
+                        json!({ "error": "internal", "message": "falha ao consultar histórico" }),
+                    );
+                    let _ = sink.send(Message::Text(message.to_string().into())).await;
+                    return;
+                }
+            };
+            v1_last_id = history
+                .as_array()
+                .and_then(|rows| rows.last())
+                .and_then(|row| row["id"].as_i64())
+                .unwrap_or(0);
+            let hello = transport_message(&channel, &name, "hello", v1_last_id, json!({ "last_id": v1_last_id }));
+            for value in [&hello, &history] {
+                let _ = sink
+                    .send(Message::Text(value.to_string().into()))
+                    .await;
+            }
         }
         let lag_delay_ms = if channel == "lagtest" {
             LAG_DELAY_MS.load(Ordering::SeqCst)
@@ -240,8 +372,15 @@ async fn get_ws(
                         };
                         match request.get("type").and_then(Value::as_str) {
                             Some("ping") => {
+                                // proto2: pong usa o `last_id` do canal no momento
+                                // do ping; v1 mantém o snapshot do history.
+                                let pong_id = if proto2 {
+                                    store.last_id(&channel).await.unwrap_or(sent)
+                                } else {
+                                    v1_last_id
+                                };
                                 let pong = transport_message(
-                                    &channel, &name, "pong", last_id, json!({ "ok": true }),
+                                    &channel, &name, "pong", pong_id, json!({ "ok": true }),
                                 );
                                 let _ = sink.send(Message::Text(pong.to_string().into())).await;
                             }
@@ -269,6 +408,14 @@ async fn get_ws(
                     rx.recv().await
                 } => match incoming {
                     Ok(message) => {
+                        // proto2: o replay já cobriu todo id <= snapshot; descarta
+                        // duplicata antes de atualizar a posição da conexão.
+                        if proto2 && message.id <= sent {
+                            continue;
+                        }
+                        if proto2 {
+                            sent = message.id;
+                        }
                         let value = serde_json::to_value(&message).unwrap_or_default();
                         info!(
                             channel = %message.channel,
