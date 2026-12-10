@@ -495,3 +495,15 @@ GW-F9. [in progress] Rollout real autorizado pelo operador: aplicar no anime2 um
    - [pending] Step 6: gates translator (health VIP 200, span real com original_dst/gateway.vip/gateway.backend, sintetico 200/401, direto preservado, p99 vs 0.620ms).
    - [pending] Step 7: transmission (apply + os mesmos gates), nginx (apply + gates), anime-tracker (apply + gates), um a um.
    - [pending] Step 8: status.md e canal com cada numero medido; veredito final.
+
+## GW-F9 — rollback por alvo (`rollback.sh --only`)
+
+Base: `96a029c` + cherry-pick local de `e56879d` (F1), sem push/merge.
+
+- [ ] F9-1 `in progress` — worktree `nervature-gw-f4`, branch `feat/gw-f9-rollback-only`; baseline da suite medido em `96a029c`: `RESULT PASS=68 FAIL=0` EXIT=0 (`/tmp/opencode/gw-f9-baseline.log`).
+- [ ] F9-2 — parameterizar lane da suite (`GW_LANE_PROJECT/NETWORK/PREFIX`) sem mudar os defaults `gw-f2-*`; fixture usa `${NAME_PREFIX:-gw-f2-}`.
+- [ ] F9-3 — integracao local do proxy generalizado (`e56879d`) no branch da F9 (a base `96a029c` ainda tem o proxy legado, sha `9f78e7d2`, 0 ocorrencias de `GATEWAY_TARGETS`); resolver conflito de `TODO.md`.
+- [ ] F9-4 — escrever a fase F9 da suite antes do fix (`RUN_TARGET_ROLLBACK=1`): ANTES 2 alvos verdes; DURANTE `--only translator` com nginx intacto; idempotencia; negativos (alvo desconhecido, marker ausente, medicao falhando, ultimo alvo); DEPOIS global limpo. Prova: RED medido com a suite atual.
+- [ ] F9-5 — implementar `rollback.sh --only NOME`: rota do alvo, route-init, entrada em `GATEWAY_TARGETS`, marker com alvos restantes, restart do gateway so quando o conjunto muda, netns do hub por VIP, fail-closed e medicao tri-state; sem `--only` o comportamento global nao muda.
+- [ ] F9-6 — GREEN: suite F9 em lane `gw-f9-*` e regressao `68/0` com o proxy legado extraido de `a7d9f97`.
+- [ ] F9-7 — docs (`gateway/rollout/README.md`) e reporte ao manager (commit, arquivos, numeros, RED/GREEN).
