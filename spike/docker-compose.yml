@@ -33,7 +33,7 @@ services:
     command:
       - sh
       - -c
-      - "apk add --no-cache nftables iproute2 >/dev/null 2>&1 && exec python3 -u /spike/proxy.py"
+      - "apk add --no-cache nftables iproute2 conntrack-tools >/dev/null 2>&1 && exec python3 -u /spike/proxy.py"
     environment:
       VIP: "172.30.7.100"
       LISTEN_PORT: "18081"

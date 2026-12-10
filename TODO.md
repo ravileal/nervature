@@ -1,3 +1,14 @@
+# Task 2 — medição e relatório do spike TPROXY (lane `feat/tproxy-spike`, base `e99de75`)
+
+TP2. [done] Medir custo de TPROXY com 200+ requests por cenário e publicar relatório comparativo.
+   - BAN-LIST: produção, push, deploy, merge, hub 8097, `/opt/stacks`, imagem `nervature:local`, containers ativos; span sintético é JSON local, sem envio externo; cleanup por trap + `down -v`.
+   - [x] Step 1 (done): `spike/run.sh` — carga de 200+ requests em direto e tproxy, com e sem span sintético local; medir p50/p99, CPU/RSS do proxy, conntrack, contadores nft, erros/drops; asserções negativas (sem regra, sem `NET_ADMIN`, sem container de produção tocado) e cleanup verificado.
+   - [x] Step 2 (done): `N=240 bash spike/run.sh` → `RESULT PASS=15 FAIL=0`; quatro células de 240 requests, 0 erros, p50/p99 medidos em `/tmp/opencode/tproxy-measure/results.jsonl`; `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; suíte funcional Task 1 15/0 sem regressão.
+   - [x] Step 3 (done): `docs/superpowers/reports/2026-12-09-tproxy-spike.md` com tabela comparativa, números medidos e seção explícita “não é extrapolação para anime2” (regra no datapath, P2P do Transmission, captura de token).
+   - [x] Step 4 (done): commit `docs(spike): measure tproxy cost` com paths explíticos, self-review do diff e relatório completo em `.superpowers/sdd/2026-12-09-tproxy-spike/task-2-report.md`. Sem merge/deploy/push.
+
+---
+
 # Fix round 1/5 — Task 1 do spike TPROXY
 
 TP1F1. [done] Usar o `original_dst` descoberto como destino do relay, não o backend fixo.
