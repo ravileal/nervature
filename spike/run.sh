@@ -95,6 +95,13 @@ nft_counter_packets() {
   printf '%s' "${n:-0}"
 }
 
+# Contador da regra `counter drop`: trafego nao interceptado que chegou ao VIP.
+nft_drop_packets() {
+  local n
+  n="$(dc exec -T spike-proxy sh -c 'nft list chain ip spike_tproxy prerouting 2>/dev/null' | grep 'drop' | sed -n 's/.*counter packets \([0-9][0-9]*\) bytes.*/\1/p' | head -1)"
+  printf '%s' "${n:-0}"
+}
+
 run_load() {
   local url="$1" span="$2" out="$3"
   docker compose -p "$PROJECT" -f "$COMPOSE_FILE" exec -T spike-client \
@@ -143,7 +150,7 @@ PY
 }
 
 scenario() {
-  local mode="$1" span="$2" url before during after ct nft load_out wall_start wall_end
+  local mode="$1" span="$2" url before during after ct nft drops load_out wall_start wall_end
   cleanup
   if [ "$mode" = "tproxy" ]; then
     url="http://${VIP}:8080/echo"
@@ -170,11 +177,12 @@ scenario() {
   after="$(proxy_sample)"
   ct="$(conntrack_count)"
   nft="$(nft_counter_packets)"
+  drops="$(nft_drop_packets)"
 
-  python3 - "$mode" "$span" "$before" "$during" "$after" "$ct" "$nft" \
+  python3 - "$mode" "$span" "$before" "$during" "$after" "$ct" "$nft" "$drops" \
     "$wall_start" "$wall_end" "$load_out" "$RESULTS" "$load_rc" <<'PY' >> "$RESULTS"
 import json, sys
-mode, span, before, during, after, ct, nft, t0, t1, load_out, results, rc = sys.argv[1:]
+mode, span, before, during, after, ct, nft, drops, t0, t1, load_out, results, rc = sys.argv[1:]
 load = json.load(open(load_out))
 row = {
     "mode": mode, "span": span == "1", "requests": load["count"],
@@ -184,6 +192,7 @@ row = {
     "proxy_before": json.loads(before), "proxy_during": json.loads(during),
     "proxy_after": json.loads(after),
     "conntrack": ct, "nft_counter_packets": int(nft or 0),
+    "nft_drop_packets": int(drops or 0),
 }
 print(json.dumps(row, sort_keys=True))
 PY

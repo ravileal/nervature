@@ -1,3 +1,14 @@
+# Fix round 1/5 — Task 2 do spike TPROXY
+
+TP2F1. [done] Medir drops explicitamente em vez de omitir a métrica do spec.
+   - Finding Important (`report:13-18`, `spike/run.sh:92-99`): não havia linha de drop nem declaração da omissão. Decisão: **medir**, não declarar omissão — o custo é baixo (uma regra com `counter drop` escopada ao VIP e uma coluna na tabela).
+   - BAN-LIST: produção, push, deploy, merge; rede isolada com cleanup por trap; minors deferidos não abordar (amostra `during` única, ordem fixa das células, regex de produção).
+   - [x] Step 1 (done): `counter drop` escopado na cadeia prerouting, leitura do contador em `spike/run.sh` e campo `drops` no JSONL.
+   - [x] Step 2 (done): re-medido com `N=240 bash spike/run.sh` → `RESULT PASS=15 FAIL=0`, drops = 0 nas quatro células; teste funcional Task 1 15/0; `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0.
+   - [x] Step 3 (done): coluna `Drops` na tabela do relatório com números medidos (0 em todas as células), fix report appendado ao `task-2-report.md`; commit `fix(spike): account for dropped packets`. Sem merge/deploy/push.
+
+---
+
 # Task 2 — medição e relatório do spike TPROXY (lane `feat/tproxy-spike`, base `e99de75`)
 
 TP2. [done] Medir custo de TPROXY com 200+ requests por cenário e publicar relatório comparativo.
