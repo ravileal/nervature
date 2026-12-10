@@ -135,8 +135,10 @@ hub_netns() { # <script sh>
 }
 
 # --- 1. Rota /32 de cada alvo: some do netns do alvo, sem recriar o alvo. ------
+# 0 = presente, 1 = ausente medido, 2 = nao foi possivel medir (helper falhou).
 probe_route() { # <cid> <vip>
-  timeout 45 docker run --rm --network "container:$1" --entrypoint python3 "$PROBE_IMAGE" -c '
+  local out
+  out="$(timeout 45 docker run --rm --network "container:$1" --entrypoint python3 "$PROBE_IMAGE" -c '
 import sys
 octets = [int(x) for x in sys.argv[1].split(".")]
 target = octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)
@@ -145,8 +147,14 @@ for line in open("/proc/net/route").read().splitlines()[1:]:
     if len(fields) > 1 and fields[1].upper() == "%08X" % target:
         print("ROUTE_PRESENT")
         sys.exit(0)
-sys.exit(1)
-' "$2" >/dev/null 2>&1
+print("ROUTE_ABSENT")
+sys.exit(0)
+' "$2" 2>/dev/null)" || return 2
+  case "$out" in
+    *ROUTE_PRESENT*) return 0 ;;
+    *ROUTE_ABSENT*) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 for pair in $VIPS; do
@@ -164,8 +172,10 @@ for pair in $VIPS; do
       -c "apk add --no-cache iproute2 >/dev/null 2>&1; ip route del ${vip}/32" \
       >/dev/null 2>&1 || info "rota ${vip}/32 ja ausente em $target (helper)"
   fi
-  probe_route "$target_cid" "$vip" &&
-    fail "rota ${vip}/32 ainda presente em $target depois da limpeza"
+  probe_route "$target_cid" "$vip"
+  rc=$?
+  [ "$rc" -eq 2 ] && fail "nao foi possivel medir a rota ${vip}/32 em $target"
+  [ "$rc" -eq 0 ] && fail "rota ${vip}/32 ainda presente em $target depois da limpeza"
 done
 info "rotas /32 removidas: $VIPS"
 
@@ -184,12 +194,18 @@ hub_netns "nft delete table ip hub_gateway 2>/dev/null || true" >/dev/null 2>&1 
 
 for pair in $VIPS; do
   vip="${pair#*=}"
-  hub_netns "ip rule show | grep -q 'to ${vip} '" &&
+  RULES="$(hub_netns "ip rule show")" ||
+    fail "nao foi possivel ler ip rule no netns do hub"
+  printf '%s\n' "$RULES" | grep -q "to ${vip} " &&
     fail "ip rule residual para ${vip} no netns do hub"
-  hub_netns "ip route show table 100 | grep -q '${vip}'" &&
+  T100="$(hub_netns "ip route show table 100 2>/dev/null || true")" ||
+    fail "nao foi possivel ler a tabela 100 no netns do hub"
+  printf '%s\n' "$T100" | grep -q "${vip}" &&
     fail "rota local residual para ${vip} na tabela 100 do hub"
 done
-hub_netns "nft list table ip hub_gateway >/dev/null 2>&1" &&
+NFT_STATE="$(hub_netns "nft list table ip hub_gateway 2>/dev/null || true")" ||
+  fail "nao foi possivel ler a tabela nft no netns do hub"
+printf '%s\n' "$NFT_STATE" | grep -q 'table ip hub_gateway' &&
   fail "tabela ip hub_gateway ainda existe no netns do hub"
 info "netns do hub limpo: ip rule/table 100/nft sem residuo"
 
@@ -305,8 +321,11 @@ done
 
 # Netns do hub de novo, agora com o gateway ja removido (helper efemero):
 # nenhuma ip rule, rota da tabela 100 ou tabela nft pode sobrar no hub.
-HUB_STATE="$(hub_netns "ip rule show; echo T100; ip route show table 100; echo NFT; nft list table ip hub_gateway 2>/dev/null || true")" ||
+HUB_STATE="$(hub_netns "ip rule show; echo T100; ip route show table 100 2>/dev/null || true; echo NFT; nft list table ip hub_gateway 2>/dev/null || true")" ||
   fail "nao foi possivel verificar o netns do hub"
+printf '%s\n' "$HUB_STATE" | grep -q '^T100$' &&
+  printf '%s\n' "$HUB_STATE" | grep -q '^NFT$' ||
+  fail "medicao do netns do hub incompleta"
 for pair in $VIPS; do
   vip="${pair#*=}"
   printf '%s\n' "$HUB_STATE" | grep -q "$vip" &&

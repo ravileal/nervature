@@ -49,8 +49,9 @@ net_admin_count() {
   printf '%s' "$n"
 }
 
-route_present() { # <cid> <vip>
-  timeout 45 docker run --rm --network "container:$1" --entrypoint python3 "$PROBE_IMAGE" -c '
+route_present() { # <cid> <vip>; 0 presente, 1 ausente medido, 2 medicao falhou
+  local out
+  out="$(timeout 45 docker run --rm --network "container:$1" --entrypoint python3 "$PROBE_IMAGE" -c '
 import sys
 octets = [int(x) for x in sys.argv[1].split(".")]
 target = octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)
@@ -59,8 +60,14 @@ for line in open("/proc/net/route").read().splitlines()[1:]:
     if len(fields) > 1 and fields[1].upper() == "%08X" % target:
         print("ROUTE_PRESENT")
         sys.exit(0)
-sys.exit(1)
-' "$2" >/dev/null 2>&1
+print("ROUTE_ABSENT")
+sys.exit(0)
+' "$2" 2>/dev/null)" || return 2
+  case "$out" in
+    *ROUTE_PRESENT*) return 0 ;;
+    *ROUTE_ABSENT*) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 
 http_in_netns() { # <cid> <url> <timeout>
@@ -224,21 +231,33 @@ hub_netns_sh() { # <script> roda no netns do hub com o que o rollback precisa
     -c "apk add --no-cache nftables iproute2 >/dev/null 2>&1; $1"
 }
 hub_state() {
-  hub_netns_sh "ip rule show; echo T100; ip route show table 100; echo NFT; nft list table ip hub_gateway 2>/dev/null || true"
+  local out
+  out="$(hub_netns_sh "ip rule show; echo T100; ip route show table 100 2>/dev/null || true; echo NFT; nft list table ip hub_gateway 2>/dev/null || true")" || return 1
+  printf '%s\n' "$out" | grep -q '^T100$' || return 1
+  printf '%s\n' "$out" | grep -q '^NFT$' || return 1
+  printf '%s\n' "$out"
 }
 
 [ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] &&
   pass "ANTES sem container gateway" || fail "ANTES gateway ja existia"
-route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR" &&
-  fail "ANTES rota /32 presente sem rollout" || pass "ANTES nenhuma rota /32 para o VIP"
-HUB_STATE="$(hub_state)"
+route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR"
+rrc=$?
+if [ "$rrc" -eq 2 ]; then
+  fail "ANTES nao foi possivel medir a rota /32"
+elif [ "$rrc" -eq 0 ]; then
+  fail "ANTES rota /32 presente sem rollout"
+else
+  pass "ANTES nenhuma rota /32 para o VIP"
+fi
+HUB_MEASURED=1
+HUB_STATE="$(hub_state)" || HUB_MEASURED=0
 ANTES_HUB_OK=1
 for vip in "$VIP_TRANSLATOR" "$VIP_NGINX" "$VIP_TRANSMISSION" "$VIP_TRACKER"; do
   printf '%s\n' "$HUB_STATE" | grep -q "$vip" && ANTES_HUB_OK=0
 done
 printf '%s\n' "$HUB_STATE" | grep -q 'table ip hub_gateway' && ANTES_HUB_OK=0
-[ "$ANTES_HUB_OK" -eq 1 ] &&
-  pass "ANTES netns do hub sem ip rule/table 100/nft" || fail "ANTES residuo de gateway no netns do hub"
+[ "$HUB_MEASURED" -eq 1 ] && [ "$ANTES_HUB_OK" -eq 1 ] &&
+  pass "ANTES netns do hub sem ip rule/table 100/nft" || fail "ANTES residuo de gateway no netns do hub (medido=$HUB_MEASURED)"
 http_in_netns "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 2 &&
   fail "ANTES VIP acessivel sem rota (nao deveria)" || pass "ANTES VIP nao interceptado (sem rota)"
 [ "$(net_admin_count)" -eq 0 ] &&
@@ -268,21 +287,34 @@ PY
 dcr logs --no-color gateway 2>&1 | grep -q 'READY hub proxy' &&
   pass "DURANTE gateway READY" || fail "DURANTE gateway sem READY"
 
-route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR" &&
-  pass "DURANTE rota ${VIP_TRANSLATOR}/32 no netns do translator" || fail "DURANTE rota /32 ausente no translator"
+route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR"
+rrc=$?
+if [ "$rrc" -eq 0 ]; then
+  pass "DURANTE rota ${VIP_TRANSLATOR}/32 no netns do translator"
+else
+  fail "DURANTE rota /32 ausente ou nao medida no translator (rc=$rrc)"
+fi
 http_in_netns "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 5 &&
   pass "DURANTE health via VIP 200 (translator)" || fail "DURANTE health via VIP falhou (translator)"
 
-HUB_STATE="$(hub_state)"
+HUB_MEASURED=1
+HUB_STATE="$(hub_state)" || HUB_MEASURED=0
 HUB_OK=1
 printf '%s\n' "$HUB_STATE" | grep -q "to ${VIP_TRANSLATOR} " || HUB_OK=0
 printf '%s\n' "$HUB_STATE" | sed -n '/^T100$/,/^NFT$/p' | grep -q "$VIP_TRANSLATOR" || HUB_OK=0
 printf '%s\n' "$HUB_STATE" | grep -q 'table ip hub_gateway' || HUB_OK=0
-[ "$HUB_OK" -eq 1 ] &&
-  pass "DURANTE hub com ip rule, tabela 100 e nft do VIP" || fail "DURANTE hub sem efeito do gateway"
+[ "$HUB_MEASURED" -eq 1 ] && [ "$HUB_OK" -eq 1 ] &&
+  pass "DURANTE hub com ip rule, tabela 100 e nft do VIP" || fail "DURANTE hub sem efeito do gateway (medido=$HUB_MEASURED)"
 
-route_present "$NGINX_CID" "$VIP_NGINX" &&
-  fail "DURANTE rota /32 apareceu em alvo nao aplicado" || pass "DURANTE alvo nao aplicado sem rota /32"
+route_present "$NGINX_CID" "$VIP_NGINX"
+rrc=$?
+if [ "$rrc" -eq 2 ]; then
+  fail "DURANTE nao foi possivel medir rota do alvo nao aplicado"
+elif [ "$rrc" -eq 0 ]; then
+  fail "DURANTE rota /32 apareceu em alvo nao aplicado"
+else
+  pass "DURANTE alvo nao aplicado sem rota /32"
+fi
 http_in_netns "$NGINX_CID" "http://${VIP_NGINX}:80/health" 2 &&
   fail "DURANTE VIP de alvo nao aplicado acessivel" || pass "DURANTE alvo nao aplicado nao interceptado"
 [ -z "$(docker ps -aq --filter name=gw-f2-gateway-route-init-nginx)" ] &&
@@ -357,21 +389,27 @@ docker compose -p "$PROJECT" -f "$STACK/docker-compose.gateway.yml" config --ser
   pass "DEPOIS containers gateway/route-init removidos" || fail "DEPOIS container de rollout remanescente"
 
 ROUTES_CLEAN=1
+ROUTES_MEASURED=1
 for pair in "$TRANSLATOR_CID $VIP_TRANSLATOR" "$NGINX_CID $VIP_NGINX" \
             "$TRANSMISSION_CID $VIP_TRANSMISSION" "$TRACKER_CID $VIP_TRACKER"; do
   set -- $pair
-  route_present "$1" "$2" && ROUTES_CLEAN=0
+  route_present "$1" "$2"
+  rrc=$?
+  [ "$rrc" -eq 2 ] && ROUTES_MEASURED=0
+  [ "$rrc" -eq 0 ] && ROUTES_CLEAN=0
 done
-[ "$ROUTES_CLEAN" -eq 1 ] && pass "DEPOIS nenhuma rota /32 nos 4 netns" || fail "DEPOIS rota /32 residual"
+[ "$ROUTES_MEASURED" -eq 1 ] && [ "$ROUTES_CLEAN" -eq 1 ] &&
+  pass "DEPOIS nenhuma rota /32 nos 4 netns" || fail "DEPOIS rota /32 residual ou nao medida"
 
-HUB_STATE="$(hub_state)"
+HUB_MEASURED=1
+HUB_STATE="$(hub_state)" || HUB_MEASURED=0
 HUB_CLEAN=1
 for vip in "$VIP_TRANSLATOR" "$VIP_NGINX" "$VIP_TRANSMISSION" "$VIP_TRACKER"; do
   printf '%s\n' "$HUB_STATE" | grep -q "$vip" && HUB_CLEAN=0
 done
 printf '%s\n' "$HUB_STATE" | grep -q 'table ip hub_gateway' && HUB_CLEAN=0
-[ "$HUB_CLEAN" -eq 1 ] &&
-  pass "DEPOIS netns do hub sem ip rule/table 100/nft residual" || fail "DEPOIS residuo de gateway no hub"
+[ "$HUB_MEASURED" -eq 1 ] && [ "$HUB_CLEAN" -eq 1 ] &&
+  pass "DEPOIS netns do hub sem ip rule/table 100/nft residual" || fail "DEPOIS residuo de gateway no hub (medido=$HUB_MEASURED)"
 
 HEALTH_OK=1
 for svc_port in "translator 8080" "nginx 80" "transmission 9091" "anime-tracker 8481"; do
@@ -398,7 +436,11 @@ docker network inspect "$NETWORK" >/dev/null 2>&1 &&
   fail "DEPOIS rede de teste residual" || pass "DEPOIS rede de teste removida"
 
 PROD_AFTER="$(prod_snapshot)"
-[ "$PROD_BEFORE" = "$PROD_AFTER" ] &&
-  pass "nenhum container anime2-* tocado ou recriado" || fail "conjunto de containers anime2-* mudou"
+if [ "$PROD_BEFORE" = "$PROD_AFTER" ]; then
+  pass "nenhum container anime2-* tocado ou recriado"
+else
+  fail "conjunto de containers anime2-* mudou durante o teste (evento externo)"
+  diff <(printf '%s\n' "$PROD_BEFORE") <(printf '%s\n' "$PROD_AFTER") || true
+fi
 
 finish
