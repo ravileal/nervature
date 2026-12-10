@@ -264,8 +264,31 @@ impl AgentChatStore {
         Ok(ack)
     }
 
-    /// Proto2: grava o ack exatamente como recebido. Monotonicidade é regra do
-    /// hub (Task 3), não do store.
+    /// Proto2: avança o watermark de ack de forma atômica. O `MAX` no UPSERT
+    /// impede que duas conexões sobrepostas regredam o cursor: a menor das
+    /// duas escritas nunca sobrescreve a maior, mesmo sem lock de aplicação.
+    pub async fn advance_ack(&self, channel: &str, name: &str, ack_id: i64) -> Result<()> {
+        let updated_at = crate::db::now();
+        sqlx::query(
+            "INSERT INTO agent_chat_cursors (channel, name, ack_id, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(channel, name) DO UPDATE SET
+                 ack_id = MAX(agent_chat_cursors.ack_id, excluded.ack_id),
+                 updated_at = CASE
+                     WHEN excluded.ack_id > agent_chat_cursors.ack_id
+                     THEN excluded.updated_at ELSE agent_chat_cursors.updated_at END",
+        )
+        .bind(channel)
+        .bind(name)
+        .bind(ack_id)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Grava o ack exatamente como recebido (usado por testes e utilitários).
+    /// O caminho do hub usa `advance_ack`, que nunca regrede o watermark.
     pub async fn set_ack(&self, channel: &str, name: &str, ack_id: i64) -> Result<()> {
         let updated_at = crate::db::now();
         sqlx::query(

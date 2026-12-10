@@ -13,12 +13,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tracing::info;
 
 use crate::agent_chat::{
     control_frame, validate_channel, AgentChatHub, ChatError, Control, PresenceState,
+    Proto2Controls,
 };
 use crate::agent_chat_config::AgentChatConfig;
 use crate::api::{require_mesh_token, AppState};
@@ -305,8 +306,15 @@ async fn get_ws(
         None => return error("invalid_name", "name é obrigatório").into_response(),
     };
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    let proto2 = query.proto == Some(2);
     let hub = hub(&state);
-    let mut connection = match hub.connect(&channel, &name).await {
+    // A substituição da mesma identidade proto2 precisa acontecer NA admissão,
+    // antes da checagem de capacidade — senão `max=1` barra a reconexão.
+    let mut connection = match if proto2 {
+        hub.connect_for_proto2(&channel, &name).await
+    } else {
+        hub.connect(&channel, &name).await
+    } {
         Ok(connection) => connection,
         Err(err) => return chat_error(err).into_response(),
     };
@@ -315,7 +323,6 @@ async fn get_ws(
     // publicado nesse meio-tempo chega pelo caminho live e é filtrado por
     // posição da conexão, sem buraco entre replay e live.
     let store = AgentChatStore::new(state.pool.clone());
-    let proto2 = query.proto == Some(2);
     let proto2_outcome = if proto2 {
         Some(proto2_handshake(&store, &channel, &name, query.since).await)
     } else {
@@ -425,12 +432,24 @@ async fn get_ws(
         // Registry proto2: só depois do replay + `synced`, então um handshake
         // que morre (gap/internal) nunca anuncia online/offline. O snapshot de
         // presence sai daqui, pós-`synced` e sem o próprio nome.
-        let mut control_rx: Option<tokio::sync::mpsc::Receiver<Control>> = None;
+        // Receivers separados: cada ramo do `select!` empresta só o seu,
+        // sem disputar o mesmo `Proto2Controls` mutável.
+        let mut kick_rx: Option<tokio::sync::mpsc::Receiver<()>> = None;
+        let mut presence_rx: Option<tokio::sync::mpsc::Receiver<Control>> = None;
+        let mut presence_pending: Option<Arc<Mutex<Option<String>>>> = None;
         let mut presence_token: Option<u64> = None;
         if proto2 {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Control>(1);
-            control_rx = Some(rx);
-            presence_token = Some(hub.register_proto2(&channel, &name, tx).await);
+            let registration = hub.register_proto2(&channel, &name).await;
+            let Proto2Controls {
+                token,
+                pending,
+                presence_rx: pres_rx,
+                kick_rx: kick,
+            } = registration;
+            presence_token = Some(token);
+            presence_pending = Some(pending);
+            presence_rx = Some(pres_rx);
+            kick_rx = Some(kick);
             let snapshot_id = store.last_id(&channel).await.unwrap_or(sent);
             for (peer, state) in hub.presence_snapshot(&channel, &name) {
                 let frame = transport_message(
@@ -455,6 +474,26 @@ async fn get_ws(
                 // broadcast desligada durante o catch-up, o backlog não
                 // compete com ping/presence/kick nem pode estrechar o loop.
                 biased;
+                // Kick tem canal exclusivo e prioridade máxima: a conexão
+                // anterior recebe `duplicate_connection` mesmo com presence,
+                // ping ou catch-up ocupando o socket.
+                kick = async {
+                    match kick_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<()>>().await,
+                    }
+                } => match kick {
+                    Some(()) => {
+                        let message = transport_message(
+                            &channel, &name, "error", 0,
+                            json!({ "error": "duplicate_connection", "message": "outra conexão proto2 assumiu este nome" }),
+                        );
+                        let _ = sink.send(Message::Text(message.to_string().into())).await;
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                    None => break,
+                },
                 incoming = source.next() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let request: Value = match serde_json::from_str(text.as_str()) {
@@ -600,26 +639,27 @@ async fn get_ws(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
-                // Controle fora-da-banda do registry proto2: kick da duplicada
-                // ou frame de presence já serializado pelo hub.
+                // Presence fora-da-banda: o sinal só acorda o loop; o frame
+                // final vem do slot do peer (coalescendo estados intermediários).
                 control = async {
-                    match control_rx.as_mut() {
+                    match presence_rx.as_mut() {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending::<Option<Control>>().await,
                     }
                 } => match control {
-                    Some(Control::Kick) => {
-                        let message = transport_message(
-                            &channel, &name, "error", 0,
-                            json!({ "error": "duplicate_connection", "message": "outra conexão proto2 assumiu este nome" }),
-                        );
-                        let _ = sink.send(Message::Text(message.to_string().into())).await;
-                        let _ = sink.send(Message::Close(None)).await;
-                        break;
+                    Some(Control::Presence) => {
+                        let frame = presence_pending.as_ref().and_then(|slot| {
+                            slot.lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take()
+                        });
+                        // O guard do mutex precisa morrer antes do `await`.
+                        if let Some(frame) = frame {
+                            let _ = sink.send(Message::Text(frame.into())).await;
+                        }
                     }
-                    Some(Control::Frame(text)) => {
-                        let _ = sink.send(Message::Text(text.into())).await;
-                    }
+                    // Kick viaja no canal exclusivo acima; nunca neste.
+                    Some(Control::Kick) => unreachable!("kick tem canal próprio"),
                     None => break,
                 },
                 // Catch-up pós-lag do proto2, um lote por passo do `select!`:
