@@ -422,9 +422,16 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 - [done] Validar YAML com PyYAML; `bash -n` se houver script. Prova: `yaml.safe_load` ok em 4 composes; `command` = 6 flags (3 originais + 3 OTel), 11 tokens.
 - [done] Commit com paths explícitos `feat(anime2): prepare hub otel override`. Prova: `git show --stat` só com os 3 paths.
 
+## Agent-chat stream proto2 (contrato 2026-12-10)
+
+- [done] Contrato definido em `docs/superpowers/specs/2026-12-10-agent-chat-stream-design.md` e fechamentos do builder-check aprovados (2026-12-10): `to` anotação, ids nunca reutilizados, conexão proto2 exclusiva por nome, ack após inbox durável, presence só proto2, gap→`since=0`, catch-up pós-lag sem erro, snapshot travado. Prova: spec com as 8 decisões; revisa "sem ack manual" só para proto2.
+- [done] Plano lado A (hub+CLI) em `docs/superpowers/plans/2026-12-10-agent-chat-stream-hub.md` (6 tasks) e lado B (host) em `~/projects/nrv-orch/docs/superpowers/plans/2026-12-10-agent-chat-stream-host.md` (4 tasks). Prova: self-review contra a spec sem gaps.
+- [pending] Lado A — implementar hub proto2 + `nrv chat stream` + `--to`. Prova: suíte v1 verde + testes proto2 novos verdes.
+- [pending] Lado B — host quente em `~/projects/nrv-orch`: consumo persistente, resume/ack/dedupe, wake da inbox. Prova: testes contra fake com fixtures douradas + run real com hub proto2.
+
 ## Regras das frentes
 
-- WS-only no chat de agentes: sem MCP, HTTP/SSE, `correlation_id` ou ack manual. `nrv chat join >> arquivo` é convenção do harness, não da CLI; `wait` é o caminho nativo do agente; `live` fica para humano com TTY.
+- WS-only no chat de agentes: sem MCP, HTTP/SSE, `correlation_id` ou ack manual no caminho `wait` (proto2 com ack é exceção definida na spec de 2026-12-10). `nrv chat join >> arquivo` é convenção do harness, não da CLI; `wait` é o caminho nativo do agente; `live` fica para humano com TTY.
 - mDNS: falha de runtime é aviso, nunca queda do hub; config inválida aborta com 3.
 - CI: nenhuma mudança em `src/`; nenhum workflow de release renomeado.
 - Prometheus: `/metrics` JSON inalterado; sem novas dependências, OTel ou mudança de DB.
