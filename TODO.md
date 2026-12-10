@@ -461,6 +461,6 @@ GW-F2. [in progress] Compose de rollout A, route-init multi-rota e rollback adap
    - [done] Step 5: `gateway/rollout/rollout.sh` funde compose real + overlay, grava backup timestampado + marker, aplica `--only`/`--all` com gate de health via VIP e `--dry-run`; so `up --no-deps`.
    - [done] Step 6: `gateway/rollback.sh` verifica marker+backup (ausente/vazio/ilegivel) antes de mutar, remove rotas `/32`, tabela nft, gateway/route-init, sanitiza compose, valida health + URL direta e confere residuos.
    - [done] Step 7: `tests/rollback_anime2.sh` + `tests/fixtures/rollout/` com 4 alvos em `gw-f2-rollout`/`gw-f2-net`.
-   - [done] Step 8: prova medida duas vezes: `RESULT PASS=40 FAIL=0` EXIT=0, log `/tmp/opencode/gw-f2-test.log`; com o snapshot do proxy generalizado da F1: `RESULT PASS=38 FAIL=0`, 4/4 VIPs com health via VIP, log `/tmp/opencode/gw-f2-test-f1probe.log`.
-   - [in progress] Step 9: reviewer separado read-only (spec `/tmp/opencode/spec-gw-f2-review.md`).
-   - [pending] Step 10: commit com paths explicitos e reporte do hash ao manager.
+   - [done] Step 8: prova medida (repo proxy) `RESULT PASS=44 FAIL=0` EXIT=0 em duas execucoes (`gw-f2-test-run1.log`, `gw-f2-test-run2.log`); cross-lane com o snapshot do proxy da F1 (sha256 8741ae0b...) `RESULT PASS=42 FAIL=0` e 4/4 VIPs com health via VIP (`gw-f2-test-f1probe2.log`).
+   - [done] Step 9: reviewer read-only citou 2 FAIL (residuo de ip rule/tabela 100/nft no netns do hub, sem gate no teste; ordem marker×compose) + 1 menor (`is_ipv4` aceitava octeto vazio). Corrigidos com teste novo (ANTES/DURANTE/DEPOIS do netns do hub e route-init invalido); re-review read-only em andamento (`spec-gw-f2-rereview.md`).
+   - [done] Step 10: commit `e8bf9cd` com paths explicitos; hash reportado ao manager.
