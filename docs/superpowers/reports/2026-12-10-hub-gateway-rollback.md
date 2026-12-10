@@ -33,5 +33,6 @@ O limite de 5 ms é uma proposta derivada do teste (≈3,5× o p99 válido medid
 - **Restauração de `.env`:** o backup timestampado é restaurado por inteiro e pode reverter segredos não relacionados ao gateway que tenham mudado depois do backup. O rollback de `.env` é opcional (sem backup, apenas registra); em produção deve ser revisado pelo operador.
 - **`--remove-orphans`:** o recreate remove containers do projeto que não estejam no compose restaurado. Isso é necessário para eliminar o sidecar `route-init`, mas pode remover outros containers órfãos do mesmo projeto; inventariar antes de aplicar.
 - **Restart simultâneo:** hub e todos os alvos são recriados no mesmo comando, sem rolling restart. Há janela de indisponibilidade; a topologia de teste não mediu essa janela em produção.
+- **ANTES vs DEPOIS muda rota e IP:** o request ANTES vai ao VIP `10.99.0.100` pelo hub; o DEPOIS vai ao IP direto do alvo. A asserção prova que o rollback remove o desvio e o gateway, mas não isola o efeito da rota do efeito do destino.
 
 Nenhuma dessas pendências foi implementada, medida ou autorizada. Rollout em anime2 depende de autorização explícita do operador e de rollback testado — este documento registra apenas a preparação e a validação em ambiente isolado.

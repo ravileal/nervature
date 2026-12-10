@@ -7,6 +7,7 @@ Data: 2026-12-10. Ambiente: Docker 29.10.1, Compose 5.8.1, kernel com `nft_tprox
 ## Método
 
 - Células: **direto** (cliente em `network_mode: service:alvo` → `172.29.0.4:8080`) e **via gateway** (rota `/32` do VIP `10.99.0.100` via hub `172.29.0.2` → TPROXY → proxy → alvo). 240 requests por célula, uma conexão HTTP por request, payload fixo, `timeout=5 s`.
+- **Ressalva de desenho:** as duas células mudam **dois** fatores ao mesmo tempo — presença da rota `/32`/TPROXY **e** o IP de destino (`ALVO_IP` vs VIP fora da subnet). O desenho não isola o custo da rota sozinha; o delta medido é do caminho completo direto → gateway. Isolar exigiria o mesmo IP de destino com e sem rota, o que o ARP do hub tornaria inválido neste kernel (medido na correção do VIP).
 - Latência medida no cliente com `time.perf_counter()`; p50/p99 por nearest-rank sobre 240 amostras.
 - CPU do hub: `utime+stime` de `/proc/1/stat` (PID do `hub-proxy.py`), `CLK_TCK=100`, resolução de 10 ms; RSS de `VmRSS` em `/proc/1/status`. Amostragem ANTES / DURANTE / DEPOIS da carga. O valor inclui **todas as threads do hub**: relay TPROXY, sink de span e escrita do arquivo de spans.
 - Contagem de threads: `Threads:` de `/proc/1/status` amostrada nos mesmos três pontos **a partir da execução C**; A e B não instrumentaram threads.
@@ -18,6 +19,8 @@ Data: 2026-12-10. Ambiente: Docker 29.10.1, Compose 5.8.1, kernel com `nft_tprox
 ## Execução A descartada para CPU/RSS/p99
 
 A célula via gateway da execução A registrou 747 ticks (7,47 s de CPU) em 1,05 s de wall (~712% CPU) e RSS de 22996 → 26772 → 65988 kB, com p99 de 21,87 ms. Isso só seria plausível com ~7 cores girando ao mesmo tempo. **Hipótese não confirmada e não instrumentada em A:** thread-leak no proxy (threads de relay não encerrando) **ou** contaminação da medição por carga externa no host. A alegação anterior de "55 threads no pico" vinha de amostragem ad hoc fora do harness e foi removida. Na execução C, com `Threads:` instrumentado, a sequência foi 2 → 3 → 2: não há evidência de vazamento em C, mas a causa de A permanece sem diagnóstico. Por isso A não entra como custo de CPU/RSS/p99; o p50 de A (estável) é mantido.
+
+Na reexecução final da wave de minors (base `15e23dd`), o mesmo padrão reapareceu em duas execuções: ~735–779 ticks de CPU, p99 de 27,0–27,7 ms, RSS final de 64,7–66,5 MB e 18–19 threads no ponto "durante". Isso **reforça** a invalidação já aprovada: nenhum desses números é publicado como custo do gateway e a causa continua sem diagnóstico. O p50 permaneceu estável (1,10–1,13 ms no gateway).
 
 ## Tabela comparativa
 

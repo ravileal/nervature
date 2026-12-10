@@ -26,6 +26,7 @@ count() { printf '%s' "$1" | grep -c "$2" || true; }
 
 dc() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
 logs() { dc logs "$1" 2>&1; }
+all_logs() { dc logs --no-color 2>&1; }
 
 cleanup() {
   dc down -v --remove-orphans >/dev/null 2>&1 || true
@@ -36,7 +37,8 @@ trap cleanup EXIT
 # Apenas nomes de producao conhecidos: containers efemeros de teste nao entram.
 prod_names() {
   # -a: restart de container de producao nao e mudanca de conjunto.
-  docker ps -a --format '{{.Names}}' | grep -E '^(anime2-|anime-sandbox-|hub$|player$|transmission$|translator$|plex$|jellyfin$|nginx$|warp$|maskbot$|couple-finance-|dt-ab-|torrent-play-|internal-mirror$|mdns$)' | sort
+  # ID junto: recreate com o mesmo nome tambem e mudanca de conjunto.
+  docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /^(anime2-|anime-sandbox-|hub$|player$|transmission$|translator$|plex$|jellyfin$|nginx$|warp$|maskbot$|couple-finance-|dt-ab-|torrent-play-|internal-mirror$|mdns$)/ {print $1, $2}' | sort
 }
 
 if [ ! -f "$COMPOSE_FILE" ]; then
@@ -159,8 +161,9 @@ NFT_DROPS="$(printf '%s\n' "$NFT_CHAIN" | grep 'drop' | sed -n 's/.*counter pack
 [ "${NFT_DROPS:-0}" -eq 0 ] && pass "DEPOIS nenhum pacote dropado por loop" || fail "DEPOIS regra de drop acionada (${NFT_DROPS})"
 
 [ "$(count "$GREEN_HUB" "span ingest trace_id=${TRACE_ID}")" -ge 1 ] && pass "DEPOIS span local com trace_id do cliente" || fail "DEPOIS span sem trace_id do cliente"
-[ "$(count "$GREEN_HUB" "$PAYLOAD")" -eq 0 ] && pass "DEPOIS nenhum payload em log" || fail "DEPOIS payload vazou em log"
-[ "$(count "$GREEN_HUB" "$TOKEN")" -eq 0 ] && pass "DEPOIS nenhum token em log" || fail "DEPOIS token vazou em log"
+ALL_LOGS="$(all_logs)"
+[ "$(count "$ALL_LOGS" "$PAYLOAD")" -eq 0 ] && pass "DEPOIS nenhum payload em log (todos os servicos)" || fail "DEPOIS payload vazou em log"
+[ "$(count "$ALL_LOGS" "$TOKEN")" -eq 0 ] && pass "DEPOIS nenhum token em log (todos os servicos)" || fail "DEPOIS token vazou em log"
 
 dc down -v --remove-orphans >/dev/null 2>&1 || true
 docker network rm "$NETWORK" >/dev/null 2>&1 || true

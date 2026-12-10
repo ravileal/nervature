@@ -29,6 +29,7 @@ count() { printf '%s' "$1" | grep -c "$2" || true; }
 
 dc() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
 logs() { dc logs "$1" 2>&1; }
+all_logs() { dc logs --no-color 2>&1; }
 
 cleanup() {
   dc down -v --remove-orphans >/dev/null 2>&1 || true
@@ -38,7 +39,8 @@ trap cleanup EXIT
 
 prod_names() {
   # -a: restart de container de producao nao e mudanca de conjunto.
-  docker ps -a --format '{{.Names}}' | grep -E '^(anime2-|anime-sandbox-|hub$|player$|transmission$|translator$|plex$|jellyfin$|nginx$|warp$|maskbot$|couple-finance-|dt-ab-|torrent-play-|internal-mirror$|mdns$)' | sort
+  # ID junto: recreate com o mesmo nome tambem e mudanca de conjunto.
+  docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /^(anime2-|anime-sandbox-|hub$|player$|transmission$|translator$|plex$|jellyfin$|nginx$|warp$|maskbot$|couple-finance-|dt-ab-|torrent-play-|internal-mirror$|mdns$)/ {print $1, $2}' | sort
 }
 
 if [ ! -f "$COMPOSE_FILE" ]; then
@@ -247,8 +249,10 @@ PY
 
   local proxy_log
   proxy_log="$(logs hub)"
-  [ "$(count "$proxy_log" "$PAYLOAD")" -eq 0 ] && pass "${mode}: payload ausente em log" || fail "${mode}: payload vazou em log"
-  [ "$(count "$proxy_log" "$TOKEN")" -eq 0 ] && pass "${mode}: token ausente em log" || fail "${mode}: token vazou em log"
+  local all_log
+  all_log="$(all_logs)"
+  [ "$(count "$all_log" "$PAYLOAD")" -eq 0 ] && pass "${mode}: payload ausente em log (todos os servicos)" || fail "${mode}: payload vazou em log"
+  [ "$(count "$all_log" "$TOKEN")" -eq 0 ] && pass "${mode}: token ausente em log (todos os servicos)" || fail "${mode}: token vazou em log"
   if [ "$mode" = "gateway" ]; then
     [ "$(count "$(logs route-init)" "ROUTE add ${VIP}/32 via ${HUB_IP}")" -ge 1 ] && pass "gateway: rota /32 injetada" || fail "gateway: rota /32 ausente"
     [ "$(count "$proxy_log" "original_dst=${VIP}:8080")" -ge 1 ] && pass "gateway: original_dst registrado" || fail "gateway: original_dst ausente"
@@ -282,7 +286,7 @@ ROUTE_ENABLE=0 dc up -d >/dev/null 2>&1 || true
 wait_ready || fail "sem rota: ambiente nao ficou pronto"
 NEG_OUT="$(request_probe "$VIP")"
 printf '%s\n' "$NEG_OUT"
-[ "$(count "$NEG_OUT" 'STATUS ERR')" -eq 1 ] && pass "sem rota: cliente bloqueado" || fail "sem rota: cliente conectou"
+[ "$(count "$NEG_OUT" 'STATUS ERR URLError')" -eq 1 ] && pass "sem rota: cliente bloqueado por URLError" || fail "sem rota: excecao inesperada ou conexao estabelecida"
 [ "$(count "$(logs hub)" 'original_dst=')" -eq 0 ] && pass "sem rota: hub sem original_dst" || fail "sem rota: hub registrou original_dst"
 [ "$(span_count)" -eq 0 ] && pass "sem rota: nenhum span" || fail "sem rota: span gerado"
 cleanup
@@ -320,7 +324,7 @@ ROUTE_ENABLE=1 docker compose -p "$PROJECT" -f "$COMPOSE_FILE" -f "$OVERRIDE" up
 wait_ready || fail "sem regra nft: ambiente nao ficou pronto"
 NO_NFT_OUT="$(request_probe "$VIP")"
 printf '%s\n' "$NO_NFT_OUT"
-[ "$(count "$NO_NFT_OUT" 'STATUS ERR')" -eq 1 ] && pass "sem regra nft: cliente bloqueado" || fail "sem regra nft: cliente conectou"
+[ "$(count "$NO_NFT_OUT" 'STATUS ERR URLError')" -eq 1 ] && pass "sem regra nft: cliente bloqueado por URLError" || fail "sem regra nft: excecao inesperada ou conexao estabelecida"
 [ "$(count "$(logs hub)" 'original_dst=')" -eq 0 ] && pass "sem regra nft: hub sem original_dst" || fail "sem regra nft: hub registrou original_dst"
 [ "$(span_count)" -eq 0 ] && pass "sem regra nft: nenhum span" || fail "sem regra nft: span gerado"
 cleanup

@@ -189,6 +189,7 @@ def relay(conn):
 
     trace_id = parent_id = None
     head_buf = b""
+    header_too_large = False
     up = down = 0
     try:
         try:
@@ -213,10 +214,19 @@ def relay(conn):
                     if sock is conn:
                         # Cabecalho pode chegar em mais de um chunk: acumular
                         # ate \r\n\r\n antes de decidir, sem alterar o bytes.
-                        if trace_id is None and b"\r\n\r\n" not in head_buf:
-                            head_buf += chunk
-                            if b"\r\n\r\n" in head_buf:
-                                trace_id, parent_id = traceparent_from(head_buf)
+                        if (trace_id is None and not header_too_large
+                                and b"\r\n\r\n" not in head_buf):
+                            if len(head_buf) + len(chunk) > 65536:
+                                header_too_large = True
+                                print(
+                                    "span skip reason=header-too-large "
+                                    f"original_dst={original} head_bytes={len(head_buf)}",
+                                    flush=True,
+                                )
+                            else:
+                                head_buf += chunk
+                                if b"\r\n\r\n" in head_buf:
+                                    trace_id, parent_id = traceparent_from(head_buf)
                         up += len(chunk)
                     else:
                         down += len(chunk)
@@ -231,7 +241,7 @@ def relay(conn):
             )
     finally:
         conn.close()
-        if not trace_id:
+        if not trace_id and not header_too_large:
             print(
                 f"span skip reason=no-traceparent original_dst={original} "
                 f"head_bytes={len(head_buf)}",

@@ -4,7 +4,7 @@
 # cliente fala direto com o alvo (cenário RED do teste funcional).
 set -eu
 
-VIP="${VIP:-172.28.0.100}"
+VIP="${VIP:-10.99.0.100}"
 HUB_IP="${HUB_IP:-172.28.0.2}"
 
 if [ "${ROUTE_ENABLE:-1}" != "1" ]; then

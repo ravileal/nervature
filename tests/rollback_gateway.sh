@@ -39,7 +39,8 @@ trap cleanup EXIT
 
 prod_names() {
   # -a: restart de container de producao nao e mudanca de conjunto.
-  docker ps -a --format '{{.Names}}' | grep -E '^(anime2-|anime-sandbox-|hub$|player$|transmission$|translator$|plex$|jellyfin$|nginx$|warp$|maskbot$|couple-finance-|dt-ab-|torrent-play-|internal-mirror$|mdns$)' | sort
+  # ID junto: recreate com o mesmo nome tambem e mudanca de conjunto.
+  docker ps -a --format '{{.ID}} {{.Names}}' | awk '$2 ~ /^(anime2-|anime-sandbox-|hub$|player$|transmission$|translator$|plex$|jellyfin$|nginx$|warp$|maskbot$|couple-finance-|dt-ab-|torrent-play-|internal-mirror$|mdns$)/ {print $1, $2}' | sort
 }
 
 [ -f "$COMPOSE_FILE" ] || { fail "compose ausente: $COMPOSE_FILE"; printf 'RESULT PASS=%d FAIL=%d\n' "$PASS" "$FAIL"; exit 1; }
@@ -272,8 +273,9 @@ printf '%s\n' "$AFTER_OUT"
 HUB_LOG_AFTER="$(logs hub)"
 [ "$(count "$HUB_LOG_AFTER" 'original_dst=')" -eq "$(count "$HUB_LOG_BEFORE" 'original_dst=')" ] && pass "DEPOIS hub nao viu o request direto" || fail "DEPOIS hub interceptou request direto"
 [ "$(span_count)" -eq "$SPANS_BEFORE" ] && pass "DEPOIS nenhum span novo apos rollback" || fail "DEPOIS span novo gerado apos rollback"
-[ "$(count "$HUB_LOG_AFTER" "$TOKEN")" -eq 0 ] && pass "DEPOIS token ausente em log" || fail "DEPOIS token em log"
-[ "$(count "$HUB_LOG_AFTER" "$PAYLOAD")" -eq 0 ] && pass "DEPOIS payload ausente em log" || fail "DEPOIS payload em log"
+ALL_LOGS_AFTER="$(docker compose -p "$PROJECT" -f "$COMPOSE_FILE" logs --no-color 2>&1)"
+[ "$(count "$ALL_LOGS_AFTER" "$TOKEN")" -eq 0 ] && pass "DEPOIS token ausente em log (todos os servicos)" || fail "DEPOIS token em log"
+[ "$(count "$ALL_LOGS_AFTER" "$PAYLOAD")" -eq 0 ] && pass "DEPOIS payload ausente em log (todos os servicos)" || fail "DEPOIS payload em log"
 
 PROD_AFTER="$(prod_names)"
 if [ "$PROD_BEFORE" = "$PROD_AFTER" ]; then
