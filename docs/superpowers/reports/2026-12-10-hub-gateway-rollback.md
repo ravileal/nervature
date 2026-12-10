@@ -4,7 +4,7 @@ Data: 2026-12-10. Escopo: **preparação e validação de rollback apenas**. Nen
 
 ## Resultado do teste de rollback
 
-`bash tests/rollback_gateway.sh` executado duas vezes: `RESULT PASS=31 FAIL=0`, EXIT=0 em ambas; nenhum container de teste ou rede residual ao final.
+`bash tests/rollback_gateway.sh` executado duas vezes após o fix round 1: `RESULT PASS=45 FAIL=0`, EXIT=0 em ambas; nenhum container de teste ou rede residual ao final. A suíte inclui as provas de fail-closed: backup ausente e backup ilegível abortam com `ROLLBACK_FAIL`, sem `ROLLBACK_OK` e sem alterar o compose; lista externa que omite o alvo é ignorada, os serviços são derivados do compose e a rota `/32` do alvo é removida.
 
 - **ANTES:** rota `/32` para o VIP presente no netns do alvo, `hub_gateway` com regra `tproxy`, `NET_ADMIN` no hub, request ao VIP com 200, `original_dst` registrado e span local gerado.
 - **DURANTE:** `gateway/rollback.sh` restaurou o backup timestampado mais recente de `docker-compose.hub.yml` e `.env`, sanitizou `NET_ADMIN` e o sidecar `route-init`, removeu a tabela nft, recriou `hub`, `alvo` e `cliente` com `--force-recreate --remove-orphans` e validou health e conectividade direta.
@@ -26,5 +26,12 @@ O limite de 5 ms é uma proposta derivada do teste (≈3,5× o p99 válido medid
 ## Risco explícito
 
 **A causa da anomalia A permanece sem diagnóstico.** Task 2 registrou 747 ticks de CPU em 1,05 s e +43 MB RSS em uma execução; as hipóteses — thread-leak no proxy ou contaminação de medição por carga externa — não foram confirmadas. A execução A foi marcada como inválida para CPU/RSS/p99, e o único resultado estável publicado é o delta de p50. Este rollback foi testado com a topologia sintética; não cobre o defeito possível descrito acima, nem P2P do Transmission, mídia real, token real ou escala da anime2.
+
+## Ressalvas declaradas (fix round 1)
+
+- **`/health` padrão não testado:** `rollback.sh` usa `/health` por default, mas a topologia sintética não expõe esse endpoint; o teste passou `ROLLBACK_HEALTH_PATH=/echo`. Em anime2 o operador deve confirmar o path e o formato da resposta antes de usar o script.
+- **Restauração de `.env`:** o backup timestampado é restaurado por inteiro e pode reverter segredos não relacionados ao gateway que tenham mudado depois do backup. O rollback de `.env` é opcional (sem backup, apenas registra); em produção deve ser revisado pelo operador.
+- **`--remove-orphans`:** o recreate remove containers do projeto que não estejam no compose restaurado. Isso é necessário para eliminar o sidecar `route-init`, mas pode remover outros containers órfãos do mesmo projeto; inventariar antes de aplicar.
+- **Restart simultâneo:** hub e todos os alvos são recriados no mesmo comando, sem rolling restart. Há janela de indisponibilidade; a topologia de teste não mediu essa janela em produção.
 
 Nenhuma dessas pendências foi implementada, medida ou autorizada. Rollout em anime2 depende de autorização explícita do operador e de rollback testado — este documento registra apenas a preparação e a validação em ambiente isolado.

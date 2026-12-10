@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Rollback controlado do hub gateway. Nao executa rollout e nao toca em producao
-# por conta propria: todos os alvos vem de ROLLBACK_* e devem ser passados pelo
-# operador. Rotas /32 vivem no netns de cada alvo e so desaparecem com recreate.
+# por conta propria: os alvos sao derivados do compose sanitizado, nunca de uma
+# lista externa. Rotas /32 vivem no netns de cada alvo e so saem com recreate.
 set -uo pipefail
 
 STACK_DIR="${ROLLBACK_STACK_DIR:?ROLLBACK_STACK_DIR obrigatorio}"
 PROJECT="${ROLLBACK_PROJECT:?ROLLBACK_PROJECT obrigatorio}"
-SERVICES="${ROLLBACK_SERVICES:?ROLLBACK_SERVICES obrigatorio}"
 NETWORK="${ROLLBACK_NETWORK:?ROLLBACK_NETWORK obrigatorio}"
 VIP="${ROLLBACK_VIP:?ROLLBACK_VIP obrigatorio}"
 HUB_IP="${ROLLBACK_HUB_IP:?ROLLBACK_HUB_IP obrigatorio}"
@@ -16,6 +15,8 @@ COMPOSE_NAME="${ROLLBACK_COMPOSE:-docker-compose.hub.yml}"
 HEALTH_PATH="${ROLLBACK_HEALTH_PATH:-/health}"
 HEALTH_PORT="${ROLLBACK_HEALTH_PORT:-8080}"
 SIDECARS="${ROLLBACK_SIDECARS:-route-init}"
+REQUIRE_BACKUP="${ROLLBACK_REQUIRE_BACKUP:-1}"
+SERVICES=""
 COMPOSE_FILE="$STACK_DIR/$COMPOSE_NAME"
 
 info() { printf 'ROLLBACK_STEP %s\n' "$1"; }
@@ -26,26 +27,42 @@ dc() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
 
 [ -f "$COMPOSE_FILE" ] || fail "compose ausente: $COMPOSE_FILE"
 
-# 1. Restaurar o backup timestampado mais recente, quando existir.
+# 1. Restaurar o backup timestampado mais recente. Compose e obrigatorio por
+# default: ausente ou ilegivel aborta antes de qualquer recreate.
 restore_latest() {
-  local base="$1" candidate
+  local base="$1" mode="$2" candidate
   candidate="$(ls -1 "${base}.rollback-"*.bak 2>/dev/null | sort | tail -1 || true)"
-  if [ -n "$candidate" ]; then
-    cp "$candidate" "$base"
-    info "restored $(basename "$candidate")"
-  else
+  if [ -z "$candidate" ]; then
+    if [ "$mode" = "required" ] && [ "$REQUIRE_BACKUP" = "1" ]; then
+      fail "backup ausente: $(basename "$base")"
+    fi
     info "no backup for $(basename "$base")"
+    return
   fi
+  cp "$candidate" "$base" || fail "restore falhou: $(basename "$candidate")"
+  info "restored $(basename "$candidate")"
 }
-restore_latest "$COMPOSE_FILE"
-restore_latest "$STACK_DIR/.env"
+restore_latest "$COMPOSE_FILE" required
+restore_latest "$STACK_DIR/.env" optional
 
 # 2. Sanitizar o compose restaurado: sem NET_ADMIN e sem sidecars de rota.
 SIDECARS="$SIDECARS" COMPOSE_FILE="$COMPOSE_FILE" python3 - <<'PY' || fail "sanitizacao do compose falhou"
-import os
+import os, re
 path = os.environ["COMPOSE_FILE"]
 sidecars = set(os.environ["SIDECARS"].split())
-lines = open(path, encoding="utf-8").read().splitlines()
+text = open(path, encoding="utf-8").read()
+
+# Forma flow-style: cap_add: [NET_ADMIN, CHOWN] na mesma linha.
+def flow(match):
+    indent = match.group(1)
+    items = [x.strip().strip("\"'") for x in match.group(2).split(",") if x.strip()]
+    kept = [x for x in items if x != "NET_ADMIN"]
+    return (indent + "cap_add: [" + ", ".join(kept) + "]") if kept else ""
+
+text = re.sub(r"^([ \t]*)cap_add:[ \t]*\[([^\]]*)\][ \t]*$", flow, text, flags=re.M)
+
+# Forma block-style e remocao dos sidecares de injecao de rota.
+lines = text.splitlines()
 out, i = [], 0
 while i < len(lines):
     line = lines[i]
@@ -75,6 +92,26 @@ while i < len(lines):
 open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
 PY
 dc config -q || fail "compose sanitizado invalido"
+
+# Gate pre-recreate: nada de NET_ADMIN ou sidecar pode seguir para o recreate.
+if grep -n 'NET_ADMIN' "$COMPOSE_FILE"; then
+  fail "NET_ADMIN sobreviveu a sanitizacao"
+fi
+for svc in $SIDECARS; do
+  dc config --services | grep -qx "$svc" && fail "sidecar ${svc} presente antes do recreate"
+done
+
+# Unica autoridade da lista de servicos: o compose sanitizado, menos sidecars.
+for svc in $(dc config --services); do
+  skip=0
+  for side in $SIDECARS; do
+    [ "$svc" = "$side" ] && skip=1
+  done
+  [ "$skip" -eq 0 ] && SERVICES="${SERVICES} ${svc}"
+done
+SERVICES="${SERVICES# }"
+[ -n "$SERVICES" ] || fail "nenhum servico derivado do compose"
+info "derived services=$SERVICES"
 
 # 3. Remover nft no netns atual antes de recriar; o recreate remove as rotas.
 hub_cid="$(dc ps -q hub | head -1)"

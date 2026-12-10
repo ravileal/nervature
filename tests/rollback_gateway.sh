@@ -132,6 +132,17 @@ PY
 
 field() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1; }
 
+assert_derived() {
+  local logfile="$1" label="$2" derived svc ok
+  derived="$(sed -n 's/^ROLLBACK_STEP derived services=//p' "$logfile" | head -1)"
+  ok=1
+  for svc in hub alvo cliente; do
+    case " $derived " in *" $svc "*) ;; *) ok=0;; esac
+  done
+  case " $derived " in *" route-init "*) ok=0;; esac
+  [ "$ok" -eq 1 ] && pass "$label" || fail "$label (derived=${derived:-vazio})"
+}
+
 # ANTES: gateway ligado, rota /32 no netns do alvo, trafego pelo hub com span.
 ROUTE_ENABLE=1 dc up -d >/dev/null 2>&1 || true
 if wait_ready; then
@@ -191,6 +202,7 @@ services:
   cliente:
     image: python:3.12-alpine
     container_name: gateway-cliente
+    cap_add: [NET_ADMIN]
     network_mode: service:alvo
     command: ["python3", "-c", "import time; time.sleep(100000)"]
     restart: "no"
@@ -219,7 +231,7 @@ cp "$STACK/pre-gateway.env" "$STACK/.env.rollback-${TS}.bak"
 
 # DURANTE: rollback restaurando backups, removendo gateway e recriando alvos.
 ROLLBACK_STACK_DIR="$STACK" ROLLBACK_PROJECT="$PROJECT" \
-ROLLBACK_SERVICES="hub alvo cliente" ROLLBACK_NETWORK="$NETWORK" \
+ROLLBACK_NETWORK="$NETWORK" \
 ROLLBACK_VIP="$VIP" ROLLBACK_HUB_IP="$HUB_IP" \
 ROLLBACK_HEALTH_SERVICE="alvo" ROLLBACK_HEALTH_PATH="/echo" ROLLBACK_HEALTH_PORT="8080" \
 ROLLBACK_DIRECT_URL="http://${ALVO_IP}:8080/echo" ROLLBACK_SIDECARS="route-init" \
@@ -228,6 +240,8 @@ RB_RC=$?
 printf '%s\n' "$(cat "$WORK/rollback.log")"
 [ "$RB_RC" -eq 0 ] && pass "rollback EXIT=0" || fail "rollback EXIT=${RB_RC}"
 [ "$(count "$(cat "$WORK/rollback.log")" 'ROLLBACK_OK')" -ge 1 ] && pass "rollback emitiu ROLLBACK_OK" || fail "rollback sem ROLLBACK_OK"
+assert_derived "$WORK/rollback.log" "servicos derivados do compose"
+[ "$(count "$(cat "$STACK/docker-compose.hub.yml")" 'NET_ADMIN')" -eq 0 ] && pass "flow-style NET_ADMIN removido" || fail "flow-style NET_ADMIN sobreviveu"
 [ "$(count "$(cat "$WORK/rollback.log")" 'ROLLBACK_FAIL')" -eq 0 ] && pass "rollback sem ROLLBACK_FAIL" || fail "rollback com ROLLBACK_FAIL"
 [ "$(count "$(cat "$WORK/rollback.log")" "restored docker-compose.hub.yml.rollback-${TS}.bak")" -eq 1 ] && pass "compose restaurado do backup" || fail "compose nao restaurado"
 [ "$(count "$(cat "$STACK/.env")" 'ROLLOUT_STATE=before')" -eq 1 ] && pass ".env restaurado do backup" || fail ".env nao restaurado"
@@ -273,6 +287,57 @@ if docker network ls --format '{{.Name}}' | grep -q 'gateway-rollback-probe'; th
 else
   pass "nenhum probe de subnet deixou residuo"
 fi
+
+# FAIL_CLOSED A: backup de compose ausente — aborta sem tocar no stack.
+BACKUP_C="$(ls -1 "$STACK"/docker-compose.hub.yml.rollback-*.bak 2>/dev/null | tail -1)"
+[ -n "$BACKUP_C" ] || fail "backup de teste nao localizado"
+mv "$BACKUP_C" "${BACKUP_C}.hidden"
+printf '# LIVE_UNCHANGED\n' > "$STACK/docker-compose.hub.yml"
+ROLLBACK_STACK_DIR="$STACK" ROLLBACK_PROJECT="$PROJECT" ROLLBACK_NETWORK="$NETWORK" \
+ROLLBACK_VIP="$VIP" ROLLBACK_HUB_IP="$HUB_IP" ROLLBACK_HEALTH_SERVICE="alvo" \
+ROLLBACK_HEALTH_PATH="/echo" ROLLBACK_HEALTH_PORT="8080" \
+ROLLBACK_DIRECT_URL="http://${ALVO_IP}:8080/echo" ROLLBACK_SIDECARS="route-init" \
+  bash "$ROOT/gateway/rollback.sh" > "$WORK/neg-missing.log" 2>&1
+NEG_RC=$?
+[ "$NEG_RC" -ne 0 ] && pass "FAIL_CLOSED backup ausente EXIT=${NEG_RC}" || fail "backup ausente nao abortou"
+[ "$(count "$(cat "$WORK/neg-missing.log")" 'ROLLBACK_FAIL backup ausente')" -ge 1 ] && pass "FAIL_CLOSED backup ausente com ROLLBACK_FAIL" || fail "sem ROLLBACK_FAIL no backup ausente"
+[ "$(count "$(cat "$WORK/neg-missing.log")" 'ROLLBACK_OK')" -eq 0 ] && pass "FAIL_CLOSED backup ausente sem ROLLBACK_OK" || fail "ROLLBACK_OK com backup ausente"
+[ "$(count "$(cat "$STACK/docker-compose.hub.yml")" 'LIVE_UNCHANGED')" -eq 1 ] && pass "FAIL_CLOSED backup ausente nao alterou compose" || fail "compose alterado sem backup"
+mv "${BACKUP_C}.hidden" "$BACKUP_C"
+
+# FAIL_CLOSED B: backup ilegivel — cp falha e aborta antes do recreate.
+cp "$STACK/pre-gateway.yml" "$BACKUP_C"
+chmod 000 "$BACKUP_C"
+printf '# LIVE_UNCHANGED\n' > "$STACK/docker-compose.hub.yml"
+ROLLBACK_STACK_DIR="$STACK" ROLLBACK_PROJECT="$PROJECT" ROLLBACK_NETWORK="$NETWORK" \
+ROLLBACK_VIP="$VIP" ROLLBACK_HUB_IP="$HUB_IP" ROLLBACK_HEALTH_SERVICE="alvo" \
+ROLLBACK_HEALTH_PATH="/echo" ROLLBACK_HEALTH_PORT="8080" \
+ROLLBACK_DIRECT_URL="http://${ALVO_IP}:8080/echo" ROLLBACK_SIDECARS="route-init" \
+  bash "$ROOT/gateway/rollback.sh" > "$WORK/neg-unreadable.log" 2>&1
+NEG_RC=$?
+chmod 600 "$BACKUP_C"
+[ "$NEG_RC" -ne 0 ] && pass "FAIL_CLOSED backup ilegivel EXIT=${NEG_RC}" || fail "backup ilegivel nao abortou"
+[ "$(count "$(cat "$WORK/neg-unreadable.log")" 'ROLLBACK_FAIL restore falhou')" -ge 1 ] && pass "FAIL_CLOSED backup ilegivel com ROLLBACK_FAIL" || fail "sem ROLLBACK_FAIL no backup ilegivel"
+[ "$(count "$(cat "$WORK/neg-unreadable.log")" 'ROLLBACK_OK')" -eq 0 ] && pass "FAIL_CLOSED backup ilegivel sem ROLLBACK_OK" || fail "ROLLBACK_OK com backup ilegivel"
+[ "$(count "$(cat "$STACK/docker-compose.hub.yml")" 'LIVE_UNCHANGED')" -eq 1 ] && pass "FAIL_CLOSED backup ilegivel nao alterou compose" || fail "compose alterado com backup ilegivel"
+
+# FAIL_CLOSED C: lista externa omitindo o alvo nao pode burlar o rollback.
+ROUTE_ENABLE=1 dc up -d --force-recreate >/dev/null 2>&1 || true
+wait_ready || fail "reinsercao do gateway para teste de omissao falhou"
+[ "$(route_present alvo "$VIP")" -ge 1 ] && pass "rota /32 reinserida no alvo" || fail "rota /32 nao reinserida"
+cp "$STACK/pre-gateway.yml" "$BACKUP_C"
+cp "$COMPOSE_FILE" "$STACK/docker-compose.hub.yml"
+printf 'ROLLOUT_STATE=after\n' > "$STACK/.env"
+ROLLBACK_STACK_DIR="$STACK" ROLLBACK_PROJECT="$PROJECT" ROLLBACK_NETWORK="$NETWORK" \
+ROLLBACK_VIP="$VIP" ROLLBACK_HUB_IP="$HUB_IP" ROLLBACK_HEALTH_SERVICE="alvo" \
+ROLLBACK_HEALTH_PATH="/echo" ROLLBACK_HEALTH_PORT="8080" \
+ROLLBACK_DIRECT_URL="http://${ALVO_IP}:8080/echo" ROLLBACK_SIDECARS="route-init" \
+ROLLBACK_SERVICES="hub" \
+  bash "$ROOT/gateway/rollback.sh" > "$WORK/neg-omitted.log" 2>&1
+NEG_RC=$?
+[ "$NEG_RC" -eq 0 ] && pass "rollback com alvo omitido na lista externa EXIT=0" || fail "rollback com omissao falhou EXIT=${NEG_RC}"
+assert_derived "$WORK/neg-omitted.log" "lista externa ignorada; servicos derivados"
+[ "$(route_present alvo "$VIP")" -eq 0 ] && pass "alvo omitido nao manteve rota /32" || fail "alvo omitido manteve rota /32"
 
 printf 'RESULT PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

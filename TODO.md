@@ -1,3 +1,17 @@
+# Fix round 1/5 — Task 3 do hub gateway (base `629cc6d`)
+
+GW3F1. [in progress] Corrigir finding Important do rollback: falhar fechado e não aceitar lista externa como autoridade.
+   - `rollback.sh:34`: `cp` sem `|| fail` sob `set -uo pipefail` — backup ilegível seguia e imprimia `ROLLBACK_OK`.
+   - `rollback.sh:87,122`: recreate e verificação de resíduos usavam `ROLLBACK_SERVICES` externo; alvo omitido mantinha rota e o teste passava.
+   - `rollback.sh:61`: sanitizer não cobria `cap_add: [NET_ADMIN]` flow-style; gate de `NET_ADMIN` precisa ficar **antes** do recreate.
+   - `rollback.sh:16,41,87`: `/health` default não testado, restore de `.env` pode reverter segredos, `--remove-orphans` remove containers ausentes do arquivo, todos os alvos reiniciam juntos — declarar como ressalvas no relatório.
+   - BAN-LIST: produção, `/opt/stacks`, anime2, hub 8097, plex, push, deploy, merge; minors deferidos (name-set equality, TODO `[in progress]`) não abordar.
+   - [x] Step 1 (done): `gateway/rollback.sh` com `cp || fail`, backup de compose obrigatório por default (`ROLLBACK_REQUIRE_BACKUP=1`), sanitizer block+flow style, gate `NET_ADMIN`/sidecar antes do recreate e serviços derivados de `docker compose config --services` menos `$SIDECARS` (`derived services=alvo cliente hub` medido).
+   - [x] Step 2 (done): `tests/rollback_gateway.sh` com backup flow-style (`cap_add: [NET_ADMIN]`), FAIL_CLOSED medido para backup ausente e ilegível (EXIT=1, `ROLLBACK_FAIL`, sem `ROLLBACK_OK`, compose inalterado) e prova de que `ROLLBACK_SERVICES="hub"` é ignorado: alvo derivado e rota `/32` removida. Corrigida asserção de ordem alfabética dos serviços.
+   - [x] Step 3 (done): quatro ressalvas declaradas em `docs/superpowers/reports/2026-12-10-hub-gateway-rollback.md`; duas execuções `RESULT PASS=45 FAIL=0` EXIT=0; `bash -n` EXIT=0, `git diff --check` EXIT=0; self-review do diff; commit `fix(gateway): make rollback fail closed` com paths explíticos; fix report appendado em `task-3-report.md`. Sem produção/push/deploy/merge.
+
+---
+
 # Hub Gateway — Task 3 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `f40f4e0`)
 
 GW3. [in progress] Preparar e validar rollback na topologia de teste — sem rollout em anime2.
