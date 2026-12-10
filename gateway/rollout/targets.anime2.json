@@ -28,7 +28,7 @@
     },
     {
       "service": "transmission",
-      "ip": "172.23.0.7",
+      "ip": "172.23.0.8",
       "vip": "10.99.0.102",
       "dport": 9091,
       "backend_port": 9091,

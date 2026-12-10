@@ -27,7 +27,7 @@ rede `anime2_media_net` (`172.23.0.0/16`). Nada foi reiniciado ou alterado.
 | `hub` | `anime2-hub` | `172.23.0.2` | `8095` | `GET /health` (healthcheck do container, 200) |
 | `nginx` | `anime2-nginx` | `172.23.0.3` | `80` | `GET /` — **confirmar-com-operador**: nao ha healthcheck no container; status pode ser 200/301/302 conforme host |
 | `translator` | `anime2-translator` | `172.23.0.6` | `8080` | `GET /health` (healthcheck do container, 200) |
-| `transmission` | `anime2-transmission` | `172.23.0.7` | `9091` | `GET /` — 301 medido pelo operador (aceita 200/301); sem healthcheck no container |
+| `transmission` | `anime2-transmission` | `172.23.0.8` | `9091` | `GET /` — 301 medido pelo operador (aceita 200/301); sem healthcheck no container |
 | `anime-tracker` | `anime2-anime-tracker` | `172.23.0.9` | `8481` | `GET /health` (healthcheck do container, 200) |
 
 VIPs propostos (fora da subnet do stack, para a rota `/32` ser o discriminador):
