@@ -13,7 +13,7 @@
       "health_port": 80,
       "health_path": "/",
       "health_accept": [200, 301, 302],
-      "confirmed": false
+      "confirmed": true
     },
     {
       "service": "translator",
@@ -33,9 +33,9 @@
       "dport": 9091,
       "backend_port": 9091,
       "health_port": 9091,
-      "health_path": "/transmission/web/",
-      "health_accept": [200, 301, 302, 401],
-      "confirmed": false
+      "health_path": "/",
+      "health_accept": [200, 301],
+      "confirmed": true
     },
     {
       "service": "anime-tracker",

@@ -27,7 +27,7 @@ rede `anime2_media_net` (`172.23.0.0/16`). Nada foi reiniciado ou alterado.
 | `hub` | `anime2-hub` | `172.23.0.2` | `8095` | `GET /health` (healthcheck do container, 200) |
 | `nginx` | `anime2-nginx` | `172.23.0.3` | `80` | `GET /` — **confirmar-com-operador**: nao ha healthcheck no container; status pode ser 200/301/302 conforme host |
 | `translator` | `anime2-translator` | `172.23.0.6` | `8080` | `GET /health` (healthcheck do container, 200) |
-| `transmission` | `anime2-transmission` | `172.23.0.7` | `9091` | `GET /transmission/web/` — **confirmar-com-operador**: sem healthcheck; pode exigir auth (401 conta como alcancavel) |
+| `transmission` | `anime2-transmission` | `172.23.0.7` | `9091` | `GET /` — 301 medido pelo operador (aceita 200/301); sem healthcheck no container |
 | `anime-tracker` | `anime2-anime-tracker` | `172.23.0.9` | `8481` | `GET /health` (healthcheck do container, 200) |
 
 VIPs propostos (fora da subnet do stack, para a rota `/32` ser o discriminador):
@@ -44,9 +44,9 @@ O campo `confirmed` do `targets.anime2.json` e o unico autorizador de execucao:
 `--only <alvo>` e `--all` recusam qualquer alvo selecionado com `confirmed`
 diferente de `true`, com `alvo nao confirmado: <nome>` antes de qualquer chamada
 ao docker. `--only` em alvo confirmado segue permitido mesmo com outros nao
-confirmados no mesmo arquivo. Hoje `translator` e `anime-tracker` estao
-confirmados; `nginx` e `transmission` nao, entao `--all` fica bloqueado por
-desenho ate o operador confirmar cada um.
+confirmados no mesmo arquivo. Apos a autorizacao do operador em 2026-12-10, os
+quatro alvos estao confirmados e o rollout real e sequencial, um alvo por vez;
+`--all` nao e usado no anime2.
 
 ## Contrato com a F1
 

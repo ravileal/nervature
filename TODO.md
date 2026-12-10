@@ -484,3 +484,14 @@ GW-F8. [done] F8/M9: compose gerado pelo rollout (e o backup com o mesmo conteud
    - [done] Step 3: GREEN `RESULT PASS=68 FAIL=0` EXIT=0 em duas execucoes limpas (`gw-f2-m9-green1.log`, `gw-f2-m9-green2.log`) e cross-lane F1 `RESULT PASS=66 FAIL=0` EXIT=0 (`gw-f2-m9-f1.log`).
    - [done] Step 4: M9 nas ressalvas/README do rollout; status.md do run atualizado.
    - [done] Step 5: commit da frente (`fix(gateway): write rollout compose and backup with mode 0600`) com paths explicitos; suíte no HEAD `RESULT PASS=68 FAIL=0` EXIT=0; `git status` limpo, zero container/rede `gw-*`.
+
+GW-F9. [in progress] Rollout real autorizado pelo operador: aplicar no anime2 um alvo por vez (translator -> transmission -> nginx -> anime-tracker), com gates medidos e rollback imediato no primeiro gatilho. Sem push, sem merge, sem plex, sem host 8097.
+   - BAN-LIST: `gateway/hub-proxy.py`/`nftables.conf` do worktree (fonte e a F1), arquivos de executor-1, plex, 8097, push, merge, recriar servico que nao seja gateway/route-init.
+   - [done] Step 1: staging do codigo em `/tmp/opencode/gw-anime2-src` com F1 `hub-proxy.py` 8741ae0b + `nftables.conf` 089a7336, F2 `route-init.sh` 4df2a07b; `py_compile` e `sh -n` OK.
+   - [in progress] Step 2: `targets.anime2.json` com nginx/transmission `confirmed=true` e transmission health `/` aceitando 200/301; commit local.
+   - [pending] Step 3: pre-flight read-only (hashes/modos de `docker-compose.hub.yml` e `.env`, ids dos 5 servicos, zero `gw-*`) registrado.
+   - [pending] Step 4: dry-run real com os 8 bases e `--only translator`, `ROLLOUT_OK` RC=0 e zero artefato.
+   - [pending] Step 5: apply `--only translator`, backup timestampado + hash, `ROLLOUT_OK validated=1`.
+   - [pending] Step 6: gates translator (health VIP 200, span real com original_dst/gateway.vip/gateway.backend, sintetico 200/401, direto preservado, p99 vs 0.620ms).
+   - [pending] Step 7: transmission (apply + os mesmos gates), nginx (apply + gates), anime-tracker (apply + gates), um a um.
+   - [pending] Step 8: status.md e canal com cada numero medido; veredito final.
