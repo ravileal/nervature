@@ -48,3 +48,10 @@
 - [ ] **Step 2:** asserções negativas: sem rota `/32` não intercepta; sem `NET_ADMIN` falha; sem regra nft não há span; nenhum container de produção tocado; rede removida.
 - [ ] **Step 3:** relatório separando **medido no teste** de **não extrapolado para anime2**, com seção de riscos (loop, hub down = conectividade down, P2P fora, custo real de mídia não medido).
 - [ ] **Step 4:** commit `docs(gateway): measure hub gateway cost`; reviewer separado; **sem merge em develop sem aprovação, sem push/deploy**.
+
+### Task 3: Rollout em anime2 com rollback (autorizado pelo operador)
+
+- [ ] **Step 1:** escrever `gateway/rollback.sh` e testá-lo na topologia de teste: restaurar backups com timestamp de `docker-compose.hub.yml` e `.env`, remover `NET_ADMIN`/nft/rotas, recriar hub **e todos os alvos** (rotas `/32` vivem no netns do alvo e só desaparecem com recreate), validar health e conectividade direta sem gateway.
+- [ ] **Step 2:** definir gatilhos de rollback medidos: health != `healthy`, falha de connectivity `hub → nginx/tracker/translator`, erro em `/health`, ou regressão de p99 acima do limite medido no spike. Rollback manual pelo operador ou por script.
+- [ ] **Step 3:** só aplicar em anime2 depois de Task 1+2 verdes e rollback testado: backup, editar compose, `up -d --no-deps --force-recreate` nos serviços afetados, verificar health e spans; se gatilho disparar, executar `gateway/rollback.sh`.
+- [ ] **Step 4:** commit com paths explíticos; **merge em develop e push somente com autorização explícita**; nenhuma mudança em plex/host 8097.
