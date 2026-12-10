@@ -52,17 +52,18 @@
 **Files:**
 - Modify: `src/api_agent_chat.rs` (`WsQuery` ganha `proto: Option<u8>`, `since: Option<i64>`; ramo proto2 em `get_ws`)
 - Modify: `src/db/agent_chat.rs` (query `id > since ORDER BY id ASC` sem teto de 200 para replay proto2)
-- Test: `tests/agent_chat_transports.rs` (estender) ou novo `tests/agent_chat_stream_ws.rs`
+- Test: `tests/agent_chat_stream_ws.rs` (criar; Tasks 3 e 4 estendem este mesmo arquivo)
 
 **Interfaces:**
 - Consumes: Task 1 (`oldest_id`, `last_id`, `get_ack`).
 - Produces: sequência proto2 `hello{proto:2,last_id,since,oldest_id,truncated}` → replay ascendente → `synced{last_id=<snapshot>,truncated}` → live; posição por conexão = maior id enviado, usada para descartar live duplicado e pelo catch-up (Task 4).
 
-- [ ] **Step 1: Write failing tests** — connect `?proto=2&since=2` recebe hello com snapshot, replay dos ids >2 em ordem, `synced` com mesmo `last_id` do hello, depois live; canal vazio: `oldest_id=0`, `truncated=false`, `synced` imediato; replay **não** herda o teto de 200 do history v1: semear 250 msgs e `since=0` recebe as 250 em ordem com `synced.last_id=250`; `since` abaixo do retido mais antigo e ack gravado > `last_id` respondem replay truncado (`hello.truncated=true`, `oldest_id` correto), nunca `gap` em loop; convenções `id`/`from`: hello `id=last_id, from=<nome>`, synced `id=last_id, from="server"`, pong pós-ping `id=<last_id do canal>`; cliente v1 no mesmo canal não recebe `synced`/`presence` (Review Focus).
-- [ ] **Step 2: Run to verify fail** — FAIL (frames proto2 ausentes).
-- [ ] **Step 3: Implement** — inscrever broadcast antes do replay (ordem atual em `get_ws`); snapshot `last_id` no momento do replay; live filtrado por posição da conexão; `since` ausente resolve para `get_ack` (0 se nenhum); ack gravado > `last_id` → replay do retido mais antigo com `truncated=true`; `since > last_id` explícito → `error/gap` + close.
-- [ ] **Step 4: Run to verify pass** — testes novos + suíte v1 (`agent_chat_transports`, `agent_chat_hub`, `nrv_chat_wait`) PASS.
-- [ ] **Step 5: Commit** — `git add src/api_agent_chat.rs src/db/agent_chat.rs tests/agent_chat_stream_ws.rs && git commit -m "feat(agent-chat): handshake proto2 com replay e synced"`.
+- [ ] **Step 1: Write failing tests (connect)** — connect `?proto=2&since=2` recebe hello com snapshot, replay dos ids >2 em ordem, `synced` com mesmo `last_id` do hello, depois live; canal vazio: `oldest_id=0`, `truncated=false`, `synced` imediato; convenções `id`/`from`: hello `id=last_id, from=<nome>`, synced `id=last_id, from="server"`, pong pós-ping `id=<last_id do canal>`; connect proto2 com `?token=` na query → 401 `unauthorized` mesmo com header válido (o extrator `WsAuth` roda antes do upgrade, agora com `WsQuery` maior); cliente v1 no mesmo canal não recebe `synced`/`presence` (Review Focus).
+- [ ] **Step 2: Write failing tests (replay longo/truncado)** — replay **não** herda o teto de 200 do history v1: semear 250 msgs e `since=0` recebe as 250 em ordem com `synced.last_id=250`; `since` abaixo do retido mais antigo responde truncado (`hello.truncated=true`, `oldest_id` correto) — semear com teto reduzido via `AgentChatConfig { max_msgs_per_channel: 5, .. }` no hub de teste, nunca depender do default de 500; ack gravado > `last_id` idem, nunca `gap` em loop.
+- [ ] **Step 3: Run to verify fail** — FAIL (frames proto2 ausentes).
+- [ ] **Step 4: Implement** — inscrever broadcast antes do replay (ordem atual em `get_ws`); snapshot `last_id` no momento do replay; live filtrado por posição da conexão; `since` ausente resolve para `get_ack` (0 se nenhum); ack gravado > `last_id` → replay do retido mais antigo com `truncated=true`; `since > last_id` explícito → `error/gap` + close.
+- [ ] **Step 5: Run to verify pass** — testes novos + suíte v1 (`agent_chat_transports`, `agent_chat_hub`, `nrv_chat_wait`) PASS.
+- [ ] **Step 6: Commit** — `git add src/api_agent_chat.rs src/db/agent_chat.rs tests/agent_chat_stream_ws.rs && git commit -m "feat(agent-chat): handshake proto2 com replay e synced"`.
 
 ### Task 3: Frames `ack`, `msg` com `to`, presence proto2 e conexão exclusiva
 
@@ -75,11 +76,13 @@
 - Consumes: Task 1 (`set_ack`/`get_ack`/`last_id`), Task 2 (posição da conexão).
 - Produces: `ack` monotônico com `invalid_ack` se `id > last_id`; `presence` com snapshot pós-`synced` só para proto2; segunda conexão proto2 com mesmo nome fecha a primeira com `error/duplicate_connection`.
 
-- [ ] **Step 1: Write failing tests** — ack válido grava e resume nova conexão sem `since` a partir dele; ack regressivo ignorado; ack futuro (`id > last_id`, com `last_id` lido da Task 1) = `invalid_ack` sem gravar; `msg` com `to` inválido = `invalid_message` e nada persistido; com `to` válido, payload persistido carrega `to` e todos recebem; presence snapshot não inclui o próprio nome; **isolamento v1 da presence**: cliente v1 no mesmo canal não recebe nenhum frame `presence`/`synced` enquanto peer proto2 conecta e muda de estado; duplicada fecha a anterior (Review Focus).
-- [ ] **Step 2: Run to verify fail** — FAIL.
-- [ ] **Step 3: Implement** — tratar `ack`/`presence` no loop WS; validar `to` com o mesmo `valid_token`. **Kick com dono definido:** `AgentChatHub` (não `get_ws`) é dono do registry proto2 — `HubInner` ganha `Mutex<HashMap<(channel, name), Proto2Peer>>` onde `Proto2Peer { state: PresenceState, tx: mpsc::Sender<Control>, token: u64 }` e `Control::Kick` é canal `mpsc` de capacidade 1. `get_ws` proto2 registra com token novo; se já houver peer, envia `Kick` ao anterior (o loop `select!` dele recebe, emite `error/duplicate_connection` e encerra); ao sair, remove o registro **somente se o token for o seu**. Broadcast de presence somente para sockets proto2; snapshot pós-`synced` lê o mesmo registry.
-- [ ] **Step 4: Run to verify pass** — testes novos + regressão v1 PASS.
-- [ ] **Step 5: Commit** — `git add src/api_agent_chat.rs src/agent_chat.rs tests/agent_chat_stream_ws.rs && git commit -m "feat(agent-chat): ack, presence proto2 e conexão exclusiva por nome"`.
+- [ ] **Step 1: Write failing tests (ack e `to`)** — ack válido grava e resume nova conexão sem `since` a partir dele; ack regressivo ignorado; ack futuro (`id > last_id`, com `last_id` lido da Task 1) = `invalid_ack` sem gravar; `msg` com `to` inválido = `invalid_message` e nada persistido; com `to` válido, payload persistido carrega `to` e todos recebem.
+- [ ] **Step 2: Write failing tests (presence e duplicada)** — presence snapshot não inclui o próprio nome; **isolamento v1 da presence**: cliente v1 no mesmo canal não recebe nenhum frame `presence`/`synced` enquanto peer proto2 conecta e muda de estado; duplicada fecha a anterior (Review Focus).
+- [ ] **Step 3: Run to verify fail** — FAIL.
+- [ ] **Step 4: Implement (ack/`to`)** — tratar `ack` no loop WS com monotonicidade contra `last_id`; validar `to` com o mesmo `valid_token` e persistir `{"text":..., "to":...}`.
+- [ ] **Step 5: Implement (presence/kick)** — **registry com dono definido:** `AgentChatHub` (não `get_ws`) é dono do registry proto2 — `HubInner` ganha `Mutex<HashMap<(channel, name), Proto2Peer>>` onde `Proto2Peer { state: PresenceState, tx: mpsc::Sender<Control>, token: u64 }` e `Control::Kick` é canal `mpsc` de capacidade 1. `get_ws` proto2 registra com token novo; se já houver peer, envia `Kick` ao anterior (o loop `select!` dele recebe, emite `error/duplicate_connection` e encerra); ao sair, remove o registro **somente se o token for o seu**. Broadcast de presence somente para sockets proto2; snapshot pós-`synced` lê o mesmo registry.
+- [ ] **Step 6: Run to verify pass** — testes novos + regressão v1 PASS.
+- [ ] **Step 7: Commit** — `git add src/api_agent_chat.rs src/agent_chat.rs tests/agent_chat_stream_ws.rs && git commit -m "feat(agent-chat): ack, presence proto2 e conexão exclusiva por nome"`.
 
 ### Task 4: Catch-up pós-lag proto2
 
@@ -87,11 +90,12 @@
 - Modify: `src/api_agent_chat.rs` (ramo `Lagged`: proto2 faz catch-up; v1 mantém comportamento atual)
 - Test: `tests/agent_chat_stream_ws.rs` (estender, reusando o atraso injetado do canal `lagtest`)
 
-- [ ] **Step 1: Write failing test** — consumidor proto2 lento durante rajada + `:memory:`/DB temporário recebe todos os ids em ordem via catch-up e termina em `synced`, sem `limit_exceeded`; lag **durante o replay inicial** (rajada >256 msgs enquanto o replay ainda sai) segue o mesmo catch-up e emite `synced` ao final, ordem intacta; trecho apagado pela retenção volta com `truncated=true` no `synced` final.
-- [ ] **Step 2: Run to verify fail** — FAIL (hoje só o erro silencioso).
-- [ ] **Step 3: Implement** — no `Lagged`, reler DB de `(posição da conexão, last_id]` ascendente reutilizando a query da Task 2, reemitir, fechar com `synced`; repetir enquanto houver progresso; se `oldest_id` atual > posição+1, marcar `truncated=true`.
-- [ ] **Step 4: Run to verify pass** — teste novo + `lagtest` existente PASS.
-- [ ] **Step 5: Commit** — `git add src/api_agent_chat.rs tests/agent_chat_stream_ws.rs && git commit -m "feat(agent-chat): catch-up pós-lag sem perda silenciosa no proto2"`.
+- [ ] **Step 1: Write failing test (lag em live)** — consumidor proto2 lento durante rajada + DB temporário recebe todos os ids em ordem via catch-up e termina em `synced`, sem `limit_exceeded`.
+- [ ] **Step 2: Write failing tests (lag no replay + truncado)** — lag **durante o replay inicial** (rajada >256 msgs enquanto o replay ainda sai) segue o mesmo catch-up e emite `synced` ao final, ordem intacta; trecho apagado pela retenção volta com `truncated=true` no `synced` final — hub de teste com `AgentChatConfig { max_msgs_per_channel: 5, .. }` para o cenário truncado ser determinístico (o default de 500 com rajada de 300 do `lagtest` não truncaria nunca).
+- [ ] **Step 3: Run to verify fail** — FAIL (hoje só o erro silencioso).
+- [ ] **Step 4: Implement** — no `Lagged`, reler DB de `(posição da conexão, last_id]` ascendente reutilizando a query da Task 2, reemitir, fechar com `synced`; repetir enquanto houver progresso; se `oldest_id` atual > posição+1, marcar `truncated=true`.
+- [ ] **Step 5: Run to verify pass** — testes novos + `lagtest` existente PASS.
+- [ ] **Step 6: Commit** — `git add src/api_agent_chat.rs tests/agent_chat_stream_ws.rs && git commit -m "feat(agent-chat): catch-up pós-lag sem perda silenciosa no proto2"`.
 
 ### Task 5: CLI `chat stream` e `send --to`
 
@@ -101,9 +105,9 @@
 - Test: `tests/nrv_chat_stream.rs` (criar, contra hub sob demanda como nos testes existentes)
 
 **Interfaces:**
-- Produces: `nrv chat stream <canal> --name N [--since ID] [--json] [--ack]` — imprime frames server→client como NDJSON; com `--ack`, repassa linhas `{"type":"ack","id":N}` do stdin. Exit codes na família do `wait`: 0 close limpo, 3 config, 4 rede/gap, 1 protocolo.
+- Produces: `nrv chat stream <canal> --name N [--since ID] [--json] [--ack]` — imprime frames server→client como NDJSON; com `--ack`, repassa linhas `{"type":"ack","id":N}` do stdin. Exit codes: 0 close limpo, 3 config, 4 rede/gap, 1 protocolo. O código 5 (timeout sem mensagem) existe só no `wait` e **não** faz parte desta família — `stream` não tem timeout de ociosidade.
 
-- [ ] **Step 1: Write failing tests** — stream recebe hello/replay/synced/msg como NDJSON; `--ack` grava cursor (nova conexão sem `since` retoma); `send --to w1` persiste payload com `to`.
+- [ ] **Step 1: Write failing tests** — stream recebe hello/replay/synced/msg como NDJSON; `--ack` grava cursor (nova conexão sem `since` retoma); `send --to w1` persiste payload com `to`; exit codes: `gap` do servidor → processo sai 4, close limpo → sai 0.
 - [ ] **Step 2: Run to verify fail** — FAIL (subcomando ausente).
 - [ ] **Step 3: Implement** — conectar com `proto=2`, thread stdin→WS só com `--ack`, loop de leitura imprimindo cada frame; close limpo em EOF do stdin quando `--ack` (sem `--ack`, roda até sinal/close do servidor).
 - [ ] **Step 4: Run to verify pass** — `cargo test --test nrv_chat_stream --test nrv_chat_wait --test nrv_chat_contract` PASS; suíte completa `cargo test` PASS.
@@ -112,9 +116,9 @@
 ### Task 6: Fixtures douradas e gate final
 
 **Files:**
-- Create: `docs/superpowers/specs/agent-chat-stream-fixtures.json` (sequências canônicas hello/replay/synced/presence/ack/error da spec, copiadas dela)
+- Create: `docs/superpowers/specs/agent-chat-stream-fixtures.json` (sequências canônicas por cenário, **derivadas das regras da spec**; a spec traz só 2 frames de exemplo — `synced` e `presence` — que servem de semente, o restante é montado a partir do contrato)
 - Modify: `TODO.md` (itens proto2 → done com provas)
 
-- [ ] **Step 1:** Registrar fixtures literais no JSON (uma sequência por cenário: connect limpo, resume por ack, truncated, gap, duplicate).
+- [ ] **Step 1:** Registrar fixtures literais no JSON (uma sequência por cenário: connect limpo, resume por ack, truncated, gap, duplicate), cada frame com as convenções `id`/`from` da spec; conferir divergências contra os testes das Tasks 2–4 e corrigir a fixture, nunca o teste verde.
 - [ ] **Step 2:** `cargo test` completo + `cargo fmt --check` nos arquivos tocados PASS.
 - [ ] **Step 3: Commit** — `git add docs/superpowers/specs/agent-chat-stream-fixtures.json TODO.md && git commit -m "docs(agent-chat): fixtures proto2 e TODO atualizado"`.
