@@ -792,7 +792,10 @@ async fn stream_channel(
             // Silêncio antes do `synced` é falta de rede do handshake, não
             // frame inválido: exit 4 (o mesmo de gap/invalid_ack).
             Err(_) => {
-                return Err(chat_error(4, "handshake proto2 incompleto: timeout esperando synced"));
+                return Err(chat_error(
+                    4,
+                    "handshake proto2 incompleto: timeout esperando synced",
+                ));
             }
         };
         match event {

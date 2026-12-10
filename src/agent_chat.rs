@@ -676,8 +676,14 @@ mod tests {
         // em sequência. O sinal é coalescido e o slot guarda o estado final.
         assert!(matches!(w1.presence_rx.try_recv(), Ok(Control::Presence)));
         assert!(w1.take_presence().expect("online").contains("\"online\""));
-        assert!(hub.set_presence("geral", "w2", w2.token, PresenceState::Busy).await);
-        assert!(hub.set_presence("geral", "w2", w2.token, PresenceState::Idle).await);
+        assert!(
+            hub.set_presence("geral", "w2", w2.token, PresenceState::Busy)
+                .await
+        );
+        assert!(
+            hub.set_presence("geral", "w2", w2.token, PresenceState::Idle)
+                .await
+        );
 
         assert!(matches!(w1.presence_rx.try_recv(), Ok(Control::Presence)));
         assert!(
@@ -749,7 +755,10 @@ mod tests {
     #[tokio::test]
     async fn same_identity_replaces_connection_before_limit() {
         let (_dir, hub, _store) = hub_with_limit(1).await;
-        let _first = hub.connect("geral", "agent").await.expect("primeira conexão");
+        let _first = hub
+            .connect("geral", "agent")
+            .await
+            .expect("primeira conexão");
         let mut registration = hub.register_proto2("geral", "agent").await;
 
         let second = hub.connect_for_proto2("geral", "agent").await;

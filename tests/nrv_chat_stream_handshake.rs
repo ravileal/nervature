@@ -85,7 +85,9 @@ async fn fake_hub(scenario: Scenario) -> (String, tokio::task::JoinHandle<()>) {
         .expect("bind do hub falso");
     let addr = listener.local_addr().expect("addr");
     let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve do hub falso");
+        axum::serve(listener, app)
+            .await
+            .expect("serve do hub falso");
     });
     (format!("http://{addr}"), handle)
 }
