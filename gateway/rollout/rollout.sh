@@ -83,18 +83,35 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/gw-rollout.XXXXXX")" || die "mktemp falhou"
 trap 'rm -rf "$TMP"' EXIT
 
 # --- 1. Alvos: uma fonte so (targets.anime2.json) vira env do compose. ----------
-python3 - "$TARGETS_FILE" "$TMP/targets.sh" "$TMP/gateway-targets.json" <<'PY' || die "targets invalido"
+python3 - "$TARGETS_FILE" "$TMP/targets.sh" "$TMP/gateway-targets.json" "$ONLY" "$ALL" <<'PY' || die "targets invalido"
 import json
 import shlex
 import sys
 
 path, shell_out, targets_out = sys.argv[1], sys.argv[2], sys.argv[3]
+only, all_flag = sys.argv[4], sys.argv[5]
 with open(path, encoding="utf-8") as fh:
     doc = json.load(fh)
 
 targets = doc.get("targets") or []
 if not targets:
     raise SystemExit("targets vazio")
+
+# M2: so alvo explicitamente confirmed=true pode receber o rollout, tanto em
+# --only quanto em --all. Recusa aqui, antes de qualquer chamada ao docker.
+if only:
+    selected = [t for t in targets if str(t["service"]) == only]
+elif all_flag == "1":
+    selected = list(targets)
+else:
+    selected = []
+unconfirmed = [str(t["service"]) for t in selected if t.get("confirmed") is not True]
+if unconfirmed:
+    raise SystemExit(
+        "alvo nao confirmado: %s (confirmed != true); rollout recusado. "
+        "Confirme o alvo no JSON ou use --only em alvo confirmado."
+        % ", ".join(unconfirmed)
+    )
 
 def key(service):
     return service.upper().replace("-", "_")
@@ -164,6 +181,19 @@ for svc in $TARGET_SERVICES; do
   done
 done
 
+# --- 1b. Span ingest: token e endpoint resolvidos aqui, fora de log/URL. ------
+# Precedencia: MESH_TOKEN do ambiente; senao o arquivo do hub (0600 na origem).
+# Sem token o span tomaria 401 no hub real, entao o rollout falha fechado.
+GATEWAY_INGEST_URL="${GATEWAY_INGEST_URL:-http://172.23.0.2:8095/trace/spans/ingest}"
+MESH_TOKEN_FILE="${MESH_TOKEN_FILE:-/home/ravi/.config/event-hub/mesh-token}"
+if [ -z "${MESH_TOKEN:-}" ] && [ -r "$MESH_TOKEN_FILE" ]; then
+  MESH_TOKEN="$(tr -d '\r\n' < "$MESH_TOKEN_FILE")"
+fi
+[ -n "${MESH_TOKEN:-}" ] ||
+  die "MESH_TOKEN ausente (defina MESH_TOKEN ou MESH_TOKEN_FILE=$MESH_TOKEN_FILE; sem ele o span toma 401)"
+export MESH_TOKEN GATEWAY_INGEST_URL
+info "span ingest url=$GATEWAY_INGEST_URL token_sha256=$(printf '%s' "$MESH_TOKEN" | sha256sum | cut -d' ' -f1)"
+
 # --- 2. Validacoes de intencao antes de tocar em qualquer coisa. ----------------
 if [ -n "$ONLY" ]; then
   case " $TARGET_SERVICES " in
@@ -200,6 +230,27 @@ for svc in $TARGET_SERVICES; do
     die "overlay sem route-init-${svc} (servico do alvo ausente no compose base?)"
 done
 grep -q "^  gateway:" "$TMP/merged.yml" || die "overlay sem servico gateway"
+
+# O token nunca pode ficar gravado no compose do stack: devolve o placeholder e
+# resolve no `up` a partir do ambiente exportado. Qualquer valor sobrevivente
+# aborta o rollout em vez de virar segredo em arquivo.
+python3 - "$TMP/merged.yml" "$MESH_TOKEN" <<'PY' || die "sanitizacao do token no compose falhou"
+import re
+import sys
+
+path, token = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as fh:
+    text = fh.read()
+text, count = re.subn(
+    r"(?m)^(\s*)MESH_TOKEN:.*$", r'\1MESH_TOKEN: "${MESH_TOKEN:-}"', text
+)
+if count != 1:
+    raise SystemExit("MESH_TOKEN renderizado %d vez(es), esperado 1" % count)
+if token and token in text:
+    raise SystemExit("token presente no compose renderizado")
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write(text)
+PY
 
 if [ -n "$ONLY" ]; then SELECTED="$ONLY"; else SELECTED="$TARGET_SERVICES"; fi
 info "plano only=[${ONLY:-}] apply=[$SELECTED] project=$TARGET_PROJECT network=$TARGET_NETWORK"

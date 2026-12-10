@@ -23,6 +23,17 @@ finish() { printf 'RESULT PASS=%d FAIL=%d\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ];
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/gw-f2-test.XXXXXX")"
 STACK="$TMP/stack"
 TARGETS_JSON="$TMP/targets.json"
+TOKEN_FILE="${MESH_TOKEN_FILE:-/home/ravi/.config/event-hub/mesh-token}"
+# Nunca apontar o GATEWAY_INGEST_URL da lane para o hub real: o sink local do
+# proprio proxy (127.0.0.1:18082) valida o token e nao sai do container.
+LANE_INGEST="${F2_INGEST_URL:-http://127.0.0.1:18082/trace/spans/ingest}"
+TOKEN=""
+TOKEN_SHA=""
+if [ -r "$TOKEN_FILE" ]; then
+  TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
+  [ -n "$TOKEN" ] && TOKEN_SHA="$(printf '%s' "$TOKEN" | sha256sum | cut -d' ' -f1)"
+fi
+export GATEWAY_INGEST_URL="$LANE_INGEST"
 
 purge() {
   docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null |
@@ -96,7 +107,27 @@ with urllib.request.urlopen("http://127.0.0.1:%s%s" % (sys.argv[1], sys.argv[2])
 
 rollout() {
   env NAME_PREFIX=gw-f2- GATEWAY_SRC="${F2_GATEWAY_SRC:-$ROOT/gateway}" \
-    bash "$ROOT/gateway/rollout/rollout.sh" --stack "$STACK" --targets "$TARGETS_JSON" "$@"
+    MESH_TOKEN_FILE="${MESH_TOKEN_FILE:-$TOKEN_FILE}" \
+    GATEWAY_INGEST_URL="${GATEWAY_INGEST_URL:-$LANE_INGEST}" \
+    bash "$ROOT/gateway/rollout/rollout.sh" --stack "$STACK" \
+    --targets "${TARGETS_FOR_CALL:-$TARGETS_JSON}" "$@"
+}
+
+ingest_probe() { # <token> -> INGEST_STATUS=<n>; token so via stdin, nunca argv
+  printf '%s' "$1" | timeout 45 docker exec -i "$GW_CID" python3 -c '
+import sys, urllib.request, urllib.error
+token = sys.stdin.read().strip()
+url = "http://127.0.0.1:%s/trace/spans/ingest" % sys.argv[1]
+req = urllib.request.Request(
+    url, data=b"{\"spans\":[]}",
+    headers={"Content-Type": "application/json", "x-mesh-token": token},
+    method="POST")
+try:
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        print("INGEST_STATUS=%d" % resp.status)
+except urllib.error.HTTPError as exc:
+    print("INGEST_STATUS=%d" % exc.code)
+' 18082 2>&1
 }
 
 rollback() {
@@ -278,6 +309,92 @@ http_in_netns "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 2 &&
 [ "$(net_admin_count)" -eq 0 ] &&
   pass "ANTES nenhum container com NET_ADMIN" || fail "ANTES NET_ADMIN inesperado"
 
+# --- 1b. M2: alvo nao confirmado nao executa, em --only e em --all. ------------
+UNCONFIRMED="$TMP/targets-unconfirmed.json"
+python3 - "$TARGETS_JSON" "$UNCONFIRMED" <<'PY'
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+for target in doc["targets"]:
+    if target["service"] == "nginx":
+        target["confirmed"] = False
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+PY
+
+M2_OK=1
+OUT_UNC="$(TARGETS_FOR_CALL="$UNCONFIRMED" rollout --only nginx --dry-run 2>&1)"
+RC=$?
+[ "$RC" -ne 0 ] || M2_OK=0
+printf '%s\n' "$OUT_UNC" | grep -q 'nao confirmado' || M2_OK=0
+printf '%s\n' "$OUT_UNC" | grep -q 'nginx' || M2_OK=0
+[ "$M2_OK" -eq 1 ] && pass "M2 --only recusa alvo confirmed!=true nomeando o alvo" ||
+  fail "M2 --only aceitou alvo nao confirmado ou nao nomeou o alvo"
+
+M2_OK=1
+OUT_UNC="$(TARGETS_FOR_CALL="$UNCONFIRMED" rollout --all --dry-run 2>&1)"
+RC=$?
+[ "$RC" -ne 0 ] || M2_OK=0
+printf '%s\n' "$OUT_UNC" | grep -q 'nao confirmado' || M2_OK=0
+printf '%s\n' "$OUT_UNC" | grep -q 'nginx' || M2_OK=0
+[ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] || M2_OK=0
+[ ! -f "$STACK/docker-compose.gateway.yml" ] || M2_OK=0
+[ "$M2_OK" -eq 1 ] && pass "M2 --all recusa alvo confirmed!=true sem criar artefato" ||
+  fail "M2 --all aceitou alvo nao confirmado"
+
+M2_OK=1
+OUT_UNC="$(TARGETS_FOR_CALL="$UNCONFIRMED" rollout --only translator --dry-run 2>&1)"
+RC=$?
+[ "$RC" -eq 0 ] || M2_OK=0
+printf '%s\n' "$OUT_UNC" | grep -q 'only=\[translator\]' || M2_OK=0
+[ "$M2_OK" -eq 1 ] && pass "M2 --only em alvo confirmado segue permitido" ||
+  fail "M2 --only em alvo confirmado foi recusado"
+
+# --- 1c. M3: MESH_TOKEN e GATEWAY_INGEST_URL resolvidos e fail-closed. --------
+M3_OK=1
+OUT_TOK="$(MESH_TOKEN= MESH_TOKEN_FILE="$TMP/sem-token" rollout --only translator --dry-run 2>&1)"
+RC=$?
+[ "$RC" -ne 0 ] || M3_OK=0
+printf '%s\n' "$OUT_TOK" | grep -q 'ROLLOUT_FAIL MESH_TOKEN' || M3_OK=0
+[ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] || M3_OK=0
+[ "$M3_OK" -eq 1 ] && pass "M3 sem token falha fechado antes de tocar em container" ||
+  fail "M3 rodou sem MESH_TOKEN"
+
+if [ -n "$TOKEN_SHA" ]; then
+  M3_OK=1
+  OUT_TOK="$(MESH_TOKEN= MESH_TOKEN_FILE="$TOKEN_FILE" rollout --only translator --dry-run 2>&1)"
+  RC=$?
+  [ "$RC" -eq 0 ] || M3_OK=0
+  printf '%s\n' "$OUT_TOK" | grep -q "token_sha256=$TOKEN_SHA" || M3_OK=0
+  printf '%s\n' "$OUT_TOK" | grep -qF -- "$TOKEN" && M3_OK=0
+  [ "$M3_OK" -eq 1 ] && pass "M3 token do arquivo resolvido (sha256 no log, valor ausente)" ||
+    fail "M3 token do arquivo nao resolvido ou vazou no log"
+else
+  fail "M3 token do hub indisponivel em $TOKEN_FILE (medicao falhou)"
+fi
+
+DUMMY_TOKEN="lane-token-$$"
+M3_OK=1
+OUT_TOK="$(MESH_TOKEN="$DUMMY_TOKEN" MESH_TOKEN_FILE="$TMP/sem-token" rollout --only translator --dry-run 2>&1)"
+RC=$?
+[ "$RC" -eq 0 ] || M3_OK=0
+printf '%s\n' "$OUT_TOK" | grep -q "token_sha256=$(printf '%s' "$DUMMY_TOKEN" | sha256sum | cut -d' ' -f1)" || M3_OK=0
+printf '%s\n' "$OUT_TOK" | grep -qF -- "$DUMMY_TOKEN" && M3_OK=0
+[ "$M3_OK" -eq 1 ] && pass "M3 MESH_TOKEN do ambiente tem precedencia sobre o arquivo" ||
+  fail "M3 token do ambiente nao usado"
+
+M3_OK=1
+OUT_URL="$(env -u GATEWAY_INGEST_URL MESH_TOKEN_FILE="$TOKEN_FILE" \
+  bash "$ROOT/gateway/rollout/rollout.sh" --stack "$STACK" --targets "$TARGETS_JSON" \
+  --only translator --dry-run 2>&1)"
+RC=$?
+[ "$RC" -eq 0 ] || M3_OK=0
+printf '%s\n' "$OUT_URL" | grep -q 'url=http://172.23.0.2:8095/trace/spans/ingest' || M3_OK=0
+[ "$M3_OK" -eq 1 ] && pass "M3 GATEWAY_INGEST_URL default aponta para o hub real" ||
+  fail "M3 default do GATEWAY_INGEST_URL errado"
+
 # --- 2. DURANTE: rollout em 1 alvo, health via VIP antes de ampliar. -----------
 OUT_ROLLOUT="$(rollout --only translator 2>&1)"
 RC=$?
@@ -301,6 +418,32 @@ PY
 [ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] && pass "DURANTE gateway rodando" || fail "DURANTE gateway nao subiu"
 dcr logs --no-color gateway 2>&1 | grep -q 'READY hub proxy' &&
   pass "DURANTE gateway READY" || fail "DURANTE gateway sem READY"
+
+GW_CID="$(dcr ps -q gateway 2>/dev/null | head -1)"
+GW_ENV="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$GW_CID" 2>/dev/null)"
+M3_OK=1
+[ -n "$GW_CID" ] || M3_OK=0
+[ -n "$TOKEN_SHA" ] || M3_OK=0
+[ "$(printf '%s' "$(printf '%s\n' "$GW_ENV" | sed -n 's/^MESH_TOKEN=//p' | head -1)" | sha256sum | cut -d' ' -f1)" = "$TOKEN_SHA" ] || M3_OK=0
+[ "$(printf '%s\n' "$GW_ENV" | sed -n 's/^INGEST_URL=//p' | head -1)" = "$LANE_INGEST" ] || M3_OK=0
+[ "$M3_OK" -eq 1 ] && pass "M3 gateway com token do hub (sha256) e INGEST_URL da lane" ||
+  fail "M3 gateway sem token do hub ou INGEST_URL errado"
+
+M3_OK=1
+[ -f "$STACK/docker-compose.gateway.yml" ] || M3_OK=0
+grep -qF 'MESH_TOKEN: "${MESH_TOKEN:-}"' "$STACK/docker-compose.gateway.yml" || M3_OK=0
+if [ -n "$TOKEN" ] && grep -qF -- "$TOKEN" "$STACK/docker-compose.gateway.yml"; then M3_OK=0; fi
+[ "$M3_OK" -eq 1 ] && pass "M3 compose gerado guarda placeholder, nao o token" ||
+  fail "M3 token gravado no compose ou placeholder ausente"
+
+OUT_ING="$(ingest_probe "$TOKEN")"
+printf '%s\n' "$OUT_ING" | grep -q 'INGEST_STATUS=200' &&
+  pass "M3 POST /trace/spans/ingest com token do hub -> 200" ||
+  fail "M3 POST com token correto nao retornou 200 ($OUT_ING)"
+OUT_ING="$(ingest_probe "lane-wrong-token-$$")"
+printf '%s\n' "$OUT_ING" | grep -q 'INGEST_STATUS=401' &&
+  pass "M3 POST com token errado -> 401" ||
+  fail "M3 POST com token errado nao retornou 401"
 
 route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR"
 rrc=$?

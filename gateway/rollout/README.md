@@ -38,6 +38,16 @@ As duas linhas marcadas **confirmar-com-operador** so podem ser verificadas
 batendo no servico real; o rollout nao faz isso enquanto nao houver autorizacao
 explicita. O teste sintetico usa `health_path`/`health_accept` do mesmo JSON.
 
+## Gate de alvos confirmados
+
+O campo `confirmed` do `targets.anime2.json` e o unico autorizador de execucao:
+`--only <alvo>` e `--all` recusam qualquer alvo selecionado com `confirmed`
+diferente de `true`, com `alvo nao confirmado: <nome>` antes de qualquer chamada
+ao docker. `--only` em alvo confirmado segue permitido mesmo com outros nao
+confirmados no mesmo arquivo. Hoje `translator` e `anime-tracker` estao
+confirmados; `nginx` e `transmission` nao, entao `--all` fica bloqueado por
+desenho ate o operador confirmar cada um.
+
 ## Contrato com a F1
 
 O gateway consome `GATEWAY_TARGETS` como JSON:
@@ -54,6 +64,25 @@ O gateway consome `GATEWAY_TARGETS` como JSON:
 
 O compose nao sobe os alvos: `rollout.sh` usa `up -d --no-deps gateway` e
 `up -d --no-deps route-init-<alvo>`, entao nenhum container real e recriado.
+
+## Span ingest: token e endpoint
+
+O gateway posta o span no hub com o header `x-mesh-token`. O `rollout.sh`
+resolve as duas variaveis antes de renderizar o compose:
+
+- `MESH_TOKEN`: usa o valor do ambiente; se vazio, le
+  `MESH_TOKEN_FILE` (default `/home/ravi/.config/event-hub/mesh-token`). Sem
+  token o rollout falha fechado (`ROLLOUT_FAIL MESH_TOKEN`), porque o span
+  tomaria 401 no hub real e o criterio de aceite do rollout depende dele.
+- `GATEWAY_INGEST_URL`: default
+  `http://172.23.0.2:8095/trace/spans/ingest` (ingest do hub do anime2).
+
+O log do rollout mostra so `token_sha256=<hex>`; o valor nunca e impresso. O
+compose renderizado tambem nao guarda o token: a linha volta para
+`${MESH_TOKEN:-}` e o valor entra no `up` a partir do ambiente. Se o token
+sobreviver no arquivo gerado, o rollout aborta em vez de gravar segredo.
+O teste sintetico aponta `GATEWAY_INGEST_URL` para o sink local do proprio proxy
+(`127.0.0.1:18082`) e nunca faz POST no ingest real.
 
 ## Uso
 
@@ -125,6 +154,12 @@ exigir 4/4 automaticamente.
 em `gw-f2-*` (`172.31/172.32`), nunca em `anime2_*`. Cobre:
 
 - ANTES: direto nos alvos, sem gateway, sem rota, sem NET_ADMIN, VIP inacessivel;
+- M2: `--only` e `--all` recusam alvo `confirmed != true` nomeando o alvo e sem
+  criar artefato; `--only` em alvo confirmado segue permitido;
+- M3: sem token falha fechado antes de container; token do arquivo e do ambiente
+  com `token_sha256` no log e valor ausente; `INGEST_URL` default do hub e da
+  lane no gateway; compose gerado com placeholder, sem o token; POST no sink
+  com token do hub -> 200 e com token errado -> 401;
 - DURANTE (`--only translator`): rota so no alvo aplicado, health via VIP 200,
   alvos nao aplicados sem rota e sem sidecar, alvos/hub com o mesmo container id;
 - gate: ampliacao sem health bloqueia antes do proximo alvo;
@@ -132,7 +167,21 @@ em `gw-f2-*` (`172.31/172.32`), nunca em `anime2_*`. Cobre:
   containers e nft, mantem alvos com o mesmo id e remove o marker;
 - residuos: nenhum container `gw-f2-*`, rede removida, `anime2-*` intacto.
 
-Saida: `PASS n FAIL m` e exit code 0 so com `FAIL=0`.
+Saida: `PASS n FAIL m` e exit code 0 so com `FAIL=0`. Medido em 2026-12-10:
+`RESULT PASS=58 FAIL=0` EXIT=0 com o proxy do repo em duas execucoes limpas;
+`RESULT PASS=56 FAIL=0` cross-lane com o proxy generalizado da F1 (o ramo da F1
+prova 4/4 VIPs no lugar do gate bloqueado, por isso dois asserts a menos).
+
+## Ressalvas conhecidas
+
+- **M1 — nomes fixos na lane.** Teste e debug usam `gw-f2-rollout`/`gw-f2-net`/
+  `gw-f2-*`; duas execucoes simultaneas colidem. A lane e exclusiva: debug
+  concorrente precisa de projeto/rede/prefixo proprios.
+- **M4 — validacao do compose vem depois da mutacao.** O rollback restaura o
+  compose, remove containers e rotas e so entao roda `docker compose config -q`.
+  O fail-closed cobre backup ausente, vazio ou ilegivel, nao backup com conteudo
+  invalido: se o backup estiver corrompido, o stack fica parado e exige
+  restauracao manual do backup.
 
 ## Limites declarados
 
