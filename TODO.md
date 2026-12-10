@@ -446,6 +446,8 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 - [done] Step 5 — GREEN: `cargo test --test agent_chat_stream_ws` → 10 passed / 0 failed, EXIT=0; v1 `agent_chat_transports`+`agent_chat_hub`+`nrv_chat_wait` → 5+5+7 PASS, EXIT=0; suíte completa `cargo test` → 624 passed / 0 failed em 63 blocos, EXIT=0. Prova: `/tmp/opencode/task2-green.log`, `task2-v1.log`, `task2-full.log`.
 - [done] Step 6 — commit `feat(agent-chat): handshake proto2 com replay e synced` com os três paths do brief; relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/task-2-report.md`. Prova: `git show --stat`.
 
+- [done] Rodada 1 de fix (reviewer): truncamento derivado do próprio replay (`requested < last_id && (replay vazio || replay[0].id > requested+1)`) fecha a janela TOCTOU com `delete_excess`; `hello.since` passa a ser a posição efetiva (id anterior ao primeiro frame; `last_id` sem replay). Teste novo `proto2_retention_prune_during_handshake_is_declared_truncated` (atraso injetado só no canal `racesync` + poda no meio da janela) prova `truncated=true`, `since=6`, replay `[7,8]`. Achados 2/4/5 deferidos conforme o controller. Prova: 12/12 no arquivo proto2, v1 17/17, commit `b0a8c6d`.
+
 ## Regras das frentes
 
 - WS-only no chat de agentes: sem MCP, HTTP/SSE, `correlation_id` ou ack manual no caminho `wait` (proto2 com ack é exceção definida na spec de 2026-12-10). `nrv chat join >> arquivo` é convenção do harness, não da CLI; `wait` é o caminho nativo do agente; `live` fica para humano com TTY.
