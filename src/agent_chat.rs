@@ -4,10 +4,13 @@
 use crate::agent_chat_config::AgentChatConfig;
 use crate::db::agent_chat::AgentChatStore;
 use serde::Serialize;
+use serde_json::json;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::broadcast;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
 
 const MAX_TOKEN_BYTES: usize = 120;
 const MAX_TEXT_BYTES: usize = 8192;
@@ -80,6 +83,53 @@ pub fn validate_channel(channel: &str) -> Result<(), ChatError> {
     Ok(())
 }
 
+/// Estado declarado de um peer proto2. `Offline` só nasce no disconnect; o
+/// cliente declara apenas online/idle/busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenceState {
+    Online,
+    Idle,
+    Busy,
+    Offline,
+}
+
+impl PresenceState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Idle => "idle",
+            Self::Busy => "busy",
+            Self::Offline => "offline",
+        }
+    }
+
+    /// Estados aceitos do cliente; `offline` é exclusivo do servidor.
+    pub fn from_client(state: &str) -> Option<Self> {
+        match state {
+            "online" => Some(Self::Online),
+            "idle" => Some(Self::Idle),
+            "busy" => Some(Self::Busy),
+            _ => None,
+        }
+    }
+}
+
+/// Comando fora-da-banda do loop de um peer proto2.
+#[derive(Debug)]
+pub enum Control {
+    /// Outra conexão assumiu `(channel, name)`; o loop emite
+    /// `error/duplicate_connection` e encerra.
+    Kick,
+    /// Frame de presence já serializado para repassar ao socket.
+    Frame(String),
+}
+
+struct Proto2Peer {
+    state: PresenceState,
+    tx: mpsc::Sender<Control>,
+    token: u64,
+}
+
 struct ChannelState {
     connections: usize,
     tx: broadcast::Sender<AgentChatMessage>,
@@ -90,6 +140,44 @@ struct HubInner {
     max_connections: usize,
     max_msgs_per_channel: i64,
     channels: Mutex<HashMap<String, ChannelState>>,
+    /// Dono único do registry proto2 (nunca `get_ws`): `(channel, name)` vivo.
+    presence: Mutex<HashMap<(String, String), Proto2Peer>>,
+    /// Serializa commit→broadcast por canal: dois publishes concorrentes não
+    /// podem emitir o id maior antes do menor.
+    publish_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    next_token: AtomicU64,
+}
+
+/// Atraso injetado ONLY no canal `sendrace`, UMA vez, entre o commit e o
+/// broadcast do próximo publish. Simula deterministicamente a janela em que o
+/// primeiro publicador já commitou mas ainda não publicou, e outro publicador
+/// pode ultrapassá-lo.
+static PUBLISH_SEND_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+static PUBLISH_SEND_DELAY_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_publish_send_delay_once_for_tests(milliseconds: u64) {
+    PUBLISH_SEND_DELAY_MS.store(milliseconds, Ordering::SeqCst);
+    PUBLISH_SEND_DELAY_ARMED.store(milliseconds > 0, Ordering::SeqCst);
+}
+
+/// Frame de controle server→client no envelope de seis chaves. Fonte única da
+/// convenção `id`/`from` usada pelo hub (presence) e pelo endpoint WS.
+pub fn control_frame(
+    channel: &str,
+    from: &str,
+    kind: &str,
+    id: i64,
+    payload: serde_json::Value,
+) -> serde_json::Value {
+    json!({
+        "id": id,
+        "channel": channel,
+        "from": from,
+        "ts": crate::db::now(),
+        "type": kind,
+        "payload": payload,
+    })
 }
 
 #[derive(Clone)]
@@ -105,6 +193,9 @@ impl AgentChatHub {
                 max_connections: config.max_connections_per_channel,
                 max_msgs_per_channel: config.max_msgs_per_channel,
                 channels: Mutex::new(HashMap::new()),
+                presence: Mutex::new(HashMap::new()),
+                publish_locks: Mutex::new(HashMap::new()),
+                next_token: AtomicU64::new(1),
             }),
         }
     }
@@ -124,6 +215,23 @@ impl AgentChatHub {
             .channels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn presence_lock(&self) -> MutexGuard<'_, HashMap<(String, String), Proto2Peer>> {
+        self.inner
+            .presence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Lock de publicação do canal, mantido do commit até o broadcast.
+    fn publish_lock(&self, channel: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .inner
+            .publish_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.entry(channel.to_string()).or_default().clone()
     }
 
     pub async fn connect(&self, channel: &str, name: &str) -> Result<Connection, ChatError> {
@@ -153,12 +261,15 @@ impl AgentChatHub {
         })
     }
 
-    /// Persiste, faz broadcast APÓS o commit e devolve a mensagem com id/ts/from do servidor.
+    /// Persiste, faz broadcast APÓS o commit e devolve a mensagem com id/ts/from
+    /// do servidor. `to` é anotação (nunca filtro de entrega): validado como
+    /// token e gravado como `{"text":..., "to":...}`.
     pub async fn publish(
         &self,
         channel: &str,
         from: &str,
         text: &str,
+        to: Option<&str>,
     ) -> Result<AgentChatMessage, ChatError> {
         validate_channel(channel)?;
         validate_name(from)?;
@@ -168,6 +279,21 @@ impl AgentChatHub {
                 format!("texto de {} bytes passa o limite de {MAX_TEXT_BYTES}", text.len()),
             ));
         }
+        // `to` inválido nada persiste: valida antes da retenção e do INSERT.
+        if let Some(to) = to {
+            if !valid_token(to) {
+                return Err(invalid(
+                    "invalid_message",
+                    "to deve ser [a-z0-9._-] com 1 a 120 caracteres",
+                ));
+            }
+        }
+        // Commit e broadcast no mesmo lock por canal: o id N publicado é menor
+        // que qualquer id do próximo publicador, então o filtro live `id <= sent`
+        // nunca descarta uma mensagem que ainda vai chegar. O lock cobre também
+        // a retenção para manter a janela do insert fechada.
+        let publish_lock = self.publish_lock(channel);
+        let _publish_guard = publish_lock.lock().await;
         // DELETE por canal ANTES de inserir quando o teto estourar; outros canais intactos.
         self.inner
             .store
@@ -175,7 +301,10 @@ impl AgentChatHub {
             .await
             .map_err(|_| invalid("internal", "falha ao aplicar retenção"))?;
         let ts = crate::db::now();
-        let payload = serde_json::json!({ "text": text });
+        let payload = match to {
+            Some(to) => json!({ "text": text, "to": to }),
+            None => json!({ "text": text }),
+        };
         let id = self
             .inner
             .store
@@ -191,6 +320,12 @@ impl AgentChatHub {
             kind: "msg".to_string(),
             payload,
         };
+        if channel == "sendrace" && PUBLISH_SEND_DELAY_ARMED.swap(false, Ordering::SeqCst) {
+            let delay = PUBLISH_SEND_DELAY_MS.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
         let tx = self
             .lock()
             .entry(channel.to_string())
@@ -202,6 +337,159 @@ impl AgentChatHub {
             .clone();
         let _ = tx.send(message.clone());
         Ok(message)
+    }
+
+    /// Registra o peer proto2 como dono de `(channel, name)`. Se já houver um
+    /// dono, ele recebe `Kick` e o novo token assume; a remoção do antigo só
+    /// acontece se o token ainda for o dele.
+    pub async fn register_proto2(
+        &self,
+        channel: &str,
+        name: &str,
+        tx: mpsc::Sender<Control>,
+    ) -> u64 {
+        let token = self.inner.next_token.fetch_add(1, Ordering::Relaxed);
+        let previous = {
+            let mut registry = self.presence_lock();
+            registry.insert(
+                (channel.to_string(), name.to_string()),
+                Proto2Peer {
+                    state: PresenceState::Online,
+                    tx,
+                    token,
+                },
+            )
+        };
+        if let Some(previous) = previous {
+            // Capacidade 1: não pode ficar preso atrás de um peer com o socket
+            // travado, mas dá tempo do loop dele drenar uma presence pendente.
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), previous.tx.send(Control::Kick))
+                    .await;
+        }
+        self.broadcast_presence(channel, name, PresenceState::Online)
+            .await;
+        token
+    }
+
+    /// Atualiza o estado do peer se o token ainda for o dono. Devolve se mudou.
+    pub async fn set_presence(
+        &self,
+        channel: &str,
+        name: &str,
+        token: u64,
+        state: PresenceState,
+    ) -> bool {
+        let changed = {
+            let mut registry = self.presence_lock();
+            match registry.get_mut(&(channel.to_string(), name.to_string())) {
+                Some(peer) if peer.token == token && peer.state != state => {
+                    peer.state = state;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.broadcast_presence(channel, name, state).await;
+        }
+        changed
+    }
+
+    /// Remove o peer somente se o token ainda for o dele; se removeu, anuncia
+    /// `offline` aos demais. O kick da duplicada não remove o novo dono.
+    pub async fn unregister_proto2(&self, channel: &str, name: &str, token: u64) {
+        let removed = {
+            let mut registry = self.presence_lock();
+            let key = (channel.to_string(), name.to_string());
+            if registry.get(&key).is_some_and(|peer| peer.token == token) {
+                registry.remove(&key);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.broadcast_presence(channel, name, PresenceState::Offline)
+                .await;
+        }
+    }
+
+    /// Snapshot pós-`synced`: peers proto2 do canal, exceto o próprio, em ordem
+    /// estável de nome.
+    pub fn presence_snapshot(&self, channel: &str, exclude: &str) -> Vec<(String, PresenceState)> {
+        let registry = self.presence_lock();
+        let mut peers: Vec<(String, PresenceState)> = registry
+            .iter()
+            .filter(|((peer_channel, peer_name), _)| {
+                peer_channel == channel && peer_name != exclude
+            })
+            .map(|((_, peer_name), peer)| (peer_name.clone(), peer.state))
+            .collect();
+        peers.sort_by(|left, right| left.0.cmp(&right.0));
+        peers
+    }
+
+    /// Persiste o ack com monotonicidade: `id <=` o já gravado é ignorado e
+    /// `id > last_id` é `invalid_ack` sem gravar nada.
+    pub async fn ack(&self, channel: &str, name: &str, ack_id: i64) -> Result<(), ChatError> {
+        validate_channel(channel)?;
+        validate_name(name)?;
+        let last_id = self
+            .inner
+            .store
+            .last_id(channel)
+            .await
+            .map_err(|_| invalid("internal", "falha ao ler last_id"))?;
+        if ack_id > last_id {
+            return Err(invalid(
+                "invalid_ack",
+                format!("ack {ack_id} passa o last_id {last_id} do canal"),
+            ));
+        }
+        let stored = self
+            .inner
+            .store
+            .get_ack(channel, name)
+            .await
+            .map_err(|_| invalid("internal", "falha ao ler ack"))?;
+        if ack_id <= stored {
+            return Ok(());
+        }
+        self.inner
+            .store
+            .set_ack(channel, name, ack_id)
+            .await
+            .map_err(|_| invalid("internal", "falha ao gravar ack"))?;
+        Ok(())
+    }
+
+    /// Presence só vai para sockets proto2 registrados (nunca para o próprio
+    /// sujeito). Capacidade 1 por peer: presença é estado declarado, best-effort,
+    /// e jamais pode travar o loop de outro peer.
+    async fn broadcast_presence(&self, channel: &str, subject: &str, state: PresenceState) {
+        let id = self.inner.store.last_id(channel).await.unwrap_or(0);
+        let frame = control_frame(
+            channel,
+            subject,
+            "presence",
+            id,
+            json!({ "name": subject, "state": state.as_str() }),
+        )
+        .to_string();
+        let targets: Vec<mpsc::Sender<Control>> = {
+            let registry = self.presence_lock();
+            registry
+                .iter()
+                .filter(|((peer_channel, peer_name), _)| {
+                    peer_channel == channel && peer_name != subject
+                })
+                .map(|(_, peer)| peer.tx.clone())
+                .collect()
+        };
+        for tx in targets {
+            let _ = tx.try_send(Control::Frame(frame.clone()));
+        }
     }
 }
 

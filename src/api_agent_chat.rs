@@ -17,7 +17,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tracing::info;
 
-use crate::agent_chat::{validate_channel, AgentChatHub, ChatError};
+use crate::agent_chat::{
+    control_frame, validate_channel, AgentChatHub, ChatError, Control, PresenceState,
+};
 use crate::agent_chat_config::AgentChatConfig;
 use crate::api::{require_mesh_token, AppState};
 use crate::db::agent_chat::AgentChatStore;
@@ -252,16 +254,10 @@ fn stored_value(message: crate::db::agent_chat::ChatMessage) -> Value {
     })
 }
 
-/// Mensagens de transporte (hello/pong/error) também têm as seis chaves.
+/// Mensagens de transporte (hello/pong/error/presence) também têm as seis
+/// chaves. A convenção fica em `agent_chat::control_frame` (fonte única).
 fn transport_message(channel: &str, from: &str, kind: &str, id: i64, payload: Value) -> Value {
-    json!({
-        "id": id,
-        "channel": channel,
-        "from": from,
-        "ts": crate::db::now(),
-        "type": kind,
-        "payload": payload,
-    })
+    control_frame(channel, from, kind, id, payload)
 }
 
 async fn get_ws(
@@ -390,6 +386,27 @@ async fn get_ws(
                     .await;
             }
         }
+        // Registry proto2: só depois do replay + `synced`, então um handshake
+        // que morre (gap/internal) nunca anuncia online/offline. O snapshot de
+        // presence sai daqui, pós-`synced` e sem o próprio nome.
+        let mut control_rx: Option<tokio::sync::mpsc::Receiver<Control>> = None;
+        let mut presence_token: Option<u64> = None;
+        if proto2 {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Control>(1);
+            control_rx = Some(rx);
+            presence_token = Some(hub.register_proto2(&channel, &name, tx).await);
+            let snapshot_id = store.last_id(&channel).await.unwrap_or(sent);
+            for (peer, state) in hub.presence_snapshot(&channel, &name) {
+                let frame = transport_message(
+                    &channel,
+                    &peer,
+                    "presence",
+                    snapshot_id,
+                    json!({ "name": peer, "state": state.as_str() }),
+                );
+                let _ = sink.send(Message::Text(frame.to_string().into())).await;
+            }
+        }
         let lag_delay_ms = if channel == "lagtest" {
             LAG_DELAY_MS.load(Ordering::SeqCst)
         } else {
@@ -418,11 +435,61 @@ async fn get_ws(
                                 let _ = sink.send(Message::Text(pong.to_string().into())).await;
                             }
                             Some("msg") => {
+                                // `to` é anotação; tipo errado não vira texto nem
+                                // persiste nada, então responde invalid_message.
+                                let to = match request.get("to") {
+                                    None => None,
+                                    Some(Value::String(value)) => Some(value.as_str()),
+                                    Some(_) => {
+                                        let message = transport_message(
+                                            &channel, &name, "error", 0,
+                                            json!({ "error": "invalid_message", "message": "to deve ser string [a-z0-9._-]" }),
+                                        );
+                                        let _ = sink.send(Message::Text(message.to_string().into())).await;
+                                        continue;
+                                    }
+                                };
                                 if let Some(text) = request.get("text").and_then(Value::as_str) {
-                                    if let Err(err) = hub.publish(&channel, &name, text).await {
+                                    if let Err(err) = hub.publish(&channel, &name, text, to).await {
                                         let message = transport_message(
                                             &channel, &name, "error", 0,
                                             json!({ "error": err.code, "message": "falha ao publicar" }),
+                                        );
+                                        let _ = sink.send(Message::Text(message.to_string().into())).await;
+                                    }
+                                }
+                            }
+                            // `ack` e `presence` só existem no proto2: v1 ignora
+                            // em silêncio como qualquer tipo desconhecido.
+                            Some("ack") if proto2 => {
+                                if let Some(ack_id) = request.get("id").and_then(Value::as_i64) {
+                                    if let Err(err) = hub.ack(&channel, &name, ack_id).await {
+                                        let detail = if err.code == "invalid_ack" {
+                                            err.message
+                                        } else {
+                                            "falha ao gravar ack".to_string()
+                                        };
+                                        let message = transport_message(
+                                            &channel, &name, "error", 0,
+                                            json!({ "error": err.code, "message": detail }),
+                                        );
+                                        let _ = sink.send(Message::Text(message.to_string().into())).await;
+                                    }
+                                }
+                            }
+                            Some("presence") if proto2 => {
+                                let state = request
+                                    .get("state")
+                                    .and_then(Value::as_str)
+                                    .and_then(PresenceState::from_client);
+                                match (state, presence_token) {
+                                    (Some(state), Some(token)) => {
+                                        hub.set_presence(&channel, &name, token, state).await;
+                                    }
+                                    _ => {
+                                        let message = transport_message(
+                                            &channel, &name, "error", 0,
+                                            json!({ "error": "invalid_message", "message": "state deve ser online|idle|busy" }),
                                         );
                                         let _ = sink.send(Message::Text(message.to_string().into())).await;
                                     }
@@ -471,7 +538,34 @@ async fn get_ws(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
+                // Controle fora-da-banda do registry proto2: kick da duplicada
+                // ou frame de presence já serializado pelo hub.
+                control = async {
+                    match control_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<Control>>().await,
+                    }
+                } => match control {
+                    Some(Control::Kick) => {
+                        let message = transport_message(
+                            &channel, &name, "error", 0,
+                            json!({ "error": "duplicate_connection", "message": "outra conexão proto2 assumiu este nome" }),
+                        );
+                        let _ = sink.send(Message::Text(message.to_string().into())).await;
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                    Some(Control::Frame(text)) => {
+                        let _ = sink.send(Message::Text(text.into())).await;
+                    }
+                    None => break,
+                },
             }
+        }
+        // Remoção condicionada ao token: uma conexão expulsa pela duplicada não
+        // pode apagar o registro do novo dono nem anunciar offline dele.
+        if let Some(token) = presence_token {
+            hub.unregister_proto2(&channel, &name, token).await;
         }
     })
 }

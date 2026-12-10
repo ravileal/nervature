@@ -5,7 +5,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -144,16 +144,32 @@ async fn connect_ws_with(app: &Router, channel: &str, query: &str) -> TcpStream 
     stream
 }
 
+fn proto2_query(name: &str, since: Option<i64>) -> String {
+    match since {
+        Some(id) => format!("name={name}&proto=2&since={id}"),
+        None => format!("name={name}&proto=2"),
+    }
+}
+
+async fn connect_proto2_as(
+    app: &Router,
+    channel: &str,
+    name: &str,
+    since: Option<i64>,
+) -> TcpStream {
+    connect_ws_with(app, channel, &proto2_query(name, since)).await
+}
+
 async fn connect_proto2(app: &Router, channel: &str, since: Option<i64>) -> TcpStream {
-    let query = match since {
-        Some(id) => format!("name=agent&proto=2&since={id}"),
-        None => "name=agent&proto=2".to_string(),
-    };
-    connect_ws_with(app, channel, &query).await
+    connect_proto2_as(app, channel, "agent", since).await
+}
+
+async fn connect_v1_as(app: &Router, channel: &str, name: &str) -> TcpStream {
+    connect_ws_with(app, channel, &format!("name={name}&limit=50")).await
 }
 
 async fn connect_v1(app: &Router, channel: &str) -> TcpStream {
-    connect_ws_with(app, channel, "name=agent&limit=50").await
+    connect_v1_as(app, channel, "agent").await
 }
 
 async fn seed(store: &AgentChatStore, channel: &str, count: i64) {
@@ -182,7 +198,7 @@ async fn seed_with_cap(pool: &SqlitePool, channel: &str, count: usize, cap: i64)
         },
     );
     for index in 1..=count {
-        hub.publish(channel, "seed", &format!("m{index}"))
+        hub.publish(channel, "seed", &format!("m{index}"), None)
             .await
             .expect("seed via hub");
     }
@@ -209,6 +225,27 @@ async fn read_handshake(stream: &mut TcpStream, label: &str) -> (Value, Vec<i64>
 
 fn ascending(ids: &[i64]) -> bool {
     ids.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+async fn read_presence(stream: &mut TcpStream, label: &str) -> Value {
+    let frame = read_json(stream, label).await;
+    assert_eq!(
+        frame["type"], "presence",
+        "{label}: esperava frame presence: {frame}"
+    );
+    assert_exact_contract(&frame, label);
+    frame
+}
+
+/// Prova negativa: nada chega dentro da janela. Usada para isolar o cliente v1
+/// e para provar que o próprio peer não recebe eco da sua presence.
+async fn assert_silent(stream: &mut TcpStream, label: &str) {
+    match tokio::time::timeout(Duration::from_millis(400), read_ws_frame(stream)).await {
+        Err(_) => {}
+        Ok((opcode, text)) => {
+            panic!("{label}: frame inesperado (opcode {opcode}): {text}")
+        }
+    }
 }
 
 #[tokio::test]
@@ -523,4 +560,241 @@ async fn v1_client_in_same_channel_gets_no_proto2_frames() {
     let live = read_json(&mut proto2, "proto2 live").await;
     assert_eq!(live["type"], "msg");
     assert_eq!(live["id"], 2);
+}
+
+fn ack(stored: i64) -> String {
+    format!("ack gravado: {stored}")
+}
+
+#[tokio::test]
+async fn proto2_ack_is_monotonic_and_resumes_next_connection() {
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool);
+    seed(&store, "ack-frame", 6).await;
+
+    let mut stream = connect_proto2_as(&app, "ack-frame", "agent", Some(0)).await;
+    let (_hello, replay, _synced) = read_handshake(&mut stream, "ack-frame").await;
+    assert_eq!(replay, vec![1, 2, 3, 4, 5, 6]);
+
+    // Ack válido: grava o watermark 4 (ping depois serve de barreira FIFO).
+    send_ws_text(&mut stream, r#"{"type":"ack","id":4}"#).await;
+    send_ws_text(&mut stream, r#"{"type":"ping"}"#).await;
+    let pong = read_json(&mut stream, "pong pós-ack").await;
+    assert_eq!(pong["type"], "pong");
+    assert_eq!(
+        store.get_ack("ack-frame", "agent").await.expect("get_ack"),
+        4,
+        "{}",
+        ack(4)
+    );
+
+    // Ack regressivo é ignorado, não regride o watermark.
+    send_ws_text(&mut stream, r#"{"type":"ack","id":2}"#).await;
+    send_ws_text(&mut stream, r#"{"type":"ping"}"#).await;
+    let _ = read_json(&mut stream, "pong pós-ack regressivo").await;
+    assert_eq!(
+        store.get_ack("ack-frame", "agent").await.expect("get_ack"),
+        4,
+        "ack 2 não pode regredir de 4"
+    );
+
+    // Ack além do high-water é invalid_ack e não grava nada.
+    send_ws_text(&mut stream, r#"{"type":"ack","id":99}"#).await;
+    let error = read_json(&mut stream, "ack futuro").await;
+    assert_exact_contract(&error, "ack futuro");
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["id"], 0, "error.id=0: {error}");
+    assert_eq!(
+        error["from"], "agent",
+        "error.from=nome da conexão: {error}"
+    );
+    assert_eq!(error["payload"]["error"], "invalid_ack");
+    assert_eq!(
+        store.get_ack("ack-frame", "agent").await.expect("get_ack"),
+        4,
+        "invalid_ack não pode alterar o watermark"
+    );
+
+    // Nova conexão sem `since` retoma exatamente do ack gravado.
+    drop(stream);
+    let mut resumed = connect_proto2_as(&app, "ack-frame", "agent", None).await;
+    let (hello, replay, synced) = read_handshake(&mut resumed, "retomada").await;
+    assert_eq!(
+        hello["payload"]["since"], 4,
+        "since ausente resolve para o ack"
+    );
+    assert_eq!(replay, vec![5, 6], "replay dos ids > ack");
+    assert_eq!(synced["payload"]["last_id"], 6);
+}
+
+#[tokio::test]
+async fn proto2_msg_to_is_annotation_validated_before_persisting() {
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool);
+    seed(&store, "destino", 1).await;
+
+    // `to` inválido: erro, sem linha nova e sem broadcast.
+    let mut bad = connect_proto2_as(&app, "destino", "agent", Some(1)).await;
+    let _ = read_handshake(&mut bad, "destino").await;
+    send_ws_text(&mut bad, r#"{"type":"msg","text":"x","to":"Bad Name"}"#).await;
+    let error = read_json(&mut bad, "to inválido").await;
+    assert_exact_contract(&error, "to inválido");
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["payload"]["error"], "invalid_message");
+    assert_eq!(
+        store.count_messages("destino").await.expect("count"),
+        1,
+        "to inválido não pode persistir nada"
+    );
+    // `to` que não é string também não é coagido a texto.
+    send_ws_text(&mut bad, r#"{"type":"msg","text":"x","to":123}"#).await;
+    let error = read_json(&mut bad, "to não-string").await;
+    assert_eq!(error["payload"]["error"], "invalid_message");
+    assert_eq!(
+        store.count_messages("destino").await.expect("count"),
+        1,
+        "to de tipo errado não pode persistir nada"
+    );
+    assert_silent(&mut bad, "sem broadcast de to inválido").await;
+
+    // `to` válido: anotação no payload e entrega para todos os assinantes.
+    let mut sender = bad;
+    let mut peer = connect_proto2_as(&app, "destino", "watcher", Some(1)).await;
+    let (_hello, replay, _synced) = read_handshake(&mut peer, "watcher").await;
+    assert!(replay.is_empty(), "watcher já está no snapshot: {replay:?}");
+
+    let online_peer = read_presence(&mut sender, "sender vê watcher online").await;
+    assert_eq!(online_peer["from"], "watcher");
+    assert_eq!(
+        online_peer["payload"],
+        json!({ "name": "watcher", "state": "online" })
+    );
+    let snapshot = read_presence(&mut peer, "snapshot do watcher").await;
+    assert_eq!(
+        snapshot["payload"],
+        json!({ "name": "agent", "state": "online" })
+    );
+
+    send_ws_text(&mut sender, r#"{"type":"msg","text":"oi","to":"watcher"}"#).await;
+
+    for (stream, label) in [(&mut sender, "sender"), (&mut peer, "peer")] {
+        let live = read_json(stream, label).await;
+        assert_eq!(live["type"], "msg", "{label}: {live}");
+        assert_eq!(live["id"], 2, "{label}: {live}");
+        assert_eq!(live["payload"], json!({ "text": "oi", "to": "watcher" }));
+    }
+
+    let rows = store.history("destino", None, 10).await.expect("history");
+    let persisted: Value =
+        serde_json::from_str(&rows.last().expect("linha persistida").payload).expect("payload");
+    assert_eq!(
+        persisted,
+        json!({ "text": "oi", "to": "watcher" }),
+        "payload persistido carrega `to`"
+    );
+}
+
+#[tokio::test]
+async fn proto2_presence_snapshot_is_proto2_only_and_excludes_self() {
+    let (app, _dir, pool) = setup().await;
+    seed(&AgentChatStore::new(pool), "presenca", 1).await;
+
+    // Cliente v1 no mesmo canal: não pode ver nenhum byte de presence/synced.
+    let mut legacy = connect_v1_as(&app, "presenca", "legacy").await;
+    let hello = read_json(&mut legacy, "v1 hello").await;
+    assert_eq!(hello["type"], "hello");
+    let history = read_json(&mut legacy, "v1 history").await;
+    assert!(history.is_array());
+
+    let mut alpha = connect_proto2_as(&app, "presenca", "alpha", Some(1)).await;
+    let _ = read_handshake(&mut alpha, "alpha").await;
+
+    // beta conecta: alpha vê online beta; beta vê o snapshot de alpha (sem si).
+    let mut beta = connect_proto2_as(&app, "presenca", "beta", Some(1)).await;
+    let _ = read_handshake(&mut beta, "beta").await;
+
+    let online_beta = read_presence(&mut alpha, "alpha vê beta").await;
+    assert_eq!(online_beta["from"], "beta");
+    assert_eq!(
+        online_beta["payload"],
+        json!({ "name": "beta", "state": "online" })
+    );
+    let seen_by_beta = read_presence(&mut beta, "snapshot do beta").await;
+    assert_eq!(
+        seen_by_beta["payload"],
+        json!({ "name": "alpha", "state": "online" }),
+        "snapshot pós-synced não inclui o próprio nome"
+    );
+    assert_silent(&mut legacy, "v1 não vê presence de connect").await;
+
+    // Transição proibida: `offline` é só do servidor no disconnect.
+    send_ws_text(&mut beta, r#"{"type":"presence","state":"offline"}"#).await;
+    let error = read_json(&mut beta, "presence offline").await;
+    assert_exact_contract(&error, "presence offline");
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["payload"]["error"], "invalid_message");
+    assert_silent(&mut alpha, "estado inválido não muda a presença").await;
+
+    // Ack em v1 é ignorado em silêncio (v1 não participa do proto2).
+    send_ws_text(&mut legacy, r#"{"type":"ack","id":1}"#).await;
+    assert_silent(&mut legacy, "v1 ignora ack").await;
+
+    // Mudança de estado: o outro peer vê; o próprio não recebe eco; v1 nada.
+    send_ws_text(&mut beta, r#"{"type":"presence","state":"busy"}"#).await;
+    let busy = read_presence(&mut alpha, "alpha vê busy").await;
+    assert_eq!(busy["from"], "beta");
+    assert_eq!(busy["payload"], json!({ "name": "beta", "state": "busy" }));
+    assert_silent(&mut beta, "beta sem eco da própria presence").await;
+    assert_silent(&mut legacy, "v1 não vê presence de estado").await;
+
+    // Disconnect gera offline para o peer restante.
+    drop(beta);
+    let offline = read_presence(&mut alpha, "alpha vê offline").await;
+    assert_eq!(offline["from"], "beta");
+    assert_eq!(
+        offline["payload"],
+        json!({ "name": "beta", "state": "offline" })
+    );
+    assert_silent(&mut legacy, "v1 não vê presence de disconnect").await;
+}
+
+#[tokio::test]
+async fn proto2_duplicate_connection_kicks_previous_and_keeps_new() {
+    let (app, _dir, pool) = setup().await;
+    seed(&AgentChatStore::new(pool), "exclusivo", 1).await;
+
+    let mut first = connect_proto2_as(&app, "exclusivo", "agent", Some(1)).await;
+    let _ = read_handshake(&mut first, "primeira").await;
+
+    let mut second = connect_proto2_as(&app, "exclusivo", "agent", Some(1)).await;
+
+    // A anterior recebe error/duplicate_connection e é fechada pelo servidor.
+    let error = read_json(&mut first, "kick").await;
+    assert_exact_contract(&error, "kick");
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["id"], 0);
+    assert_eq!(error["from"], "agent");
+    assert_eq!(error["payload"]["error"], "duplicate_connection");
+    let (opcode, text) = read_ws_frame(&mut first).await;
+    assert_eq!(
+        opcode, 8,
+        "duplicada precisa fechar a conexão anterior: opcode {opcode}: {text}"
+    );
+
+    // A nova conexão sincroniza normalmente.
+    let (hello, replay, synced) = read_handshake(&mut second, "segunda").await;
+    assert_eq!(hello["payload"]["since"], 1);
+    assert!(replay.is_empty());
+    assert_eq!(synced["payload"]["last_id"], 1);
+
+    // A remoção da antiga não pode apagar o registro da nova (token guard):
+    // um terceiro peer conecta e a segunda precisa receber a presence online.
+    let mut third = connect_proto2_as(&app, "exclusivo", "gamma", Some(1)).await;
+    let _ = read_handshake(&mut third, "gamma").await;
+    let presence = read_presence(&mut second, "segunda vê gamma").await;
+    assert_eq!(presence["from"], "gamma");
+    assert_eq!(
+        presence["payload"],
+        json!({ "name": "gamma", "state": "online" })
+    );
 }
