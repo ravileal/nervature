@@ -4,7 +4,7 @@
 services:
   hub:
     image: python:3.12-alpine
-    container_name: gw-f2-hub
+    container_name: ${NAME_PREFIX:-gw-f2-}hub
     command: ["python3", "-c", "import time; time.sleep(100000)"]
     networks:
       gw-f2-net:
@@ -12,7 +12,7 @@ services:
 
   nginx:
     image: python:3.12-alpine
-    container_name: gw-f2-nginx
+    container_name: ${NAME_PREFIX:-gw-f2-}nginx
     command: ["python3", "-u", "/health/target_health.py"]
     environment:
       TARGET_PORT: "80"
@@ -25,7 +25,7 @@ services:
 
   translator:
     image: python:3.12-alpine
-    container_name: gw-f2-translator
+    container_name: ${NAME_PREFIX:-gw-f2-}translator
     command: ["python3", "-u", "/health/target_health.py"]
     environment:
       TARGET_PORT: "8080"
@@ -38,7 +38,7 @@ services:
 
   transmission:
     image: python:3.12-alpine
-    container_name: gw-f2-transmission
+    container_name: ${NAME_PREFIX:-gw-f2-}transmission
     command: ["python3", "-u", "/health/target_health.py"]
     environment:
       TARGET_PORT: "9091"
@@ -51,7 +51,7 @@ services:
 
   anime-tracker:
     image: python:3.12-alpine
-    container_name: gw-f2-anime-tracker
+    container_name: ${NAME_PREFIX:-gw-f2-}anime-tracker
     command: ["python3", "-u", "/health/target_health.py"]
     environment:
       TARGET_PORT: "8481"
@@ -67,7 +67,7 @@ services:
   # iniciado pelo teste.
   legacy-token:
     image: python:3.12-alpine
-    container_name: gw-f2-legacy-token
+    container_name: ${NAME_PREFIX:-gw-f2-}legacy-token
     command: ["python3", "-c", "print('legacy')"]
     environment:
       NERVATURE_TOKEN: "${F2_LEGACY_TOKEN:-}"
