@@ -13,6 +13,8 @@ HUB_IP="${HUB_IP:-172.28.0.2}"
 VIP="${VIP:-10.99.0.100}"
 ALVO_IP="${ALVO_IP:-172.28.0.4}"
 N="${N:-240}"
+TOKEN="gateway-local-token"
+PAYLOAD="gateway-measure-payload-20261210"
 WORK="/tmp/opencode/gateway-measure"
 RESULTS="$WORK/results.jsonl"
 PASS=0
@@ -98,17 +100,19 @@ for path in glob.glob("/proc/[0-9]*/cmdline"):
         pid = path.split("/")[2]
         break
 if pid is None:
-    print(json.dumps({"pid": 0, "cpu_ticks": 0, "rss_kb": 0, "hz": os.sysconf("SC_CLK_TCK")}))
+    print(json.dumps({"pid": 0, "cpu_ticks": 0, "rss_kb": 0, "threads": 0,
+                      "hz": os.sysconf("SC_CLK_TCK")}))
 else:
     fields = open("/proc/%s/stat" % pid).read().rsplit(")", 1)[1].split()
     ticks = int(fields[11]) + int(fields[12])
-    rss = 0
+    rss = threads = 0
     for line in open("/proc/%s/status" % pid):
         if line.startswith("VmRSS:"):
             rss = int(line.split()[1])
-            break
+        elif line.startswith("Threads:"):
+            threads = int(line.split()[1])
     print(json.dumps({"pid": int(pid), "cpu_ticks": ticks, "rss_kb": rss,
-                      "hz": os.sysconf("SC_CLK_TCK")}))
+                      "threads": threads, "hz": os.sysconf("SC_CLK_TCK")}))
 PY
 )" 2>/dev/null | tail -1
 }
@@ -146,10 +150,10 @@ wait_spans() {
 }
 
 run_load() {
-  dc exec -T cliente python3 - "$1" "$N" > "$2" <<'PY'
+  dc exec -T cliente python3 - "$1" "$N" "$PAYLOAD" > "$2" <<'PY'
 import json, sys, time, urllib.request, uuid
 url, n = sys.argv[1], int(sys.argv[2])
-payload = b"gateway-measure-payload-20261210"
+payload = sys.argv[3].encode("utf-8")
 lat, errors = [], 0
 for _ in range(n):
     trace = uuid.uuid4().hex
@@ -243,6 +247,8 @@ PY
 
   local proxy_log
   proxy_log="$(logs hub)"
+  [ "$(count "$proxy_log" "$PAYLOAD")" -eq 0 ] && pass "${mode}: payload ausente em log" || fail "${mode}: payload vazou em log"
+  [ "$(count "$proxy_log" "$TOKEN")" -eq 0 ] && pass "${mode}: token ausente em log" || fail "${mode}: token vazou em log"
   if [ "$mode" = "gateway" ]; then
     [ "$(count "$(logs route-init)" "ROUTE add ${VIP}/32 via ${HUB_IP}")" -ge 1 ] && pass "gateway: rota /32 injetada" || fail "gateway: rota /32 ausente"
     [ "$(count "$proxy_log" "original_dst=${VIP}:8080")" -ge 1 ] && pass "gateway: original_dst registrado" || fail "gateway: original_dst ausente"

@@ -1,3 +1,16 @@
+# Fix round 1/5 — Task 2 do hub gateway (base `fc5b00a`)
+
+GW2F1. [in progress] Corrigir os dois findings Important do review do relatório de custo.
+   - Finding Important 1 (`report.md:21,28`): execução A teve 747 ticks em 1,05 s (~712% CPU) e +43 MB RSS; marcar A como **inválida para CPU/RSS/p99**, nomear a hipótese (thread-leak no proxy ou contaminação de medição) e manter como resultado estável apenas o delta de p50 (+0,56–0,60 ms).
+   - Finding Important 2 (`report.md:28,32`): "55 threads no pico" e ausência de token/payload em log foram afirmados sem instrumento/asserção nesta rodada — instrumentar contagem de threads e asserir token/payload em log, ou remover/rotular como não medido.
+   - BAN-LIST: produção, push, deploy, merge, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex; minors deferidos não abordar (31 vs 32 bytes, `/proc/1` vs PID glob, CLK_TCK não exibido, negativo A aceita qualquer exceção).
+   - [x] Step 1 (done): `gateway/run.sh` passou a amostrar `Threads:` de `/proc/1/status` antes/durante/depois (campo `threads` no JSONL), a receber o payload por argv e a asserir ausência de payload e de `x-mesh-token` em log nas duas células.
+   - [x] Step 2 (done): `N=240 bash gateway/run.sh` → `RESULT PASS=28 FAIL=0` EXIT=0 (JSONL `/tmp/opencode/gateway-measure/results-runfix.jsonl`): threads do hub 2→3→2, payload/token ausentes em log asseridos nas duas células; `bash tests/hub_gateway.sh` → 21 PASS / 0 FAIL EXIT=0.
+   - [x] Step 3 (done): relatório reescrito — seção "Execução A descartada para CPU/RSS/p99" com hipótese nomeada e não diagnosticada; tabela marca A como inválida nessas métricas; único custo estável publicado é o delta de p50 (+0,56–0,60 ms); claim de 55 threads removido/rotulado; token/payload rotulados como medidos só em C.
+   - [x] Step 4 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; self-review do diff; fix report **appendado** em `.superpowers/sdd/2026-12-10-hub-gateway/task-2-report.md`; commit `fix(gateway): invalidate anomalous run and label uninstrumented claims` com paths explícitos. Sem merge/push/deploy.
+
+---
+
 # Hub Gateway — Task 2 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `30552e2`)
 
 GW2. [done] Medir custo do hub gateway e publicar relatorio de riscos.
