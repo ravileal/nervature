@@ -39,6 +39,14 @@ pub fn set_lag_delay_for_tests(milliseconds: u64) {
     LAG_DELAY_MS.store(milliseconds, Ordering::SeqCst);
 }
 
+/// Atraso injetado ONLY no canal `lagtest` entre lotes do catch-up, para provar
+/// que ping/control continuam servidos enquanto o backlog ainda existe.
+static CATCH_UP_BATCH_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_catch_up_batch_delay_for_tests(milliseconds: u64) {
+    CATCH_UP_BATCH_DELAY_MS.store(milliseconds, Ordering::SeqCst);
+}
+
 /// Um hub por banco, compartilhado entre os sockets do mesmo canal.
 static HUBS: OnceLock<Mutex<HashMap<String, AgentChatHub>>> = OnceLock::new();
 
@@ -442,6 +450,11 @@ async fn get_ws(
         };
         loop {
             tokio::select! {
+                // Prioridade explícita: controles do cliente (e, depois, o kick)
+                // são servidos ANTES de um lote de catch-up. Com a fila do
+                // broadcast desligada durante o catch-up, o backlog não
+                // compete com ping/presence/kick nem pode estrechar o loop.
+                biased;
                 incoming = source.next() => match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let request: Value = match serde_json::from_str(text.as_str()) {
@@ -530,6 +543,12 @@ async fn get_ws(
                     _ => {}
                 },
                 incoming = async {
+                    // Com backlog pendente o DB é a fonte autoritativa: o
+                    // broadcast fica fora do `select!` para não competir com
+                    // controles; o catch-up relê até o high-water corrente.
+                    if catch_up_pending {
+                        std::future::pending::<()>().await;
+                    }
                     if lag_delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(lag_delay_ms)).await;
                     }
@@ -606,14 +625,26 @@ async fn get_ws(
                 // Catch-up pós-lag do proto2, um lote por passo do `select!`:
                 // o loop segue servindo incoming/control entre lotes, então um
                 // backlog grande não prende kick, ping nem publish, e só um
-                // lote (limitado) fica em memória por vez. Cada lote fecha com
-                // `synced`; o excedente continua na rodada seguinte.
+                // lote (limitado) fica em memória por vez. `synced` marca o fim
+                // do backlog — nunca um checkpoint por lote (o contrato diz
+                // "backlog drenado"); lotes intermediários só avançam `sent`.
                 _ = async {
                     if !catch_up_pending {
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    // `catch_up_pending` só nasce no caminho proto2.
+                    // `catch_up_pending` só nasce no caminho proto2. O atraso
+                    // injetado fica ANTES de cada lote (inclusive o primeiro)
+                    // para abrir a janela em que publicações novas entram no
+                    // high-water lido pelo lote seguinte.
+                    let batch_delay_ms = if channel == "lagtest" {
+                        CATCH_UP_BATCH_DELAY_MS.load(Ordering::SeqCst)
+                    } else {
+                        0
+                    };
+                    if batch_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(batch_delay_ms)).await;
+                    }
                     let step = async {
                         let target = store.last_id(&channel).await?;
                         let oldest = store.oldest_id(&channel).await?;
@@ -643,8 +674,17 @@ async fn get_ws(
                         }
                     };
                     if target <= sent {
-                        // Nada novo desde a posição da conexão.
+                        // Nada novo desde a posição da conexão: o backlog
+                        // terminou (pode ter sido fechado pelo próprio live).
                         catch_up_pending = false;
+                        let synced = transport_message(
+                            &channel,
+                            "server",
+                            "synced",
+                            sent,
+                            json!({ "last_id": sent, "truncated": connection_truncated }),
+                        );
+                        let _ = sink.send(Message::Text(synced.to_string().into())).await;
                         continue;
                     }
                     if retention_gap(sent, oldest, target) {
@@ -675,19 +715,22 @@ async fn get_ws(
                         break;
                     }
                     // Lote cheio e ainda longe do high-water: há excedente,
-                    // que fica para o próximo passo (novo `Lagged`/catch-up).
+                    // que fica para o próximo passo do `select!` — sem
+                    // `synced` falso e sem bloquear os controles do socket.
                     let batch_full = batch_len >= CATCH_UP_BATCH_LIMIT;
                     sent = last_sent.unwrap_or(target);
                     let done = !batch_full || sent >= target;
-                    let synced = transport_message(
-                        &channel,
-                        "server",
-                        "synced",
-                        sent,
-                        json!({ "last_id": sent, "truncated": connection_truncated }),
-                    );
-                    let _ = sink.send(Message::Text(synced.to_string().into())).await;
                     catch_up_pending = !done;
+                    if done {
+                        let synced = transport_message(
+                            &channel,
+                            "server",
+                            "synced",
+                            sent,
+                            json!({ "last_id": sent, "truncated": connection_truncated }),
+                        );
+                        let _ = sink.send(Message::Text(synced.to_string().into())).await;
+                    }
                 },
             }
         }

@@ -1,3 +1,21 @@
+# Fix wave final — agent-chat stream proto2 (lane `nervature-stream-a`, branch `feat/agent-chat-stream`)
+
+AC-FINAL. [in progress] Seis findings Important da revisão final, um escritor, sem merge/push/deploy/build de imagem.
+   - (1) `src/api_agent_chat.rs`: `synced` só ao fim do backlog de catch-up; controles continuam servidos entre lotes; testes que aceitam `synced` por lote atualizados.
+   - (2) `src/agent_chat.rs`: presença nunca perdida por `try_send` com fila cheia; coalescer o estado final sem travar o loop do peer.
+   - (3) `src/agent_chat.rs`: kick prioritizado em canal próprio, sem timeout ignorado; falha de entrega explicitamente registrada.
+   - (4) `src/agent_chat.rs` + `src/db/agent_chat.rs`: ack com upsert atômico `MAX(ack_id, novo)`, mantendo `invalid_ack` para `id > last_id`.
+   - (5) `src/agent_chat.rs` + `src/api_agent_chat.rs`: substituição da mesma identidade admitida antes do limite de conexões, de forma atômica; nome distinto segue rejeitado com canal cheio.
+   - (6) `src/bin/nervature-cli.rs`: handshake completo obrigatório; close/timeout antes do `synced` = exit 4 (rede), protocolo inválido = 1, config = 3, close limpo pós-handshake = 0.
+   - BAN-LIST: fixtures, spec, plano, ledger SDD, merge/push/deploy, testes alheios a estes 6 achados; `CARGO_TARGET_DIR` sempre em `/home`.
+   - [~] Step 1 — RED de cada um dos 6 achados medido antes da implementação (teste novo ou existente que falha com o comportamento antigo), registrado neste arquivo na mesma ação da medição.
+   - [x] RED (1) medido: `cargo test --test agent_chat_stream_ws proto2_catch_up_emits_one_synced_at_end_and_serves_controls_between_batches -- --exact` → EXIT=101, `test result: FAILED. 0 passed; 1 failed`; `synced` prematuro em `id=69` depois de só 64 ids (`left` 64 ids vs `right` 300). Implementação intacta.
+   - [x] GREEN (1): `synced` só no fim do backlog (`api_agent_chat.rs` catch-up), `select!` com `biased` e broadcast pausado durante catch-up para controles não competirem; `read_catch_up` e 4 testes ajustados ao contrato de um único `synced`; novo teste com seam `set_catch_up_batch_delay_for_tests` prova ping servido entre lotes. `cargo test --test agent_chat_stream_ws` → EXIT=0, `22 passed; 0 failed` em 3 execuções (3,06 s / 6,09 s / 4,85 s).
+   - [ ] Step 2 — GREEN de cada achado com teste focado; suíte completa executada uma vez no fim; `git diff --check` e fmt dos paths tocados.
+   - [ ] Step 3 — commit(s) com paths explícitos, relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/final-fix-report.md` e self-review do diff; sem merge/push/deploy.
+
+---
+
 # Final review wave — branch hub-gateway (base `15e23dd`)
 
 GW-FINAL. [done] Fechar os minors do review final sem reabrir findings aprovados.
