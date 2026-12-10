@@ -44,13 +44,23 @@ impl AgentChatStore {
     ) -> Result<i64> {
         let _guard = self.insert_lock.lock().await;
         let mut tx = self.pool.begin().await.context("iniciando transação de chat")?;
-        let next: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(id), 0) + 1 FROM agent_chat_messages WHERE channel = ?",
+        // Proto2: o próximo id vem do high-water persistente do canal, nunca de
+        // MAX(id) — a retenção pode ter apagado todas as linhas e o id não pode
+        // reiniciar. Incremento e INSERT commitam juntos.
+        sqlx::query(
+            "INSERT INTO agent_chat_seq (channel, high_water) VALUES (?, 1)
+             ON CONFLICT(channel) DO UPDATE SET high_water = agent_chat_seq.high_water + 1",
         )
         .bind(channel)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await
-        .context("calculando próximo id do canal")?;
+        .context("incrementando sequência do canal")?;
+        let next: i64 =
+            sqlx::query_scalar("SELECT high_water FROM agent_chat_seq WHERE channel = ?")
+                .bind(channel)
+                .fetch_one(&mut *tx)
+                .await
+                .context("lendo próximo id do canal")?;
 
         sqlx::query(
             "INSERT INTO agent_chat_messages (id, channel, from_name, type, payload, ts)
@@ -166,5 +176,63 @@ impl AgentChatStore {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
+    }
+
+    /// Proto2: maior id já atribuído ao canal, mesmo que a retenção o tenha
+    /// esvaziado. 0 quando o canal nunca teve mensagem.
+    pub async fn last_id(&self, channel: &str) -> Result<i64> {
+        let id: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(
+                 (SELECT high_water FROM agent_chat_seq WHERE channel = ?), 0)",
+        )
+        .bind(channel)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Proto2: menor id ainda retido no canal. 0 quando não há linhas.
+    pub async fn oldest_id(&self, channel: &str) -> Result<i64> {
+        let id: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MIN(id), 0) FROM agent_chat_messages WHERE channel = ?",
+        )
+        .bind(channel)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Proto2: ack watermark de `(channel, name)`; 0 quando nunca gravado.
+    pub async fn get_ack(&self, channel: &str, name: &str) -> Result<i64> {
+        let ack: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(
+                 (SELECT ack_id FROM agent_chat_cursors
+                   WHERE channel = ? AND name = ?), 0)",
+        )
+        .bind(channel)
+        .bind(name)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ack)
+    }
+
+    /// Proto2: grava o ack exatamente como recebido. Monotonicidade é regra do
+    /// hub (Task 3), não do store.
+    pub async fn set_ack(&self, channel: &str, name: &str, ack_id: i64) -> Result<()> {
+        let updated_at = crate::db::now();
+        sqlx::query(
+            "INSERT INTO agent_chat_cursors (channel, name, ack_id, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(channel, name) DO UPDATE SET
+                 ack_id = excluded.ack_id,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(channel)
+        .bind(name)
+        .bind(ack_id)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }

@@ -368,6 +368,30 @@ CREATE TABLE IF NOT EXISTS agent_chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_chat_channel_id
     ON agent_chat_messages(channel, id);
+
+-- Proto2: high-water de id por canal. Ids nunca sao reutilizados, nem quando a
+-- retencao apaga todas as linhas do canal; o proximo id sai daqui (mesma
+-- transacao do INSERT), nunca de MAX(id). A retencao nao toca esta tabela.
+CREATE TABLE IF NOT EXISTS agent_chat_seq (
+    channel TEXT PRIMARY KEY,
+    high_water INTEGER NOT NULL
+);
+-- Backfill SOMENTE na criacao da linha: um canal pre-existente comeca do maior
+-- id ja gravado. `DO NOTHING` garante que rodar o init de novo (inclusive com o
+-- canal ja esvaziado pela retencao) nunca regride o high-water.
+INSERT INTO agent_chat_seq(channel, high_water)
+    SELECT channel, MAX(id) FROM agent_chat_messages GROUP BY channel
+    ON CONFLICT(channel) DO NOTHING;
+
+-- Proto2: watermark de ack por (canal, nome). `ack_id` e o maior id confirmado
+-- processado pelo consumidor daquele nome; monotonicidade e regra do hub.
+CREATE TABLE IF NOT EXISTS agent_chat_cursors (
+    channel TEXT NOT NULL,
+    name TEXT NOT NULL,
+    ack_id INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (channel, name)
+);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.
