@@ -20,7 +20,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SO_ORIGINAL_DST = getattr(socket, "SO_ORIGINAL_DST", 80)
 IP_TRANSPARENT = getattr(socket, "IP_TRANSPARENT", 19)
 
-VIP = os.environ.get("VIP", "172.28.0.100")
+# VIP fora da subnet dos containers: sem a rota /32 o cliente vai ao default
+# gateway e nao chega ao hub; com a rota, o next-hop e o proprio hub. Assim a
+# rota e o discriminador real, sem depender de arp_ignore (read-only no Docker).
+VIP = os.environ.get("VIP", "10.99.0.100")
 HUB_IP = os.environ.get("HUB_IP", "172.28.0.2")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "18081"))
 ALVO_HOST = os.environ.get("ALVO_HOST", "172.28.0.4")
@@ -28,6 +31,9 @@ ALVO_PORT = int(os.environ.get("ALVO_PORT", "8080"))
 INGEST_PORT = int(os.environ.get("INGEST_PORT", "18082"))
 MESH_TOKEN = os.environ.get("MESH_TOKEN", "gateway-local-token")
 NF_TABLES = "/gateway/nftables.conf"
+# Contagem deterministica: logs de docker podem perder linhas sob concorrencia.
+SPAN_FILE = "/tmp/hub-gateway-spans.jsonl"
+SPAN_LOCK = threading.Lock()
 
 
 def _run(argv):
@@ -44,7 +50,7 @@ def render_nftables():
     """Instancia os valores de ambiente sobre a unica fonte das regras nft."""
     with open(NF_TABLES, "r", encoding="utf-8") as fh:
         text = fh.read()
-    text = text.replace("172.28.0.100", VIP).replace("172.28.0.4", ALVO_HOST)
+    text = text.replace("10.99.0.100", VIP).replace("172.28.0.4", ALVO_HOST)
     path = "/tmp/hub-gateway-nftables.conf"
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
@@ -140,12 +146,21 @@ class IngestHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", "0")
         self.end_headers()
-        for span in spans:
-            print(
-                f"span ingest trace_id={span.get('trace_id', 'unknown')} "
-                f"name={span.get('name', 'unknown')} status={span.get('status', 'unknown')}",
-                flush=True,
-            )
+        with SPAN_LOCK:
+            with open(SPAN_FILE, "a", encoding="utf-8") as fh:
+                for span in spans:
+                    trace_id = str(span.get("trace_id", "unknown"))
+                    fh.write(json.dumps({
+                        "trace_id": trace_id,
+                        "name": str(span.get("name", "unknown")),
+                        "status": str(span.get("status", "unknown")),
+                    }, separators=(",", ":")) + "\n")
+            for span in spans:
+                print(
+                    f"span ingest trace_id={span.get('trace_id', 'unknown')} "
+                    f"name={span.get('name', 'unknown')} status={span.get('status', 'unknown')}",
+                    flush=True,
+                )
 
     def log_message(self, fmt, *args):
         return
@@ -216,6 +231,12 @@ def relay(conn):
             )
     finally:
         conn.close()
+        if not trace_id:
+            print(
+                f"span skip reason=no-traceparent original_dst={original} "
+                f"head_bytes={len(head_buf)}",
+                flush=True,
+            )
         if trace_id:
             duration_ns = time.monotonic_ns() - t0
             post_span(

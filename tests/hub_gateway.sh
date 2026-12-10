@@ -12,7 +12,7 @@ NETWORK="gateway-net"
 GATEWAY_SUBNET="${GATEWAY_SUBNET:-172.28.0.0/16}"
 GATEWAY_GATEWAY="${GATEWAY_GATEWAY:-172.28.0.1}"
 HUB_IP="${HUB_IP:-172.28.0.2}"
-VIP="${VIP:-172.28.0.100}"
+VIP="${VIP:-10.99.0.100}"
 ALVO_IP="${ALVO_IP:-172.28.0.4}"
 TRACE_ID="a1b2c3d4e5f60718293a4b5c6d7e8f90"
 TOKEN="gateway-local-token"
@@ -45,6 +45,8 @@ if [ ! -f "$COMPOSE_FILE" ]; then
   exit 1
 fi
 
+cleanup
+
 # O subnet do spec e o padrao. Se uma rede ativa ja o ocupa, usar outro /16
 # livre sem tocar na rede alheia: apenas os nomes/valores mudam no nosso Compose.
 probe="gateway-subnet-probe-$$"
@@ -56,7 +58,7 @@ else
   GATEWAY_GATEWAY="172.29.0.1"
   HUB_IP="172.29.0.2"
   ALVO_IP="172.29.0.4"
-  VIP="172.29.0.100"
+  VIP="10.99.0.100"
   printf 'INFO subnet do spec ocupada por rede ativa; fallback %s\n' "$GATEWAY_SUBNET"
   probe2="gateway-subnet-probe2-$$"
   if ! docker network create --driver bridge --subnet "$GATEWAY_SUBNET" --gateway "$GATEWAY_GATEWAY" "$probe2" >/dev/null 2>&1; then
@@ -68,7 +70,6 @@ else
 fi
 export GATEWAY_SUBNET GATEWAY_GATEWAY HUB_IP ALVO_IP VIP
 
-cleanup
 PROD_BEFORE="$(prod_names)"
 
 wait_ready() {

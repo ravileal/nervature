@@ -1,3 +1,16 @@
+# Hub Gateway — Task 2 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `30552e2`)
+
+GW2. [done] Medir custo do hub gateway e publicar relatorio de riscos.
+   - BAN-LIST: producao, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, merge em develop, push, deploy; carga sintetica local, sem backend externo; cleanup por trap + `down -v` + remocao da rede de teste.
+   - [x] Step 1 (done): `gateway/run.sh` com 240 requests direto vs via gateway, p50/p99, erros, wall, CPU/RSS do hub (`/proc/1/stat` + `VmRSS`) antes/durante/depois, conntrack, contadores nft (tproxy e drops) e spans ingeridos; JSONL em `/tmp/opencode/gateway-measure/results.jsonl`. Duas execuções `RESULT PASS=24 FAIL=0` EXIT=0.
+   - [x] Step 1b (done): contagem de spans por `docker logs` subcontava sob concorrencia (medido: 240 relays, 235 linhas `span ingest ok` e 239 `span ingest trace_id=` na mesma execucao, zero erros de POST). Corrigido com arquivo determinístico `/tmp/hub-gateway-spans.jsonl` escrito pelo sink com lock; `run.sh` conta linhas do arquivo via `docker exec`. Log segue apenas para depuracao e para as asserções de uma request da Task 1.
+   - [x] Step 1a (done): achado de regressao na topologia Task 1 — com VIP dentro da subnet, o hub responde ARP pelo VIP mesmo sem a rota `/32`, então "sem rota" conectava e o hub registrava `original_dst` (medido: STATUS 200, ARP 172.29.0.100 → MAC do hub). Tentativa de `arp_ignore` falhou (`/proc/sys/net/ipv4/conf/*/arp_ignore` read-only no Docker). Corrigido movendo o VIP para fora da subnet (`10.99.0.100`): sem rota o cliente expira (`URLError timed out`), com rota `/32 via hub` volta 200 e `original_dst` correto. Arquivos tocados: `gateway/hub-proxy.py`, `gateway/nftables.conf`, `gateway/docker-compose.yml`, `tests/hub_gateway.sh`, `gateway/run.sh`. Regressao da Task 1 precisa ser re-executada.
+   - [x] Step 2 (done): asserções negativas medidas nas duas execuções — sem rota `/32` cliente expira e hub não registra `original_dst`/span; sem `NET_ADMIN` nft falha e tabela `hub_gateway` ausente; sem regra nft (override com arquivo vazio) cliente expira e nenhum span; conjunto de containers de produção inalterado; rede `gateway-net` removida no cleanup. Task 1 re-executada após as correções: 21 PASS / 0 FAIL.
+   - [x] Step 3 (done): relatorio `docs/superpowers/reports/2026-12-10-hub-gateway.md` com tabela das duas execuções (p50/p99, CPU/RSS, conntrack, nft, drops, spans) e separacao explicita entre **medido no teste** e **nao extrapolado para anime2** (loop, hub down = conectividade down, P2P do Transmission, custo real de midia nao medido).
+   - [x] Step 4 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; commit `docs(gateway): measure hub gateway cost` com paths explícitos; self-review do diff (VIP fora da subnet, sink com arquivo determinístico, nenhum token/payload em log); relatorio em `.superpowers/sdd/2026-12-10-hub-gateway/task-2-report.md`. Sem merge/push/deploy.
+
+---
+
 # Hub Gateway — Task 1 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `4313bda`)
 
 GW1. [done] Topologia de teste com hub gateway: rota `/32` desvia cliente para o hub via TPROXY e gera span local.
