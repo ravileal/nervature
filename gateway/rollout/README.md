@@ -132,6 +132,12 @@ vivem em overrides, nao no `docker-compose.yml` base.
 - `<stack>/gateway/` — copia de `hub-proxy.py`, `nftables.conf`, `route-init.sh`
   (backup `gateway.rollback-<ts>.bak` se o diretorio ja existia).
 
+O marker guarda apenas o ultimo `applied_at`: cada ampliacao reescreve o arquivo e
+sobrescreve o anterior, entao ele nao e historico por alvo. Ele lista os alvos
+declarados, nao os efetivamente roteados — o `--only` limita a validacao, mas o
+rollout grava a lista inteira; ao remover um alvo, o `--only` do rollback reduz o
+marker e so exige health dos alvos que ainda tem rota medida.
+
 ## Gate de health (1 alvo antes de ampliar)
 
 Com `--only <alvo>` o rollout instala a rota e valida
@@ -147,8 +153,28 @@ prova o gate: translator valida, o alvo seguinte falha e a ampliacao para.
 `tests/rollback_anime2.sh` detecta `GATEWAY_TARGETS` no `hub-proxy.py` e passa a
 exigir 4/4 automaticamente.
 
+## Janela de medicao e regra de p99
+
+Ampliacao real e sequencial, um alvo por vez. Entre alvos, publique
+`ALVO <nome> CONCLUIDO, JANELA LIVRE` e nao meca latencia durante o `route-init`
+de outro alvo: medicao concorrente inflou o p99 para 1.135ms no primeiro par do
+translator, sem que o gateway tivesse esse custo. A janela livre e o que permite
+a re-verificacao read-only independente sem contaminar a amostra.
+
+Regra de aceite do p99 (ruling do operador em 2026-12-10): o p99 via VIP e
+tolerado ate **direto atual + 0.5ms**, com 200 amostras e a leitura por request.
+Meça o direto na mesma janela e com o mesmo cliente; um caminho que redireciona
+conta **dois requests e dois hops** (`/` -> `/transmission/web/`, por exemplo), e
+o delta dobra mesmo quando o custo por hop segue dentro da regra. Nesse caso,
+reporte as duas leituras (caminho real com 1 request e caminho com redirect) em
+vez de aceitar so a maior.
+
 ## Rollback e fail-closed
 
+- O rollback atual e **global**: derruba o gateway e as rotas de todos os alvos e
+  restaura o compose do backup. O rollback **por alvo** (`--only <nome>`) esta
+  sendo implementado na frente F9 (branch `feat/gw-f9-rollback-only`, fora deste
+  worktree); ate ela entrar, um gatilho em um alvo obriga o rollback global.
 - Marker ausente: nada foi aplicado, sai com `ROLLBACK_OK skip=no-marker`.
 - Marker presente e backup **ausente, vazio ou ilegivel**: `ROLLBACK_FAIL` antes
   de remover container, rota ou nft. Nao existe rollback pela metade.
