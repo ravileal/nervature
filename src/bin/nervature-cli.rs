@@ -789,10 +789,18 @@ async fn stream_channel(
         // `history`) ou mudo vira protocolo inválido, nunca espera infinita.
         let event = match timeout(StdDuration::from_secs(5), next_stream_event(&mut reader)).await {
             Ok(event) => event?,
-            Err(_) => return Err(chat_error(1, "handshake proto2 incompleto: synced ausente")),
+            // Silêncio antes do `synced` é falta de rede do handshake, não
+            // frame inválido: exit 4 (o mesmo de gap/invalid_ack).
+            Err(_) => {
+                return Err(chat_error(4, "handshake proto2 incompleto: timeout esperando synced"));
+            }
         };
         match event {
-            StreamEvent::Closed => return Ok(()),
+            // Close limpo só existe DEPOIS do handshake completo. Aqui ele
+            // ainda é uma conexão que morreu antes de `synced`: exit 4.
+            StreamEvent::Closed => {
+                return Err(chat_error(4, "canal WS fechado antes do handshake proto2"));
+            }
             StreamEvent::Frame { raw, value } => {
                 println!("{raw}");
                 if !value.is_object() {
