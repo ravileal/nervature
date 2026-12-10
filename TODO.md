@@ -1,3 +1,15 @@
+# Hub Gateway — Task 1 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `4313bda`)
+
+GW1. [done] Topologia de teste com hub gateway: rota `/32` desvia cliente para o hub via TPROXY e gera span local.
+   - BAN-LIST: produção, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, push, deploy, merge, mudança no host; `NET_ADMIN` só no hub e no sidecar de rota; span sintético/local; cleanup por trap.
+   - [x] Step 1 (done): `tests/hub_gateway.sh` escrito com ANTES (sem rota: cliente fala direto com o alvo; hub não vê request) e DEPOIS (com rota: hub registra `original_dst`, payload intacto, span com mesmo `trace_id`), asserções positivas e negativas e cleanup por trap.
+   - [x] Step 2 (done): RED medido na mesma ação — `bash tests/hub_gateway.sh` → `RESULT PASS=0 FAIL=1` (EXIT=1, compose ausente); `bash -n` EXIT=0. Nenhuma implementação escrita antes do RED.
+   - [x] Step 3 (done): `gateway/docker-compose.yml` (`gateway-net`, default `172.28.0.0/16`, hub `172.28.0.2`, cliente e sidecar em `network_mode: service:alvo`, `NET_ADMIN` só no hub e no `route-init`), `gateway/nftables.conf` (TPROXY por `ip daddr`, `ct state invalid counter drop` antes do `accept`, sem fwmark), `gateway/hub-proxy.py` (stdlib, `IP_TRANSPARENT`, `SO_ORIGINAL_DST`, relay e POST de span com `x-mesh-token` local), `gateway/route-init.sh` e `gateway/target.py` (alvo HTTP local). Ruling medido: `ip rule to VIP` sequestrava o OUTPUT do hub e o relay morria com `ENETUNREACH`; corrigido para `ip rule iif eth0 to VIP` — somente entrada, sem fwmark. `172.28.0.0/16` esta ocupada por `anime-sandbox-net` com containers ativos; valores do spec ficaram como default e o teste usa fallback `172.29.0.0/16` sem tocar na rede alheia.
+   - [x] Step 4 (done): GREEN medido duas vezes seguidas — `RESULT PASS=21 FAIL=0` (EXIT=0 em ambas). Status 200, SHA do payload idêntico, `original_dst=VIP:8080`, 8 pacotes no contador tproxy, 0 drops, span com mesmo `trace_id` do cliente, nenhum payload/token em log, nenhum container de produção tocado, rede removida no cleanup.
+   - [x] Step 5 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `docker compose config -q` EXIT=0 (default e fallback), `git diff --check` EXIT=0; GREEN final `RESULT PASS=21 FAIL=0` EXIT=0; self-review com duas correcoes (cabecalho HTTP em multiplos chunks e probe do fallback); commit `feat(gateway): add test topology for hub gateway` com paths explícitos; relatório em `.superpowers/sdd/2026-12-10-hub-gateway/task-1-report.md`. Sem merge/deploy/push.
+
+---
+
 # Fix round 1/5 — Task 2 do spike TPROXY
 
 TP2F1. [done] Medir drops explicitamente em vez de omitir a métrica do spec.
