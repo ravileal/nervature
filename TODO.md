@@ -1,3 +1,14 @@
+# Hub Gateway — Task 3 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `f40f4e0`)
+
+GW3. [in progress] Preparar e validar rollback na topologia de teste — sem rollout em anime2.
+   - BAN-LIST: `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, push, deploy, merge; nenhuma mudança no host; rollback apenas na topologia isolada `gateway-net`.
+   - [x] Step 1 (done): `gateway/rollback.sh` restaura o backup timestampado mais recente de `docker-compose.hub.yml` e `.env` quando existe, remove `NET_ADMIN` e sidecares do compose via sanitizador, remove tabela nft, recria hub e todos os alvos com `--force-recreate --remove-orphans`, valida health, conectividade direta e resíduos (sidecar, caps, nft, rota `/32` via `/proc/net/route`).
+   - [x] Step 2 (done): `tests/rollback_gateway.sh` com ANTES (rota/nft/NET_ADMIN presentes, tráfego pelo hub e span), DURANTE (restauração e recreate), DEPOIS (caminho direto 200 com SHA idêntico, sem nft/rota/NET_ADMIN/sidecar, sem span novo), asserções positivas e negativas e cleanup por trap. Duas execuções: `RESULT PASS=31 FAIL=0`, EXIT=0 em ambas. Bug corrigido no harness: `docker exec -T` é inválido (é opção de `docker compose exec`); trocado por `docker exec -i` para os scripts inline.
+   - [x] Step 3 (done): relatório `docs/superpowers/reports/2026-12-10-hub-gateway-rollback.md` com gatilhos derivados de medição local (health != healthy, conectividade hub→nginx/tracker/translator, erro em `/health`, p99 > 5 ms sustentado) e declaração explícita de que a causa da anomalia A segue sem diagnóstico e que o limiar não é SLO de produção.
+   - [x] Step 4 (done): `bash -n` EXIT=0, `git diff --check` EXIT=0; self-review do diff (sem `docker exec -T`, nenhum alvo de produção hardcoded no rollback); commit `test(gateway): verify rollback on test topology` com paths explícitos; relatório em `.superpowers/sdd/2026-12-10-hub-gateway/task-3-report.md`. Sem rollout/push/deploy/merge.
+
+---
+
 # Fix round 2/5 — Task 2 do hub gateway (base `1733001`)
 
 GW2F2. [in progress] Corrigir breakage nova da tabela e commitar o plano da Task 3 pendente.
