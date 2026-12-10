@@ -1,3 +1,16 @@
+# TPROXY spike — Task 1 (lane `nervature-tproxy-spike`, branch `feat/tproxy-spike`, base `1db8361`)
+
+Spec: `docs/superpowers/specs/2026-12-09-tproxy-spike-design.md`. Plano: `docs/superpowers/plans/2026-12-09-tproxy-spike.md`.
+
+TP1. [done] Compose e proxy TPROXY isolados, com RED/GREEN medidos.
+   - BAN-LIST: `anime2_media_net`, `anime-sandbox-net`, containers ativos, hub 8097, `/opt/stacks`, imagem `nervature:local`; sem deploy/push/produção; `NET_ADMIN` só no `spike-proxy`; cleanup obrigatório.
+   - [x] Step 1 (done): escrever `tests/tproxy_spike.sh` — ANTES sem regra (cliente não passa pelo proxy, alvo não recebe), DEPOIS com regra (alvo responde, proxy registra `original_dst`, payload intacto), asserções positivas e negativas, trap de cleanup.
+   - [x] Step 2 (done): RED medido na mesma ação — `RESULT PASS=7 FAIL=5` (EXIT=1); sem regra nft o cliente recebeu `STATUS=ERR`, o proxy nao registrou `original_dst` e o alvo nao recebeu payload. `bash -n` EXIT=0; `python3 -m py_compile` EXIT=0; `docker compose config` EXIT=0. Registrado junto com a medição.
+   - [x] Step 3 (done): Compose (`spike-tproxy-net`, 3 serviços, `NET_ADMIN` só no proxy), `nftables.conf` com `tproxy`, `ip rule`/rota no entrypoint, `proxy.py` com `IP_TRANSPARENT`/`SO_ORIGINAL_DST` e relay TCP, `target.py` HTTP. Decisão medida: sem `meta mark set 1` — mark na resposta era desviado via `lo` e derrubava a conexão.
+   - [x] Step 4 (done): GREEN medido na mesma ação — `RESULT PASS=12 FAIL=0` (EXIT=0); `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `docker compose config` EXIT=0, `git diff --check` EXIT=0; commit `feat(spike): add isolated tproxy environment`, self-review do diff e relatório em `.superpowers/sdd/2026-12-09-tproxy-spike/task-1-report.md`. Sem merge/deploy/push.
+
+---
+
 # TODO — gate efêmero: streaming SSE (lane `nervature-gate-sse-stream`, branch `feat/gate-sse-stream`)
 
 Spec: `spec/7.1-gate-sse-stream.md`. Diagnóstico: `media-stack` branch `docs/gate-sse-502`, `docs/gate-sse-502.md`.
