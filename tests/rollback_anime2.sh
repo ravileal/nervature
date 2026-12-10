@@ -178,6 +178,11 @@ export F2_ANIME_TRACKER_IP="$TRACKER_IP"
 mkdir -p "$STACK/health"
 cp "$ROOT/tests/fixtures/rollout/docker-compose.yml" "$STACK/docker-compose.yml"
 cp "$ROOT/tests/fixtures/rollout/target_health.py" "$STACK/health/target_health.py"
+# M8: o stack real ja carrega o token em outros servicos (compose pre-existente).
+# O fixture tem um servico legado com esse token: o rollout nao pode abortar por
+# ocorrencia alheia, mas o bloco do gateway tem de ficar sem o valor.
+export F2_LEGACY_TOKEN="$TOKEN"
+export F2_LEGACY_IP="${PREFIX}.0.10"
 
 python3 - "$TARGETS_JSON" "$HUB_IP" "$NGINX_IP" "$TRANSLATOR_IP" "$TRANSMISSION_IP" "$TRACKER_IP" <<'PY'
 import json
@@ -429,12 +434,41 @@ M3_OK=1
 [ "$M3_OK" -eq 1 ] && pass "M3 gateway com token do hub (sha256) e INGEST_URL da lane" ||
   fail "M3 gateway sem token do hub ou INGEST_URL errado"
 
+GW_BLOCK="$(python3 - "$STACK/docker-compose.gateway.yml" <<'PY'
+import re
+import sys
+
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+start = None
+for index, line in enumerate(lines):
+    if re.match(r"^  gateway:\s*$", line):
+        start = index
+        break
+if start is None:
+    raise SystemExit(1)
+end = len(lines)
+for index in range(start + 1, len(lines)):
+    if re.match(r"^  [A-Za-z0-9_.-]+:\s*$", lines[index]):
+        end = index
+        break
+print("\n".join(lines[start:end]))
+PY
+)" || GW_BLOCK=""
 M3_OK=1
-[ -f "$STACK/docker-compose.gateway.yml" ] || M3_OK=0
-grep -qF 'MESH_TOKEN: "${MESH_TOKEN:-}"' "$STACK/docker-compose.gateway.yml" || M3_OK=0
-if [ -n "$TOKEN" ] && grep -qF -- "$TOKEN" "$STACK/docker-compose.gateway.yml"; then M3_OK=0; fi
-[ "$M3_OK" -eq 1 ] && pass "M3 compose gerado guarda placeholder, nao o token" ||
-  fail "M3 token gravado no compose ou placeholder ausente"
+[ -n "$GW_BLOCK" ] || M3_OK=0
+printf '%s\n' "$GW_BLOCK" | grep -qF 'MESH_TOKEN: "${MESH_TOKEN:-}"' || M3_OK=0
+if [ -n "$TOKEN" ] && printf '%s\n' "$GW_BLOCK" | grep -qF -- "$TOKEN"; then M3_OK=0; fi
+[ "$M3_OK" -eq 1 ] && pass "M3 bloco do gateway com placeholder, sem o token" ||
+  fail "M3 token gravado no bloco do gateway ou placeholder ausente"
+
+M3_OK=1
+if [ -n "$TOKEN" ] && grep -qF -- "$TOKEN" "$STACK/docker-compose.gateway.yml"; then
+  : # token alheio preservado e rollout concluido: M8 ok
+else
+  M3_OK=0
+fi
+[ "$M3_OK" -eq 1 ] && pass "M8 render preserva token de outro servico sem abortar" ||
+  fail "M8 rollout abortou em token alheio ou o perdeu"
 
 OUT_ING="$(ingest_probe "$TOKEN")"
 printf '%s\n' "$OUT_ING" | grep -q 'INGEST_STATUS=200' &&

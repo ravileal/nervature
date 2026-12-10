@@ -79,31 +79,44 @@ resolve as duas variaveis antes de renderizar o compose:
 
 O log do rollout mostra so `token_sha256=<hex>`; o valor nunca e impresso. O
 compose renderizado tambem nao guarda o token: a linha volta para
-`${MESH_TOKEN:-}` e o valor entra no `up` a partir do ambiente. Se o token
-sobreviver no arquivo gerado, o rollout aborta em vez de gravar segredo.
+`${MESH_TOKEN:-}` e o valor entra no `up` a partir do ambiente. O compose real do
+stack ja leva o token em outros servicos (comando do hub e `NERVATURE_TOKEN`),
+entao a garantia e do bloco `gateway`: ocorrencias alheias sao preservadas e o
+rollout aborta apenas se o valor aparecer dentro do `gateway`.
 O teste sintetico aponta `GATEWAY_INGEST_URL` para o sink local do proprio proxy
 (`127.0.0.1:18082`) e nunca faz POST no ingest real.
 
 ## Uso
 
+A cadeia real do anime2 tem 8 arquivos e cada `--base` e validado contra o
+diretorio atual: use caminhos absolutos. `--base` e repetivel e a lista abaixo e
+a do deploy real:
+
 ```bash
+STACK=/opt/stacks/anime2
+BASES="--base $STACK/docker-compose.yml \
+  --base $STACK/docker-compose.headless.yml \
+  --base $STACK/docker-compose.hub.yml \
+  --base $STACK/docker-compose.anime.yml \
+  --base $STACK/docker-compose.ffmpeg.yml \
+  --base $STACK/docker-compose.translator.yml \
+  --base $STACK/docker-compose.player.yml \
+  --base $STACK/docker-compose.nginx-conf.yml"
+
 # 1. inspecionar o plano, sem tocar em nada
-gateway/rollout/rollout.sh --stack /opt/stacks/anime2 \
-  --base docker-compose.yml --base docker-compose.translator.yml \
-  --base docker-compose.hub.yml --base docker-compose.anime.yml \
-  --only translator --dry-run
+gateway/rollout/rollout.sh --stack "$STACK" $BASES --only translator --dry-run
 
 # 2. aplicar UM alvo e validar o health via VIP
-gateway/rollout/rollout.sh --stack /opt/stacks/anime2 --base ... --only translator
+gateway/rollout/rollout.sh --stack "$STACK" $BASES --only translator
 
-# 3. ampliar (cada alvo validado antes do proximo)
-gateway/rollout/rollout.sh --stack /opt/stacks/anime2 --base ... --all
+# 3. ampliar (cada alvo validado antes do proximo; exige todos confirmed)
+gateway/rollout/rollout.sh --stack "$STACK" $BASES --all
 
-# 4. desfazer
+# 4. desfazer (URL direta: qualquer endpoint saudavel do stack; hub 200)
 ROLLBACK_STACK_DIR=/opt/stacks/anime2 \
 ROLLBACK_HEALTH_SERVICE=translator ROLLBACK_HEALTH_PORT=8080 \
 ROLLBACK_HEALTH_PATH=/health \
-ROLLBACK_DIRECT_URL=http://172.23.0.9:8481/health \
+ROLLBACK_DIRECT_URL=http://172.23.0.2:8095/health \
 gateway/rollback.sh
 ```
 
@@ -168,9 +181,11 @@ em `gw-f2-*` (`172.31/172.32`), nunca em `anime2_*`. Cobre:
 - residuos: nenhum container `gw-f2-*`, rede removida, `anime2-*` intacto.
 
 Saida: `PASS n FAIL m` e exit code 0 so com `FAIL=0`. Medido em 2026-12-10:
-`RESULT PASS=58 FAIL=0` EXIT=0 com o proxy do repo em duas execucoes limpas;
-`RESULT PASS=56 FAIL=0` cross-lane com o proxy generalizado da F1 (o ramo da F1
-prova 4/4 VIPs no lugar do gate bloqueado, por isso dois asserts a menos).
+`RESULT PASS=59 FAIL=0` EXIT=0 com o proxy do repo em duas execucoes limpas;
+`RESULT PASS=57 FAIL=0` cross-lane com o proxy generalizado da F1 (o ramo da F1
+prova 4/4 VIPs no lugar do gate bloqueado, por isso dois asserts a menos). O
+fixture inclui um servico legado com o token literal: prova que o render preserva
+ocorrencia alheia e so exige o bloco `gateway` limpo.
 
 ## Ressalvas conhecidas
 

@@ -62,6 +62,19 @@ services:
       gw-f2-net:
         ipv4_address: "${F2_ANIME_TRACKER_IP:-172.31.0.9}"
 
+  # M8: servico legado com o token do hub fora do gateway (o stack real tem o
+  # token no comando do hub e em NERVATURE_TOKEN). Existe para o render, nao e
+  # iniciado pelo teste.
+  legacy-token:
+    image: python:3.12-alpine
+    container_name: gw-f2-legacy-token
+    command: ["python3", "-c", "print('legacy')"]
+    environment:
+      NERVATURE_TOKEN: "${F2_LEGACY_TOKEN:-}"
+    networks:
+      gw-f2-net:
+        ipv4_address: "${F2_LEGACY_IP:-172.31.0.10}"
+
 networks:
   gw-f2-net:
     name: "${F2_NETWORK:-gw-f2-net}"

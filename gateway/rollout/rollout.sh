@@ -232,8 +232,9 @@ done
 grep -q "^  gateway:" "$TMP/merged.yml" || die "overlay sem servico gateway"
 
 # O token nunca pode ficar gravado no compose do stack: devolve o placeholder e
-# resolve no `up` a partir do ambiente exportado. Qualquer valor sobrevivente
-# aborta o rollout em vez de virar segredo em arquivo.
+# resolve no `up` a partir do ambiente exportado. O stack real ja carrega o token
+# em outros servicos (compose pre-existente), entao a garantia e do bloco
+# `gateway`: se o valor sobreviver la, o rollout aborta em vez de gravar segredo.
 python3 - "$TMP/merged.yml" "$MESH_TOKEN" <<'PY' || die "sanitizacao do token no compose falhou"
 import re
 import sys
@@ -246,8 +247,22 @@ text, count = re.subn(
 )
 if count != 1:
     raise SystemExit("MESH_TOKEN renderizado %d vez(es), esperado 1" % count)
-if token and token in text:
-    raise SystemExit("token presente no compose renderizado")
+
+lines = text.splitlines()
+start = None
+for index, line in enumerate(lines):
+    if re.match(r"^  gateway:\s*$", line):
+        start = index + 1
+        break
+if start is None:
+    raise SystemExit("servico gateway ausente no compose renderizado")
+end = len(lines)
+for index in range(start, len(lines)):
+    if re.match(r"^  [A-Za-z0-9_.-]+:\s*$", lines[index]):
+        end = index
+        break
+if token and token in "\n".join(lines[start:end]):
+    raise SystemExit("token presente no bloco do gateway")
 with open(path, "w", encoding="utf-8") as fh:
     fh.write(text)
 PY
