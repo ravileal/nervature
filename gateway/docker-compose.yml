@@ -15,6 +15,9 @@ services:
       - -c
       - "apk add --no-cache nftables iproute2 >/dev/null 2>&1 && exec python3 -u /gateway/hub-proxy.py"
     environment:
+      # Lista declarativa {vip,dport,backend_host,backend_port}; vazia usa o
+      # item unico legado montado de VIP/ALVO_HOST/ALVO_PORT abaixo.
+      GATEWAY_TARGETS: "${GATEWAY_TARGETS:-}"
       VIP: "${VIP:-10.99.0.100}"
       HUB_IP: "${HUB_IP:-172.28.0.2}"
       LISTEN_PORT: "18081"
