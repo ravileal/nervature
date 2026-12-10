@@ -115,9 +115,19 @@ struct WsQuery {
     since: Option<i64>,
 }
 
+/// Atraso injetado ONLY no canal `racesync` para provar a janela TOCTOU entre
+/// as leituras do snapshot e a query de replay no handshake proto2.
+static PROTO2_HANDSHAKE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_proto2_handshake_delay_for_tests(milliseconds: u64) {
+    PROTO2_HANDSHAKE_DELAY_MS.store(milliseconds, Ordering::SeqCst);
+}
+
 /// Snapshot do handshake proto2: o que o replay precisa e o que o `hello` reporta.
 struct Proto2Handshake {
     last_id: i64,
+    /// Posição efetiva: id imediatamente anterior ao primeiro frame do replay;
+    /// sem replay, o próprio snapshot (`last_id`). Nunca ecoa um ack adiantado.
     since: i64,
     oldest_id: i64,
     truncated: bool,
@@ -150,7 +160,7 @@ async fn proto2_handshake(
     if since.is_some() && requested > last_id {
         return Ok(Proto2Outcome::Gap);
     }
-    let (replay_start, truncated) = if requested > last_id {
+    let (replay_start, boundary_truncated) = if requested > last_id {
         (oldest_id.saturating_sub(1), true)
     } else if oldest_id == 0 {
         // Sentinela: canal esvaziado pela retenção (high-water preservado).
@@ -161,14 +171,33 @@ async fn proto2_handshake(
     } else {
         (requested, false)
     };
+    if channel == "racesync" {
+        let delay = PROTO2_HANDSHAKE_DELAY_MS.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
     let replay = if last_id > replay_start {
         store.replay_after(channel, replay_start, last_id).await?
     } else {
         Vec::new()
     };
+    // A retenção pode podar linhas ENTRE as leituras acima (`delete_excess` em
+    // todo publish). O truncamento então vem do próprio replay: se o primeiro
+    // frame enviado pula além de `requested + 1` (ou não sobrou nada até o
+    // snapshot), houve perda — declarar `truncated` evita o cliente avançar o
+    // ack sobre um buraco silencioso.
+    let truncated = boundary_truncated
+        || (requested < last_id
+            && replay
+                .first()
+                .map_or(true, |row| row.id > requested.saturating_add(1)));
+    // Posição efetiva do replay, não o valor pedido/ack: o cliente retoma do
+    // último id que realmente recebeu.
+    let effective_since = replay.first().map_or(last_id, |row| row.id - 1);
     Ok(Proto2Outcome::Ready(Proto2Handshake {
         last_id,
-        since: requested,
+        since: effective_since,
         oldest_id,
         truncated,
         replay,

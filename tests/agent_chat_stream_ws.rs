@@ -16,6 +16,7 @@ use tower::ServiceExt;
 use nervature::agent_chat::AgentChatHub;
 use nervature::agent_chat_config::AgentChatConfig;
 use nervature::api::{self, AppState};
+use nervature::api_agent_chat::set_proto2_handshake_delay_for_tests;
 use nervature::cache::SubscriberCache;
 use nervature::db::{self, agent_chat::AgentChatStore};
 use nervature::mesh;
@@ -346,6 +347,10 @@ async fn proto2_since_before_retained_oldest_is_truncated() {
     assert_eq!(hello["payload"]["truncated"], true);
     assert_eq!(hello["payload"]["oldest_id"], 4);
     assert_eq!(hello["payload"]["last_id"], 8);
+    assert_eq!(
+        hello["payload"]["since"], 3,
+        "posição efetiva = id anterior ao primeiro frame retido"
+    );
     assert_eq!(replay, vec![4, 5, 6, 7, 8]);
     assert_eq!(synced["payload"]["truncated"], true);
 
@@ -385,6 +390,10 @@ async fn proto2_stored_ack_beyond_last_id_truncates_instead_of_gap_looping() {
     let (hello, replay, synced) = read_handshake(&mut stream, "ack-futuro").await;
     assert_eq!(hello["payload"]["truncated"], true, "ack > last_id trunca: {hello}");
     assert_eq!(hello["payload"]["oldest_id"], 4);
+    assert_eq!(
+        hello["payload"]["since"], 3,
+        "since reflete a posição efetiva do replay, não o ack 99"
+    );
     assert_eq!(replay, vec![4, 5, 6, 7, 8]);
     assert_eq!(synced["payload"]["truncated"], true);
 
@@ -411,6 +420,10 @@ async fn proto2_retention_emptied_channel_is_truncated_for_old_cursor() {
     assert_eq!(hello["payload"]["truncated"], true, "perda declarada: {hello}");
     assert_eq!(hello["payload"]["oldest_id"], 0);
     assert_eq!(hello["payload"]["last_id"], 5);
+    assert_eq!(
+        hello["payload"]["since"], 5,
+        "sem replay, a posição efetiva é o snapshot"
+    );
     assert!(replay.is_empty(), "nada retido para reenviar: {replay:?}");
     assert_eq!(synced["payload"]["truncated"], true);
 
@@ -419,8 +432,48 @@ async fn proto2_retention_emptied_channel_is_truncated_for_old_cursor() {
     let (hello, replay, synced) = read_handshake(&mut stream, "esvaziado since=5").await;
     assert_eq!(hello["payload"]["truncated"], false);
     assert!(replay.is_empty());
+    assert_eq!(
+        hello["payload"]["since"], 5,
+        "sem replay, a posição efetiva é o snapshot"
+    );
     assert_eq!(synced["payload"]["last_id"], 5);
     assert_eq!(synced["payload"]["truncated"], false);
+}
+
+#[tokio::test]
+async fn proto2_retention_prune_during_handshake_is_declared_truncated() {
+    // TOCTOU: a retenção pode podar entre a leitura do snapshot e a query de
+    // replay. O `truncated` precisa vir do próprio replay; sem isso o cliente
+    // avançaria o ack sobre um buraco silencioso.
+    let (app, _dir, pool) = setup().await;
+    let store = AgentChatStore::new(pool);
+    seed(&store, "racesync", 8).await;
+
+    set_proto2_handshake_delay_for_tests(800);
+    let app2 = app.clone();
+    let handle = tokio::spawn(async move {
+        let mut stream = connect_proto2(&app2, "racesync", Some(3)).await;
+        read_handshake(&mut stream, "racesync").await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Poda DENTRO da janela: some 4..6, sobra 7..8. O `oldest_id` lido pelo
+    // handshake ainda era 1, então só a derivação do replay detecta a perda.
+    store.delete_excess("racesync", 2).await.expect("poda");
+    assert_eq!(store.oldest_id("racesync").await.expect("oldest"), 7);
+    let (hello, replay, synced) = handle.await.expect("handshake");
+    set_proto2_handshake_delay_for_tests(0);
+
+    assert_eq!(
+        hello["payload"]["truncated"], true,
+        "buraco entre reads precisa ser declarado: {hello}"
+    );
+    assert_eq!(
+        hello["payload"]["since"], 6,
+        "posição efetiva = id anterior ao primeiro frame do replay"
+    );
+    assert_eq!(replay, vec![7, 8], "replay pós-poda sem id pulado");
+    assert_eq!(synced["payload"]["truncated"], true);
+    assert_eq!(synced["payload"]["last_id"], 8);
 }
 
 #[tokio::test]
