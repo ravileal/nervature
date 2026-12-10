@@ -64,7 +64,7 @@ if check_dockerfile "$TMPDIR/Dockerfile.sem-corpo"; then
 fi
 echo DOCKERFILE_OK
 
-# 3. /opt/stacks intacto: paths obrigatórios e nenhum marcador desta task.
+# 3. /opt/stacks: rollout OTel autorizado no anime2 (whitelist), plex fail-closed.
 check_stacks() {
   local root="$1"
   local stack_file
@@ -73,19 +73,65 @@ check_stacks() {
     "$root/anime2/docker-compose.hub.yml" \
     "$root/plex/docker-compose.hub.yml"; do
     [ -f "$stack_file" ] || return 1
-    if grep -qiE 'hub-executor:local-otel|TRACEPARENT|nervature\.executor\.task' "$stack_file"; then
-      return 1
-    fi
   done
-  if git -C "$root/anime2" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    local stack_diff
-    stack_diff="$(git -C "$root/anime2" diff -- setup.sh docker-compose.hub.yml \
-      | grep -iE 'traceparent|local-otel|nervature\.executor\.task' || true)"
-    [ -z "$stack_diff" ] || return 1
-  fi
+  python3 - "$root" <<'PY'
+import re
+import subprocess
+import sys
+
+root = sys.argv[1]
+anime2 = f"{root}/anime2"
+# Detecta marcadores concretos de configuração; prosa em comentário não é marcador.
+otel = re.compile(
+    r"(?i:hub-executor:local-otel|TRACEPARENT|nervature\.executor\.[A-Za-z0-9_.-]+"
+    r"|--otel-[A-Za-z0-9-]+|OTEL_[A-Z0-9_]+|NERVATURE_(?:TOKEN|HUB_URL))"
+    r"|OTLP[A-Z0-9_]*|opentelemetry(?:[-_][A-Za-z0-9-]+)?"
+)
+autorizados = {
+    "hub-executor:local-otel", "TRACEPARENT", "nervature.executor.task",
+    "--otel-enabled", "--otel-endpoint", "--otel-sample",
+    "--executor-env OTEL_EXPORTER_OTLP_ENDPOINT",
+    "NERVATURE_TOKEN", "NERVATURE_HUB_URL", "OTEL_EXPORTER_OTLP_ENDPOINT",
 }
 
-check_stacks "$STACKS_ROOT" || fail "stacks ausentes ou tocados por esta task: $STACKS_ROOT"
+
+def nao_autorizados(texto):
+    return sorted({token for token in otel.findall(texto) if token not in autorizados})
+
+
+for nome in ("setup.sh", "docker-compose.hub.yml"):
+    with open(f"{anime2}/{nome}") as handle:
+        ruins = nao_autorizados(handle.read())
+    if ruins:
+        print(f"anime2/{nome}: marcadores não autorizados: {ruins}", file=sys.stderr)
+        sys.exit(1)
+
+# O diff é evidência do rollout: qualquer marcador fora da whitelist reprova.
+if subprocess.run(
+    ["git", "-C", anime2, "rev-parse", "--is-inside-work-tree"],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+).returncode == 0:
+    diff = subprocess.run(
+        ["git", "-C", anime2, "diff", "HEAD", "--", "setup.sh", "docker-compose.hub.yml"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+    )
+    if diff.returncode != 0:
+        sys.exit(1)
+    ruins = nao_autorizados(diff.stdout)
+    if ruins:
+        print(f"diff anime2: marcadores não autorizados: {ruins}", file=sys.stderr)
+        sys.exit(1)
+
+# Plex permanece fail-closed para qualquer marcador OTel.
+with open(f"{root}/plex/docker-compose.hub.yml") as handle:
+    ruins = sorted(set(otel.findall(handle.read())))
+if ruins:
+    print(f"plex: marcadores OTel presentes: {ruins}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+check_stacks "$STACKS_ROOT" || fail "stacks ausentes ou marcadores OTel não autorizados: $STACKS_ROOT"
 if check_stacks "$TMPDIR/stack-inexistente"; then
   fail "sonda: paths de stack inexistentes passaram na validação"
 fi
