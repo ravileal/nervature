@@ -1,3 +1,89 @@
+# Final review wave — branch hub-gateway (base `15e23dd`)
+
+GW-FINAL. [done] Fechar os minors do review final sem reabrir findings aprovados.
+   - (1) TODO.md e plano: marcar itens concluídos como `[done]`/`[x]` e corrigir typo `explícitos`; não marcar rollout em anime2/merge/push como feitos.
+   - (2) `hub-proxy.py`: limitar `head_buf` a 64 KiB com erro controlado.
+   - (3) `route-init.sh`: alinhar default de `VIP` para `10.99.0.100`.
+   - (4) Tightar asserções: `prod_names` por ID + nome; documentar que direto vs gateway muda rota **e** IP de destino; hygiene de log agregar todos os serviços; negativos exigirem `URLError` em vez de qualquer exceção.
+   - BAN-LIST: produção, `/opt/stacks`, anime2, hub 8097, plex, push, deploy, merge; findings já aprovados não reabertos.
+   - [x] Step 1 (done): marcadores/typo corrigidos em TODO e plano (rollout/merge/push seguem explicitamente não executados); `head_buf` limitado a 64 KiB com `header-too-large`; default do `route-init` alinhado a `10.99.0.100`; `prod_names` por ID+nome, hygiene agregando logs de todos os serviços, negativos exigindo `URLError` e ressalva direto-vs-gateway documentada nos dois relatórios.
+   - [x] Step 2 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; `tests/hub_gateway.sh` 21 PASS/0 FAIL; `tests/rollback_gateway.sh` 45 PASS/0 FAIL; `gateway/run.sh` 28 PASS/0 FAIL na execução final (uma execução anterior teve 27/1 por restart externo de `anime2-anime-tracker`, detectado pelo novo ID no `prod_names`; nenhum container de teste tocou na produção). O padrão de anomalia de CPU/RSS/p99 reapareceu nas duas últimas execuções e foi registrado como reforço da invalidação já aprovada.
+   - [x] Step 3 (done): commit `fix(gateway): close final review minors` com paths explícitos; fix report appendado em `task-3-report.md`; self-review do diff; sem produção/push/deploy/merge.
+
+---
+
+# Fix round 1/5 — Task 3 do hub gateway (base `629cc6d`)
+
+GW3F1. [done] Corrigir finding Important do rollback: falhar fechado e não aceitar lista externa como autoridade.
+   - `rollback.sh:34`: `cp` sem `|| fail` sob `set -uo pipefail` — backup ilegível seguia e imprimia `ROLLBACK_OK`.
+   - `rollback.sh:87,122`: recreate e verificação de resíduos usavam `ROLLBACK_SERVICES` externo; alvo omitido mantinha rota e o teste passava.
+   - `rollback.sh:61`: sanitizer não cobria `cap_add: [NET_ADMIN]` flow-style; gate de `NET_ADMIN` precisa ficar **antes** do recreate.
+   - `rollback.sh:16,41,87`: `/health` default não testado, restore de `.env` pode reverter segredos, `--remove-orphans` remove containers ausentes do arquivo, todos os alvos reiniciam juntos — declarar como ressalvas no relatório.
+   - BAN-LIST: produção, `/opt/stacks`, anime2, hub 8097, plex, push, deploy, merge; minors deferidos (name-set equality, TODO `[in progress]`) não abordar.
+   - [x] Step 1 (done): `gateway/rollback.sh` com `cp || fail`, backup de compose obrigatório por default (`ROLLBACK_REQUIRE_BACKUP=1`), sanitizer block+flow style, gate `NET_ADMIN`/sidecar antes do recreate e serviços derivados de `docker compose config --services` menos `$SIDECARS` (`derived services=alvo cliente hub` medido).
+   - [x] Step 2 (done): `tests/rollback_gateway.sh` com backup flow-style (`cap_add: [NET_ADMIN]`), FAIL_CLOSED medido para backup ausente e ilegível (EXIT=1, `ROLLBACK_FAIL`, sem `ROLLBACK_OK`, compose inalterado) e prova de que `ROLLBACK_SERVICES="hub"` é ignorado: alvo derivado e rota `/32` removida. Corrigida asserção de ordem alfabética dos serviços.
+   - [x] Step 3 (done): quatro ressalvas declaradas em `docs/superpowers/reports/2026-12-10-hub-gateway-rollback.md`; duas execuções `RESULT PASS=45 FAIL=0` EXIT=0; `bash -n` EXIT=0, `git diff --check` EXIT=0; self-review do diff; commit `fix(gateway): make rollback fail closed` com paths explícitos; fix report appendado em `task-3-report.md`. Sem produção/push/deploy/merge.
+
+---
+
+# Hub Gateway — Task 3 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `f40f4e0`)
+
+GW3. [done] Preparar e validar rollback na topologia de teste — sem rollout em anime2.
+   - BAN-LIST: `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, push, deploy, merge; nenhuma mudança no host; rollback apenas na topologia isolada `gateway-net`.
+   - [x] Step 1 (done): `gateway/rollback.sh` restaura o backup timestampado mais recente de `docker-compose.hub.yml` e `.env` quando existe, remove `NET_ADMIN` e sidecares do compose via sanitizador, remove tabela nft, recria hub e todos os alvos com `--force-recreate --remove-orphans`, valida health, conectividade direta e resíduos (sidecar, caps, nft, rota `/32` via `/proc/net/route`).
+   - [x] Step 2 (done): `tests/rollback_gateway.sh` com ANTES (rota/nft/NET_ADMIN presentes, tráfego pelo hub e span), DURANTE (restauração e recreate), DEPOIS (caminho direto 200 com SHA idêntico, sem nft/rota/NET_ADMIN/sidecar, sem span novo), asserções positivas e negativas e cleanup por trap. Duas execuções: `RESULT PASS=31 FAIL=0`, EXIT=0 em ambas. Bug corrigido no harness: `docker exec -T` é inválido (é opção de `docker compose exec`); trocado por `docker exec -i` para os scripts inline.
+   - [x] Step 3 (done): relatório `docs/superpowers/reports/2026-12-10-hub-gateway-rollback.md` com gatilhos derivados de medição local (health != healthy, conectividade hub→nginx/tracker/translator, erro em `/health`, p99 > 5 ms sustentado) e declaração explícita de que a causa da anomalia A segue sem diagnóstico e que o limiar não é SLO de produção.
+   - [x] Step 4 (done): `bash -n` EXIT=0, `git diff --check` EXIT=0; self-review do diff (sem `docker exec -T`, nenhum alvo de produção hardcoded no rollback); commit `test(gateway): verify rollback on test topology` com paths explícitos; relatório em `.superpowers/sdd/2026-12-10-hub-gateway/task-3-report.md`. Sem rollout/push/deploy/merge.
+
+---
+
+# Fix round 2/5 — Task 2 do hub gateway (base `1733001`)
+
+GW2F2. [done] Corrigir breakage nova da tabela e commitar o plano da Task 3 pendente.
+   - Finding Important (docs, `report.md:25`): delimiter da tabela principal com 14 células contra 15 no cabeçalho e nas linhas de dados; Markdown não renderiza. Não reabrir findings aprovados do round 1.
+   - [x] Step 1 (done): delimiter corrigido com `---:|` na última coluna; validação por script: uma tabela, 8 linhas, `[15, 15, 15, 15, 15, 15, 15, 15]` → `TABLE_CELLS_OK`. Findings aprovados do round 1 não reabertos; suíte não reexecutada.
+   - [x] Step 2 (done): `git diff --check` EXIT=0; fix report appendado em `task-2-report.md`; plano da Task 3 commitado na mesma ação com path explícito e mensagem `docs(gateway): add authorized rollout with rollback task`; suíte não reexecutada; sem produção/push/deploy/merge.
+
+---
+
+# Fix round 1/5 — Task 2 do hub gateway (base `fc5b00a`)
+
+GW2F1. [done] Corrigir os dois findings Important do review do relatório de custo.
+   - Finding Important 1 (`report.md:21,28`): execução A teve 747 ticks em 1,05 s (~712% CPU) e +43 MB RSS; marcar A como **inválida para CPU/RSS/p99**, nomear a hipótese (thread-leak no proxy ou contaminação de medição) e manter como resultado estável apenas o delta de p50 (+0,56–0,60 ms).
+   - Finding Important 2 (`report.md:28,32`): "55 threads no pico" e ausência de token/payload em log foram afirmados sem instrumento/asserção nesta rodada — instrumentar contagem de threads e asserir token/payload em log, ou remover/rotular como não medido.
+   - BAN-LIST: produção, push, deploy, merge, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex; minors deferidos não abordar (31 vs 32 bytes, `/proc/1` vs PID glob, CLK_TCK não exibido, negativo A aceita qualquer exceção).
+   - [x] Step 1 (done): `gateway/run.sh` passou a amostrar `Threads:` de `/proc/1/status` antes/durante/depois (campo `threads` no JSONL), a receber o payload por argv e a asserir ausência de payload e de `x-mesh-token` em log nas duas células.
+   - [x] Step 2 (done): `N=240 bash gateway/run.sh` → `RESULT PASS=28 FAIL=0` EXIT=0 (JSONL `/tmp/opencode/gateway-measure/results-runfix.jsonl`): threads do hub 2→3→2, payload/token ausentes em log asseridos nas duas células; `bash tests/hub_gateway.sh` → 21 PASS / 0 FAIL EXIT=0.
+   - [x] Step 3 (done): relatório reescrito — seção "Execução A descartada para CPU/RSS/p99" com hipótese nomeada e não diagnosticada; tabela marca A como inválida nessas métricas; único custo estável publicado é o delta de p50 (+0,56–0,60 ms); claim de 55 threads removido/rotulado; token/payload rotulados como medidos só em C.
+   - [x] Step 4 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; self-review do diff; fix report **appendado** em `.superpowers/sdd/2026-12-10-hub-gateway/task-2-report.md`; commit `fix(gateway): invalidate anomalous run and label uninstrumented claims` com paths explícitos. Sem merge/push/deploy.
+
+---
+
+# Hub Gateway — Task 2 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `30552e2`)
+
+GW2. [done] Medir custo do hub gateway e publicar relatorio de riscos.
+   - BAN-LIST: producao, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, merge em develop, push, deploy; carga sintetica local, sem backend externo; cleanup por trap + `down -v` + remocao da rede de teste.
+   - [x] Step 1 (done): `gateway/run.sh` com 240 requests direto vs via gateway, p50/p99, erros, wall, CPU/RSS do hub (`/proc/1/stat` + `VmRSS`) antes/durante/depois, conntrack, contadores nft (tproxy e drops) e spans ingeridos; JSONL em `/tmp/opencode/gateway-measure/results.jsonl`. Duas execuções `RESULT PASS=24 FAIL=0` EXIT=0.
+   - [x] Step 1b (done): contagem de spans por `docker logs` subcontava sob concorrencia (medido: 240 relays, 235 linhas `span ingest ok` e 239 `span ingest trace_id=` na mesma execucao, zero erros de POST). Corrigido com arquivo determinístico `/tmp/hub-gateway-spans.jsonl` escrito pelo sink com lock; `run.sh` conta linhas do arquivo via `docker exec`. Log segue apenas para depuracao e para as asserções de uma request da Task 1.
+   - [x] Step 1a (done): achado de regressao na topologia Task 1 — com VIP dentro da subnet, o hub responde ARP pelo VIP mesmo sem a rota `/32`, então "sem rota" conectava e o hub registrava `original_dst` (medido: STATUS 200, ARP 172.29.0.100 → MAC do hub). Tentativa de `arp_ignore` falhou (`/proc/sys/net/ipv4/conf/*/arp_ignore` read-only no Docker). Corrigido movendo o VIP para fora da subnet (`10.99.0.100`): sem rota o cliente expira (`URLError timed out`), com rota `/32 via hub` volta 200 e `original_dst` correto. Arquivos tocados: `gateway/hub-proxy.py`, `gateway/nftables.conf`, `gateway/docker-compose.yml`, `tests/hub_gateway.sh`, `gateway/run.sh`. Regressao da Task 1 precisa ser re-executada.
+   - [x] Step 2 (done): asserções negativas medidas nas duas execuções — sem rota `/32` cliente expira e hub não registra `original_dst`/span; sem `NET_ADMIN` nft falha e tabela `hub_gateway` ausente; sem regra nft (override com arquivo vazio) cliente expira e nenhum span; conjunto de containers de produção inalterado; rede `gateway-net` removida no cleanup. Task 1 re-executada após as correções: 21 PASS / 0 FAIL.
+   - [x] Step 3 (done): relatorio `docs/superpowers/reports/2026-12-10-hub-gateway.md` com tabela das duas execuções (p50/p99, CPU/RSS, conntrack, nft, drops, spans) e separacao explicita entre **medido no teste** e **nao extrapolado para anime2** (loop, hub down = conectividade down, P2P do Transmission, custo real de midia nao medido).
+   - [x] Step 4 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; commit `docs(gateway): measure hub gateway cost` com paths explícitos; self-review do diff (VIP fora da subnet, sink com arquivo determinístico, nenhum token/payload em log); relatorio em `.superpowers/sdd/2026-12-10-hub-gateway/task-2-report.md`. Sem merge/push/deploy.
+
+---
+
+# Hub Gateway — Task 1 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `4313bda`)
+
+GW1. [done] Topologia de teste com hub gateway: rota `/32` desvia cliente para o hub via TPROXY e gera span local.
+   - BAN-LIST: produção, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, push, deploy, merge, mudança no host; `NET_ADMIN` só no hub e no sidecar de rota; span sintético/local; cleanup por trap.
+   - [x] Step 1 (done): `tests/hub_gateway.sh` escrito com ANTES (sem rota: cliente fala direto com o alvo; hub não vê request) e DEPOIS (com rota: hub registra `original_dst`, payload intacto, span com mesmo `trace_id`), asserções positivas e negativas e cleanup por trap.
+   - [x] Step 2 (done): RED medido na mesma ação — `bash tests/hub_gateway.sh` → `RESULT PASS=0 FAIL=1` (EXIT=1, compose ausente); `bash -n` EXIT=0. Nenhuma implementação escrita antes do RED.
+   - [x] Step 3 (done): `gateway/docker-compose.yml` (`gateway-net`, default `172.28.0.0/16`, hub `172.28.0.2`, cliente e sidecar em `network_mode: service:alvo`, `NET_ADMIN` só no hub e no `route-init`), `gateway/nftables.conf` (TPROXY por `ip daddr`, `ct state invalid counter drop` antes do `accept`, sem fwmark), `gateway/hub-proxy.py` (stdlib, `IP_TRANSPARENT`, `SO_ORIGINAL_DST`, relay e POST de span com `x-mesh-token` local), `gateway/route-init.sh` e `gateway/target.py` (alvo HTTP local). Ruling medido: `ip rule to VIP` sequestrava o OUTPUT do hub e o relay morria com `ENETUNREACH`; corrigido para `ip rule iif eth0 to VIP` — somente entrada, sem fwmark. `172.28.0.0/16` esta ocupada por `anime-sandbox-net` com containers ativos; valores do spec ficaram como default e o teste usa fallback `172.29.0.0/16` sem tocar na rede alheia.
+   - [x] Step 4 (done): GREEN medido duas vezes seguidas — `RESULT PASS=21 FAIL=0` (EXIT=0 em ambas). Status 200, SHA do payload idêntico, `original_dst=VIP:8080`, 8 pacotes no contador tproxy, 0 drops, span com mesmo `trace_id` do cliente, nenhum payload/token em log, nenhum container de produção tocado, rede removida no cleanup.
+   - [x] Step 5 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `docker compose config -q` EXIT=0 (default e fallback), `git diff --check` EXIT=0; GREEN final `RESULT PASS=21 FAIL=0` EXIT=0; self-review com duas correcoes (cabecalho HTTP em multiplos chunks e probe do fallback); commit `feat(gateway): add test topology for hub gateway` com paths explícitos; relatório em `.superpowers/sdd/2026-12-10-hub-gateway/task-1-report.md`. Sem merge/deploy/push.
+
+---
+
 # Fix round 1/5 — Task 2 do spike TPROXY
 
 TP2F1. [done] Medir drops explicitamente em vez de omitir a métrica do spec.
@@ -16,7 +102,7 @@ TP2. [done] Medir custo de TPROXY com 200+ requests por cenário e publicar rela
    - [x] Step 1 (done): `spike/run.sh` — carga de 200+ requests em direto e tproxy, com e sem span sintético local; medir p50/p99, CPU/RSS do proxy, conntrack, contadores nft, erros/drops; asserções negativas (sem regra, sem `NET_ADMIN`, sem container de produção tocado) e cleanup verificado.
    - [x] Step 2 (done): `N=240 bash spike/run.sh` → `RESULT PASS=15 FAIL=0`; quatro células de 240 requests, 0 erros, p50/p99 medidos em `/tmp/opencode/tproxy-measure/results.jsonl`; `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; suíte funcional Task 1 15/0 sem regressão.
    - [x] Step 3 (done): `docs/superpowers/reports/2026-12-09-tproxy-spike.md` com tabela comparativa, números medidos e seção explícita “não é extrapolação para anime2” (regra no datapath, P2P do Transmission, captura de token).
-   - [x] Step 4 (done): commit `docs(spike): measure tproxy cost` com paths explíticos, self-review do diff e relatório completo em `.superpowers/sdd/2026-12-09-tproxy-spike/task-2-report.md`. Sem merge/deploy/push.
+   - [x] Step 4 (done): commit `docs(spike): measure tproxy cost` com paths explícitos, self-review do diff e relatório completo em `.superpowers/sdd/2026-12-09-tproxy-spike/task-2-report.md`. Sem merge/deploy/push.
 
 ---
 
@@ -87,7 +173,7 @@ RB. [in progress] Corrigir os findings do review sem merge, push, deploy, recrea
 
 H3. [in progress] Integrar as duas frentes e fechar o backend de traces sem tocar em produção.
    - BAN-LIST: main, push, deploy, plex, host 8097, recriação de `anime2-hub`, compose real além da frente W2, `.env`, `src/`, chat/stream/pipelines/mesh/config/protocolo. Merge apenas na lane de integração; rollout final é decisão do operador.
-   - [x] Step 1 (done): merge `--no-ff` de `feat/hub-backend-w1` (525e62e) e `feat/hub-backend-w2` (f460f0a) na lane `feat/hub-backend`, com paths explíticos e conflitos de `TODO.md`/roadmap resolvidos preservando as duas frentes. Prova: merges `062e1cc` e `d2f2db8`, `git status --short` vazio.
+   - [x] Step 1 (done): merge `--no-ff` de `feat/hub-backend-w1` (525e62e) e `feat/hub-backend-w2` (f460f0a) na lane `feat/hub-backend`, com paths explícitos e conflitos de `TODO.md`/roadmap resolvidos preservando as duas frentes. Prova: merges `062e1cc` e `d2f2db8`, `git status --short` vazio.
    - [x] Step 2 (done): `git diff --check 557b4b3..HEAD` EXIT=0; `bash -n tests/hub-backend-entrypoint.sh` EXIT=0; `python3 -m py_compile docker/hub-executor-ingest.py` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=0 com `RESULT PASS checks=36`, 36 PASS / 0 FAIL. `git status --short` limpo (pycache ignorado).
    - [x] Step 3 (done): `docker build -t hub-executor:local-otel -f docker/Dockerfile.hub-executor-otel .` EXIT=0; imagem antiga `882bd83e39fb` 672 MB (~641 MiB) → nova `d6e7c1f41af2` 618 MB (617.521.563 bytes, ~589 MiB), -54 MB. `pip list | grep -i opentelemetry` → 0, `find /usr/local/lib -iname '*opentelemetry*'` → 0; `/otel-entrypoint.py` presente, 5102 bytes, idêntico a `docker/hub-executor-ingest.py` (`diff` EXIT=0), imports apenas stdlib.
    - [x] Step 4 (done): `scripts/hub-backend-e2e.sh` executado com `E2E_OK flags01_db_rows=1 flags00_spans=0 flags00_db_rows=0 port=42087 token_leak=no` — hub local `--otel-enabled` em DB/porta temporários, entrypoint real da imagem, `/spans` e `/wide` autenticados com `x-mesh-token`, `flags=00` sem linha. Primeira rodada falhou por asserção errada do teste (`parent_id` vs `parent_span_id`), corrigida em `5f83b68`; nenhum container de produção tocado.
@@ -334,7 +420,7 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 - [done] Criar `docker/anime2-hub-otel-override.yml`: override de referência do service `hub` com `--otel-enabled`, `--otel-endpoint` (`${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}`) e `--otel-sample 0.01`, preservando `--db /data/nervature.db`, `--port 8095` e `--executor-image hub-executor:local`. Prova: PyYAML parseia e `command` contém as 6 flags na ordem.
 - [done] Criar `docs/anime2-otel-hub.md`: contrato operacional (flags, endpoint configurável, sampler 0.01, `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT` para o executor, o que NÃO foi feito: backend B, deploy, push). Prova: seções presentes e sem tocar em `src/`.
 - [done] Validar YAML com PyYAML; `bash -n` se houver script. Prova: `yaml.safe_load` ok em 4 composes; `command` = 6 flags (3 originais + 3 OTel), 11 tokens.
-- [done] Commit com paths explíticos `feat(anime2): prepare hub otel override`. Prova: `git show --stat` só com os 3 paths.
+- [done] Commit com paths explícitos `feat(anime2): prepare hub otel override`. Prova: `git show --stat` só com os 3 paths.
 
 ## Regras das frentes
 
