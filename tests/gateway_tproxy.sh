@@ -34,6 +34,8 @@ PASS=0
 FAIL=0
 
 mkdir -p "$WORK"
+rm -rf "$WORK/data"
+mkdir -p "$WORK/data"
 
 pass() { PASS=$((PASS + 1)); printf 'PASS %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
@@ -81,8 +83,8 @@ YAML
     entrypoint:
       - /bin/sh
       - -c
-    tmpfs:
-      - /data
+    volumes:
+      - "${WORK}/data:/data"
     networks:
       gw-b-net:
         ipv4_address: "${HUB_IP}"
@@ -123,6 +125,8 @@ YAML
     image: python:3.12-alpine
     container_name: gw-b-cliente
     network_mode: service:alvo-a
+    volumes:
+      - "${WORK}/data:/hubdata"
     command: ["python3", "-c", "import time; time.sleep(100000)"]
     restart: "no"
 
@@ -174,6 +178,37 @@ try:
 except Exception as exc:
     print("STATUS=ERR")
     print("ERR=" + type(exc).__name__ + ":" + str(exc)[:120])
+PY
+}
+
+request_no_trace() { # <url> <payload>: request valida SEM traceparent (negativo do Review Focus)
+  dc exec -T cliente python3 - "$1" "$2" <<'PY'
+import hashlib, sys, urllib.request
+url, payload = sys.argv[1], sys.argv[2].encode("utf-8")
+req = urllib.request.Request(
+    url, data=payload, method="POST",
+    headers={"Content-Type": "text/plain"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        print("STATUS=" + str(resp.status))
+        print("BODY=" + resp.read().decode("utf-8", "replace"))
+        print("EXPECT_SHA=" + hashlib.sha256(payload).hexdigest())
+except Exception as exc:
+    print("STATUS=ERR")
+    print("ERR=" + type(exc).__name__ + ":" + str(exc)[:120])
+PY
+}
+
+span_total() { # total de linhas de span no banco do hub, lido pelo cliente (sqlite)
+  dc exec -T cliente python3 - <<'PY' 2>/dev/null || printf '0'
+import sqlite3
+try:
+    con = sqlite3.connect("/hubdata/hub.db", timeout=5)
+    print(con.execute("select count(*) from spans").fetchone()[0])
+    con.close()
+except Exception:
+    print(0)
 PY
 }
 
@@ -300,7 +335,7 @@ fi
 GATEWAY_TARGETS="$(printf '[{"vip":"%s","dport":%d,"backend_host":"%s","backend_port":%d},{"vip":"%s","dport":%d,"backend_host":"%s","backend_port":%d}]' \
   "$VIP" "$DPORT_A" "$ALVO_A_IP" "$DPORT_A" "$VIP" "$DPORT_B" "$ALVO_B_IP" "$DPORT_B")"
 export GATEWAY_SUBNET GATEWAY_GATEWAY HUB_IP ALVO_A_IP ALVO_B_IP VIP GATEWAY_TARGETS
-export HUB_IMAGE NETWORK MESH_TOKEN="$TOKEN" GATEWAY_DIR="$ROOT/gateway"
+export HUB_IMAGE NETWORK MESH_TOKEN="$TOKEN" GATEWAY_DIR="$ROOT/gateway" WORK
 
 write_compose "$WORK/docker-compose.yml" 1
 write_compose "$WORK/docker-compose.nocap.yml" 0
@@ -405,6 +440,9 @@ hit = [s for s in spans if s.get("name") == "gateway.hop"]
 if not hit:
     print("FAIL %s sem span gateway.hop" % label)
     raise SystemExit(0)
+if len(hit) != 1:
+    print("FAIL %s spans gateway.hop=%d (esperado 1)" % (label, len(hit)))
+    raise SystemExit(0)
 span = hit[0]
 attrs = span.get("attributes") or {}
 problems = []
@@ -434,6 +472,29 @@ ALL="$(dc logs --no-color 2>&1 | strip_ansi)"
 [ "$(count "$ALL" "$PAYLOAD_A")" -eq 0 ] && pass "payload A ausente em log" || fail "payload A vazou em log"
 [ "$(count "$ALL" "$PAYLOAD_B")" -eq 0 ] && pass "payload B ausente em log" || fail "payload B vazou em log"
 [ "$(count "$ALL" "$TOKEN")" -eq 0 ] && pass "token ausente em log" || fail "token vazou em log"
+
+# ---------------------------------------------------------------------------
+# Negativo do Review Focus: request HTTP valida SEM traceparent relaya 200,
+# nao gera span e nao vira erro; o skip e contado no log.
+# ---------------------------------------------------------------------------
+SKIPS_BEFORE="$(count "$(hub_logs)" 'span skip reason=no-traceparent original_dst='"${VIP}:${DPORT_A}")"
+SPANS_BEFORE_NOTRACE="$(span_total)"
+NOTRACE_OUT="$(request_no_trace "http://${VIP}:${DPORT_A}/echo" "$PAYLOAD_A")"
+printf '%s\n' "$NOTRACE_OUT"
+[ "$(field "$NOTRACE_OUT" STATUS)" = "200" ] && pass "sem traceparent: request relayou 200" || fail "sem traceparent: status $(field "$NOTRACE_OUT" STATUS)"
+[ "$(count "$(field "$NOTRACE_OUT" BODY)" '"marker":"gw-b-alvo-a"')" -eq 1 ] && pass "sem traceparent: alvo-a respondeu pelo relay" || fail "sem traceparent: alvo-a nao respondeu"
+[ "$(count "$(field "$NOTRACE_OUT" BODY)" "\"body_sha256\":\"$(field "$NOTRACE_OUT" EXPECT_SHA)\"")" -eq 1 ] && pass "sem traceparent: payload intacto" || fail "sem traceparent: payload alterado"
+SKIP_NOW=0
+for _i in $(seq 1 40); do
+  SKIP_NOW="$(count "$(hub_logs)" 'span skip reason=no-traceparent original_dst='"${VIP}:${DPORT_A}")"
+  [ "$SKIP_NOW" -gt "$SKIPS_BEFORE" ] && break
+  sleep 0.25
+done
+[ "$SKIP_NOW" -gt "$SKIPS_BEFORE" ] && pass "sem traceparent: skip contado no log" || fail "sem traceparent: skip nao registrado"
+sleep 0.5
+SPANS_AFTER_NOTRACE="$(span_total)"
+[ "${SPANS_AFTER_NOTRACE:-0}" = "${SPANS_BEFORE_NOTRACE:-0}" ] && pass "sem traceparent: nenhum span novo no banco (${SPANS_AFTER_NOTRACE})" || fail "sem traceparent: span inesperado ${SPANS_BEFORE_NOTRACE}->${SPANS_AFTER_NOTRACE}"
+[ "$(count "$(hub_logs)" 'span skip reason=no-traceparent.*error')" -eq 0 ] && pass "sem traceparent: nenhum erro associado" || fail "sem traceparent: skip virou erro"
 
 # ---------------------------------------------------------------------------
 # Negativo A: dport nao listado nao e interceptado.
@@ -506,6 +567,16 @@ done
 [ "$SETTLED" != "0" ] && pass "threads: voltou ao baseline (${SETTLED})" || fail "threads: nao voltou ao baseline (atual $(hub_threads))"
 [ "$(count "$(hub_logs)" 'span drop reason=queue_full')" -eq 0 ] && pass "fila de spans nao transbordou" || fail "fila de spans transbordou"
 
+# DEPOIS do burst: relay continua saudavel (request com span novo).
+TRACE_D="e0e1e2e3e4e5e6e7e8e9eaebecedeeef"
+POSTBURST_OUT="$(request "http://${VIP}:${DPORT_A}/echo" "$TRACE_D" "$PAYLOAD_A")"
+printf '%s\n' "$POSTBURST_OUT"
+[ "$(field "$POSTBURST_OUT" STATUS)" = "200" ] && pass "pos-burst: relay ainda responde 200" || fail "pos-burst: relay quebrou ($(field "$POSTBURST_OUT" STATUS))"
+SPANS_D="$(wait_spans "$TRACE_D" 1)" && SPANS_D_OK=1 || SPANS_D_OK=0
+[ "$SPANS_D_OK" -eq 1 ] && pass "pos-burst: span do request novo assentou" || fail "pos-burst: span nao assentou ($SPANS_D)"
+SPAN_D_LINE="$(span_assert "$SPANS_D" "${VIP}:${DPORT_A}" "${ALVO_A_IP}:${DPORT_A}" "pos-burst")"
+case "$SPAN_D_LINE" in PASS*) pass "pos-burst: ${SPAN_D_LINE#PASS }" ;; *) fail "pos-burst: ${SPAN_D_LINE#FAIL }" ;; esac
+
 # ---------------------------------------------------------------------------
 # Negativo B: sem rota /32 o cliente nao alcanca o VIP.
 # ---------------------------------------------------------------------------
@@ -522,6 +593,10 @@ printf '%s\n' "$NOROUTE_OUT"
 [ "$(field "$NOROUTE_OUT" STATUS)" = "ERR" ] && pass "sem rota: cliente nao alcancou o VIP" || fail "sem rota: cliente recebeu $(field "$NOROUTE_OUT" STATUS)"
 [ "$(count "$(hub_logs)" 'original_dst=')" -eq 0 ] && pass "sem rota: hub sem original_dst" || fail "sem rota: hub interceptou"
 [ "$(nft_total_pkts)" -eq 0 ] && pass "sem rota: contadores tproxy zerados" || fail "sem rota: tproxy contou $(nft_total_pkts)"
+ROUTE_PHASE_LOGS="$(dc logs --no-color 2>&1 | strip_ansi)"
+[ "$(count "$ROUTE_PHASE_LOGS" "$TOKEN")" -eq 0 ] && pass "sem rota: token ausente em log" || fail "sem rota: token vazou em log"
+[ "$(count "$ROUTE_PHASE_LOGS" "$PAYLOAD_A")" -eq 0 ] && [ "$(count "$ROUTE_PHASE_LOGS" "$PAYLOAD_B")" -eq 0 ] &&
+  pass "sem rota: payloads ausentes em log" || fail "sem rota: payload vazou em log"
 
 # ---------------------------------------------------------------------------
 # Negativo C: sem NET_ADMIN o hub nao aplica nft (e segue de pe, warn-not-die).
@@ -542,6 +617,10 @@ else
   pass "sem NET_ADMIN: tabela hub_gateway ausente"
 fi
 [ "$(count "$(docker inspect -f '{{json .HostConfig.CapAdd}}' gw-b-hub 2>/dev/null)" 'NET_ADMIN')" -eq 0 ] && pass "sem NET_ADMIN: container sem a capability" || fail "sem NET_ADMIN: capability presente"
+NOCAP_ALL="$(dc_nocap logs --no-color 2>&1 | strip_ansi)"
+[ "$(count "$NOCAP_ALL" "$TOKEN")" -eq 0 ] && pass "sem NET_ADMIN: token ausente em log" || fail "sem NET_ADMIN: token vazou em log"
+[ "$(count "$NOCAP_ALL" "$PAYLOAD_A")" -eq 0 ] && [ "$(count "$NOCAP_ALL" "$PAYLOAD_B")" -eq 0 ] &&
+  pass "sem NET_ADMIN: payloads ausentes em log" || fail "sem NET_ADMIN: payload vazou em log"
 
 cleanup
 PROD_AFTER="$(prod_names)"
