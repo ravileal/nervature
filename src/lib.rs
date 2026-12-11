@@ -12,6 +12,7 @@ pub mod dashboard;
 pub mod db;
 pub mod destinations;
 pub mod dispatcher;
+pub mod docker_plugin;
 pub mod ephemeral;
 pub mod extract;
 pub mod fila;
