@@ -1224,3 +1224,35 @@ async fn raw_github_input_is_authorized_by_the_logical_rule() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
     assert_eq!(body["error"], json!("source_not_allowed"));
 }
+
+// F6 gate — a stored source that no longer parses is a 500 and changes nothing.
+#[tokio::test]
+async fn nerv_update_invalid_stored_source_is_500_and_changes_nothing() {
+    let pool = pool_test("nerv-update-invalid-stored").await;
+    // Inserted directly: the API would never persist this shape.
+    seed_source(&pool, "broken", "https://cdn.example.com/nerv.json").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/update",
+        Some("secret"),
+        Some(json!({"name": "broken", "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+    assert_eq!(body["error"], json!("invalid_stored_source"));
+
+    // Negative: the pin and the pipeline set are untouched.
+    let (status, record) = source_record(&app, "broken").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record["hash"], "a".repeat(64));
+    assert!(pipeline_slugs(&app).await.is_empty());
+}
