@@ -348,8 +348,14 @@ const CANONICAL_SOURCE: &str = "https://raw.githubusercontent.com/ravileal/nerva
 
 /// Active hub config with the canonical raw host allowlisted for the sample repo.
 fn hub_routes() -> Arc<EventsConfig> {
+    hub_routes_with(json!([
+        {"domain":"https://raw.githubusercontent.com","repos":["ravileal/nervature"]}
+    ]))
+}
+
+fn hub_routes_with(allowed: Value) -> Arc<EventsConfig> {
     let cfg: EventsConfig = serde_json::from_value(json!({
-        "nerv_sources": {"allowed":[{"domain":"https://raw.githubusercontent.com","repos":["ravileal/nervature"]}]}
+        "nerv_sources": {"allowed": allowed}
     }))
     .expect("routes config");
     Arc::new(cfg)
@@ -851,4 +857,169 @@ fn parse_nerv_source_rejects_domain_only_http_and_bad_ports() {
             "{bad:?} must be refused"
         );
     }
+}
+
+// F4b — adversarial: the allowlist is the hub's, never the submitted manifest's.
+#[tokio::test]
+async fn submitted_manifest_allowlist_never_authorizes_its_own_source() {
+    let pool = pool_test("nerv-self-allow").await;
+    // The body declares a nerv_sources block that WOULD trust evil/repo...
+    let self_allowing_manifest = r#"{
+      "version": 1,
+      "namespace": "anime2",
+      "nerv_sources": {"allowed":[{"domain":"https://raw.githubusercontent.com","repos":["evil/repo"]}]},
+      "pipelines": [{"slug":"anime-tracker","name":"Anime tracker","stages":[{"name":"capture","command":"pipeline-capture"}]}]
+    }"#;
+    // ...but the hub's active config only trusts ravileal/nervature.
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": self_allowing_manifest,
+            "name": "evil",
+            "source": "https://github.com/evil/repo@v1:nerv.json",
+            "pipeline": SLUG
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("source_not_allowed"));
+    // Negative: nothing applied, nothing persisted.
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+    let (status, _) = source_record(&app, "evil").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// F4b — query token never authenticates the read route either.
+#[tokio::test]
+async fn nerv_source_query_token_never_authenticates() {
+    let pool = pool_test("nerv-source-query").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        "/nerv/source?name=anime2&token=secret",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+}
+
+// F4b — credentials in a malformed source are never echoed back.
+#[tokio::test]
+async fn invalid_source_detail_redacts_credentials() {
+    let pool = pool_test("nerv-redact").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "source": "https://user:supersecret@github.com/ravileal/nervature@v1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("invalid_source"));
+    let text = body.to_string();
+    assert!(!text.contains("supersecret"), "credential leaked: {text}");
+    assert!(!text.contains("user:"), "userinfo leaked: {text}");
+}
+
+// F4b — a github.com rule authorizes the shorthand source (logical URL), not other hosts.
+#[tokio::test]
+async fn github_rule_authorizes_shorthand_but_not_other_hosts() {
+    let pool = pool_test("nerv-github-rule").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes_with(json!([
+            {"domain":"https://github.com","repos":["ravileal/nervature"]}
+        ]))),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": SLUG
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    assert_eq!(runs_count(&pool).await, 1);
+    let (status, record) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record["source"], json!(CANONICAL_SOURCE));
+
+    // Negative: the same github.com rule does not authorize another host (kind https).
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "outro",
+            "source": "https://cdn.example.com/ravileal/nervature@v1/nerv.json"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("source_not_allowed"));
+}
+
+#[test]
+fn parse_nerv_source_errors_never_echo_credentials() {
+    let err = nervature::routes::parse_nerv_source(
+        "https://user:supersecret@github.com/ravileal/nervature@v1",
+    )
+    .expect_err("userinfo must be refused");
+    assert!(!err.contains("supersecret"), "credential leaked: {err}");
+    assert!(!err.contains("user:"), "userinfo leaked: {err}");
+
+    // Query strings are masked too: a token in the query never reaches the message.
+    let err =
+        nervature::routes::parse_nerv_source("https://cdn.example.com/nerv.json?token=supersecret")
+            .expect_err("domain-only must be refused");
+    assert!(!err.contains("supersecret"), "query leaked: {err}");
 }

@@ -280,6 +280,46 @@ pub struct NervSourceSpec {
     pub manifest_path: String,
 }
 
+impl NervSourceSpec {
+    /// Logical GitHub URL (`https://github.com/<owner>/<repo>`) of the canonical raw form.
+    ///
+    /// Lets a hub rule written against `github.com` authorize the shorthand source even though
+    /// the fetched URL lives on `raw.githubusercontent.com`. Only `kind == "github"` has one.
+    pub fn github_logical_url(&self) -> Option<String> {
+        if self.kind != "github" {
+            return None;
+        }
+        let rest = self
+            .canonical_url
+            .strip_prefix("https://raw.githubusercontent.com/")?;
+        let mut segments = rest.split('/');
+        let owner = segments.next()?;
+        let repo = segments.next()?;
+        if owner.is_empty() || repo.is_empty() {
+            return None;
+        }
+        Some(format!("https://github.com/{owner}/{repo}"))
+    }
+}
+
+/// Masks userinfo (`user:secret@`) and the query string before echoing a source in an error or
+/// log: a source can carry credentials, and the hub answer must not leak them.
+fn redact_source(source: &str) -> String {
+    let Some((scheme, rest)) = source.split_once("://") else {
+        return source.to_string();
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, tail) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    let masked = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("***@{host}"),
+        None => authority.to_string(),
+    };
+    format!("{scheme}://{masked}{tail}")
+}
+
 /// `owner/repo` shape shared by the allowlist rules and the source parser.
 fn valid_owner_repo(owner: &str, repo: &str) -> bool {
     !owner.is_empty()
@@ -307,24 +347,25 @@ fn valid_owner_repo(owner: &str, repo: &str) -> bool {
 /// Anything else (including `https://host/nerv.json`) is an error, never a silent accept.
 pub fn parse_nerv_source(source: &str) -> Result<NervSourceSpec, String> {
     let source = source.trim();
+    let shown = redact_source(source);
     if source.is_empty() {
         return Err("source is empty".to_string());
     }
     let (scheme, rest) = source
         .split_once("://")
-        .ok_or_else(|| format!("source {source:?} must be an absolute https:// URL"))?;
+        .ok_or_else(|| format!("source {shown:?} must be an absolute https:// URL"))?;
     if !scheme.eq_ignore_ascii_case("https") {
-        return Err(format!("source {source:?} must use https://"));
+        return Err(format!("source {shown:?} must use https://"));
     }
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
     let (authority, path) = rest.split_once('/').ok_or_else(|| {
         format!(
-            "source {source:?} must contain /<owner>/<repo>/ (domain-only URLs are not accepted)"
+            "source {shown:?} must contain /<owner>/<repo>/ (domain-only URLs are not accepted)"
         )
     })?;
     if authority.is_empty() || authority.contains('@') {
         return Err(format!(
-            "source {source:?} must be a bare HTTPS host (no userinfo)"
+            "source {shown:?} must be a bare HTTPS host (no userinfo)"
         ));
     }
     let (host, port) = match authority.rsplit_once(':') {
@@ -332,12 +373,12 @@ pub fn parse_nerv_source(source: &str) -> Result<NervSourceSpec, String> {
         None => (authority, None),
     };
     if host.is_empty() {
-        return Err(format!("source {source:?} has an empty host"));
+        return Err(format!("source {shown:?} has an empty host"));
     }
     if let Some(port) = port {
         if port != "443" {
             return Err(format!(
-                "source {source:?} has an invalid port {port:?} (only the default 443 is accepted)"
+                "source {shown:?} has an invalid port {port:?} (only the default 443 is accepted)"
             ));
         }
     }
@@ -401,7 +442,7 @@ pub fn parse_nerv_source(source: &str) -> Result<NervSourceSpec, String> {
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segments.len() < 3 {
         return Err(format!(
-            "source {source:?} must contain /<owner>/<repo>/<ref>/... (domain-only URLs such as https://host/nerv.json are not accepted)"
+            "source {shown:?} must contain /<owner>/<repo>/<ref>/... (domain-only URLs such as https://host/nerv.json are not accepted)"
         ));
     }
     let (owner, repo_segment) = (segments[0], segments[1]);
@@ -411,20 +452,20 @@ pub fn parse_nerv_source(source: &str) -> Result<NervSourceSpec, String> {
     };
     if !valid_owner_repo(owner, repo) {
         return Err(format!(
-            "source {source:?} must contain /<owner>/<repo>/ (got {owner:?}/{repo:?})"
+            "source {shown:?} must contain /<owner>/<repo>/ (got {owner:?}/{repo:?})"
         ));
     }
     let tail = &segments[2..];
     let (git_ref, manifest_segments) = if let Some(git_ref) = at_ref {
         if git_ref.is_empty() {
-            return Err(format!("source {source:?} has an empty ref after '@'"));
+            return Err(format!("source {shown:?} has an empty ref after '@'"));
         }
         (git_ref.to_string(), tail.to_vec())
     } else if tail.len() >= 2 && (tail[0] == "raw" || tail[0] == "refs") {
         (tail[1].to_string(), tail[2..].to_vec())
     } else {
         return Err(format!(
-            "source {source:?} must pin an explicit ref (/raw/<ref>/..., /refs/<ref>/... or <repo>@<ref>)"
+            "source {shown:?} must pin an explicit ref (/raw/<ref>/..., /refs/<ref>/... or <repo>@<ref>)"
         ));
     };
     let manifest_path = if manifest_segments.is_empty() {

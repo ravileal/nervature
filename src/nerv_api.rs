@@ -82,7 +82,16 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
             let allowed = state
                 .routes
                 .as_ref()
-                .map(|routes| routes.nerv_sources.allows(&spec.canonical_url))
+                .map(|routes| {
+                    // A rule for `github.com/<owner>/<repo>` authorizes the shorthand source even
+                    // though it is fetched from `raw.githubusercontent.com`; a rule written for
+                    // the raw host still matches through the canonical URL.
+                    routes.nerv_sources.allows(&spec.canonical_url)
+                        || spec
+                            .github_logical_url()
+                            .map(|logical| routes.nerv_sources.allows(&logical))
+                            .unwrap_or(false)
+                })
                 .unwrap_or(false);
             if !allowed {
                 return error(
@@ -133,6 +142,9 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
     let hash = crate::mesh::sha256_hex(req.config.as_bytes());
 
     // 7. Start the pipeline when requested (after the config landed, so the worker sees it).
+    // A 503 (`pipeline_worker_unavailable`) or a `run_failed` 500 here happens *after* the apply:
+    // the manifest stays applied and no source pin is written. There is no rollback on purpose;
+    // the operator retries `nrv pipeline run`.
     let run_id = if let Some(slug) = pipeline {
         let Some(worker) = state.pipeline_worker.as_deref() else {
             return error(
