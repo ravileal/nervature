@@ -710,10 +710,7 @@ async fn main() -> Result<()> {
     // Plugin Nginx: o gate `--nginx-host-mode` (default off) liga o backend Docker real; sem
     // ele o processo fica com o NoOp (recusa escrita) e as rotas `/nginx/*` continuam válidas
     // para `status`/`plan` em modo `container`.
-    let nginx_config = routes
-        .as_ref()
-        .map(|r| r.nginx.clone())
-        .unwrap_or_default();
+    let nginx_config = routes.as_ref().map(|r| r.nginx.clone()).unwrap_or_default();
     let nginx_runtime = {
         let allowed_roots: Vec<PathBuf> = nginx_config
             .instances
@@ -748,7 +745,7 @@ async fn main() -> Result<()> {
             nginx_config,
             backend,
             host_mode,
-            Arc::new(nervature::nginx_plugin::UnavailableRenderer),
+            Arc::new(nervature::nginx_plugin::RenderEngine),
         ))
     };
     let estado = AppState {

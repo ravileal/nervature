@@ -10,6 +10,7 @@
 //! rotas respondem `401` (diferente do legado mesh, que fica aberto); o token nunca é aceito em
 //! query e nunca aparece em log/stdout.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +24,8 @@ use serde_json::{json, Value};
 
 use crate::api::AppState;
 use crate::docker_plugin::{DockerControl, DockerError};
-use crate::routes::{dns_label_valid, http_url_valid, NginxConfig, NginxMode};
+use crate::nginx_health::{backup_conf, decide_rollback, probe_health, restore_conf, Backup};
+use crate::routes::{dns_label_valid, http_url_valid, NginxConfig, NginxInstanceConfig, NginxMode};
 
 /// Header do token da mesh: única credencial aceita por `/nginx/*`.
 const MESH_TOKEN_HEADER: &str = "x-mesh-token";
@@ -35,7 +37,19 @@ pub trait ConfRenderer: Send + Sync {
     fn render(&self, config: &NginxConfig) -> Result<String, String>;
 }
 
-/// Default até o T6: recusa com erro claro em vez de renderizar com valores implícitos.
+/// Renderer real: ponte para o módulo determinístico do T6a. O render é função pura do bloco
+/// `nginx.render` (nenhum `.env` implícito do stack).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderEngine;
+
+impl ConfRenderer for RenderEngine {
+    fn render(&self, config: &NginxConfig) -> Result<String, String> {
+        crate::nginx_render::render(config).map_err(|err| err.to_string())
+    }
+}
+
+/// Default para testes/embedders que não exercitam render: recusa com erro claro em vez de
+/// renderizar com valores implícitos.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnavailableRenderer;
 
@@ -44,6 +58,11 @@ impl ConfRenderer for UnavailableRenderer {
         Err("render is not wired yet (ConfRenderer not provided)".to_string())
     }
 }
+
+/// Timeout da sonda HTTP no `status` (leitura barata, não pode segurar a resposta).
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Timeout da sonda HTTP depois do recreate no `apply`.
+const APPLY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Último `apply` bem-sucedido, exposto em `GET /nginx/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -177,6 +196,115 @@ fn mode_wire(mode: NginxMode) -> &'static str {
 async fn current_hash(path: &str) -> Option<String> {
     let bytes = tokio::fs::read(path).await.ok()?;
     Some(crate::mesh::sha256_hex(&bytes))
+}
+
+/// Sonda HTTP do `status`: `"ok"` em 2xx/3xx, `"down"` em erro/timeout/4xx/5xx.
+async fn instance_health(instance: &NginxInstanceConfig, timeout: Duration) -> &'static str {
+    match probe_health(&instance.health_url, timeout).await {
+        Ok(_) => "ok",
+        Err(_) => "down",
+    }
+}
+
+/// Restaura o conf anterior. Sem backup (primeira instalação), remove o arquivo que acabamos
+/// de escrever: o host volta ao estado em que estava, não fica com um conf rejeitado no disco.
+fn restore_previous(backup: &Option<Backup>, path: &Path) {
+    match backup {
+        Some(backup) => {
+            let _ = restore_conf(backup);
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Aplica uma instância com backup + `nginx -t` + recreate + sonda HTTP + rollback.
+///
+/// Ordem: inspect -> backup -> write -> `nginx -t` -> recreate -> `nginx -t` -> probe.
+/// Qualquer falha depois da escrita restaura o conf anterior; falha depois do recreate também
+/// recria o container com o conf restaurado.
+async fn apply_instance(
+    backend: &dyn DockerControl,
+    instance: &NginxInstanceConfig,
+    rendered: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let project = instance.compose_project.as_str();
+    let service = instance.service.as_str();
+    let path = Path::new(&instance.config_path);
+
+    backend
+        .inspect(project, service)
+        .await
+        .map_err(|err| error(docker_status(&err), err))?;
+
+    let backup = if path.exists() {
+        match backup_conf(path) {
+            Ok(backup) => Some(backup),
+            Err(err) => {
+                return Err(error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("nginx: backup failed: {err}"),
+                ))
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Err(err) = backend.write_bind_file(path, rendered).await {
+        restore_previous(&backup, path);
+        return Err(error(docker_status(&err), err));
+    }
+
+    let test_before = match backend.exec_ok(project, service, &["nginx", "-t"]).await {
+        Ok(ok) => ok,
+        Err(err) => {
+            restore_previous(&backup, path);
+            return Err(error(docker_status(&err), err));
+        }
+    };
+    if !test_before {
+        restore_previous(&backup, path);
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "nginx: `nginx -t` failed before recreate (conf restored)",
+        ));
+    }
+
+    if let Err(err) = backend.recreate(project, service).await {
+        restore_previous(&backup, path);
+        return Err(error(docker_status(&err), err));
+    }
+
+    let test_after = match backend.exec_ok(project, service, &["nginx", "-t"]).await {
+        Ok(ok) => ok,
+        Err(err) => {
+            restore_previous(&backup, path);
+            let _ = backend.recreate(project, service).await;
+            return Err(error(docker_status(&err), err));
+        }
+    };
+    let probe = probe_health(&instance.health_url, APPLY_PROBE_TIMEOUT).await;
+    if decide_rollback(test_after, &probe) {
+        restore_previous(&backup, path);
+        // Recria de novo: o container precisa reler o conf restaurado.
+        let _ = backend.recreate(project, service).await;
+        let detail = if !test_after {
+            "`nginx -t` failed after recreate".to_string()
+        } else {
+            match probe {
+                Err(err) => format!("health probe failed: {err}"),
+                Ok(_) => "health probe failed".to_string(),
+            }
+        };
+        return Err(error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("nginx: {detail} (conf restored)"),
+        ));
+    }
+
+    Ok(())
 }
 
 /// Cliente das chamadas de proxy: timeout de apply/recreate e sem seguir redirect (um 3xx do
@@ -431,8 +559,7 @@ async fn nginx_status(
         instances.push(json!({
             "name": instance.name,
             "hash": current_hash(&instance.config_path).await,
-            // Sonda HTTP pós-recreate entra no T6; até lá não inventa health.
-            "health": Value::Null,
+            "health": instance_health(instance, STATUS_PROBE_TIMEOUT).await,
         }));
     }
 
@@ -593,20 +720,11 @@ async fn nginx_apply(
             )
         }
     };
-    let hash = crate::mesh::sha256_hex(rendered.as_bytes());
+    let hash = crate::nginx_render::render_hash(&rendered);
 
     for instance in &config.instances {
-        let result = crate::docker_plugin::apply_bind_conf(
-            runtime.backend.as_ref(),
-            &instance.compose_project,
-            &instance.service,
-            std::path::Path::new(&instance.config_path),
-            &rendered,
-            &["nginx", "-t"],
-        )
-        .await;
-        if let Err(err) = result {
-            return error(docker_status(&err), err);
+        if let Err(err) = apply_instance(runtime.backend.as_ref(), instance, &rendered).await {
+            return err;
         }
         runtime.record_apply(&instance.name, &hash);
     }
@@ -616,8 +734,8 @@ async fn nginx_apply(
         Json(json!({
             "applied": true,
             "hash": hash,
-            // `nginx -t` já passou no fluxo; a sonda HTTP é o T6.
-            "health": "unverified",
+            // `nginx -t` e a sonda HTTP passaram; qualquer falha teria feito rollback.
+            "health": "ok",
         })),
     )
 }

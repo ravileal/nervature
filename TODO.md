@@ -749,3 +749,21 @@ GW-B2. [in progress] Fechar Task 4 (E2E isolado do hub Rust) e Task 5 (rollback 
    - [x] Step 7: GREEN hub-mode `PASS=114 FAIL=0` EXIT=0 duas vezes (`gw-b-green-task5-run{1,2}.log`) e sidecar sem a fase `PASS=70 FAIL=0` EXIT=0; commit `feat(gateway): hub-mode rollback with per-target support` com paths explicitos.
    - BAN-LIST: push, merge, anime2/`/opt/stacks`, plex, hub 8097, arquivos de executor-1/worktree `nervature-gw-b-impl`, Task 6.
    - [x] Step 8 (review): negativo E2E sem traceparent (200, zero span no banco lido por sqlite no cliente, skip contado), request de sucesso pos-burst com span, scan de token/payload tambem nas fases sem rota e sem NET_ADMIN, `span_assert` falha com span duplicado; `PASS=74 FAIL=0` EXIT=0 em duas execucoes.
+
+---
+
+# Frente — plugin Nginx (branch `feat/nginx-plugin`, base develop `3651988`)
+
+Plano: `docs/superpowers/plans/2026-12-11-nginx-plugin.md`; spec: `docs/superpowers/specs/2026-12-11-nginx-plugin-design.md`.
+Sem push/merge/deploy; um escritor por worktree; baseline da suite no inicio: 717/0.
+
+- [x] T1 `done` — bloco `nginx` versionado (`NginxConfig`/`NginxMode`/instances/render/remote, defaults e validacao fail closed) em `src/routes.rs` + `src/repo_config.rs`. Commit `c1736db`. Medido: nginx_config 20/20, repo_config_mdns 15/15, lib 168/168.
+- [x] T2 `done` — plugin Docker host-only (`DockerControl` dyn-safe, `HostDockerPlugin` via bollard, `NoOpDockerPlugin` default, gate AND `--nginx-host-mode`+`--docker-socket`) em `src/docker_plugin.rs`. Commit `cd7caf5`. Medido: docker_plugin 14/14, lib 168/168.
+- [x] T3 `done` — rotas `GET /nginx/status`, `POST /nginx/plan|apply` com token fail closed (401 sem token configurado/header invalido; query nunca autentica), wiring de `AppState.nginx` e flag `--nginx-host-mode`. Commit `819d2ec`. Medido: nginx_api 13/13, api_mesh 36/36, suite 778/0.
+- [x] T4 `done` — modo `remote-nerv`: `{peer}`/`?peer=` resolvidos por nome em `mesh_peers` ou `base_url`, capability `mode=host-docker`+`host_mode=true` antes de repassar, token so no header, rede -> 502. Commit `0de615d`. Medido: nginx_remote 13/13, nginx_api 13/13, lib 168/168.
+- [x] T5a `done` (executor-2) — CLI `nrv nginx plan|apply|status [--peer] [--json]` e exit codes 0/3/4/1. Commit `eb17b80`. Medido: nrv_nginx 14/14.
+- [x] T6a `done` (executor-2) — render deterministico (`src/nginx_render.rs`), funcao pura de `nginx.render`, sem `.env`/subprocesso. Commit `6b9df4a`. Medido: nginx_render 12/12.
+- [x] T6b `done` (executor-2) — backup/restore por hash e sonda HTTP tipada (`src/nginx_health.rs`). Commit `83dfd5b`. Medido: nginx_health 8/8.
+- [x] T6c `done` — renderer real injetado no wiring, `apply` com backup + `nginx -t` antes/depois do recreate + sonda HTTP + rollback (restaura conf e recria), `status` com health `ok|down` e `last_apply`. Medido: nginx_api 16/16, nginx_remote 13/13, lib 168/168, suite completa registrada no commit.
+- [ ] Reviewer separado do run — pendente (gestor despacha).
+- [ ] Bootstrap `setup.sh` (repo media-stack) — patch pronto sem commit: `artifacts/setup-nginx-plugin.patch`; decisao do operador (sem write no media-stack neste run).

@@ -1,4 +1,5 @@
-//! Rotas `/nginx/*` (Task 3): status/plan/apply com token `x-mesh-token` **fail closed**.
+//! Rotas `/nginx/*` (Task 3): status/plan/apply com token `x-mesh-token` **fail closed**;
+//! T6c: renderer real, probe HTTP de health, backup e rollback no `apply`.
 //!
 //! Contrato HTTP fixado com o CLI (`nrv nginx`):
 //! - `GET  /nginx/status` -> `{mode, host_mode, instances:[{name, hash, health}], last_apply}`
@@ -7,10 +8,13 @@
 //! - erro sempre `{error}` com o status HTTP correto.
 
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{Method, Request, StatusCode};
+use axum::routing::get;
 use axum::Router;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -29,7 +33,8 @@ use nervature::routes::{NginxConfig, NginxInstanceConfig, NginxMode, NginxRender
 struct FakeDocker {
     calls: tokio::sync::Mutex<Vec<String>>,
     write_to_disk: bool,
-    exec_result: bool,
+    exec_script: tokio::sync::Mutex<VecDeque<bool>>,
+    default_exec: bool,
 }
 
 impl FakeDocker {
@@ -37,7 +42,17 @@ impl FakeDocker {
         Self {
             calls: tokio::sync::Mutex::new(Vec::new()),
             write_to_disk,
-            exec_result,
+            exec_script: tokio::sync::Mutex::new(VecDeque::new()),
+            default_exec: exec_result,
+        }
+    }
+
+    fn with_exec_script(write_to_disk: bool, results: Vec<bool>) -> Self {
+        Self {
+            calls: tokio::sync::Mutex::new(Vec::new()),
+            write_to_disk,
+            exec_script: tokio::sync::Mutex::new(results.into()),
+            default_exec: true,
         }
     }
 
@@ -105,11 +120,12 @@ impl DockerControl for FakeDocker {
         cmd: &'a [&'a str],
     ) -> DockerFuture<'a, Result<bool, DockerError>> {
         Box::pin(async move {
+            let scripted = self.exec_script.lock().await.pop_front();
             self.calls
                 .lock()
                 .await
                 .push(format!("exec {project}/{service} {}", cmd.join(" ")));
-            Ok(self.exec_result)
+            Ok(scripted.unwrap_or(self.default_exec))
         })
     }
 }
@@ -122,7 +138,29 @@ impl ConfRenderer for StaticRenderer {
     }
 }
 
-fn host_config(conf_path: &Path) -> NginxConfig {
+#[derive(Clone, Copy)]
+struct HealthCode(StatusCode);
+
+async fn health_handler(State(code): State<HealthCode>) -> StatusCode {
+    code.0
+}
+
+/// Sobe um endpoint de health falso e devolve a URL usada no `health_url`.
+async fn spawn_health(status: StatusCode) -> String {
+    let app = Router::new()
+        .route("/healthz", get(health_handler))
+        .with_state(HealthCode(status));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind health");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve health");
+    });
+    format!("http://{addr}/healthz")
+}
+
+fn host_config(conf_path: &Path, health_url: &str) -> NginxConfig {
     NginxConfig {
         mode: NginxMode::HostDocker,
         instances: vec![NginxInstanceConfig {
@@ -130,7 +168,7 @@ fn host_config(conf_path: &Path) -> NginxConfig {
             compose_project: "anime2".into(),
             service: "nginx".into(),
             config_path: conf_path.display().to_string(),
-            health_url: "http://127.0.0.1:8090/healthz".into(),
+            health_url: health_url.to_string(),
         }],
         render: NginxRenderConfig {
             stack: "/opt/stacks/anime2".into(),
@@ -220,7 +258,7 @@ async fn token_not_configured_closes_every_route() {
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, "http://127.0.0.1:1/healthz"),
         Arc::new(FakeDocker::new(true, true)),
         true,
         Arc::new(StaticRenderer("server {}".into())),
@@ -249,8 +287,9 @@ async fn missing_or_wrong_token_is_unauthorized() {
     let (pool, _dir) = pool_temporario().await;
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::OK).await;
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, &health),
         Arc::new(FakeDocker::new(true, true)),
         true,
         Arc::new(StaticRenderer("server {}".into())),
@@ -271,8 +310,9 @@ async fn token_in_query_never_authenticates() {
     let (pool, _dir) = pool_temporario().await;
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::OK).await;
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, &health),
         Arc::new(FakeDocker::new(true, true)),
         true,
         Arc::new(StaticRenderer("server {}".into())),
@@ -296,8 +336,9 @@ async fn status_reports_mode_host_mode_instances_and_last_apply() {
     tokio::fs::write(&conf, "server { listen 80; }\n")
         .await
         .unwrap();
+    let health = spawn_health(StatusCode::OK).await;
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, &health),
         Arc::new(FakeDocker::new(true, true)),
         true,
         Arc::new(StaticRenderer("server { listen 8080; }\n".into())),
@@ -313,11 +354,27 @@ async fn status_reports_mode_host_mode_instances_and_last_apply() {
         body["instances"][0]["hash"],
         sha256_hex("server { listen 80; }\n")
     );
-    assert!(
-        body["instances"][0]["health"].is_null(),
-        "no HTTP probe yet: {body}"
-    );
+    assert_eq!(body["instances"][0]["health"], "ok");
     assert!(body["last_apply"].is_null(), "nothing applied yet: {body}");
+}
+
+#[tokio::test]
+async fn status_reports_health_down_when_the_probe_fails() {
+    let (pool, _dir) = pool_temporario().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let runtime = Arc::new(NginxRuntime::new(
+        host_config(&conf, &health),
+        Arc::new(FakeDocker::new(true, true)),
+        true,
+        Arc::new(StaticRenderer("server {}".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    let (status, body) = send(&app, Method::GET, "/nginx/status", None, Some("secret")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["instances"][0]["health"], "down");
 }
 
 #[tokio::test]
@@ -330,7 +387,7 @@ async fn plan_reports_change_and_never_writes() {
 
     // Desired differs -> changed.
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, "http://127.0.0.1:1/healthz"),
         docker.clone(),
         true,
         Arc::new(StaticRenderer("new line\n".into())),
@@ -368,7 +425,7 @@ async fn plan_with_equal_content_reports_unchanged() {
     let conf = dir.path().join("nginx.conf");
     tokio::fs::write(&conf, "same\n").await.unwrap();
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, "http://127.0.0.1:1/healthz"),
         Arc::new(FakeDocker::new(true, true)),
         true,
         Arc::new(StaticRenderer("same\n".into())),
@@ -393,9 +450,10 @@ async fn apply_writes_recreates_in_order_and_reports_hash() {
     let (pool, _dir) = pool_temporario().await;
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::OK).await;
     let docker = Arc::new(FakeDocker::new(true, true));
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, &health),
         docker.clone(),
         true,
         Arc::new(StaticRenderer("rendered\n".into())),
@@ -413,7 +471,7 @@ async fn apply_writes_recreates_in_order_and_reports_hash() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["applied"], true);
     assert_eq!(body["hash"], sha256_hex("rendered\n"));
-    assert_eq!(body["health"], "unverified");
+    assert_eq!(body["health"], "ok");
 
     let calls = docker.calls().await;
     let order: Vec<&str> = calls.iter().map(|c| c.split(' ').next().unwrap()).collect();
@@ -429,11 +487,127 @@ async fn apply_writes_recreates_in_order_and_reports_hash() {
 }
 
 #[tokio::test]
+async fn apply_rolls_back_when_nginx_test_fails_before_recreate() {
+    let (pool, _dir) = pool_temporario().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("nginx.conf");
+    tokio::fs::write(&conf, "old conf\n").await.unwrap();
+    let docker = Arc::new(FakeDocker::with_exec_script(true, vec![false]));
+    let runtime = Arc::new(NginxRuntime::new(
+        host_config(&conf, "http://127.0.0.1:1/healthz"),
+        docker.clone(),
+        true,
+        Arc::new(StaticRenderer("bad conf\n".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nginx/apply",
+        Some(json!({})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert_eq!(
+        tokio::fs::read_to_string(&conf).await.unwrap(),
+        "old conf\n",
+        "rollback must restore the previous conf"
+    );
+    let calls = docker.calls().await;
+    assert!(
+        !calls.iter().any(|c| c.starts_with("recreate")),
+        "must not recreate with a rejected conf: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn apply_rolls_back_the_file_when_the_health_probe_fails() {
+    let (pool, _dir) = pool_temporario().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("nginx.conf");
+    tokio::fs::write(&conf, "old conf\n").await.unwrap();
+    let health = spawn_health(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let docker = Arc::new(FakeDocker::new(true, true));
+    let runtime = Arc::new(NginxRuntime::new(
+        host_config(&conf, &health),
+        docker.clone(),
+        true,
+        Arc::new(StaticRenderer("new conf\n".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nginx/apply",
+        Some(json!({})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("health"),
+        "body: {body}"
+    );
+    assert_eq!(
+        tokio::fs::read_to_string(&conf).await.unwrap(),
+        "old conf\n",
+        "rollback must restore the previous conf"
+    );
+    let calls = docker.calls().await;
+    let recreates = calls.iter().filter(|c| c.starts_with("recreate")).count();
+    assert_eq!(
+        recreates, 2,
+        "recreate with the new conf, then recreate with the restored conf: {calls:?}"
+    );
+
+    let (_, status_body) = send(&app, Method::GET, "/nginx/status", None, Some("secret")).await;
+    assert!(
+        status_body["last_apply"].is_null(),
+        "failed apply must not be recorded: {status_body}"
+    );
+}
+
+#[tokio::test]
+async fn apply_removes_the_written_conf_when_it_was_the_first_install_and_failed() {
+    let (pool, _dir) = pool_temporario().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let runtime = Arc::new(NginxRuntime::new(
+        host_config(&conf, &health),
+        Arc::new(FakeDocker::new(true, true)),
+        true,
+        Arc::new(StaticRenderer("new conf\n".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/nginx/apply",
+        Some(json!({})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        !conf.exists(),
+        "no previous conf: the rejected file is removed"
+    );
+}
+
+#[tokio::test]
 async fn apply_refuses_container_mode_without_writing() {
     let (pool, _dir) = pool_temporario().await;
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
-    let mut config = host_config(&conf);
+    let mut config = host_config(&conf, "http://127.0.0.1:1/healthz");
     config.mode = NginxMode::Container;
     let docker = Arc::new(FakeDocker::new(true, true));
     // host_mode true on purpose: the refusal must come from the config mode, not the gate.
@@ -468,7 +642,7 @@ async fn apply_without_host_gate_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, "http://127.0.0.1:1/healthz"),
         Arc::new(NoOpDockerPlugin),
         false,
         Arc::new(StaticRenderer("rendered\n".into())),
@@ -512,8 +686,9 @@ async fn status_reports_last_apply_after_success() {
     let (pool, _dir) = pool_temporario().await;
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::OK).await;
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, &health),
         Arc::new(FakeDocker::new(true, true)),
         true,
         Arc::new(StaticRenderer("rendered\n".into())),
@@ -538,44 +713,7 @@ async fn status_reports_last_apply_after_success() {
         body["last_apply"]["at"].as_str().is_some(),
         "timestamp missing: {body}"
     );
-}
-
-#[tokio::test]
-async fn failed_nginx_test_maps_to_an_error_and_no_last_apply() {
-    let (pool, _dir) = pool_temporario().await;
-    let dir = tempfile::tempdir().unwrap();
-    let conf = dir.path().join("nginx.conf");
-    let docker = Arc::new(FakeDocker::new(true, false));
-    let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
-        docker.clone(),
-        true,
-        Arc::new(StaticRenderer("rendered\n".into())),
-    ));
-    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
-
-    let (status, body) = send(
-        &app,
-        Method::POST,
-        "/nginx/apply",
-        Some(json!({})),
-        Some("secret"),
-    )
-    .await;
-    assert_ne!(status, StatusCode::OK, "body: {body}");
-    assert!(body["error"].as_str().is_some(), "body: {body}");
-
-    let calls = docker.calls().await;
-    assert!(
-        !calls.iter().any(|c| c.starts_with("recreate")),
-        "must abort before recreate: {calls:?}"
-    );
-
-    let (_, status_body) = send(&app, Method::GET, "/nginx/status", None, Some("secret")).await;
-    assert!(
-        status_body["last_apply"].is_null(),
-        "failed apply must not be recorded: {status_body}"
-    );
+    assert_eq!(body["instances"][0]["health"], "ok");
 }
 
 #[tokio::test]
@@ -586,8 +724,9 @@ async fn peer_field_takes_the_remote_path_instead_of_the_local_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
     tokio::fs::write(&conf, "same\n").await.unwrap();
+    let health = spawn_health(StatusCode::OK).await;
     let runtime = Arc::new(NginxRuntime::new(
-        host_config(&conf),
+        host_config(&conf, &health),
         Arc::new(FakeDocker::new(true, true)),
         true,
         Arc::new(StaticRenderer("same\n".into())),
