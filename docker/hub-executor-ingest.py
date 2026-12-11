@@ -34,6 +34,30 @@ def _warn(message):
     print("hub-executor-ingest: aviso " + message, file=sys.stderr)
 
 
+def _resolve_iface(ip_bin, hub):
+    """Deriva o dev do next-hop; None quando o hub nao esta on-link."""
+    try:
+        proc = subprocess.run(
+            [ip_bin, "route", "get", hub],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    line = (proc.stdout.splitlines() or [""])[0]
+    if " via " in line:
+        return None
+    parts = line.split()
+    for index, part in enumerate(parts):
+        if part == "dev" and index + 1 < len(parts):
+            return parts[index + 1]
+    return None
+
+
 def _inject_peer_routes():
     """Best-effort: GATEWAY_PEER_ROUTES="<ip>=<hub_ip> ..." vira rota /32 via hub.
 
@@ -47,7 +71,7 @@ def _inject_peer_routes():
     if not ip_bin:
         _warn("setup warn reason=peer-routes-no-ip")
         return
-    iface = os.environ.get("GATEWAY_PEER_IFACE", "").strip() or "eth0"
+    iface_override = os.environ.get("GATEWAY_PEER_IFACE", "").strip()
     for pair in raw.split():
         ip_str, sep, hub = pair.partition("=")
         if not sep:
@@ -58,6 +82,10 @@ def _inject_peer_routes():
             ipaddress.IPv4Address(hub)
         except ValueError:
             _warn("setup warn reason=peer-routes-not-ipv4")
+            continue
+        iface = iface_override or _resolve_iface(ip_bin, hub)
+        if not iface:
+            _warn("setup warn reason=peer-routes-iface-unresolved")
             continue
         try:
             proc = subprocess.run(

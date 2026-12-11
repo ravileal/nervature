@@ -26,6 +26,9 @@ mkdir -p "$TMP/bin"
 cat > "$TMP/bin/ip" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> "$STUB_IP_LOG"
+if [ "$1 $2" = "route get" ]; then
+  echo "$3 dev ${STUB_GET_DEV:-eth0}"
+fi
 exit "${STUB_IP_RC:-0}"
 SH
 chmod +x "$TMP/bin/ip"
