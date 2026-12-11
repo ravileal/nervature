@@ -10,12 +10,14 @@
 //! rotas respondem `401` (diferente do legado mesh, que fica aberto); o token nunca é aceito em
 //! query e nunca aparece em log/stdout.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -159,6 +161,20 @@ fn error(status: StatusCode, message: impl std::fmt::Display) -> (StatusCode, Js
     (status, Json(json!({ "error": message.to_string() })))
 }
 
+/// Igualdade em tempo constante (sem dependência nova): não para no primeiro byte diferente.
+fn constant_time_eq(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.len() != provided.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in expected.iter().zip(provided.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
 /// Guard fail closed: token configurado **e** header válido, senão `401`.
 ///
 /// Nunca lê query: `?token=` não autentica (o token não vaza em URL/log).
@@ -178,11 +194,20 @@ fn nginx_guard(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode,
         .get(MESH_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if provided == expected {
+    if constant_time_eq(expected, provided) {
         Ok(())
     } else {
         Err(unauthorized("nginx: invalid or missing mesh token"))
     }
+}
+
+/// Layer de auth das rotas `/nginx/*`: roda **antes** dos extractors de body, então `POST`
+/// sem token responde `401` mesmo sem corpo (`415`) ou com JSON quebrado (`400`).
+pub async fn auth_layer(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if let Err((status, Json(body))) = nginx_guard(&state, request.headers()) {
+        return (status, Json(body)).into_response();
+    }
+    next.run(request).await
 }
 
 fn mode_wire(mode: NginxMode) -> &'static str {
@@ -194,16 +219,28 @@ fn mode_wire(mode: NginxMode) -> &'static str {
 }
 
 async fn current_hash(path: &str) -> Option<String> {
-    let bytes = tokio::fs::read(path).await.ok()?;
+    let bytes = tokio::fs::read(path.trim()).await.ok()?;
     Some(crate::mesh::sha256_hex(&bytes))
 }
 
 /// Sonda HTTP do `status`: `"ok"` em 2xx/3xx, `"down"` em erro/timeout/4xx/5xx.
 async fn instance_health(instance: &NginxInstanceConfig, timeout: Duration) -> &'static str {
-    match probe_health(&instance.health_url, timeout).await {
+    match probe_health(instance.health_url.trim(), timeout).await {
         Ok(_) => "ok",
         Err(_) => "down",
     }
+}
+
+/// Confinamento do `apply`: só se escreve abaixo do `render.stack` declarado no schema.
+///
+/// Não é circular (não deriva do próprio `config_path`): a raiz vem do bloco `render`, e é a
+/// mesma raiz passada ao `HostDockerPlugin` como `allowed_roots` no wiring.
+fn write_allowed(path: &Path, stack: &str) -> bool {
+    let stack = stack.trim();
+    if stack.is_empty() {
+        return false;
+    }
+    crate::docker_plugin::validate_bind_path(path, &[PathBuf::from(stack)]).is_ok()
 }
 
 /// Restaura o conf anterior. Sem backup (primeira instalação), remove o arquivo que acabamos
@@ -226,12 +263,22 @@ fn restore_previous(backup: &Option<Backup>, path: &Path) {
 /// recria o container com o conf restaurado.
 async fn apply_instance(
     backend: &dyn DockerControl,
+    config: &NginxConfig,
     instance: &NginxInstanceConfig,
     rendered: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     let project = instance.compose_project.as_str();
     let service = instance.service.as_str();
-    let path = Path::new(&instance.config_path);
+    let path = Path::new(instance.config_path.trim());
+    if !write_allowed(path, &config.render.stack) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "nginx: instance {:?} has `config_path` outside `render.stack` (refusing to write)",
+                instance.name
+            ),
+        ));
+    }
 
     backend
         .inspect(project, service)
@@ -538,12 +585,8 @@ async fn proxy_status(state: &AppState, peer: &str) -> (StatusCode, Json<Value>)
 
 async fn nginx_status(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<NginxPeerQuery>,
 ) -> (StatusCode, Json<Value>) {
-    if let Err(err) = nginx_guard(&state, &headers) {
-        return err;
-    }
     if let Some(peer) = query.peer.as_deref() {
         return proxy_status(&state, peer).await;
     }
@@ -603,12 +646,8 @@ fn diff_text(current: &str, desired: &str) -> String {
 
 async fn nginx_plan(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(request): Json<NginxActionRequest>,
 ) -> (StatusCode, Json<Value>) {
-    if let Err(err) = nginx_guard(&state, &headers) {
-        return err;
-    }
     if let Some(peer) = request.peer.as_deref() {
         return proxy_action(&state, peer, "plan").await;
     }
@@ -641,7 +680,7 @@ async fn nginx_plan(
     let mut changed = false;
     let mut diff = Vec::new();
     for instance in &config.instances {
-        let current = tokio::fs::read_to_string(&instance.config_path)
+        let current = tokio::fs::read_to_string(instance.config_path.trim())
             .await
             .unwrap_or_default();
         let instance_diff = diff_text(&current, &desired);
@@ -676,12 +715,8 @@ fn docker_status(err: &DockerError) -> StatusCode {
 
 async fn nginx_apply(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(request): Json<NginxActionRequest>,
 ) -> (StatusCode, Json<Value>) {
-    if let Err(err) = nginx_guard(&state, &headers) {
-        return err;
-    }
     if let Some(peer) = request.peer.as_deref() {
         return proxy_action(&state, peer, "apply").await;
     }
@@ -723,7 +758,9 @@ async fn nginx_apply(
     let hash = crate::nginx_render::render_hash(&rendered);
 
     for instance in &config.instances {
-        if let Err(err) = apply_instance(runtime.backend.as_ref(), instance, &rendered).await {
+        if let Err(err) =
+            apply_instance(runtime.backend.as_ref(), config, instance, &rendered).await
+        {
             return err;
         }
         runtime.record_apply(&instance.name, &hash);
@@ -738,4 +775,18 @@ async fn nginx_apply(
             "health": "ok",
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_matches_equality_semantics() {
+        assert!(constant_time_eq("secret", "secret"));
+        assert!(!constant_time_eq("secret", "secreT"));
+        assert!(!constant_time_eq("secret", "secret "));
+        assert!(!constant_time_eq("", "x"));
+        assert!(constant_time_eq("", ""));
+    }
 }

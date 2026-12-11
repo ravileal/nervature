@@ -161,6 +161,11 @@ async fn spawn_health(status: StatusCode) -> String {
 }
 
 fn host_config(conf_path: &Path, health_url: &str) -> NginxConfig {
+    // O conf mora dentro do `render.stack` (confinamento do apply não é circular).
+    let stack = conf_path
+        .parent()
+        .map(|parent| parent.display().to_string())
+        .unwrap_or_else(|| "/opt/stacks/anime2".to_string());
     NginxConfig {
         mode: NginxMode::HostDocker,
         instances: vec![NginxInstanceConfig {
@@ -171,7 +176,7 @@ fn host_config(conf_path: &Path, health_url: &str) -> NginxConfig {
             health_url: health_url.to_string(),
         }],
         render: NginxRenderConfig {
-            stack: "/opt/stacks/anime2".into(),
+            stack,
             player: "anime2".into(),
             lan_domain: "lan.local".into(),
             vpn_domain: "vpn.local".into(),
@@ -714,6 +719,121 @@ async fn status_reports_last_apply_after_success() {
         "timestamp missing: {body}"
     );
     assert_eq!(body["instances"][0]["health"], "ok");
+}
+
+#[tokio::test]
+async fn auth_answers_401_before_the_body_is_parsed() {
+    // "Sem token -> 401" vale mesmo sem corpo (415) e com JSON malformado (400): a auth roda
+    // em layer, antes dos extractors de body.
+    let (pool, _dir) = pool_temporario().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::OK).await;
+    let runtime = Arc::new(NginxRuntime::new(
+        host_config(&conf, &health),
+        Arc::new(FakeDocker::new(true, true)),
+        true,
+        Arc::new(StaticRenderer("rendered\n".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    // Sem token e sem corpo: 401, nunca 415.
+    let (status, body) = send(&app, Method::POST, "/nginx/plan", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+
+    // Sem token e JSON malformado: 401, nunca 400.
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/nginx/apply")
+        .header("content-type", "application/json")
+        .body(Body::from("{not json"))
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Token errado e sem corpo: 401.
+    let (status, _) = send(&app, Method::POST, "/nginx/apply", None, Some("wrong")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Token válido e sem corpo: aí sim o extractor responde 415.
+    let (status, _) = send(&app, Method::POST, "/nginx/plan", None, Some("secret")).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn apply_refuses_a_config_path_outside_the_declared_stack() {
+    let (pool, _dir) = pool_temporario().await;
+    let stack_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let conf = outside_dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::OK).await;
+    let mut config = host_config(&conf, &health);
+    // Stack declarado não contém o config_path da instância: escrita recusada.
+    config.render.stack = stack_dir.path().display().to_string();
+    let docker = Arc::new(FakeDocker::new(true, true));
+    let runtime = Arc::new(NginxRuntime::new(
+        config,
+        docker.clone(),
+        true,
+        Arc::new(StaticRenderer("rendered\n".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nginx/apply",
+        Some(json!({})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        docker.calls().await.is_empty(),
+        "must refuse before touching Docker"
+    );
+    assert!(!conf.exists(), "must not write outside the stack");
+}
+
+#[tokio::test]
+async fn apply_uses_the_trimmed_config_path() {
+    // A validação trima o caminho; o uso também precisa (sem escrever em '<path>   ').
+    let (pool, _dir) = pool_temporario().await;
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::OK).await;
+    let mut config = host_config(&real, &health);
+    config.instances[0].config_path = format!("   {}   ", real.display());
+    let docker = Arc::new(FakeDocker::new(true, true));
+    let runtime = Arc::new(NginxRuntime::new(
+        config,
+        docker.clone(),
+        true,
+        Arc::new(StaticRenderer("rendered\n".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nginx/apply",
+        Some(json!({})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        tokio::fs::read_to_string(&real).await.unwrap(),
+        "rendered\n",
+        "the trimmed path must be the one written"
+    );
+    let calls = docker.calls().await;
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == &format!("write {}", real.display())),
+        "calls: {calls:?}"
+    );
 }
 
 #[tokio::test]

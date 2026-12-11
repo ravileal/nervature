@@ -712,15 +712,16 @@ async fn main() -> Result<()> {
     // para `status`/`plan` em modo `container`.
     let nginx_config = routes.as_ref().map(|r| r.nginx.clone()).unwrap_or_default();
     let nginx_runtime = {
-        let allowed_roots: Vec<PathBuf> = nginx_config
-            .instances
-            .iter()
-            .filter_map(|instance| {
-                std::path::Path::new(&instance.config_path)
-                    .parent()
-                    .map(|parent| parent.to_path_buf())
-            })
-            .collect();
+        // Confinamento não circular: a raiz de escrita vem do schema (`render.stack`), nunca
+        // do parent do próprio `config_path` que será escrito.
+        let allowed_roots: Vec<PathBuf> = {
+            let stack = nginx_config.render.stack.trim();
+            if stack.is_empty() {
+                Vec::new()
+            } else {
+                vec![PathBuf::from(stack)]
+            }
+        };
         let docker = if args.nginx_host_mode {
             bollard::Docker::connect_with_socket(
                 &args.docker_socket,
