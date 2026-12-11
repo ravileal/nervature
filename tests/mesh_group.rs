@@ -68,6 +68,7 @@ async fn make_state(
         ephemeral: None,
         mdns: None,
         mdns_config: Default::default(),
+        nginx: None,
     };
     (st, gate, node_id)
 }

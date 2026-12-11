@@ -70,6 +70,10 @@ pub struct AppState {
     pub mdns: Option<Arc<crate::mdns::MdnsManager>>,
     /// Validated `mdns` block that built `mdns`; supplies `domain` to `/mdns/address`.
     pub mdns_config: crate::routes::MdnsConfig,
+    /// Nginx plugin runtime (versioned config + Docker backend + render seam).
+    ///
+    /// `None` in tests that do not exercise `/nginx/*`; the binary always fills it.
+    pub nginx: Option<Arc<crate::nginx_plugin::NginxRuntime>>,
 }
 
 impl AppState {
@@ -86,7 +90,10 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
-        .route("/executor/config", get(get_executor_config).put(put_executor_config))
+        .route(
+            "/executor/config",
+            get(get_executor_config).put(put_executor_config),
+        )
         .route("/topics", post(create_topic).get(list_topics))
         .route("/topics/{topic}/subscribers", post(create_subscriber))
         .route("/events/{topic}", post(receber_event))
@@ -140,6 +147,15 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/ephemeral/services/{name}/sleep",
             post(sleep_ephemeral_service),
+        )
+        // Plugin Nginx: status/plan/apply com token fail closed (`src/nginx_plugin.rs`).
+        // A auth é um layer das rotas, não um check no handler: sem token a resposta é 401
+        // antes de qualquer extractor de body (nunca 415/400 por corpo ausente/inválido).
+        .merge(
+            crate::nginx_plugin::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::nginx_plugin::auth_layer,
+            )),
         )
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
@@ -712,7 +728,12 @@ async fn get_executor_config(State(state): State<AppState>) -> impl IntoResponse
             Json(json!({ "error": "executor not configured" })),
         );
     };
-    let limits = ctx.config.limits.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let limits = ctx
+        .config
+        .limits
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     (
         StatusCode::OK,
         Json(json!({
