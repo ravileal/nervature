@@ -33,6 +33,7 @@ fn validate_rejects_bad_ephemeral_config() {
         ephemeral_services: vec![svc("Bad Name", "ns", 9001)],
         mdns: Default::default(),
         nginx: Default::default(),
+        nerv_sources: Default::default(),
     };
     assert!(cfg.validate().is_err());
 

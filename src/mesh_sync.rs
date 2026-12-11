@@ -361,6 +361,7 @@ fn manifest_to_events_config(manifest: &mesh::ConfigManifest) -> crate::routes::
         // Mesh manifests do not carry the hub-local mDNS/nginx blocks.
         mdns: Default::default(),
         nginx: Default::default(),
+        nerv_sources: Default::default(),
     }
 }
 

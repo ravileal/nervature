@@ -44,6 +44,118 @@ pub struct EventsConfig {
     /// means `container` mode, i.e. `setup.sh` keeps ownership and the hub never writes.
     #[serde(default)]
     pub nginx: NginxConfig,
+    /// Allowlist of external manifest sources (section `nerv_sources`).
+    ///
+    /// `#[serde(default)]` keeps every file written before this section existed valid — absent
+    /// means "no external source is trusted", i.e. only a local `nerv.json` can be applied.
+    #[serde(default)]
+    pub nerv_sources: NervSourcesConfig,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        Self {
+            producers: BTreeMap::new(),
+            default_topic: None,
+            topics: BTreeMap::new(),
+            activities: Vec::new(),
+            pipelines: Vec::new(),
+            ephemeral_services: Vec::new(),
+            mdns: MdnsConfig {
+                enabled: false,
+                names: Vec::new(),
+                domain: String::new(),
+                address: String::new(),
+                refresh_secs: MDNS_REFRESH_SECS_DEFAULT,
+            },
+            nginx: NginxConfig::default(),
+            nerv_sources: NervSourcesConfig::default(),
+        }
+    }
+}
+
+/// Allowlist of external manifest sources (section `nerv_sources`).
+///
+/// The hub never fetches a URL it was not declared to trust: each rule pins one HTTPS domain and
+/// the repos under it. An empty `allowed` list is inert (no external source is accepted).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NervSourcesConfig {
+    #[serde(default)]
+    pub allowed: Vec<NervSourceRule>,
+}
+
+/// One trusted domain and the `owner/repo` entries under it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NervSourceRule {
+    /// Absolute HTTPS origin, e.g. `https://github.com`; `http://` and bare hosts are refused.
+    #[serde(default)]
+    pub domain: String,
+    /// Repos under `domain` that may serve a manifest, each `owner/repo`.
+    #[serde(default)]
+    pub repos: Vec<String>,
+}
+
+impl NervSourcesConfig {
+    /// Canonical validation of the block, shared by `RepoConfigFile::validate` and the boot-time
+    /// `EventsConfig::validate`. An empty block is inert, never an error.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut domains: BTreeSet<&str> = BTreeSet::new();
+        for rule in &self.allowed {
+            let domain = rule.domain.trim();
+            if !domain.starts_with("https://") {
+                return Err(format!(
+                    "nerv_sources: domain {:?} must start with https:// (only HTTPS sources are trusted)",
+                    rule.domain
+                ));
+            }
+            let host = domain.trim_start_matches("https://");
+            if host.is_empty() {
+                return Err(format!("nerv_sources: domain {domain:?} has an empty host"));
+            }
+            if host
+                .chars()
+                .any(|c| c.is_whitespace() || c == '/' || c == '@')
+            {
+                return Err(format!(
+                    "nerv_sources: domain {domain:?} must be a bare HTTPS origin (no path, userinfo or spaces)"
+                ));
+            }
+            if rule.repos.is_empty() {
+                return Err(format!(
+                    "nerv_sources: domain {domain:?}: `repos` must list at least one owner/repo entry"
+                ));
+            }
+            if !domains.insert(domain) {
+                return Err(format!("nerv_sources: duplicate domain {domain:?}"));
+            }
+            let mut repos: BTreeSet<&str> = BTreeSet::new();
+            for repo in &rule.repos {
+                let repo = repo.trim();
+                let mut parts = repo.split('/');
+                let owner = parts.next().unwrap_or_default();
+                let name = parts.next().unwrap_or_default();
+                let shaped = !owner.is_empty()
+                    && !name.is_empty()
+                    && parts.next().is_none()
+                    && repo
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'));
+                if !shaped {
+                    return Err(format!(
+                        "nerv_sources: repo {repo:?} under {domain:?} must be owner/repo (no ref, path or spaces)"
+                    ));
+                }
+                if !repos.insert(repo) {
+                    return Err(format!(
+                        "nerv_sources: duplicate repo {repo:?} under {domain:?}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Managed mDNS publisher (section `mdns`): `<name>.<domain>` -> `address` as an A record.
@@ -704,6 +816,7 @@ impl EventsConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.mdns.validate()?;
         self.nginx.validate()?;
+        self.nerv_sources.validate()?;
         for (topic_name, topic) in &self.topics {
             for subscriber in &topic.subscribers {
                 if let Some(data_dir) = subscriber.data_dir.as_deref() {

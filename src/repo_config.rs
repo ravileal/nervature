@@ -32,6 +32,11 @@ pub struct RepoConfigFile {
     /// `host-docker` mode. Absent keeps every pre-existing file valid (`container` mode).
     #[serde(default)]
     pub nginx: crate::routes::NginxConfig,
+    /// Allowlist of external manifest sources (section `nerv_sources`).
+    ///
+    /// Absent keeps every pre-existing file valid and trusts no external source.
+    #[serde(default)]
+    pub nerv_sources: crate::routes::NervSourcesConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,6 +102,8 @@ pub fn validate(cfg: &RepoConfigFile, expected_namespace: &str) -> Result<()> {
     events.mdns.validate().map_err(anyhow::Error::msg)?;
     // Same single-source rule as mDNS: `NginxConfig::validate` owns the nginx rules.
     events.nginx.validate().map_err(anyhow::Error::msg)?;
+    // `NervSourcesConfig::validate` owns the allowlist rules (HTTPS-only, owner/repo, no dups).
+    events.nerv_sources.validate().map_err(anyhow::Error::msg)?;
     // Validate pipeline/topic references the same way provision expects.
     validate_references(&events)?;
     Ok(())
@@ -180,6 +187,7 @@ pub fn to_events_config(cfg: &RepoConfigFile) -> EventsConfig {
         ephemeral_services: cfg.ephemeral_services.clone(),
         mdns: cfg.mdns.clone(),
         nginx: cfg.nginx.clone(),
+        nerv_sources: cfg.nerv_sources.clone(),
     }
 }
 
