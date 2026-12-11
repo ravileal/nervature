@@ -383,6 +383,11 @@ pub fn hub_address() -> String {
 /// continua override manual; sem override e sem captura, vazio (captura off).
 /// Um mesmo IP de captura vira uma unica rota, mesmo com varios dports.
 pub fn peer_routes(rules: &[CaptureRule], hub: &str, env_override: Option<&str>) -> String {
+    // Sem captura habilitada nao ha rota de peer: rotear peers para o hub sem
+    // TPROXY criaria blackhole. O override so vale junto da captura.
+    if rules.is_empty() {
+        return String::new();
+    }
     if let Some(value) = env_override {
         if !value.trim().is_empty() {
             return value.trim().to_string();
@@ -1319,6 +1324,8 @@ mod tests {
             "10.0.0.9=10.0.0.2"
         );
         assert_eq!(peer_routes(&[], "172.23.0.2", None), "");
+        // Override nao liga captura sozinho: sem regras, sem rotas.
+        assert_eq!(peer_routes(&[], "172.23.0.2", Some("10.0.0.9=10.0.0.2")), "");
     }
 
     #[test]

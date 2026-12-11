@@ -919,10 +919,6 @@ async fn main() -> Result<()> {
         let mut cfg = gateway::GatewayConfig::parse(&args.gateway_targets, args.gateway_listen_port)
             .map_err(|erro| anyhow::anyhow!(erro))?;
         cfg.capture = capture_rules;
-        if !args.gateway_capture.trim().is_empty() {
-            cfg.capture = gateway::GatewayConfig::parse_capture(&args.gateway_capture)
-                .map_err(|erro| anyhow::anyhow!(erro))?;
-        }
         // Mesmo pool/store do caminho OTel: nada de segundo pool para spans.
         let store = nervature::spanstore::SpanStore::new(pool.clone());
         let shutdown_gateway = encerrar_tx.subscribe();
