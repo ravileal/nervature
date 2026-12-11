@@ -122,3 +122,48 @@ fn targets_invalido_falha_no_boot_com_erro_nomeado() {
         "stderr deve manter a mensagem do parser; stderr: {stderr}"
     );
 }
+
+#[test]
+fn help_lista_flag_de_captura_por_ip_real() {
+    let output = Command::new(bin())
+        .arg("--help")
+        .output()
+        .expect("executar nervature --help");
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("--gateway-capture"),
+        "--help nao lista --gateway-capture; help: {help}"
+    );
+}
+
+#[test]
+fn capture_invalido_falha_no_boot_com_erro_nomeado() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let db = dir.path().join("hub.db");
+    let output = Command::new("timeout")
+        .args([
+            "20",
+            bin(),
+            "--db",
+            db.to_str().unwrap(),
+            "--port",
+            "0",
+            "--gateway-targets",
+            r#"[{"vip":"10.99.0.100","dport":80,"backend_host":"172.23.0.3","backend_port":80}]"#,
+            "--gateway-capture",
+            "not-json",
+        ])
+        .output()
+        .expect("boot com capture invalido");
+    assert!(
+        !output.status.success(),
+        "capture invalido deve encerrar o boot; stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("GATEWAY_CAPTURE invalido"),
+        "stderr deve nomear o erro; stderr: {stderr}"
+    );
+}

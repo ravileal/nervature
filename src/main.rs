@@ -154,6 +154,11 @@ struct Args {
     #[arg(long = "gateway-listen-port", default_value_t = 18081)]
     gateway_listen_port: u16,
 
+    /// Captura east-west por IP real: JSON `[{ip,port}]` dos destinos a capturar.
+    /// Vazio = captura desligada; valor nao vazio e' validado no boot.
+    #[arg(long = "gateway-capture", default_value = "")]
+    gateway_capture: String,
+
     /// Habilita OpenTelemetry (ou `NERVATURE_OTEL_POC=1`).
     #[arg(long, default_value_t = false)]
     otel_enabled: bool,
@@ -897,8 +902,12 @@ async fn main() -> Result<()> {
         info!("gateway TPROXY desligado (sem --gateway-targets)");
         None
     } else {
-        let cfg = gateway::GatewayConfig::parse(&args.gateway_targets, args.gateway_listen_port)
+        let mut cfg = gateway::GatewayConfig::parse(&args.gateway_targets, args.gateway_listen_port)
             .map_err(|erro| anyhow::anyhow!(erro))?;
+        if !args.gateway_capture.trim().is_empty() {
+            cfg.capture = gateway::GatewayConfig::parse_capture(&args.gateway_capture)
+                .map_err(|erro| anyhow::anyhow!(erro))?;
+        }
         // Mesmo pool/store do caminho OTel: nada de segundo pool para spans.
         let store = nervature::spanstore::SpanStore::new(pool.clone());
         let shutdown_gateway = encerrar_tx.subscribe();
