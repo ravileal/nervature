@@ -246,19 +246,32 @@ fn child_running(child: &mut std::process::Child) -> bool {
     matches!(child.try_wait(), Ok(None))
 }
 
+/// Envia TERM externo ao pid (sem dependência nova).
+fn send_term(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status();
+}
+
 /// TERM externo (sem dependência nova); com handle, KILL usa `Child::kill()`.
 /// Usado pelo backend SRV e pelo backend de registros A — um único ponto de encerramento.
 ///
 /// Um filho já colhido por `try_wait` em outro caminho (watchdog/`publisher_alive`) não pode
 /// receber TERM: o pid já pode pertencer a outro processo. `child_running` é a fonte de verdade.
 fn terminate_child(child: &mut std::process::Child, wait: bool) {
+    terminate_child_with(child, wait, &send_term);
+}
+
+/// Mesmo contrato de `terminate_child`, com o envio do TERM injetável.
+///
+/// O seam é o que torna a guarda observável: um filho já colhido não pode chamar
+/// `send_term`, nem que a guarda seja removida por engano (o teste falha nesse caso).
+fn terminate_child_with(child: &mut std::process::Child, wait: bool, send_term: &dyn Fn(u32)) {
     if !child_running(child) {
         return;
     }
-    let _ = std::process::Command::new("kill")
-        .arg("-TERM")
-        .arg(child.id().to_string())
-        .status();
+    send_term(child.id());
     if !wait {
         return;
     }
@@ -302,6 +315,20 @@ impl ProcessBackend {
             command,
             args,
             child: Mutex::new(None),
+        }
+    }
+
+    /// `signal_only` com envio de TERM injetável (seam de teste).
+    fn signal_only_with(&self, send_term: &dyn Fn(u32)) {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(child) = guard.as_mut() {
+            // Pid já colhido não recebe TERM: mesmo contrato de `terminate_child`.
+            if child_running(child) {
+                send_term(child.id());
+            }
         }
     }
 }
@@ -353,19 +380,7 @@ impl Backend for ProcessBackend {
     }
 
     fn signal_only(&self) {
-        let mut guard = self
-            .child
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(child) = guard.as_mut() {
-            // Pid já colhido não recebe TERM: mesmo contrato de `terminate_child`.
-            if child_running(child) {
-                let _ = std::process::Command::new("kill")
-                    .arg("-TERM")
-                    .arg(child.id().to_string())
-                    .status();
-            }
-        }
+        self.signal_only_with(&send_term);
     }
 }
 
@@ -936,27 +951,145 @@ mod minors_tests {
         assert_eq!(manager.state(), State::Disabled);
     }
 
-    /// Minor 2: pid já colhido não é sinalizado de novo.
-    #[test]
-    fn reaped_child_is_not_signaled() {
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "exit 0"])
-            .spawn()
-            .expect("spawn sh");
+    /// Espera o filho terminar e devolve o handle já colhido.
+    fn reap(mut child: std::process::Child) -> std::process::Child {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while child.try_wait().expect("try_wait").is_none() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "sh não terminou no prazo"
+                "processo não terminou no prazo"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        child
+    }
+
+    fn signal_probe() -> Arc<Mutex<Vec<u32>>> {
+        Arc::new(Mutex::new(Vec::new()))
+    }
+
+    fn recorded(signals: &Arc<Mutex<Vec<u32>>>) -> Vec<u32> {
+        signals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Minor 2: pid já colhido não é sinalizado de novo.
+    ///
+    /// O seam de `terminate_child_with` é o que dá dente ao teste: sem a guarda
+    /// `child_running`, o closure recebe o pid do filho já colhido e o teste falha.
+    #[test]
+    fn reaped_child_is_not_signaled() {
+        let mut child = reap(
+            std::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .expect("spawn sh"),
+        );
         assert!(
             !child_running(&mut child),
             "filho colhido não pode contar como vivo"
         );
-        // No-op: sem TERM em pid reutilizado e sem panic.
-        terminate_child(&mut child, true);
+
+        let signals = signal_probe();
+        let probe = Arc::clone(&signals);
+        terminate_child_with(&mut child, true, &move |pid| {
+            probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(pid);
+        });
+
+        assert!(
+            recorded(&signals).is_empty(),
+            "filho já colhido não pode receber TERM: {:?}",
+            recorded(&signals)
+        );
+        // O wait=true retorna sem bloquear: nada a colher.
+        assert!(child.try_wait().expect("try_wait").is_some());
+    }
+
+    /// Mesma guarda no `Drop` do backend SRV: pid colhido não recebe TERM.
+    #[cfg(any(feature = "mdns-avahi", feature = "mdns-bonjour"))]
+    #[test]
+    fn process_backend_signal_only_skips_a_reaped_child() {
+        let backend = ProcessBackend::new(BackendKind::Avahi);
+        let child = reap(
+            std::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .expect("spawn sh"),
+        );
+        *backend
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(child);
+
+        let signals = signal_probe();
+        let probe = Arc::clone(&signals);
+        backend.signal_only_with(&move |pid| {
+            probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(pid);
+        });
+
+        assert!(
+            recorded(&signals).is_empty(),
+            "signal_only não pode mandar TERM a pid colhido: {:?}",
+            recorded(&signals)
+        );
+        assert!(
+            backend
+                .child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some(),
+            "signal_only não colhe nem descarta o filho"
+        );
+    }
+
+    /// Contraprova do seam: filho vivo é sinalizado.
+    #[cfg(any(feature = "mdns-avahi", feature = "mdns-bonjour"))]
+    #[test]
+    fn process_backend_signal_only_signals_a_live_publisher() {
+        let backend = ProcessBackend::new(BackendKind::Avahi);
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        *backend
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(child);
+
+        let signals = signal_probe();
+        let probe = Arc::clone(&signals);
+        backend.signal_only_with(&move |pid| {
+            probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(pid);
+        });
+
+        assert_eq!(
+            recorded(&signals),
+            vec![pid],
+            "publisher vivo recebe exatamente um TERM"
+        );
+
+        // Limpeza: o closure só registrou, o sleep continua vivo.
+        let taken = backend
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut child) = taken {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// Contraprova: filho vivo é reconhecido e encerrado.
