@@ -356,3 +356,67 @@ fn allows_requires_https_listed_host_and_listed_repo() {
         .nerv_sources
         .allows("https://github.com:8443/ravileal/nervature"));
 }
+
+#[test]
+fn invalid_port_in_rule_fails_validation() {
+    // A rule must be a bare HTTPS origin; a non-default port is a config error, never inert.
+    for domain in [
+        "https://github.com:8443",
+        "https://github.com:abc",
+        "https://github.com:",
+    ] {
+        let err = validation_error(&format!(
+            r#"{{"allowed":[{{"domain":"{domain}","repos":["a/b"]}}]}}"#
+        ));
+        assert!(
+            err.contains("port"),
+            "domain {domain:?} must fail naming the port: {err}"
+        );
+    }
+
+    // Positive control: the default 443 (and no port) stay valid.
+    let cfg = parse_ok(Some(
+        r#"{"allowed":[
+            {"domain":"https://github.com","repos":["a/b"]},
+            {"domain":"https://gitlab.com:443","repos":["a/b"]}
+        ]}"#,
+    ));
+    repo_config::validate(&cfg, "a").expect("default port must stay valid");
+}
+
+#[test]
+fn git_suffix_is_stripped_exactly_once() {
+    let cfg = parse_ok(Some(VALID_BLOCK));
+    repo_config::validate(&cfg, "a").expect("valid allowlist must validate");
+
+    // Positive: one `.git` suffix is ignored for matching.
+    assert!(cfg
+        .nerv_sources
+        .allows("https://github.com/ravileal/nervature.git"));
+    // Negative: only ONE suffix is stripped; a doubled suffix is a different repo.
+    assert!(!cfg
+        .nerv_sources
+        .allows("https://github.com/ravileal/nervature.git.git"));
+}
+
+#[test]
+fn domain_wide_url_without_owner_repo_is_rejected() {
+    // Operator decision: the allowlist keeps the `owner/repo` shape. A raw URL that is only
+    // `https://host/nerv.json` (no owner/repo segments) never matches, even if the host is listed.
+    let cfg = parse_ok(Some(
+        r#"{"allowed":[{"domain":"https://cdn.example.com","repos":["a/b"]}]}"#,
+    ));
+    repo_config::validate(&cfg, "a").expect("valid allowlist must validate");
+
+    assert!(
+        !cfg.nerv_sources.allows("https://cdn.example.com/nerv.json"),
+        "domain-wide raw URL must be rejected without owner/repo"
+    );
+    assert!(!cfg.nerv_sources.allows("https://cdn.example.com/"));
+
+    // Positive: a raw GitHub URL with the owner/repo segments is accepted.
+    let github = parse_ok(Some(VALID_BLOCK));
+    assert!(github
+        .nerv_sources
+        .allows("https://github.com/ravileal/nervature/raw/main/nerv.json"));
+}

@@ -146,6 +146,22 @@ impl NervSourcesConfig {
                     "nerv_sources: domain {domain:?} must be a bare HTTPS origin (no path, userinfo or spaces)"
                 ));
             }
+            // A rule is a bare HTTPS origin: only the default 443 may be spelled out. Any other
+            // port (or a non-numeric/empty one) is a config error, never an inert rule.
+            let (hostname, port) = match host.rsplit_once(':') {
+                Some((hostname, port)) => (hostname, Some(port)),
+                None => (host, None),
+            };
+            if hostname.is_empty() {
+                return Err(format!("nerv_sources: domain {domain:?} has an empty host"));
+            }
+            if let Some(port) = port {
+                if port != "443" {
+                    return Err(format!(
+                        "nerv_sources: domain {domain:?} has an invalid port {port:?} (only the default 443 may be omitted or written)"
+                    ));
+                }
+            }
             if rule.repos.is_empty() {
                 return Err(format!(
                     "nerv_sources: domain {domain:?}: `repos` must list at least one owner/repo entry"
@@ -244,7 +260,9 @@ fn parse_https_repo(url: &str) -> Option<(String, String, String)> {
     }
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
     let owner = segments.next()?;
-    let repo = segments.next()?.trim_end_matches(".git");
+    let repo = segments.next()?;
+    // Strip exactly one `.git` suffix: `repo.git` is `repo`, `repo.git.git` is not.
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
     if repo.is_empty() {
         return None;
     }
