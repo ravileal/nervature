@@ -1,3 +1,25 @@
+# Frente gw-b F1 — hub TPROXY no Rust (branch `feat/gw-b-hub-tproxy`, base `1aa575f`)
+
+GW-B-F1. [done] Tasks 1-3 do plano `docs/superpowers/plans/2026-12-11-hub-tproxy-integration.md` (worktree `/home/ravi/projects/.worktrees/nervature-gw-b-impl`).
+   - [done] Task 1: `GatewayConfig::parse` + `render_nftables` + unit tests; prova: `cargo test --lib gateway::` falha antes (módulo ausente) e passa depois.
+   - [done] Task 2: helpers puros (`parse_original_dst`, `extract_traceparent`, `resolve`) + relay `duplex` + listener IP_TRANSPARENT/SO_ORIGINAL_DST + fila 2048/worker; prova: `cargo test --lib gateway::` verde incluindo teste duplex.
+   - [done] Task 3: flags `--gateway-targets`/`--gateway-listen-port` + boot wiring reusando pool; prova: `cargo test --test gateway_flags` verde e `cargo test` completo verde.
+   - [done] Cada task: commit próprio com paths explícitos e report do contrato ao manager (arquivos, SHA, comando, número).
+   - BAN-LIST: push, merge, Task 6, anime2/produção, `/opt/stacks`, hub 8097, plex, worktree de executor-2, edição em `tests/gateway_tproxy.sh`.
+
+---
+
+# Frente gw-b FIX — ressalvas do review da Task 2 (branch `fix/gw-b-gateway-ressalvas`, base `c6d37b6`)
+
+GW-B-FIX. [done] Fechar as ressalvas (b), (c) e (d) do review de F1 Task 2 sem tocar a branch em review.
+   - [done] (b) relay com erro de I/O ainda loga e enfileira o span (paridade com o `finally` do Python); prova: teste duplex com backend que falha na escrita -> `relay_conn` devolve Err e o canal recebe 1 span `status=error`.
+   - [done] (c) erro transiente de `accept` loga e o laco continua; prova: `aceitar(Err(ConnectionAborted)) == None` e `aceitar(Ok(v)) == Some(v)`.
+   - [done] (d) `hub_identity()` cacheada em `OnceLock`; prova: duas chamadas devolvem o mesmo buffer (ponteiro igual), sem socket UDP por span.
+   - Verificação: `cargo test --lib gateway::` = 14 passed / 0 failed; `cargo test --test gateway_flags` = 3 passed / 0 failed; suíte completa `cargo test --no-fail-fast` = 626 passed / 0 failed em 62 targets.
+   - BAN-LIST: branch `feat/gw-b-hub-tproxy` e worktree impl, push, merge, Task 6, anime2.
+
+---
+
 # Fix wave final — agent-chat stream proto2 (lane `nervature-stream-a`, branch `feat/agent-chat-stream`)
 
 AC-FINAL. [in progress] Seis findings Important da revisão final, um escritor, sem merge/push/deploy/build de imagem.

@@ -15,8 +15,8 @@ use nervature::fila;
 use nervature::mdns::{self, AddressBackend, BackendKind, MdnsManager};
 use nervature::routes::EventsConfig;
 use nervature::{
-    agent_chat_config, backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server,
-    retention, scheduler,
+    agent_chat_config, backup, cleanup, db, dispatcher, gateway, pipelines, provision, proxy,
+    proxy_server, retention, scheduler,
 };
 #[derive(Debug, Parser)]
 #[command(name = "nervature", version, about = "Hub of events by webhook")]
@@ -144,6 +144,15 @@ struct Args {
     /// este arquivo sempre existe — a flag vazia serve para rodar o hub sem proxy (testes).
     #[arg(long = "proxy-config", default_value = "")]
     proxy_config: String,
+
+    /// Gateway TPROXY (opcao B): lista JSON de alvos `[{vip,dport,backend_host,backend_port}]`.
+    /// Vazio = gateway desligado e boot byte-identico ao hub sem essa feature.
+    #[arg(long = "gateway-targets", default_value = "")]
+    gateway_targets: String,
+
+    /// Porta de escuta do TPROXY quando `--gateway-targets` esta definido.
+    #[arg(long = "gateway-listen-port", default_value_t = 18081)]
+    gateway_listen_port: u16,
 
     /// Habilita OpenTelemetry (ou `NERVATURE_OTEL_POC=1`).
     #[arg(long, default_value_t = false)]
@@ -881,6 +890,24 @@ async fn main() -> Result<()> {
         }))
     };
 
+    // Opcao B — o TPROXY pode rodar no proprio hub. Sempre atras da flag: sem
+    // alvos o boot nao cria task nem listener, entao o hub fica como antes.
+    let gateway_task = if args.gateway_targets.trim().is_empty() {
+        info!("gateway TPROXY desligado (sem --gateway-targets)");
+        None
+    } else {
+        let cfg = gateway::GatewayConfig::parse(&args.gateway_targets, args.gateway_listen_port)
+            .map_err(|erro| anyhow::anyhow!(erro))?;
+        // Mesmo pool/store do caminho OTel: nada de segundo pool para spans.
+        let store = nervature::spanstore::SpanStore::new(pool.clone());
+        let shutdown_gateway = encerrar_tx.subscribe();
+        Some(tokio::spawn(async move {
+            if let Err(e) = gateway::serve(cfg, store, shutdown_gateway).await {
+                tracing::error!("gateway TPROXY encerrado com erro: {e}");
+            }
+        }))
+    };
+
     let encerrar_http = encerrar_tx.clone();
     let shutdown = async move {
         wait_shutdown().await;
@@ -931,6 +958,13 @@ async fn main() -> Result<()> {
     // O proxy encerrou junto do http (mesmo `encerrar_tx`); so' aguardamos a task sair.
     if let Some(tarefa) = proxy_task {
         let _ = tokio::time::timeout(Duration::from_secs(5), tarefa).await;
+    }
+
+    if let Some(tarefa) = gateway_task {
+        match tokio::time::timeout(Duration::from_secs(5), tarefa).await {
+            Ok(_) => info!("gateway TPROXY encerrado"),
+            Err(_) => warn!("timeout aguardando gateway TPROXY; abortando"),
+        }
     }
 
     if let Some(ref mut tarefa) = mesh_sync_task {
