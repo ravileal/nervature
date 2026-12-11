@@ -582,6 +582,7 @@ async fn main() -> Result<()> {
             network: args.executor_network.clone(),
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
+            peer_routes: std::env::var("GATEWAY_PEER_ROUTES").unwrap_or_default(),
             scripts: executor_scripts.clone(),
             stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,

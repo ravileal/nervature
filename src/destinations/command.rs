@@ -323,6 +323,15 @@ fn executor_mounts(
     }
 }
 
+fn executor_env_strings(env: &[(String, String)], peer_routes: &str) -> Vec<String> {
+    let mut out: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let routes = peer_routes.trim();
+    if !routes.is_empty() {
+        out.push(format!("GATEWAY_PEER_ROUTES={routes}"));
+    }
+    out
+}
+
 fn executor_host_config(config: &ExecutorConfig, docker_access: bool, data_dir: Option<&str>) -> HostConfig {
     let limits = config.limits.read().unwrap_or_else(|e| e.into_inner()).clone();
     HostConfig {
@@ -332,6 +341,8 @@ fn executor_host_config(config: &ExecutorConfig, docker_access: bool, data_dir: 
         } else {
             Some(config.network.clone())
         },
+        // Captura east-west opt-in: o entrypoint injeta rotas /32 no proprio netns.
+        cap_add: (!config.peer_routes.trim().is_empty()).then(|| vec!["NET_ADMIN".to_string()]),
         mounts: executor_mounts(config, docker_access, data_dir),
         memory: limits.memory_bytes(),
         nano_cpus: limits.nano_cpus(),
@@ -355,11 +366,7 @@ async fn docker_run(
     let body = Config {
         image: Some(config.image.clone()),
         cmd: Some(vec![command.to_string()]),
-        env: Some(
-            env.iter()
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect(),
-        ),
+        env: Some(executor_env_strings(env, &config.peer_routes)),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         labels: Some(std::collections::HashMap::from([(
@@ -671,7 +678,8 @@ fn failure(motivo: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        coletar_env_executor, executor_host_config, executor_mounts, scripts_mount, ExecutorConfig,
+        coletar_env_executor, executor_env_strings, executor_host_config, executor_mounts,
+        scripts_mount, ExecutorConfig,
     };
     use bollard::models::MountTypeEnum;
 
@@ -682,6 +690,7 @@ mod tests {
             network: String::new(),
             timeout_ms: 60000,
             env: Vec::new(),
+            peer_routes: String::new(),
             scripts: scripts.to_string(),
             stack_dir: stack_dir.to_string(),
             run_timeout_max_ms: 60000,
@@ -709,6 +718,21 @@ mod tests {
         let (presentes, ausentes) = coletar_env_executor(&[], |_| Some("x".to_string()));
         assert!(presentes.is_empty());
         assert!(ausentes.is_empty());
+    }
+
+    #[test]
+    fn peer_routes_adicionam_cap_net_admin_e_env() {
+        let mut config = executor_config("", "", "");
+        config.peer_routes = " 172.23.0.9=172.23.0.2 ".to_string();
+        let host = executor_host_config(&config, false, None);
+        assert_eq!(host.cap_add, Some(vec!["NET_ADMIN".to_string()]));
+        assert_eq!(
+            executor_env_strings(&[], &config.peer_routes),
+            vec!["GATEWAY_PEER_ROUTES=172.23.0.9=172.23.0.2".to_string()]
+        );
+        let sem = executor_config("", "", "");
+        assert!(executor_host_config(&sem, false, None).cap_add.is_none());
+        assert!(executor_env_strings(&[], &sem.peer_routes).is_empty());
     }
 
     #[test]
