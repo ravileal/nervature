@@ -7,6 +7,7 @@ registra payload nem token: so destino original, contadores e metadados do span.
 
 import json
 import os
+import queue
 import secrets
 import select
 import socket
@@ -15,7 +16,7 @@ import subprocess
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 SO_ORIGINAL_DST = getattr(socket, "SO_ORIGINAL_DST", 80)
 IP_TRANSPARENT = getattr(socket, "IP_TRANSPARENT", 19)
@@ -30,10 +31,15 @@ ALVO_HOST = os.environ.get("ALVO_HOST", "172.28.0.4")
 ALVO_PORT = int(os.environ.get("ALVO_PORT", "8080"))
 INGEST_PORT = int(os.environ.get("INGEST_PORT", "18082"))
 MESH_TOKEN = os.environ.get("MESH_TOKEN", "gateway-local-token")
+INGEST_URL = os.environ.get("INGEST_URL", f"http://127.0.0.1:{INGEST_PORT}/trace/spans/ingest")
 NF_TABLES = "/gateway/nftables.conf"
 # Contagem deterministica: logs de docker podem perder linhas sob concorrencia.
 SPAN_FILE = "/tmp/hub-gateway-spans.jsonl"
 SPAN_LOCK = threading.Lock()
+# Fila limitada: relay nunca bloqueia no POST de span.
+SPAN_QUEUE = queue.Queue(maxsize=2048)
+SPAN_DROPPED = 0
+SPAN_DROPPED_LOCK = threading.Lock()
 
 
 def _run(argv):
@@ -110,7 +116,7 @@ def post_span(trace_id, parent_id, start_ns, duration_ns, status, original):
         },
     }
     body = json.dumps({"spans": [span]}, separators=(",", ":")).encode("utf-8")
-    url = f"http://127.0.0.1:{INGEST_PORT}/trace/spans/ingest"
+    url = INGEST_URL
     try:
         req = urllib.request.Request(
             url,
@@ -122,6 +128,26 @@ def post_span(trace_id, parent_id, start_ns, duration_ns, status, original):
             resp.read()
     except Exception as exc:
         print(f"span post error={type(exc).__name__} trace_id={trace_id}", flush=True)
+
+
+def enqueue_span(*args):
+    """Nao bloqueia o relay: span perdido e contado, nunca acumulado."""
+    global SPAN_DROPPED
+    try:
+        SPAN_QUEUE.put_nowait(args)
+    except queue.Full:
+        with SPAN_DROPPED_LOCK:
+            SPAN_DROPPED += 1
+        print("span drop reason=queue_full", flush=True)
+
+
+def span_worker():
+    while True:
+        args = SPAN_QUEUE.get()
+        try:
+            post_span(*args)
+        finally:
+            SPAN_QUEUE.task_done()
 
 
 class IngestHandler(BaseHTTPRequestHandler):
@@ -168,8 +194,10 @@ class IngestHandler(BaseHTTPRequestHandler):
 
 def start_ingest():
     """Sobe o sink de span no loopback do hub; nada e exposto na rede."""
-    server = ThreadingHTTPServer(("127.0.0.1", INGEST_PORT), IngestHandler)
+    # Single-thread: um worker posta por vez, sem pilha de threads no sink.
+    server = HTTPServer(("127.0.0.1", INGEST_PORT), IngestHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=span_worker, daemon=True).start()
     print(f"READY span ingest port={INGEST_PORT}", flush=True)
 
 
@@ -249,7 +277,7 @@ def relay(conn):
             )
         if trace_id:
             duration_ns = time.monotonic_ns() - t0
-            post_span(
+            enqueue_span(
                 trace_id,
                 parent_id or "0000000000000000",
                 start_ns,
