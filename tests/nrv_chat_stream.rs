@@ -37,6 +37,8 @@ fn base_state(pool: SqlitePool) -> AppState {
         },
         group_gate: None,
         ephemeral: None,
+        mdns: None,
+        mdns_config: Default::default(),
     }
 }
 

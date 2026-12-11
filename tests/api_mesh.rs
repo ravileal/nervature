@@ -28,6 +28,8 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         mesh: mesh_cfg,
         group_gate: None,
         ephemeral: None,
+        mdns: None,
+        mdns_config: Default::default(),
     }
 }
 

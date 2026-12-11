@@ -557,3 +557,13 @@ Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-2-brief.md`. Só `src/
 - [x] Step 3 — implementado em `src/mdns.rs`: default fail-closed no trait, `AddressBackend` com `avahi-publish -a -R` e mapa de `Child`, watchdog `tokio::spawn` + `interval(refresh_secs)` + `try_wait`, trim de `domain`/`address` no consumo, withdraw/drop param o watchdog e matam todos.
 - [x] Step 4 — GREEN medido: `mdns_address` 5/0, `mdns_lifecycle` 5/0, `agent_chat_hub` 6/0, unit `missing_avahi_publish...` 1/0; suíte completa `cargo test` → 678/0 em 68 binários; rustfmt limpo.
 - [x] Step 5 — commit `b226c13` (`feat(mdns): publish A records with watchdog`) e report em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-2-report.md`.
+
+## Lane `nervature-mdns-hub` — Task 3: boot, API e imagem
+
+Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-3-brief.md`. Só `src/main.rs`, `src/api.rs`, `Dockerfile`, `src/routes.rs` (doc + minors 4/5), `src/mdns.rs` (minors 1/2) e `media-stack/scripts/events.json`; sem merge/push/deploy/build de imagem.
+
+- [x] Step 1 — RED em `tests/mdns_address_api.rs`: hub com bloco `mdns` publica cada A record (stub de `avahi-publish` no PATH), `GET /mdns/address?name=plex` com `x-mesh-token` devolve `{name,fqdn,address,domain}`; sem token → 401; nome ausente → 404 `not_found`; token na query → 401; bloco vence flags legadas (com warn) e flags legadas sem bloco continuam exit 3.
+- [x] Step 2 — RED medido: `cargo test --test mdns_address_api` → 2 FAIL (registro A nunca publicado; hub com bloco + `--mdns-backend bogus` saía 3 sem servir) e 1 PASS (flag legada sem bloco continua exit 3).
+- [x] Step 3 — implementado: `AppState.mdns`/`mdns_config`, boot lê `--config` antes do mDNS, gating em `enabled`, rota em `api.rs`, `avahi-tools`+`iproute2` na imagem, bloco `mdns` nos 16 nomes em `media-stack/scripts/events.json`, minors 1/2/4/5.
+- [x] Step 4 — GREEN medido: `mdns_address_api` 3/0, `mdns_address` 5/0, `mdns_lifecycle` 5/0, `mdns_cli` 6/0, `repo_config_mdns` 15/0, `minors_tests` 3/0; render headless mantém `mdns` (16 nomes, domínio, IP, refresh).
+- [x] Step 5 — suíte completa `cargo test --no-fail-fast` 684/0 em 69 binários (2×); commit `feat(hub): serve managed mdns addresses`; report e auto-revisão em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-3-report.md`.

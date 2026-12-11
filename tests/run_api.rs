@@ -67,6 +67,8 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
         mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
+        mdns: None,
+        mdns_config: Default::default(),
         pipeline_worker: None,
     })
 }

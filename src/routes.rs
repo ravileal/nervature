@@ -59,7 +59,9 @@ pub struct MdnsConfig {
     /// IPv4 address published as the A record. Required (valid IPv4) when enabled.
     #[serde(default)]
     pub address: String,
-    /// Watchdog interval in seconds: republish if the publisher died or the IP changed.
+    /// Watchdog interval in seconds: republish a publisher that died. A changed `address` is NOT
+    /// picked up by the watchdog — repointing a name needs `withdraw` + `announce_addresses`
+    /// (recreate/restart of the hub), never a silent rebind.
     #[serde(default = "default_mdns_refresh_secs")]
     pub refresh_secs: u64,
 }
@@ -530,6 +532,10 @@ impl EventsConfig {
 
     /// At least one declarative section owns the boot reconcile. An empty file keeps the old
     /// behaviour (no provisioning at all).
+    ///
+    /// The `mdns` block is deliberately NOT counted: it is owned by the boot publisher, not by
+    /// provisioning. Counting it would let an mdns-only file enter `provision::aplicar` and, with
+    /// `--config-prune`, retire the whole topology from a file that never declared one.
     pub fn has_declarative_section(&self) -> bool {
         !self.topics.is_empty()
             || !self.activities.is_empty()

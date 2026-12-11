@@ -12,7 +12,7 @@ use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
 use nervature::fila;
-use nervature::mdns::{self, BackendKind};
+use nervature::mdns::{self, AddressBackend, BackendKind, MdnsManager};
 use nervature::routes::EventsConfig;
 use nervature::{
     agent_chat_config, backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server,
@@ -255,22 +255,51 @@ async fn main() -> Result<()> {
         },
     };
 
-    // Erro de seleção/configuração do mDNS é determinístico: aborta o boot com 3
-    // antes de abrir o banco, para não depender de estado compartilhado.
-    let mdns_kind = match BackendKind::parse(&args.mdns_backend) {
-        Ok(kind) => kind,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(3);
-        }
+    // A config declarativa é lida ANTES do mDNS: o bloco `mdns` é dono único dos registros A
+    // quando habilitado, e o mesmo `EventsConfig` segue para o reconcile (uma única leitura).
+    let routes_config = if args.routes.trim().is_empty() {
+        info!("routing of /ingest disabled (without --routes)");
+        None
+    } else {
+        let config = EventsConfig::load(PathBuf::from(&args.routes).as_path())?;
+        // Recusa subir if the file citar topic that not exists in the secao `topics`.
+        config.validate().map_err(anyhow::Error::msg)?;
+        Some(config)
     };
-    let mdns_name = match mdns::resolve_name(args.mdns_name.as_deref(), mesh_config.name.as_deref())
-    {
-        Ok(name) => name,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(3);
-        }
+    let mdns_config = routes_config
+        .as_ref()
+        .map(|config| config.mdns.clone())
+        .unwrap_or_default();
+    let managed_mdns = mdns_config.enabled;
+    if managed_mdns && (args.mdns_backend.trim() != "none" || args.mdns_name.is_some()) {
+        warn!(
+            backend = %args.mdns_backend,
+            name = ?args.mdns_name,
+            "mdns block enabled: legacy --mdns-backend/--mdns-name ignored (single owner)"
+        );
+    }
+
+    // Erro de seleção/configuração do mDNS é determinístico: aborta o boot com 3 antes de abrir o
+    // banco. Com o bloco ativo as flags legadas nem são interpretadas — nunca dois donos.
+    let (mdns_kind, mdns_name) = if managed_mdns {
+        (BackendKind::None, String::new())
+    } else {
+        let kind = match BackendKind::parse(&args.mdns_backend) {
+            Ok(kind) => kind,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(3);
+            }
+        };
+        let name = match mdns::resolve_name(args.mdns_name.as_deref(), mesh_config.name.as_deref())
+        {
+            Ok(name) => name,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(3);
+            }
+        };
+        (kind, name)
     };
 
     #[cfg(feature = "mdns-fake")]
@@ -279,13 +308,18 @@ async fn main() -> Result<()> {
         .unwrap_or(false);
     #[cfg(not(feature = "mdns-fake"))]
     let fake_fail = false;
-    let mdns = match mdns::manager_from_kind(mdns_kind, fake_fail) {
-        Ok(manager) => manager,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(3);
+    // O bloco publica registros A (`avahi-publish -a -R`); as flags legadas mantêm o backend SRV.
+    let mdns = Arc::new(if managed_mdns {
+        MdnsManager::with_backend(Box::new(AddressBackend::new()))
+    } else {
+        match mdns::manager_from_kind(mdns_kind, fake_fail) {
+            Ok(manager) => manager,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(3);
+            }
         }
-    };
+    });
 
     let pool = db::init(&args.db).await?;
 
@@ -372,15 +406,9 @@ async fn main() -> Result<()> {
         None
     };
 
-    // A table (with the secao `topics`) and lida ANTES of the cache: the reconcile creates the topics
-    // and the subscribers that faltam, and the `cache.load` logo abaixo already the fetches.
-    let routes = if args.routes.trim().is_empty() {
-        info!("routing of /ingest disabled (without --routes)");
-        None
-    } else {
-        let config = EventsConfig::load(PathBuf::from(&args.routes).as_path())?;
-        // Recusa subir if the file citar topic that not exists in the secao `topics`.
-        config.validate().map_err(anyhow::Error::msg)?;
+    // A topologia (secao `topics`, `activities`, `pipelines`) é reconciliada aqui; o bloco `mdns`
+    // já foi consumido no boot do publisher e não entra no reconcile (ver `has_declarative_section`).
+    let routes = if let Some(config) = routes_config {
         if config.has_declarative_section() {
             let summary =
                 provision::aplicar(&pool, &config, args.config_dry_run, args.config_prune).await?;
@@ -423,6 +451,8 @@ async fn main() -> Result<()> {
             config.topics.len()
         );
         Some(Arc::new(config))
+    } else {
+        None
     };
 
     let recovered = db::recover_delivering(&pool).await?;
@@ -677,6 +707,8 @@ async fn main() -> Result<()> {
         pipeline_worker: Some(pipeline_worker_api),
         group_gate: group_gate.clone(),
         ephemeral: ephemeral_mgr,
+        mdns: managed_mdns.then(|| mdns.clone()),
+        mdns_config: mdns_config.clone(),
     };
 
     let app = api::router(estado);
@@ -762,10 +794,28 @@ async fn main() -> Result<()> {
     tracing::info!("nervature ouvindo in http://{}", endereco);
 
     // bind → announce → serve: a porta anunciada é a real do listener, não --port.
-    info!(backend = %args.mdns_backend, name = %mdns_name, "mdns configurado");
     let announced_port = listener.local_addr()?.port();
-    if mdns.announce(&mdns_name, announced_port).is_ok() {
-        info!(backend = %args.mdns_backend, port = announced_port, "mdns anunciado");
+    if managed_mdns {
+        info!(
+            names = mdns_config.names.len(),
+            domain = %mdns_config.domain.trim(),
+            address = %mdns_config.address.trim(),
+            "mdns gerenciado configurado"
+        );
+        // Gate em `enabled` (já é `managed_mdns`): bloco ausente/desligado nunca chama o caminho A
+        // e portanto não gera warn na config legada.
+        if mdns.announce_addresses(&mdns_config).is_ok() {
+            info!(
+                names = mdns_config.names.len(),
+                domain = %mdns_config.domain.trim(),
+                "mdns gerenciado anunciado"
+            );
+        }
+    } else {
+        info!(backend = %args.mdns_backend, name = %mdns_name, "mdns configurado");
+        if mdns.announce(&mdns_name, announced_port).is_ok() {
+            info!(backend = %args.mdns_backend, port = announced_port, "mdns anunciado");
+        }
     }
     // Falha de runtime já tem warn estruturado em src/mdns.rs; o serve segue.
 

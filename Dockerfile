@@ -21,7 +21,7 @@ RUN cargo build --release
 # imagens na mesma release do Debian evita o erro "version GLIBC_2.39 not found".
 FROM debian:trixie-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl avahi-tools iproute2 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /app/target/release/nervature /usr/local/bin/nervature

@@ -73,6 +73,8 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
+        mdns: None,
+        mdns_config: Default::default(),
         pipeline_worker: None,
     }
 }

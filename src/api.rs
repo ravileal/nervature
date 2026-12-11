@@ -65,6 +65,11 @@ pub struct AppState {
     pub group_gate: Option<Arc<crate::mesh_group::GroupGate>>,
     /// Ephemeral service manager (optional).
     pub ephemeral: Option<Arc<crate::ephemeral::EphemeralManager>>,
+    /// Managed mDNS publisher (config block `mdns`). `None` when the legacy
+    /// `--mdns-backend`/`--mdns-name` path owns mDNS or when mDNS is off.
+    pub mdns: Option<Arc<crate::mdns::MdnsManager>>,
+    /// Validated `mdns` block that built `mdns`; supplies `domain` to `/mdns/address`.
+    pub mdns_config: crate::routes::MdnsConfig,
 }
 
 impl AppState {
@@ -104,6 +109,8 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(delete_config_mapping),
         )
         .route("/config/sync/github", post(sync_github_config))
+        // Managed mDNS: resolve one name of the config block to its FQDN/A record.
+        .route("/mdns/address", get(mdns_address))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
@@ -462,6 +469,47 @@ pub(crate) fn require_mesh_token(
         }
     }
     None
+}
+
+#[derive(Debug, Deserialize)]
+struct MdnsAddressQuery {
+    name: Option<String>,
+}
+
+/// `GET /mdns/address?name=<nome>` — A record gerenciado pelo bloco `mdns` do `--config`.
+///
+/// Auth exclusivamente por `x-mesh-token` (header); token na query nunca autentica. Nome fora
+/// do bloco ativo, bloco desligado e mDNS não configurado respondem o mesmo `404 not_found`:
+/// distinguir os casos exporia a config a quem não tem token.
+async fn mdns_address(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<MdnsAddressQuery>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let not_found = || (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"})));
+    let name = query.name.as_deref().map(str::trim).unwrap_or_default();
+    if name.is_empty() {
+        return not_found();
+    }
+    let Some(manager) = state.mdns.as_ref() else {
+        return not_found();
+    };
+    let Some(address) = manager.address_of(name) else {
+        return not_found();
+    };
+    let domain = state.mdns_config.domain.trim();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "name": name,
+            "fqdn": format!("{name}.{domain}"),
+            "address": address,
+            "domain": domain,
+        })),
+    )
 }
 
 async fn list_config_mappings(

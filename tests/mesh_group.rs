@@ -66,6 +66,8 @@ async fn make_state(
         pipeline_worker: None,
         group_gate: Some(gate.clone()),
         ephemeral: None,
+        mdns: None,
+        mdns_config: Default::default(),
     };
     (st, gate, node_id)
 }

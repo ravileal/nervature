@@ -240,9 +240,21 @@ impl Backend for FakeBackend {
     }
 }
 
+/// `true` só enquanto o filho não foi colhido. Um pid já reaped pode ter sido reutilizado por
+/// outro processo: é a decisão única que autoriza mandar TERM.
+fn child_running(child: &mut std::process::Child) -> bool {
+    matches!(child.try_wait(), Ok(None))
+}
+
 /// TERM externo (sem dependência nova); com handle, KILL usa `Child::kill()`.
 /// Usado pelo backend SRV e pelo backend de registros A — um único ponto de encerramento.
+///
+/// Um filho já colhido por `try_wait` em outro caminho (watchdog/`publisher_alive`) não pode
+/// receber TERM: o pid já pode pertencer a outro processo. `child_running` é a fonte de verdade.
 fn terminate_child(child: &mut std::process::Child, wait: bool) {
+    if !child_running(child) {
+        return;
+    }
     let _ = std::process::Command::new("kill")
         .arg("-TERM")
         .arg(child.id().to_string())
@@ -341,15 +353,18 @@ impl Backend for ProcessBackend {
     }
 
     fn signal_only(&self) {
-        let guard = self
+        let mut guard = self
             .child
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(child) = guard.as_ref() {
-            let _ = std::process::Command::new("kill")
-                .arg("-TERM")
-                .arg(child.id().to_string())
-                .status();
+        if let Some(child) = guard.as_mut() {
+            // Pid já colhido não recebe TERM: mesmo contrato de `terminate_child`.
+            if child_running(child) {
+                let _ = std::process::Command::new("kill")
+                    .arg("-TERM")
+                    .arg(child.id().to_string())
+                    .status();
+            }
         }
     }
 }
@@ -666,8 +681,11 @@ impl MdnsManager {
                 }
             }
             book.running = true;
+            // Estado Active AINDA sob o lock do book: um `withdraw` que chegue logo depois vê
+            // Active e encerra os publishers. Soltar o lock em Disabled deixava a janela em que
+            // `withdraw` saía cedo e os filhos continuavam vivos.
+            self.set_state(State::Active);
         }
-        self.set_state(State::Active);
         self.spawn_address_watchdog(cfg.refresh_secs);
         Ok(())
     }
@@ -750,21 +768,27 @@ impl MdnsManager {
     }
 
     pub fn withdraw(&self) {
-        {
+        let had_publishers = {
             let mut book = self
                 .inner
                 .address
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             book.running = false;
+            let had = !book.entries.is_empty();
             book.entries.clear();
-        }
-        if self.state() != State::Active {
+            had
+        };
+        // Book com entradas = publisher vivo, mesmo que o estado ainda não seja Active (janela
+        // entre publicar e virar Active). Encerrar é a única saída segura nesse caso.
+        if self.state() != State::Active && !had_publishers {
             return;
         }
         self.inner.backend.withdraw();
         self.record("withdraw");
-        self.set_state(State::Disabled);
+        if self.state() == State::Active {
+            self.set_state(State::Disabled);
+        }
     }
 }
 
@@ -835,5 +859,118 @@ mod address_backend_tests {
             .events()
             .iter()
             .any(|event| event == "cleanup:term:1s:kill:wait"));
+    }
+}
+
+#[cfg(test)]
+mod minors_tests {
+    use super::*;
+
+    /// Backend de contagem: prova que o withdraw alcança o backend mesmo sem estado Active.
+    struct CountingBackend {
+        withdrawals: Arc<Mutex<usize>>,
+    }
+
+    impl Backend for CountingBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Avahi
+        }
+
+        fn announce(&self, _name: &str, _port: u16) -> Result<(), MdnsError> {
+            Ok(())
+        }
+
+        fn announce_address(
+            &self,
+            _name: &str,
+            _domain: &str,
+            _address: &str,
+        ) -> Result<(), MdnsError> {
+            Ok(())
+        }
+
+        fn withdraw(&self) {
+            *self
+                .withdrawals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        }
+
+        fn cleanup(&self) {}
+        fn signal_only(&self) {}
+    }
+
+    /// Minor 1: a janela `book.running=true` → `state=Active` não pode deixar publisher vivo.
+    #[test]
+    fn withdraw_terminates_publishers_even_before_state_is_active() {
+        let withdrawals = Arc::new(Mutex::new(0));
+        let manager = MdnsManager::with_backend(Box::new(CountingBackend {
+            withdrawals: Arc::clone(&withdrawals),
+        }));
+        {
+            let mut book = manager
+                .inner
+                .address
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            book.entries.insert(
+                "plex".to_string(),
+                ("ravipc-cachy.local".to_string(), "192.168.1.12".to_string()),
+            );
+            book.running = true;
+            assert!(book.running, "simula o publisher já publicado");
+        }
+        // Estado ainda Disabled: é exatamente a janela da corrida.
+        assert_eq!(manager.state(), State::Disabled);
+
+        manager.withdraw();
+
+        assert_eq!(
+            *withdrawals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            1,
+            "withdraw com filhos no book precisa encerrar o backend"
+        );
+        assert!(manager.address_of("plex").is_none());
+        assert_eq!(manager.state(), State::Disabled);
+    }
+
+    /// Minor 2: pid já colhido não é sinalizado de novo.
+    #[test]
+    fn reaped_child_is_not_signaled() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn sh");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while child.try_wait().expect("try_wait").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sh não terminou no prazo"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !child_running(&mut child),
+            "filho colhido não pode contar como vivo"
+        );
+        // No-op: sem TERM em pid reutilizado e sem panic.
+        terminate_child(&mut child, true);
+    }
+
+    /// Contraprova: filho vivo é reconhecido e encerrado.
+    #[test]
+    fn alive_child_is_running_and_terminated() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        assert!(child_running(&mut child), "sleep deve estar vivo");
+        terminate_child(&mut child, true);
+        assert!(
+            child.try_wait().expect("try_wait").is_some(),
+            "terminate_child com wait=true deve colher o filho"
+        );
     }
 }
