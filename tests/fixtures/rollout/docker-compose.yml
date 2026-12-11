@@ -1,0 +1,85 @@
+# Fixture do teste de rollout: copia reduzida da FORMA do stack anime2
+# (hub + 4 alvos, mesma rede, mesmos papeis), com nomes e subnet proprios
+# gw-f2-* para nao encostar em anime2_* nem em container de producao.
+services:
+  hub:
+    image: python:3.12-alpine
+    container_name: gw-f2-hub
+    command: ["python3", "-c", "import time; time.sleep(100000)"]
+    networks:
+      gw-f2-net:
+        ipv4_address: "${F2_HUB_IP:-172.31.0.2}"
+
+  nginx:
+    image: python:3.12-alpine
+    container_name: gw-f2-nginx
+    command: ["python3", "-u", "/health/target_health.py"]
+    environment:
+      TARGET_PORT: "80"
+      TARGET_NAME: "nginx"
+    volumes:
+      - ./health/target_health.py:/health/target_health.py:ro
+    networks:
+      gw-f2-net:
+        ipv4_address: "${F2_NGINX_IP:-172.31.0.3}"
+
+  translator:
+    image: python:3.12-alpine
+    container_name: gw-f2-translator
+    command: ["python3", "-u", "/health/target_health.py"]
+    environment:
+      TARGET_PORT: "8080"
+      TARGET_NAME: "translator"
+    volumes:
+      - ./health/target_health.py:/health/target_health.py:ro
+    networks:
+      gw-f2-net:
+        ipv4_address: "${F2_TRANSLATOR_IP:-172.31.0.6}"
+
+  transmission:
+    image: python:3.12-alpine
+    container_name: gw-f2-transmission
+    command: ["python3", "-u", "/health/target_health.py"]
+    environment:
+      TARGET_PORT: "9091"
+      TARGET_NAME: "transmission"
+    volumes:
+      - ./health/target_health.py:/health/target_health.py:ro
+    networks:
+      gw-f2-net:
+        ipv4_address: "${F2_TRANSMISSION_IP:-172.31.0.7}"
+
+  anime-tracker:
+    image: python:3.12-alpine
+    container_name: gw-f2-anime-tracker
+    command: ["python3", "-u", "/health/target_health.py"]
+    environment:
+      TARGET_PORT: "8481"
+      TARGET_NAME: "anime-tracker"
+    volumes:
+      - ./health/target_health.py:/health/target_health.py:ro
+    networks:
+      gw-f2-net:
+        ipv4_address: "${F2_ANIME_TRACKER_IP:-172.31.0.9}"
+
+  # M8: servico legado com o token do hub fora do gateway (o stack real tem o
+  # token no comando do hub e em NERVATURE_TOKEN). Existe para o render, nao e
+  # iniciado pelo teste.
+  legacy-token:
+    image: python:3.12-alpine
+    container_name: gw-f2-legacy-token
+    command: ["python3", "-c", "print('legacy')"]
+    environment:
+      NERVATURE_TOKEN: "${F2_LEGACY_TOKEN:-}"
+    networks:
+      gw-f2-net:
+        ipv4_address: "${F2_LEGACY_IP:-172.31.0.10}"
+
+networks:
+  gw-f2-net:
+    name: "${F2_NETWORK:-gw-f2-net}"
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${F2_SUBNET:-172.31.0.0/16}"
+          gateway: "${F2_GATEWAY:-172.31.0.1}"
