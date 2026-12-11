@@ -15,20 +15,20 @@ documento.
 | `anime2-hub` em execução | imagem `sha256:b823ae3e612a3a480a9b28e16fe473eeb4bb13e335a90e5ba5e9fd21a68dfdd8` (`nervature:local`) |
 | Socket D-Bus do host | `/run/dbus/system_bus_socket`, `srw-rw-rw-` (também visível como `/var/run/dbus/system_bus_socket`) |
 | Containers mDNS atuais | `mdns` (projeto `media-stack`, 13 nomes) e `dt-ab-mdns` (projeto `dt-ab`, 3 nomes), imagem `media-stack-mdns:local`, `network_mode: host`, `restart: unless-stopped` |
-| `events.json` do stack | `/opt/stacks/anime2/events.json` (09/12, ainda **sem** bloco `mdns`) |
+| `events.json` do stack | `/opt/stacks/anime2/events.json` — defasado do versionado: faltam `anime`/`deploy`, `producers.transmission` e vários `topics`/`activities`; bloco `mdns` já injetado manualmente |
 | Config do hub no compose | `/opt/stacks/anime2/docker-compose.hub.yml`, mount `./events.json:/data/events.json:ro` |
 | CLI no host | `/home/ravi/.opencode/bin/nrv` (build 11/12 01:02) **não** tem o subcomando `mdns`; a validação usa o binário novo compilado da branch |
 | Suíte do hub | `cargo test --no-fail-fast` → 698/0 em 70 binários (exit 0) |
 
-**Rollback pinado:** a spec cita `sha256:216933d1…`; esse digest **não existe** nesta
-máquina hoje. Antes de qualquer mudança, gravar o digest real da imagem em execução:
+**Rollback pinado:** a spec cita `sha256:216933d1…`, mas esse digest não existe nesta máquina.
+O valor real medido antes do deploy é `sha256:b823ae3e…`. Gravá-lo antes de qualquer mudança:
 
 ```bash
 docker inspect anime2-hub --format '{{.Image}}' > /tmp/mdns-rollout.previous-image
-cat /tmp/mdns-rollout.previous-image   # ex.: sha256:216933d1...
+cat /tmp/mdns-rollout.previous-image   # medido: sha256:b823ae3e...
 ```
 
-Se o valor não bater com `216933d1…`, o runbook usa o valor gravado agora; o texto da
+Se o valor não bater com `b823ae3e…`, o runbook usa o valor gravado agora; o texto da
 spec é apenas o placeholder histórico.
 
 ## 1. Backups (antes de tocar em qualquer coisa)
