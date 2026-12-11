@@ -23,6 +23,11 @@ pub struct RepoConfigFile {
     pub pipelines: Vec<crate::routes::PipelineConfig>,
     #[serde(default)]
     pub ephemeral_services: Vec<crate::routes::EphemeralServiceConfig>,
+    /// Managed mDNS publisher: hub owns the A records for `names` when enabled.
+    ///
+    /// Absent keeps every pre-existing file valid and leaves mDNS to the legacy flags.
+    #[serde(default)]
+    pub mdns: crate::routes::MdnsConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +88,9 @@ pub fn validate(cfg: &RepoConfigFile, expected_namespace: &str) -> Result<()> {
     scan_for_secrets(&serde_json::to_value(cfg).context("serializing config for validation")?)?;
     // Reuse existing structural validation by converting to EventsConfig.
     let events = to_events_config(cfg);
+    // Single source of the mDNS rules lives in `MdnsConfig::validate` (also called by
+    // `EventsConfig::validate`). An inactive block stays inert.
+    events.mdns.validate().map_err(anyhow::Error::msg)?;
     // Validate pipeline/topic references the same way provision expects.
     validate_references(&events)?;
     Ok(())
@@ -164,6 +172,7 @@ pub fn to_events_config(cfg: &RepoConfigFile) -> EventsConfig {
         activities: cfg.activities.clone(),
         pipelines: cfg.pipelines.clone(),
         ephemeral_services: cfg.ephemeral_services.clone(),
+        mdns: cfg.mdns.clone(),
     }
 }
 

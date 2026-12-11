@@ -32,6 +32,111 @@ pub struct EventsConfig {
     /// Ephemeral docker services managed by the hub (sleep on idle, wake on access).
     #[serde(default)]
     pub ephemeral_services: Vec<EphemeralServiceConfig>,
+    /// Managed mDNS publisher (section `mdns`): the hub publishes one A record per name.
+    ///
+    /// `#[serde(default)]` keeps every file written before this section existed valid — absent
+    /// means `enabled: false`, so the legacy `--mdns-backend`/`--mdns-name` flags keep owning mDNS.
+    #[serde(default)]
+    pub mdns: MdnsConfig,
+}
+
+/// Managed mDNS publisher (section `mdns`): `<name>.<domain>` -> `address` as an A record.
+///
+/// The hub runs in a bridge network, so it cannot discover the LAN IP (`hostname -i` returns the
+/// container address); `address` is injected by the versioned config instead.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MdnsConfig {
+    /// Single owner of the A records only when true; a disabled/absent block is inert.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Host labels published as `<name>.<domain>`, each `[a-z0-9._-]` and 1..=63 bytes.
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Zone suffix, e.g. `ravipc-cachy.local`. Required when enabled.
+    #[serde(default)]
+    pub domain: String,
+    /// IPv4 address published as the A record. Required (valid IPv4) when enabled.
+    #[serde(default)]
+    pub address: String,
+    /// Watchdog interval in seconds: republish if the publisher died or the IP changed.
+    #[serde(default = "default_mdns_refresh_secs")]
+    pub refresh_secs: u64,
+}
+
+/// Default watchdog interval of the managed mDNS publisher.
+pub const MDNS_REFRESH_SECS_DEFAULT: u64 = 15;
+
+/// Upper bound of `refresh_secs` (one hour).
+pub const MDNS_REFRESH_SECS_MAX: u64 = 3600;
+
+fn default_mdns_refresh_secs() -> u64 {
+    MDNS_REFRESH_SECS_DEFAULT
+}
+
+impl Default for MdnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            names: Vec::new(),
+            domain: String::new(),
+            address: String::new(),
+            refresh_secs: MDNS_REFRESH_SECS_DEFAULT,
+        }
+    }
+}
+
+/// `^[a-z0-9._-]+$`, 1..=63 bytes: a single DNS label of the published names.
+pub fn mdns_name_valid(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
+}
+
+impl MdnsConfig {
+    /// Canonical validation of the block. A disabled block is inert: the legacy flags own mDNS,
+    /// so placeholder values left in the file must never abort the boot.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.names.is_empty() {
+            return Err("mdns: `names` must list at least one name when enabled".to_string());
+        }
+        for name in &self.names {
+            if !mdns_name_valid(name) {
+                return Err(format!(
+                    "mdns: invalid name {name:?} (use 1..=63 bytes of [a-z0-9._-])"
+                ));
+            }
+        }
+        let domain = self.domain.trim();
+        if domain.is_empty() {
+            return Err(
+                "mdns: `domain` is required when enabled (e.g. ravipc-cachy.local)".to_string(),
+            );
+        }
+        if domain.chars().any(|c| c.is_whitespace() || c == '/') {
+            return Err(format!(
+                "mdns: invalid domain {domain:?} (no spaces or slashes)"
+            ));
+        }
+        if self.address.trim().parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(format!(
+                "mdns: invalid IPv4 `address` {:?} (the hub cannot discover the LAN IP)",
+                self.address
+            ));
+        }
+        if !(1..=MDNS_REFRESH_SECS_MAX).contains(&self.refresh_secs) {
+            return Err(format!(
+                "mdns: `refresh_secs` must be 1..={MDNS_REFRESH_SECS_MAX} (got {})",
+                self.refresh_secs
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// One pipeline of the `pipelines` section: an ordered list of stages run as commands.
@@ -324,6 +429,7 @@ impl EventsConfig {
     /// a valid config, but a stage that points at a missing output topic or carries an invalid
     /// command is still refused at boot.
     pub fn validate(&self) -> Result<(), String> {
+        self.mdns.validate()?;
         for (topic_name, topic) in &self.topics {
             for subscriber in &topic.subscribers {
                 if let Some(data_dir) = subscriber.data_dir.as_deref() {

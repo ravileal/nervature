@@ -188,6 +188,8 @@ pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
         activities: manifest.activities.clone(),
         pipelines: manifest.pipelines.clone(),
         ephemeral_services: manifest.ephemeral_services.clone(),
+        // Mesh manifests do not carry the hub-local mDNS block.
+        mdns: Default::default(),
     };
 
     // EventsConfig::validate() skips reference checks when topics is empty.

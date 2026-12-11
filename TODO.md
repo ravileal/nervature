@@ -537,3 +537,13 @@ Triagem obrigatória antes de fechar o branch; cada item cita o local registrado
 
 - Ruling — o check de `phases_ms.executor` no E2E deriva `expected` da mesma soma que compara; ele é fraco, mas a prova real é a contagem de exatamente um `nervature.executor.task` no DB e em `/spans` via `/run`. Aceitar o minor: o custo se errado é um check de fase redundante, não um trace duplicado.
 - Ruling — teste com nome antigo `..._executor_child_...` e checkbox de plano não atualizado são cosméticos; não bloqueiam o merge local.
+
+## Lane `nervature-mdns-hub` — Task 1: bloco `mdns` na config versionada
+
+Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-1-brief.md`. Sem merge/push/deploy/build de imagem.
+
+- [x] Step 1 — RED escrito em `tests/repo_config_mdns.rs` (config antiga válida; bloco enabled propaga; nomes/domínio/IP/refresh inválidos recusados).
+- [x] Step 2 — RED medido: `cargo test --test repo_config_mdns` → EXIT=101, 26 erros de compilação (`no field mdns`, import `MdnsConfig` ausente).
+- [x] Step 3 — implementado: `MdnsConfig` + `mdns_name_valid` em `src/routes.rs`, `EventsConfig.mdns`, campo/`to_events_config`/`validate` em `src/repo_config.rs`, literais de `EventsConfig` em mesh/api_mesh/mesh_sync/ephemeral.
+- [x] Step 4 — GREEN medido: `repo_config_mdns` 15/0, `repo_config` 4/0, `lib` 148/0; `rustfmt --check` limpo nos paths tocados.
+- [ ] Step 5 — suíte completa, commit com paths explícitos e report em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-1-report.md`.
