@@ -1,3 +1,14 @@
+# Frente gw-b F1 — hub TPROXY no Rust (branch `feat/gw-b-hub-tproxy`, base `1aa575f`)
+
+GW-B-F1. [in progress] Tasks 1-3 do plano `docs/superpowers/plans/2026-12-11-hub-tproxy-integration.md` (worktree `/home/ravi/projects/.worktrees/nervature-gw-b-impl`).
+   - [done] Task 1: `GatewayConfig::parse` + `render_nftables` + unit tests; prova: `cargo test --lib gateway::` falha antes (módulo ausente) e passa depois.
+   - [pending] Task 2: helpers puros (`parse_original_dst`, `extract_traceparent`, `resolve`) + relay `duplex` + listener IP_TRANSPARENT/SO_ORIGINAL_DST + fila 2048/worker; prova: `cargo test --lib gateway::` verde incluindo teste duplex.
+   - [pending] Task 3: flags `--gateway-targets`/`--gateway-listen-port` + boot wiring reusando pool; prova: `cargo test --test gateway_flags` verde e `cargo test` completo verde.
+   - [pending] Cada task: commit próprio com paths explícitos e report do contrato ao manager (arquivos, SHA, comando, número).
+   - BAN-LIST: push, merge, Task 6, anime2/produção, `/opt/stacks`, hub 8097, plex, worktree de executor-2, edição em `tests/gateway_tproxy.sh`.
+
+---
+
 # Frente F1 — generalizar hub gateway (branch `feat/gw-f1-generalize`, base `405e9d3`)
 
 GW-F1. [done] Eliminar dport/VIP fixos e configurar alvos por `GATEWAY_TARGETS` JSON `{vip,dport,backend_host,backend_port}`, com default de 1 item preservando o comportamento atual.
