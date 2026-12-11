@@ -400,6 +400,109 @@ fn require_token(token: Option<&str>) -> Result<&str, CliError> {
         })
 }
 
+fn protocol_error(message: impl Into<String>) -> CliError {
+    CliError {
+        code: 1,
+        message: message.into(),
+    }
+}
+
+/// `--peer` no modo remoto: o CLI sempre fala com o nerv local, que repassa.
+/// No status o peer vai na query (o token nunca); nas ações vai no corpo.
+fn nginx_status_path(peer: Option<&str>) -> String {
+    match peer {
+        Some(peer) => format!("/nginx/status?peer={}", url_encode(peer)),
+        None => "/nginx/status".to_string(),
+    }
+}
+
+fn nginx_action_body(peer: Option<&str>) -> serde_json::Value {
+    match peer {
+        Some(peer) => serde_json::json!({ "peer": peer }),
+        None => serde_json::json!({}),
+    }
+}
+
+fn nginx_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+}
+
+/// `status` no formato texto: modo, gate e uma linha por instância.
+fn nginx_status_text(value: &serde_json::Value) -> Result<String, CliError> {
+    let mode = nginx_str(value, "mode")
+        .ok_or_else(|| protocol_error("protocolo inválido: /nginx/status sem mode"))?;
+    let host_mode = value
+        .get("host_mode")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| protocol_error("protocolo inválido: /nginx/status sem host_mode"))?;
+    let instances = value
+        .get("instances")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| protocol_error("protocolo inválido: /nginx/status sem instances"))?;
+
+    let mut out = format!("mode: {mode}\nhost_mode: {host_mode}");
+    for instance in instances {
+        let name = nginx_str(instance, "name")
+            .ok_or_else(|| protocol_error("protocolo inválido: instance sem name"))?;
+        let health = nginx_str(instance, "health")
+            .ok_or_else(|| protocol_error("protocolo inválido: instance sem health"))?;
+        let hash = nginx_str(instance, "hash").unwrap_or("never");
+        out.push_str(&format!("\ninstance: {name} hash={hash} health={health}"));
+    }
+
+    let last_apply = value
+        .get("last_apply")
+        .ok_or_else(|| protocol_error("protocolo inválido: /nginx/status sem last_apply"))?;
+    let rendered = match last_apply {
+        serde_json::Value::Null => "never".to_string(),
+        serde_json::Value::String(text) => text.clone(),
+        other => format_json(other, true),
+    };
+    out.push_str(&format!("\nlast_apply: {rendered}"));
+    Ok(out)
+}
+
+/// `plan` no formato texto: diff quando há mudança, `no changes` quando não.
+fn nginx_plan_text(value: &serde_json::Value) -> Result<String, CliError> {
+    let changed = value
+        .get("changed")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| protocol_error("protocolo inválido: /nginx/plan sem changed"))?;
+    if !changed {
+        return Ok("no changes".to_string());
+    }
+    let diff = value
+        .get("diff")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if diff.trim().is_empty() {
+        return Err(protocol_error(
+            "protocolo inválido: /nginx/plan changed sem diff",
+        ));
+    }
+    Ok(diff.to_string())
+}
+
+/// `apply` no formato texto: resultado, hash aplicado e health medido.
+fn nginx_apply_text(value: &serde_json::Value) -> Result<String, CliError> {
+    let applied = value
+        .get("applied")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| protocol_error("protocolo inválido: /nginx/apply sem applied"))?;
+    let hash = nginx_str(value, "hash")
+        .ok_or_else(|| protocol_error("protocolo inválido: /nginx/apply sem hash"))?;
+    let health = value
+        .get("health")
+        .ok_or_else(|| protocol_error("protocolo inválido: /nginx/apply sem health"))?;
+    Ok(format!(
+        "applied: {applied}\nhash: {hash}\nhealth: {}",
+        format_json(health, true)
+    ))
+}
+
 #[derive(Parser)]
 #[command(name = env!("CARGO_BIN_NAME"), version, about = "CLI fino sobre a API do Nervature")]
 struct Cli {
@@ -450,6 +553,14 @@ enum Command {
     Mdns {
         #[command(subcommand)]
         command: MdnsCommand,
+    },
+    /// Plugin Nginx (plan, apply e status)
+    Nginx {
+        /// Peer da mesh para o nerv local repassar (nome lógico ou base URL)
+        #[arg(long)]
+        peer: Option<String>,
+        #[command(subcommand)]
+        command: NginxCommand,
     },
 }
 
@@ -523,6 +634,19 @@ enum HubCommand {
 enum MdnsCommand {
     /// GET /mdns/address — FQDN e IP do nome no domínio da máquina
     Address { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum NginxCommand {
+    /// POST /nginx/plan — diff entre config versionada e conf gerado
+    #[command(visible_alias = "p")]
+    Plan,
+    /// POST /nginx/apply — render + write + recreate
+    #[command(visible_alias = "a")]
+    Apply,
+    /// GET /nginx/status — hash, health e último apply
+    #[command(visible_alias = "st")]
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1234,6 +1358,48 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 Ok(())
             }
         },
+        Command::Nginx { peer, command } => {
+            let secret = require_token(token.as_deref())?;
+            match command {
+                NginxCommand::Status => {
+                    let value = request_json(
+                        &base,
+                        &nginx_status_path(peer.as_deref()),
+                        None,
+                        Some(secret),
+                    )
+                    .await?;
+                    if compact {
+                        print_json(&value, true);
+                    } else {
+                        println!("{}", nginx_status_text(&value)?);
+                    }
+                    Ok(())
+                }
+                NginxCommand::Plan => {
+                    let body = nginx_action_body(peer.as_deref());
+                    let value =
+                        request_json(&base, "/nginx/plan", Some(body), Some(secret)).await?;
+                    if compact {
+                        print_json(&value, true);
+                    } else {
+                        println!("{}", nginx_plan_text(&value)?);
+                    }
+                    Ok(())
+                }
+                NginxCommand::Apply => {
+                    let body = nginx_action_body(peer.as_deref());
+                    let value =
+                        request_json(&base, "/nginx/apply", Some(body), Some(secret)).await?;
+                    if compact {
+                        print_json(&value, true);
+                    } else {
+                        println!("{}", nginx_apply_text(&value)?);
+                    }
+                    Ok(())
+                }
+            }
+        }
     }
 }
 
