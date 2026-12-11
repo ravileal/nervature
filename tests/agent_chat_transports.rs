@@ -43,6 +43,7 @@ fn base_state(pool: SqlitePool) -> AppState {
         ephemeral: None,
         mdns: None,
         mdns_config: Default::default(),
+        nginx: None,
     }
 }
 

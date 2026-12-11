@@ -80,6 +80,12 @@ struct Args {
     #[arg(long, default_value = "/var/run/docker.sock")]
     docker_socket: String,
 
+    /// Habilita o plugin Nginx no modo `host-docker` (render + escrita do conf + recreate via
+    /// Docker API). Default desligado: o container `anime2-hub` nunca ganha escrita no host.
+    /// Só tem efeito junto com `--docker-socket` disponível (gate AND do `docker_plugin`).
+    #[arg(long, default_value_t = false)]
+    nginx_host_mode: bool,
+
     /// Imagem of the executor usada in the deliveries by command
     #[arg(long, default_value = "hub-executor:local")]
     executor_image: String,
@@ -701,6 +707,50 @@ async fn main() -> Result<()> {
         mgr.spawn_reaper();
         Some(mgr)
     };
+    // Plugin Nginx: o gate `--nginx-host-mode` (default off) liga o backend Docker real; sem
+    // ele o processo fica com o NoOp (recusa escrita) e as rotas `/nginx/*` continuam válidas
+    // para `status`/`plan` em modo `container`.
+    let nginx_config = routes
+        .as_ref()
+        .map(|r| r.nginx.clone())
+        .unwrap_or_default();
+    let nginx_runtime = {
+        let allowed_roots: Vec<PathBuf> = nginx_config
+            .instances
+            .iter()
+            .filter_map(|instance| {
+                std::path::Path::new(&instance.config_path)
+                    .parent()
+                    .map(|parent| parent.to_path_buf())
+            })
+            .collect();
+        let docker = if args.nginx_host_mode {
+            bollard::Docker::connect_with_socket(
+                &args.docker_socket,
+                120,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let host_mode = args.nginx_host_mode && docker.is_some();
+        let backend: Arc<dyn nervature::docker_plugin::DockerControl> = Arc::from(
+            nervature::docker_plugin::plugin_for(args.nginx_host_mode, docker, allowed_roots),
+        );
+        info!(
+            nginx_host_mode = host_mode,
+            nginx_instances = nginx_config.instances.len(),
+            nginx_mode = ?nginx_config.mode,
+            "nginx plugin"
+        );
+        Arc::new(nervature::nginx_plugin::NginxRuntime::new(
+            nginx_config,
+            backend,
+            host_mode,
+            Arc::new(nervature::nginx_plugin::UnavailableRenderer),
+        ))
+    };
     let estado = AppState {
         pool: pool.clone(),
         cache,
@@ -718,6 +768,7 @@ async fn main() -> Result<()> {
         ephemeral: ephemeral_mgr,
         mdns: managed_mdns.then(|| mdns.clone()),
         mdns_config: mdns_config.clone(),
+        nginx: Some(nginx_runtime),
     };
 
     let app = api::router(estado);

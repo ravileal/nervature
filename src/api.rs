@@ -70,6 +70,10 @@ pub struct AppState {
     pub mdns: Option<Arc<crate::mdns::MdnsManager>>,
     /// Validated `mdns` block that built `mdns`; supplies `domain` to `/mdns/address`.
     pub mdns_config: crate::routes::MdnsConfig,
+    /// Nginx plugin runtime (versioned config + Docker backend + render seam).
+    ///
+    /// `None` in tests that do not exercise `/nginx/*`; the binary always fills it.
+    pub nginx: Option<Arc<crate::nginx_plugin::NginxRuntime>>,
 }
 
 impl AppState {
@@ -141,6 +145,8 @@ pub fn router(state: AppState) -> Router {
             "/ephemeral/services/{name}/sleep",
             post(sleep_ephemeral_service),
         )
+        // Plugin Nginx: status/plan/apply com token fail closed (`src/nginx_plugin.rs`).
+        .merge(crate::nginx_plugin::router())
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
         .merge(crate::api_activities::router())

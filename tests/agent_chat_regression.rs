@@ -36,6 +36,7 @@ fn app(pool: SqlitePool) -> Router {
         mdns: None,
         mdns_config: Default::default(),
         pipeline_worker: None,
+        nginx: None,
     })
 }
 

@@ -76,6 +76,7 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         mdns: None,
         mdns_config: Default::default(),
         pipeline_worker: None,
+        nginx: None,
     }
 }
 
