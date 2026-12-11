@@ -178,6 +178,7 @@ use std::os::raw::{c_int, c_void};
 use std::os::unix::io::AsRawFd;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
@@ -399,10 +400,12 @@ where
         Ok::<(), io::Error>(())
     };
 
-    tokio::select! {
-        result = up => result?,
-        result = down => result?,
-    }
+    // Guarda o desfecho do I/O: mesmo com erro, o log e o span saem antes de
+    // propagar, como o `finally` do sidecar Python.
+    let desfecho_io = tokio::select! {
+        resultado = up => resultado,
+        resultado = down => resultado,
+    };
 
     let up_bytes = up_counter.load(Ordering::Relaxed);
     let down_bytes = down_counter.load(Ordering::Relaxed);
@@ -451,6 +454,7 @@ where
         }
     }
 
+    desfecho_io?;
     Ok(RelayOutcome {
         trace_id,
         header_too_large,
@@ -463,20 +467,37 @@ where
     })
 }
 
-/// Identidade do hub no atributo `gateway.hub`: `HUB_IP` ou o IP da rota default.
-fn hub_identity() -> String {
-    if let Ok(valor) = std::env::var("HUB_IP") {
-        if !valor.trim().is_empty() {
-            return valor.trim().to_string();
+/// Erro de `accept` e' transiente (EMFILE, ConnectionAborted): loga e devolve
+/// `None` para o laco seguir servindo as conexoes ja' aceitas.
+fn aceitar<T>(resultado: io::Result<T>) -> Option<T> {
+    match resultado {
+        Ok(valor) => Some(valor),
+        Err(error) => {
+            tracing::warn!(error = ?error.kind(), "gateway accept error; seguindo");
+            None
         }
     }
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|socket| {
-            socket.connect("10.255.255.255:1")?;
-            socket.local_addr()
+}
+
+/// Identidade do hub no atributo `gateway.hub`: `HUB_IP` ou o IP da rota default.
+fn hub_identity() -> &'static str {
+    static HUB_IDENTITY: OnceLock<String> = OnceLock::new();
+    HUB_IDENTITY
+        .get_or_init(|| {
+            if let Ok(valor) = std::env::var("HUB_IP") {
+                if !valor.trim().is_empty() {
+                    return valor.trim().to_string();
+                }
+            }
+            std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| {
+                    socket.connect("10.255.255.255:1")?;
+                    socket.local_addr()
+                })
+                .map(|endereco| endereco.ip().to_string())
+                .unwrap_or_else(|_| "127.0.0.1".to_string())
         })
-        .map(|endereco| endereco.ip().to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string())
+        .as_str()
 }
 
 fn span_event_to_row(evento: SpanEvent) -> SpanRow {
@@ -615,7 +636,10 @@ pub async fn serve(
         tokio::select! {
             _ = shutdown.changed() => break,
             aceito = listener.accept() => {
-                let (stream, _peer) = aceito?;
+                let Some((stream, _peer)) = aceitar(aceito) else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
                 let orig = original_dst_of(&stream);
                 let original = orig
                     .map(|(ip, porta)| format!("{ip}:{porta}"))
@@ -962,6 +986,101 @@ mod tests {
         assert!(
             fixture.spans.try_recv().is_err(),
             "header grande demais nao pode gerar span"
+        );
+    }
+
+    /// Backend que nunca responde e falha em qualquer escrita: injeta o erro de
+    /// I/O no sentido cliente->backend sem depender de corrida com EOF.
+    struct BackendQueFalhaAoEscrever;
+
+    impl AsyncRead for BackendQueFalhaAoEscrever {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for BackendQueFalhaAoEscrever {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "backend caiu",
+            )))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_em_erro_de_io_ainda_registra_span() {
+        use tokio::io::AsyncWriteExt;
+
+        // Request ja' bufferizado no duplex: o tap ve o traceparent antes do erro.
+        let (mut client, relay_client) = tokio::io::duplex(128 * 1024);
+        let request = b"GET /health HTTP/1.1\r\nTraceParent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01\r\n\r\n";
+        client.write_all(request).await.unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let cfg = two_target_config();
+        let target = resolve(&cfg, Some((Ipv4Addr::new(10, 99, 0, 100), 8481))).expect("alvo");
+        let erro = relay_conn(
+            relay_client,
+            BackendQueFalhaAoEscrever,
+            target,
+            "original_dst",
+            "10.99.0.100:8481".to_string(),
+            &tx,
+        )
+        .await;
+        assert!(erro.is_err(), "erro de I/O deve ser devolvido ao chamador");
+
+        // Paridade com o `finally` do Python: o span sai mesmo com erro de I/O.
+        let span = rx
+            .try_recv()
+            .expect("span enfileirado mesmo quando o relay termina em erro");
+        assert_eq!(span.trace_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(span.status, "error");
+        assert_eq!(span.backend, "172.23.0.9:8481");
+    }
+
+    #[test]
+    fn aceitar_loga_e_segue_em_erro_transiente() {
+        let decisao: Option<u8> = aceitar(Err(io::Error::from(io::ErrorKind::ConnectionAborted)));
+        assert!(
+            decisao.is_none(),
+            "erro transiente de accept nao pode encerrar o laco"
+        );
+        assert_eq!(aceitar(Ok(7u8)), Some(7));
+    }
+
+    #[test]
+    fn hub_identity_cacheada_devolve_o_mesmo_buffer() {
+        let primeira = hub_identity();
+        let segunda = hub_identity();
+        assert!(!primeira.is_empty());
+        // Mesmo ponteiro = inicializada uma vez (nao abre socket UDP por span).
+        assert!(
+            std::ptr::eq(primeira.as_ptr(), segunda.as_ptr()),
+            "hub_identity deve ser cacheada, nao recalculada por span"
         );
     }
 }
