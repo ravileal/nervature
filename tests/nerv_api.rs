@@ -1023,3 +1023,153 @@ fn parse_nerv_source_errors_never_echo_credentials() {
             .expect_err("domain-only must be refused");
     assert!(!err.contains("supersecret"), "query leaked: {err}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Task 5 — `POST /nerv/update` (hash pin). State machine is unit-tested in-crate; here is the HTTP
+// surface: auth, 404, allowlist and fetch failure.
+// ---------------------------------------------------------------------------------------------
+
+async fn seed_source(pool: &SqlitePool, name: &str, source: &str) {
+    let store = nervature::db::AgentNervSourcesStore::new(pool.clone());
+    store
+        .upsert(&nervature::db::NervSource {
+            name: name.to_string(),
+            kind: "github".to_string(),
+            source: source.to_string(),
+            git_ref: "v1".to_string(),
+            manifest_path: "nerv.json".to_string(),
+            hash: "a".repeat(64),
+            updated_at: "2026-12-11T19:00:00Z".to_string(),
+        })
+        .await
+        .expect("seed source");
+}
+
+#[tokio::test]
+async fn nerv_update_requires_token_and_ignores_query_token() {
+    let pool = pool_test("nerv-update-auth").await;
+    seed_source(&pool, "anime2", GITHUB_SOURCE).await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/update",
+        None,
+        Some(json!({"name": "anime2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+
+    let (status, _) = send(
+        &app,
+        Method::POST,
+        "/nerv/update?token=secret",
+        None,
+        Some(json!({"name": "anime2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Negative: nothing moved, no source was created by the rejected calls.
+    let (status, record) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record["hash"], "a".repeat(64));
+}
+
+#[tokio::test]
+async fn nerv_update_unknown_name_is_404() {
+    let pool = pool_test("nerv-update-404").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/update",
+        Some("secret"),
+        Some(json!({"name": "naoexiste"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_eq!(body["error"], json!("not_found"));
+}
+
+#[tokio::test]
+async fn nerv_update_source_outside_allowlist_is_rejected() {
+    let pool = pool_test("nerv-update-not-allowed").await;
+    seed_source(&pool, "evil", "https://github.com/evil/repo@v1:nerv.json").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/update",
+        Some("secret"),
+        Some(json!({"name": "evil", "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("source_not_allowed"));
+
+    // Negative: the pin is untouched.
+    let (status, record) = source_record(&app, "evil").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record["hash"], "a".repeat(64));
+    assert!(pipeline_slugs(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn nerv_update_fetch_failure_is_502() {
+    let pool = pool_test("nerv-update-502").await;
+    seed_source(
+        &pool,
+        "local",
+        "https://127.0.0.1:443/ravileal/nervature/raw/v1/nerv.json",
+    )
+    .await;
+    let routes = hub_routes_with(json!([
+        {"domain":"https://127.0.0.1","repos":["ravileal/nervature"]}
+    ]));
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(routes),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/update",
+        Some("secret"),
+        Some(json!({"name": "local", "force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert_eq!(body["error"], json!("source_fetch_failed"));
+
+    // Negative: nothing applied nor persisted by a failed fetch.
+    assert!(pipeline_slugs(&app).await.is_empty());
+    let (status, record) = source_record(&app, "local").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record["hash"], "a".repeat(64));
+}
