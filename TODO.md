@@ -18,6 +18,19 @@ AC-FINAL. [in progress] Seis findings Important da revisão final, um escritor, 
    - [~] Step 2 — GREEN de cada achado com teste focado; suíte completa executada uma vez no fim; `git diff --check` e fmt dos paths tocados.
    - [x] Fmt medido: `rustfmt --edition 2021 --check` nos 7 paths tocados → 31 diffs, TODOS pré-existentes no baseline `HEAD~3` (27 nos 5 paths do baseline + 4 em `db/agent_chat.rs`); os 4 diffs introduzidos durante a edição (`agent_chat.rs`, `nervature-cli.rs`, `nrv_chat_stream_handshake.rs`) foram corrigidos no commit `8bbc3d9`. Nenhum diff novo.
    - [ ] Step 3 — commit(s) com paths explícitos, relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/final-fix-report.md` e self-review do diff; sem merge/push/deploy.
+# Frente F1 — generalizar hub gateway (branch `feat/gw-f1-generalize`, base `405e9d3`)
+
+GW-F1. [done] Eliminar dport/VIP fixos e configurar alvos por `GATEWAY_TARGETS` JSON `{vip,dport,backend_host,backend_port}`, com default de 1 item preservando o comportamento atual.
+   - [done] Step 1: `gateway/hub-proxy.py` parse/valida `GATEWAY_TARGETS`, default single item, mapa `(vip,dport)->backend`; prova: `python3 -m py_compile` + import com env vazio e com 2 itens.
+   - [done] Step 2: `gateway/nftables.conf` vira template com marcadores; `render_nftables()` gera drop/loop por VIP, tproxy por dport e DNAT por item; prova: nft aplicado no hub de teste e `nft list ruleset` com 2 dports.
+   - [done] Step 3: `setup_network()` por VIP (ip rule/route por destino); prova: 2 VIPs (se houver) ou 1 VIP 2 dports roteados.
+   - [done] Step 4: relay usa alvo mapeado quando `SO_ORIGINAL_DST` bate no mapa; fallback só sem original_dst e exatamente 1 alvo; span registra original_dst e backend; prova: logs com `via=original_dst backend=<alvo>` e span com `backend`.
+   - [done] Step 5: manter fix de pile-up (fila 2048, 1 worker, ingest single-thread) e adicionar regressão de threads: N concorrentes e `Threads` volta ao baseline.
+   - [done] Step 6: `gateway/docker-compose.yml` expõe `GATEWAY_TARGETS`; fixture `gateway/docker-compose.multi.yml` com 2 backends (8481/9091) atrás de 1 VIP com 2 dports.
+   - [done] Step 7: `tests/hub_gateway_multi.sh` com ANTES/DURANTE/DEPOIS, asserção positiva e negativa (dport não listado não interceptado; sem rota /32 expira; sem NET_ADMIN nft não aplica) e contagem PASS/FAIL.
+   - [done] Step 8: regressão pinada `tests/hub_gateway.sh` 21 PASS/0 FAIL e `gateway/run.sh` N=240 EXIT=0 com p50/p99 medidos.
+   - [in progress] Step 9: commit único com paths explícitos, report ao manager e status.md.
+   - BAN-LIST: push, merge, containers/rede/arquivos anime2, `/opt/stacks`, plex, 8097, `gateway/rollback.sh`, `gateway/route-init.sh`, `gateway/rollout/`.
 
 ---
 
@@ -589,3 +602,78 @@ Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-5-brief.md`. Sem merge
 - [x] Step 3 — provas por task no gate: T1 `repo_config_mdns` 15/0; T2 `mdns_address` 5/0 + `mdns_lifecycle` 5/0; T3 `mdns_address_api` 3/0; T4 `nrv_mdns_address` 8/0; T5 suíte 698/0. Ruling de precedência (bloco > flags) e IP do config seguem cobertos pelos testes de T3.
 - [x] Step 4 — commits com paths explícitos: `7a472b6` (`src/mdns.rs`) e `docs(mdns): record rollout runbook` (`TODO.md`, `docs/superpowers/specs/mdns-hub-managed-rollout.md`); report em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-5-report.md` (ignorado por `.superpowers/sdd/.gitignore`, como os reports anteriores); sem merge/push/deploy.
 - [ ] **Deploy — `pending`**: autorização do operador registrada, execução do runbook bloqueada até o controller concluir o re-review e liberar. Não há build/recreate/deploy nesta task.
+---
+
+# Frente F2 — rollout A + rollback anime2 (run gw-anime2, executor-2, lane `nervature-gw-f2`)
+
+GW-F2. [in progress] Compose de rollout A, route-init multi-rota e rollback adaptado, provados so em topologia sintetica `gw-f2-*`.
+   - BAN-LIST: `gateway/hub-proxy.py`, `gateway/nftables.conf`, `gateway/docker-compose.yml`, `gateway/run.sh` (F1), `/opt/stacks`, containers/rede anime2, plex, 8097, push, merge.
+   - [done] Step 1: inventario read-only dos alvos reais via `docker inspect`/`ps` no `gateway/rollout/README.md`, com health verificado e marco confirmar-com-operador em nginx/transmission.
+   - [done] Step 2: `gateway/rollout/targets.anime2.json` + `gateway/rollout/env.example` como fonte unica dos alvos; `python3 -m json.tool` EXIT=0.
+   - [done] Step 3: overlay `gateway/rollout/docker-compose.hub.yml` com `gateway` no netns do hub e 4 `route-init-<alvo>` com `network_mode: service:<alvo>`; `docker compose config` EXIT=0 no fixture.
+   - [done] Step 4: `gateway/route-init.sh` aceita `ROUTES <vip>=<hub_ip>` multi-par, deriva de `GATEWAY_TARGETS`+`TARGET_HOST`, preserva `VIP/HUB_IP/ROUTE_ENABLE` e rejeita par malformado/nao-IPv4.
+   - [done] Step 5: `gateway/rollout/rollout.sh` funde compose real + overlay, grava backup timestampado + marker, aplica `--only`/`--all` com gate de health via VIP e `--dry-run`; so `up --no-deps`.
+   - [done] Step 6: `gateway/rollback.sh` verifica marker+backup (ausente/vazio/ilegivel) antes de mutar, remove rotas `/32`, tabela nft, gateway/route-init, sanitiza compose, valida health + URL direta e confere residuos.
+   - [done] Step 7: `tests/rollback_anime2.sh` + `tests/fixtures/rollout/` com 4 alvos em `gw-f2-rollout`/`gw-f2-net`.
+   - [done] Step 8: prova medida final (repo proxy) `RESULT PASS=47 FAIL=0` EXIT=0 em duas execucoes (`gw-f2-test-run7.log`, `gw-f2-test-run8.log`); cross-lane com o snapshot do proxy da F1 (sha256 8741ae0b...) `RESULT PASS=45 FAIL=0` e 4/4 VIPs com health via VIP (`gw-f2-test-f1probe5.log`).
+   - [done] Step 9: reviewer read-only citou 2 FAIL (residuo de ip rule/tabela 100/nft no netns do hub, sem gate no teste; ordem marker×compose) + 1 menor (`is_ipv4` aceitava octeto vazio). Corrigidos em `e8bf9cd`/`0d5a522`; a re-review apontou que medicao quebrada (docker/helper, rc=2) ainda virava "sem residuo" em um call site e nas sentinelas do teste. Corrigido em `b903e10` + commit de fechamento: `probe_route` tri-state aplicado em todos os call sites, marcadores `*_FAIL` no netns do hub, sentinelas obrigatorias e regressao pinada com `RB_PROBE_IMAGE=scratch` (medicao falha -> ROLLBACK_FAIL sem desmontar). Checagem final read-only PASS nos 5 itens sem bloqueios; as 2 ressalvas nao bloqueantes foram aplicadas (label do caso rc=2 e logs finais do Step 8).
+   - [done] Step 10: commits `e8bf9cd` (frente), `0d5a522` (docs), `b903e10` (fail-closed da medicao) e `2bb4ebe` (regressao rc=2 pinada) com paths explicitos; hashes reportados ao manager.
+
+GW-F5. [in progress] F5 do operador: M2 (gate `confirmed` em `--only`/`--all`), M3 (`MESH_TOKEN`/`GATEWAY_INGEST_URL` resolvidos e provados na lane), M5 (numeros reais + ressalvas M1/M4), re-teste e commit final. Sem rollout real, sem push, sem merge.
+   - BAN-LIST: `gateway/hub-proxy.py` (F1), `/opt/stacks`, containers/rede anime2, POST no ingest real (`172.23.0.2:8095`), plex, 8097, push, merge, arquivos de executor-1.
+   - [done] Step 1: RED escrito em `tests/rollback_anime2.sh` (6 asserts M2 + 6 asserts M3) e medido contra o `rollout.sh` de `07edb07`: `RESULT PASS=49 FAIL=9`, com FAIL exclusivamente nos 12 pontos novos (log `gw-f2-m2m3-red.log`).
+   - [done] Step 2: M2 implementado no bloco python do `rollout.sh`: `--only`/`--all` filtram a selecao e `confirmed is not True` aborta com `alvo nao confirmado: <nomes>` antes de qualquer docker. Prova offline: `--only nginx` e `--all` -> `ROLLOUT_FAIL targets invalido` nomeando nginx (e transmission no `--all`); `--only translator` segue `ROLLOUT_OK dry-run`.
+   - [done] Step 3: M3 implementado: `MESH_TOKEN` do ambiente ou `MESH_TOKEN_FILE` (default `/home/ravi/.config/event-hub/mesh-token`), fail-closed sem token, `GATEWAY_INGEST_URL` default `http://172.23.0.2:8095/trace/spans/ingest`, log so de `token_sha256`, e o compose renderizado volta ao placeholder `${MESH_TOKEN:-}` com aborto se o valor aparecer.
+   - [done] Step 4: GREEN medido com o proxy do repo: `RESULT PASS=58 FAIL=0` EXIT=0 em duas execucoes limpas (`gw-f2-green2.log`, `gw-f2-green3.log`); cross-lane com o proxy da F1 `RESULT PASS=56 FAIL=0` EXIT=0 (`gw-f2-green-f1.log`) e INGEST_URL da lane no sink local, sem POST no ingest real.
+   - [done] Step 5: M5 aplicado: `gateway/rollout/README.md` com gate de `confirmed`, secao de token/ingest, cobertura M2/M3, numeros medidos (58/0 e 56/0) e ressalvas M1/M4; `env.example` documenta `MESH_TOKEN`/`MESH_TOKEN_FILE`.
+   - [done] Step 6: commit `c29285e` com paths explicitos (`TODO.md`, `gateway/rollout/{README.md,env.example,rollout.sh}`, `tests/rollback_anime2.sh`); suíte no HEAD `RESULT PASS=58 FAIL=0` EXIT=0; `git status` limpo, zero container/rede `gw-*`. Hash e resultado reportados ao manager; fechamento aguarda confirmacao dele.
+   - [done] Step 7 (M8/M7 reportados pelo executor-1): sanitizador passou a garantir so o bloco `gateway` (ocorrencia alheia preservada, ex.: token pre-existente do hub/NERVATURE_TOKEN); fixture ganhou `legacy-token` com o token literal para pinar o caso. `README` agora lista os 8 `--base` absolutos da cadeia real e usa hub 200 como URL direta.
+   - [done] Step 8: GREEN do M8: `RESULT PASS=59 FAIL=0` EXIT=0 em duas execucoes limpas (`gw-f2-m8-green2.log`, `gw-f2-m8-green3.log`) e cross-lane F1 `RESULT PASS=57 FAIL=0` (`gw-f2-m8-f1.log`); dry-run real com os 8 bases e `--only translator` `ROLLOUT_OK` RC=0 e zero artefato em `/opt/stacks/anime2` (`gw-f2-real-dryrun.log`).
+   - [pending] Step 6: commit com paths explicitos, `git status` limpo, zero container/rede `gw-*`, worktree parado para o F3; reportar hash ao manager. — superseded: cumprido no `c29285e` (ver Step 6 acima).
+
+GW-F8. [done] F8/M9: compose gerado pelo rollout (e o backup com o mesmo conteudo) preservam tokens literais de servicos pre-existentes e eram instalados 0644; nascer 0600 sem tocar no compose original e sem o rollback mexer no modo do compose restaurado. Sem rollout real, sem backup, sem push/merge, `/opt/stacks` intocado.
+   - BAN-LIST: `gateway/hub-proxy.py` (F1), `/opt/stacks`, containers/rede anime2, backup real, push, merge, arquivos de executor-1.
+   - [done] Step 1: RED escrito em `tests/rollback_anime2.sh` (5 asserts M9: compose gerado 600, sem bits de grupo/outros, valido no `compose config`, backup 600, original intocado; + modo preservado no DEPOIS); medido contra `d14c3ac`: `RESULT PASS=65 FAIL=3`, FAILs so nos modos 644 (`gw-f2-m9-red.log`).
+   - [done] Step 2: `rollout.sh` grava compose e backup com `install -m 0600` + `chmod 0600`; `rollback.sh` fixa o modo do compose restaurado (o de antes do restore, senao 0600).
+   - [done] Step 3: GREEN `RESULT PASS=68 FAIL=0` EXIT=0 em duas execucoes limpas (`gw-f2-m9-green1.log`, `gw-f2-m9-green2.log`) e cross-lane F1 `RESULT PASS=66 FAIL=0` EXIT=0 (`gw-f2-m9-f1.log`).
+   - [done] Step 4: M9 nas ressalvas/README do rollout; status.md do run atualizado.
+   - [done] Step 5: commit da frente (`fix(gateway): write rollout compose and backup with mode 0600`) com paths explicitos; suíte no HEAD `RESULT PASS=68 FAIL=0` EXIT=0; `git status` limpo, zero container/rede `gw-*`.
+
+GW-F9. [in progress] Rollout real autorizado pelo operador: aplicar no anime2 um alvo por vez (translator -> transmission -> nginx -> anime-tracker), com gates medidos e rollback imediato no primeiro gatilho. Sem push, sem merge, sem plex, sem host 8097.
+   - BAN-LIST: `gateway/hub-proxy.py`/`nftables.conf` do worktree (fonte e a F1), arquivos de executor-1, plex, 8097, push, merge, recriar servico que nao seja gateway/route-init.
+   - [done] Step 1: staging do codigo em `/tmp/opencode/gw-anime2-src` com F1 `hub-proxy.py` 8741ae0b + `nftables.conf` 089a7336, F2 `route-init.sh` 4df2a07b; `py_compile` e `sh -n` OK.
+   - [done] Step 2: `targets.anime2.json` com nginx/transmission `confirmed=true` e transmission health `/` aceitando 200/301; README alinhado; commit local `96a029c`, `git status` limpo.
+   - [done] Step 3: pre-flight em `/tmp/opencode/gw-f9-preflight.log`: compose hub sha `e23d71cd...` modo 644, `.env` sha `13b6105f...` modo 644, ids dos 5 servicos anotados, zero container/rede `gw-*`, netns do hub sem rota 10.99/tabela 100/sem `hub_gateway` (so `table ip nat` do DNS docker, pre-existente).
+   - [done] Step 4: dry-run real com os 8 bases e `--only translator` `ROLLOUT_OK` RC=0, zero artefato (`/tmp/opencode/gw-f9-dryrun.log`).
+   - [done] Step 5: apply `--only translator` RC=0 `validated=1`; backup `docker-compose.gateway.yml.rollback-20261210T144421Z.bak` sha `20d2a6e8...` modo 600; compose sha `369a93bb...` modo 600; marker `applied_at 14:44:21Z`; codigo copiado com os hashes pinados do Step 1 (`/tmp/opencode/gw-f9-apply-translator.log`).
+   - [done] Step 6: gates translator medidos em `/tmp/opencode/gw-f9-gates-translator.log`: health VIP 200 e direto 200; span real `5db9888a...` com `nervature-hub-gateway` (original_dst/gateway.vip/gateway.backend); GET /trace sem token 401 e com token 200; ingest sintetico 202 accepted=1 e token errado 401; hub->alvo direto 200; rota `/32` so no translator; ids inalterados. p99 VIP 0.833ms vs baseline direta 0.620ms (direto agora 0.576ms) — aguardando ruling do manager sobre o criterio antes do proximo alvo.
+   - [in progress] Step 7: transmission aplicado RC=0 validated=1; gates verdes (span `ff25e739...`, sintetico 202/401, direto 200, regressao translator verde); p99 por caminho: `/transmission/web/` +0.328/+0.142, `/` com redirect +0.634/+0.987, `/` sem redirect (301, 1 hop) +0.384. Ruling: vale por request; seguido.
+   - [done] Step 7b: nginx aplicado RC=0 validated=1 (health `/` 200) apos corrigir o readiness (Step 10); span `065d5e76...` com `original_dst=10.99.0.100:80`, `gateway.vip=10.99.0.100`, `gateway.backend=172.23.0.3:80`; sintetico 202/401; direto 200; p99 HEAD 200 amostras +(-0.610)/+0.385 (GET com pagina cheia e ruidoso: +22.955/-2.364, corpo da SPA); regressao translator (VIP 200, span `d3b24b2d...`, p99 +0.328) e transmission (VIP 200, span `7b5c64ce...`, p99 +0.406); rota `/32` so nos tres netns aplicados; tracker sem rota.
+   - [pending] Step 8: status.md e canal com cada numero medido; veredito final.
+   - [done] Step 9: `gateway/rollout/README.md` com marker so do ultimo `applied_at`, janela livre entre alvos (p99 inflado a 1.135ms por medicao concorrente), regra p99 direto+0.5ms por request com a ressalva do redirect e rollback global hoje / F9 por alvo.
+   - [done] Step 10: bug do readiness no apply do nginx real: `logs | grep -q` sob pipefail morria com SIGPIPE (141) quando o log do gateway passava de ~64KB; o gateway estava READY e o rollout abortava em 90s. Fix: log em arquivo + grep no arquivo; regressao em `tests/rollback_anime2.sh` (flood de 1200 requests, reapply). RED `PASS=70 FAIL=2` (1 assert novo + evento externo do tracker) e GREEN `PASS=72 FAIL=0` EXIT=0 duas vezes.
+
+## GW-F9 — rollback por alvo (`rollback.sh --only`)
+
+Base: `96a029c` + cherry-pick local de `e56879d` (F1), sem push/merge.
+
+- [x] F9-1 `done` — worktree `nervature-gw-f4`, branch `feat/gw-f9-rollback-only`; baseline da suite medido em `96a029c`: `RESULT PASS=68 FAIL=0` EXIT=0 (`/tmp/opencode/gw-f9-baseline.log`).
+- [x] F9-2 `done` — parameterizar lane da suite (`GW_LANE_PROJECT/NETWORK/PREFIX`) sem mudar os defaults `gw-f2-*`; fixture usa `${NAME_PREFIX:-gw-f2-}`.
+- [x] F9-3 `done` — integracao local do proxy generalizado (`e56879d`) no branch da F9 (a base `96a029c` ainda tem o proxy legado, sha `9f78e7d2`, 0 ocorrencias de `GATEWAY_TARGETS`); resolver conflito de `TODO.md`.
+- [x] F9-4 `done` — escrever a fase F9 da suite antes do fix (`RUN_TARGET_ROLLBACK=1`): ANTES 2 alvos verdes; DURANTE `--only translator` com nginx intacto; idempotencia; negativos (alvo desconhecido, marker ausente, medicao falhando, ultimo alvo); DEPOIS global limpo. Prova: RED `PASS=84 FAIL=17`, FAILs so nos asserts novos (`gw-f9-red2.log`).
+- [x] F9-5 `done` — implementar `rollback.sh --only NOME`: rota do alvo, route-init, entrada em `GATEWAY_TARGETS`, marker com alvos restantes, restart do gateway so quando o conjunto muda, netns do hub por VIP, fail-closed e medicao tri-state; sem `--only` o comportamento global nao muda.
+- [x] F9-6 `done` — GREEN duas vezes: `RESULT PASS=101 FAIL=0` EXIT=0 (`gw-f9-green2.log`, `gw-f9-green3.log`); regressao com proxy legado `68/0` (`gw-f9-legacy.log`) e generalizado sem F9 `66/0` (`gw-f9-gen-nof9.log`).
+- [x] F9-7 `done` — docs (`gateway/rollout/README.md`) e reporte ao manager (commit, arquivos, numeros, RED/GREEN).
+
+### GW-F9 — resultado medido (2026-12-10)
+
+- `rollback.sh --only <alvo>`: rota /32 do alvo, route-init, entrada no `GATEWAY_TARGETS` do compose gerado, marker reduzido e gateway recriado para o conjunto restante; `--only` sem alvo aplicado = `skip=not-applied`; ultimo alvo = recusa (rollback global); marker ausente = `skip=no-marker`; medicao tri-state falhando aborta antes de mutar.
+- Review do executor-2 (REPROVADO com 1 blocker + 2 menores) corrigida no commit `f9fix`: "ultimo alvo" passa a ser decidido pela rota /32 medida (nao pelo marker, que lista declarados), alvo declarado sem rota vira `skip=not-applied` sem mutar nada, e rerun sem `ROLLBACK_TARGETS_FILE` nao vira alvo desconhecido. RED `99/6` contra `5b1b0a1`; GREEN `105/0`; regressao legado `68/0` e generalizado sem F9 `66/0`.
+- Lane da suite configuravel (`GW_LANE_PROJECT/NETWORK/PREFIX/SUBNETS`), defaults `gw-f2-*` preservados; fixture usa `${NAME_PREFIX:-gw-f2-}`.
+- Numeros: GREEN `101/0` duas vezes; RED `84/17` (so asserts F9); regressao proxy legado `68/0`; generalizado sem F9 `66/0`. Zero container/rede `gw-*` residual; nenhum apply em anime2.
+
+### GW-F9 — follow-up SIGPIPE no restart (review do executor-2, e1e1c6d)
+
+- [x] F9-8 `done` — `dcs logs | grep -q` sob pipefail morre com 141 quando o log do gateway passa de ~64KB; o restart do `--only` nunca via READY. Fix em `gateway/rollback.sh`: log em `mktemp` e `grep` no arquivo. Regressao na suite: (a) flood real de 1200 requests sem traceparent, com retry ate o log passar de 64KB (medido 267442 bytes); (b) shim de `docker` que devolve log de 416065 bytes com READY no inicio no restart do `--only` — necessario porque o `--only` recria o gateway e o log novo nasce pequeno, entao o flood real nao alcanca a primeira leitura; o shim reproduz o estado de producao (log grande no momento do check). RED contra `ecb627b` (F9_ROLLBACK_SH): `PASS=103 FAIL=4`, com `ROLLBACK_FAIL gateway sem READY apos --only` e os 3 FAILs derivados (only_removed, residuo no hub x2); GREEN no fix: `PASS=107 FAIL=0` EXIT=0. Lane `gw-f9b-*` (172.35/172.36), zero residuo.
+- Causa do RED anterior com 73 FAILs: `env` do PATH resolve para `~/.local/bin/env`, um wrapper DE FEVEREIRO sem `exec "$@"` — no-op silencioso (EXIT=0, zero saida). O harness da suite passou a chamar `/usr/bin/env` (absoluto) para nao depender do PATH do host; o arquivo do host NAO foi tocado e foi reportado ao manager.
+- [ ] F10-B `done` (inventario read-only) — ver `status.md`: so `anime-tracker` tem IP fixo no compose real (`.9`, adicionado 20:37); hub/nginx/player/translator/transmission/anime-db sao DHCP numa `/16` sem `ip_range`; JSON versionado ainda diz transmission `.7` (compose gerado ja `.8`). Proposta de fonte de verdade e comparativo custo/risco no `status.md`.
