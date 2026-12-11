@@ -407,9 +407,17 @@ timeout nos VIPs como "stack caiu": cheque `anime2-hub` e o rollback.
 **G2. Parar o sidecar ANTES de recriar o hub** (nunca dois donos do listener):
 
 ```bash
-docker compose -p anime2 -f /opt/stacks/anime2/docker-compose.hub.yml stop gateway
+cd /opt/stacks/anime2
+docker compose -p anime2 stop gateway
 docker inspect -f '{{.State.Running}}' anime2-gateway   # precisa imprimir false
 ```
+
+O fileset real e' **multi-arquivo**: `docker-compose.hub.yml` sozinho nao resolve
+(os `route-init` dependem de servicos do base e a rede `media_net` esta no base),
+entao `cd` no stack dir + auto-discovery do `COMPOSE_FILE` do `.env` e' a forma
+valida. O mesmo vale para o rollback: ele resolve o compose pelo `COMPOSE_FILE`
+do `.env`; `ROLLBACK_COMPOSE_FILES` (lista separada por `:`) sobrescreve quando o
+stack nao tiver `.env`.
 
 **G3. Gates numerados (pare no primeiro vermelho).**
 
@@ -429,7 +437,8 @@ docker inspect -f '{{.State.Running}}' anime2-gateway   # precisa imprimir false
 **G4. Pos-reboot: subir o STACK COMPLETO**, nao so o hub:
 
 ```bash
-docker compose -p anime2 -f /opt/stacks/anime2/docker-compose.hub.yml up -d
+cd /opt/stacks/anime2
+docker compose -p anime2 up -d
 ```
 
 Recriar so `hub` nao recria as rotas `/32` (elas vivem na netns dos alvos via
@@ -439,8 +448,8 @@ Recriar so `hub` nao recria as rotas `/32` (elas vivem na netns dos alvos via
 `up` do stack inteiro (`route-init` compartilha a netns do alvo):
 
 ```bash
-docker compose -p anime2 -f /opt/stacks/anime2/docker-compose.hub.yml \
-  up -d --force-recreate route-init-<alvo>
+cd /opt/stacks/anime2
+docker compose -p anime2 up -d --force-recreate route-init-<alvo>
 docker exec <container route-init-<alvo>> ip route show <vip>/32
 ```
 

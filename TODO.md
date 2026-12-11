@@ -1,3 +1,13 @@
+# Frente gw-b FILESET — rollback no fileset real multi-arquivo (branch `fix/gw-b-rollback-fileset`, base `55600d1`)
+
+GW-B-FILESET. [done] Corrigir o rollback B para resolver o compose pelo `COMPOSE_FILE` do `.env` do stack, com regressao da forma real de producao.
+   - [done] RED: `tests/rollback_fileset.sh` reproduz fileset base+hub com `.env`/`COMPOSE_FILE`; a forma antiga (single `-f docker-compose.hub.yml`) mede `invalid compose project` e o rollback antigo falha em `hub nao esta rodando` — `RESULT PASS=11 FAIL=8` (log `/tmp/opencode/gw-b-f14-red.log`).
+   - [done] Fix `gateway/rollback.sh`: `COMPOSE_ARGS` do `COMPOSE_FILE` do `.env` (ou `ROLLBACK_COMPOSE_FILES`/`ROLLBACK_COMPOSE`), `dcs` roda no stack dir, validacao `config --services` fail-closed antes de qualquer mutacao (linhas 52 e 133-196).
+   - [done] README B-mode G2/G4/G5 na forma valida (cd no stack dir + auto-discovery) e nota de `ROLLBACK_COMPOSE_FILES`.
+   - [done] GREEN medido: novo teste `tests/rollback_fileset.sh` PASS=19 FAIL=0 (RED era PASS=11 FAIL=8); sidecar PASS=81 FAIL=0; hub-mode PASS=140 FAIL=0 x2; F9 PASS=122 FAIL=0; lane sem residuo.
+   - [done] Commit unico com paths explicitos; sem push/merge.
+   - BAN-LIST: Rust, worktrees/branches existentes, `/opt/stacks`, anime2, push, merge, Task 6.
+
 # Frente gw-b ROLLFIX — ressalvas do review da Task 5 (branch `fix/gw-b-rollback-ressalvas`, base `92ea477`)
 
 GW-B-ROLLFIX. [done] Corrigir as 3 ressalvas medias e 3 baixas do review da Task 5 antes da Task 6.

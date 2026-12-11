@@ -49,7 +49,7 @@ fail() { printf 'ROLLBACK_FAIL %s\n' "$1"; exit 1; }
 
 [ -d "$STACK_DIR" ] || fail "stack ausente: $STACK_DIR"
 
-dcs() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
+dcs() { ( cd "$STACK_DIR" && docker compose -p "$PROJECT" "${COMPOSE_ARGS[@]}" "$@" ); }
 
 # --- 0. Marker e backup: nada e tocado antes dos dois passarem. ----------------
 if [ ! -f "$MARKER" ]; then
@@ -130,7 +130,50 @@ COMPOSE_FILE="$STACK_DIR/$COMPOSE_NAME"
 [ -n "$PROJECT" ] || fail "projeto ausente (marker sem project)"
 [ -n "$NETWORK" ] || fail "rede ausente (marker sem network)"
 [ -f "$COMPOSE_FILE" ] || fail "compose do rollout ausente: $COMPOSE_FILE"
-info "marker ok backup=$(basename "$M_BACKUP") project=$PROJECT network=$NETWORK"
+
+# --- Resolucao do compose: fileset real (multi-arquivo) x arquivo unico. ------
+# Em producao o marker aponta UM arquivo do fileset (ex.: docker-compose.hub.yml),
+# mas o compose completo vem do `COMPOSE_FILE` do `.env` do stack (base + hub).
+# A forma antiga, uma unica `-f <marker-compose>`, morre com "invalid compose
+# project" quando o arquivo depende de servicos do base (hub-mode do anime2).
+# Overrides: ROLLBACK_COMPOSE_FILES (lista separada por ':' ou espaco) e
+# ROLLBACK_COMPOSE (arquivo unico, compatibilidade com o modo A).
+COMPOSE_ARGS=()
+compose_files_list=""
+if [ -n "${ROLLBACK_COMPOSE_FILES:-}" ]; then
+  compose_files_list="$ROLLBACK_COMPOSE_FILES"
+elif [ -f "$STACK_DIR/.env" ]; then
+  env_compose="$(sed -n 's/^[[:space:]]*COMPOSE_FILE[[:space:]]*=[[:space:]]*//p' "$STACK_DIR/.env" | tail -1)"
+  env_compose="${env_compose%$'\r'}"
+  case "$env_compose" in
+    \"*\") env_compose="${env_compose%\"}"; env_compose="${env_compose#\"}" ;;
+    \'*\') env_compose="${env_compose%\'}"; env_compose="${env_compose#\'}" ;;
+  esac
+  if [ -n "$env_compose" ]; then
+    compose_count=0
+    compose_has_marker=0
+    for f in $(printf '%s' "$env_compose" | tr ':' ' '); do
+      [ -n "$f" ] || continue
+      compose_count=$((compose_count + 1))
+      [ "$f" = "$COMPOSE_NAME" ] && compose_has_marker=1
+    done
+    # So troca para a lista quando o arquivo do marker FAZ PARTE dela e ela tem
+    # mais de um arquivo; um marker fora do COMPOSE_FILE (modo A) segue single.
+    if [ "$compose_has_marker" -eq 1 ] && [ "$compose_count" -gt 1 ]; then
+      compose_files_list="$env_compose"
+    fi
+  fi
+fi
+if [ -n "$compose_files_list" ]; then
+  for f in $(printf '%s' "$compose_files_list" | tr ':' ' '); do
+    [ -n "$f" ] || continue
+    COMPOSE_ARGS+=(-f "$f")
+  done
+fi
+if [ "${#COMPOSE_ARGS[@]}" -eq 0 ]; then
+  COMPOSE_ARGS=(-f "$COMPOSE_NAME")
+fi
+info "marker ok backup=$(basename "$M_BACKUP") project=$PROJECT network=$NETWORK compose=[${COMPOSE_ARGS[*]}]"
 
 # Alvos e VIPs: marker e a fonte; ROLLBACK_VIPS permite override manual.
 VIPS=""
@@ -153,7 +196,14 @@ if [ -z "$SIDECARS" ]; then
   done
   SIDECARS="${SIDECARS# }"
 fi
-SERVICES="$(dcs config --services 2>/dev/null || true)"
+# Validacao fail-closed ANTES de qualquer mutacao: compose resolvido invalido
+# (fileset quebrado, arquivo ausente, servico dependente fora do conjunto) aborta
+# aqui, com marker/backup e containers intactos.
+if ! compose_valid_out="$(dcs config --services 2>&1)"; then
+  printf '%s\n' "$compose_valid_out" | tail -3 >&2
+  fail "compose resolvido invalido (mode=$MODE compose=[${COMPOSE_ARGS[*]}])"
+fi
+SERVICES="$compose_valid_out"
 
 HUB_SERVICE="${ROLLBACK_HUB_SERVICE:-$M_HUB_SERVICE}"
 hub_cid="$(dcs ps -q "$HUB_SERVICE" 2>/dev/null | head -1)"
