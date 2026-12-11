@@ -46,6 +46,14 @@ dc() { docker compose -p "$PROJECT" -f "$WORK/docker-compose.yml" "$@"; }
 dc_nocap() { docker compose -p "$PROJECT" -f "$WORK/docker-compose.nocap.yml" "$@"; }
 strip_ansi() { sed -e 's/\x1b\[[0-9;]*m//g'; }
 hub_logs() { dc logs --no-color hub 2>&1 | strip_ansi; }
+wait_route_init_log() { # <padrao>: route-init termina depois do hub (apk add proprio)
+  local i
+  for i in $(seq 1 90); do
+    dc logs --no-color route-init 2>&1 | strip_ansi | grep -q -- "$1" && return 0
+    sleep 1
+  done
+  return 1
+}
 
 cleanup() {
   dc down -v --remove-orphans >/dev/null 2>&1 || true
@@ -79,7 +87,7 @@ YAML
       MESH_TOKEN: "${MESH_TOKEN}"
       RUST_LOG: "info"
     command:
-      - 'apt-get update -qq && apt-get install -y -qq nftables iproute2 >/dev/null 2>&1 && exec nervature --port 8095 --db /data/hub.db --otel-enabled --mesh-token "$$MESH_TOKEN" --gateway-targets "$$GATEWAY_TARGETS" --gateway-listen-port 18081'
+      - 'exec nervature --port 8095 --db /data/hub.db --otel-enabled --mesh-token "$$MESH_TOKEN" --gateway-targets "$$GATEWAY_TARGETS" --gateway-listen-port 18081'
     entrypoint:
       - /bin/sh
       - -c
@@ -332,6 +340,13 @@ else
   pass "imagem do hub ja presente (${HUB_IMAGE})"
 fi
 
+# Pre-condicao: o hub TPROXY precisa de nft/ip NA IMAGEM (sem install em runtime).
+if docker run --rm --entrypoint sh "$HUB_IMAGE" -c 'command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1'; then
+  pass "imagem do hub tem nft e ip embarcados"
+else
+  fail "imagem do hub SEM nft/ip embarcados (TPROXY nao aplicaria)"
+fi
+
 GATEWAY_TARGETS="$(printf '[{"vip":"%s","dport":%d,"backend_host":"%s","backend_port":%d},{"vip":"%s","dport":%d,"backend_host":"%s","backend_port":%d}]' \
   "$VIP" "$DPORT_A" "$ALVO_A_IP" "$DPORT_A" "$VIP" "$DPORT_B" "$ALVO_B_IP" "$DPORT_B")"
 export GATEWAY_SUBNET GATEWAY_GATEWAY HUB_IP ALVO_A_IP ALVO_B_IP VIP GATEWAY_TARGETS
@@ -370,7 +385,7 @@ BEFORE_HUB="$(hub_logs)"
 [ "$(count "$BEFORE_HUB" 'original_dst=')" -eq 0 ] && pass "ANTES hub sem original_dst" || fail "ANTES hub interceptou sem rota"
 [ "$(count "$BEFORE_HUB" 'relay original_dst=')" -eq 0 ] && pass "ANTES nenhum relay/sem span" || fail "ANTES relay ocorreu sem rota"
 [ "$(nft_total_pkts)" -eq 0 ] && pass "ANTES contadores tproxy zerados" || fail "ANTES tproxy contou $(nft_total_pkts)"
-[ "$(count "$(dc logs --no-color route-init 2>&1 | strip_ansi)" 'ROUTE skipped')" -ge 1 ] && pass "ANTES route-init nao injetou /32" || fail "ANTES route-init injetou rota"
+wait_route_init_log "ROUTE skipped" && pass "ANTES route-init nao injetou /32" || fail "ANTES route-init injetou rota"
 
 # Regra declarativa independe de trafego: existe para 8481/9091, nunca para 7000.
 [ "$(count "$(nft_prerouting)" "tcp dport ${DPORT_A}")" -ge 1 ] && pass "nft tem regra para dport ${DPORT_A}" || fail "nft sem regra para dport ${DPORT_A}"
@@ -391,7 +406,7 @@ else
   fail "DURANTE hub gateway nao ficou pronto (com rota /32)"
   hub_logs | tail -15
 fi
-[ "$(count "$(dc logs --no-color route-init 2>&1)" "ROUTE add ${VIP}/32 via ${HUB_IP}")" -ge 1 ] && pass "DURANTE rota /32 via hub injetada" || fail "DURANTE rota /32 ausente"
+wait_route_init_log "ROUTE add ${VIP}/32 via ${HUB_IP}" && pass "DURANTE rota /32 via hub injetada" || fail "DURANTE rota /32 ausente"
 
 TRACE_A="c0c1c2c3c4c5c6c7c8c9cacbcccdcecf"
 TRACE_B="d0d1d2d3d4d5d6d7d8d9dadbdcdddedf"
@@ -587,7 +602,7 @@ if wait_ready cap; then
 else
   fail "sem rota: hub nao ficou pronto"
 fi
-[ "$(count "$(dc logs --no-color route-init 2>&1)" 'ROUTE skipped')" -ge 1 ] && pass "sem rota: sidecar nao injetou /32" || fail "sem rota: sidecar injetou rota"
+wait_route_init_log "ROUTE skipped" && pass "sem rota: sidecar nao injetou /32" || fail "sem rota: sidecar injetou rota"
 NOROUTE_OUT="$(request "http://${VIP}:${DPORT_A}/echo" "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff" "$PAYLOAD_A")"
 printf '%s\n' "$NOROUTE_OUT"
 [ "$(field "$NOROUTE_OUT" STATUS)" = "ERR" ] && pass "sem rota: cliente nao alcancou o VIP" || fail "sem rota: cliente recebeu $(field "$NOROUTE_OUT" STATUS)"
