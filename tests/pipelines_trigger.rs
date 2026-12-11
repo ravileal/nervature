@@ -22,8 +22,6 @@ use tokio::sync::watch;
 use tower::ServiceExt;
 
 use nervature::api::AppState;
-use nervature::api_activities::router as activities_router;
-use nervature::api_pipelines::router as pipelines_router;
 use nervature::cache::SubscriberCache;
 use nervature::db;
 use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
@@ -38,6 +36,9 @@ use nervature::stream::StreamHub;
 // ---------------------------------------------------------------------------------------------
 // Harness.
 // ---------------------------------------------------------------------------------------------
+
+/// Token configured in every test state; `send()` always presents it.
+const TEST_TOKEN: &str = "test-token";
 
 async fn pool_test(name: &str) -> SqlitePool {
     let path = std::env::temp_dir().join(format!(
@@ -204,7 +205,11 @@ fn app_state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState 
         started: Utc::now(),
         stream: StreamHub::new(),
         executor: None,
-        mesh: nervature::mesh::MeshConfig::default(),
+        mesh: nervature::mesh::MeshConfig {
+            name: Some("node-a".into()),
+            token: Some(TEST_TOKEN.to_string()),
+            ..Default::default()
+        },
         group_gate: None,
         ephemeral: None,
         mdns: None,
@@ -215,14 +220,16 @@ fn app_state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState 
 }
 
 fn app(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> Router {
-    Router::new()
-        .merge(activities_router())
-        .merge(pipelines_router())
-        .with_state(app_state(pool, worker))
+    // Production wiring on purpose: `POST /pipelines/{slug}/run` is fail-closed behind the
+    // configured `x-mesh-token`, and `send()` always sends that header.
+    nervature::api::router(app_state(pool, worker))
 }
 
 async fn send(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-mesh-token", TEST_TOKEN);
     let body = match body {
         Some(value) => {
             builder = builder.header("content-type", "application/json");

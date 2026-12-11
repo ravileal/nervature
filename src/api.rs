@@ -161,6 +161,12 @@ pub fn router(state: AppState) -> Router {
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
         .merge(crate::api_activities::router())
         .merge(crate::api_pipelines::router())
+        // Write trigger isolado: auth fail-closed (`x-mesh-token` configurado) so nesta rota.
+        // O layer roda antes dos extractors, entao corpo vazio/invalido sem token = 401, nunca
+        // 400/415. As rotas de leitura (`GET /pipelines/...`) seguem sem auth.
+        .merge(crate::api_pipelines::run_router().route_layer(
+            axum::middleware::from_fn_with_state(state.clone(), require_configured_token_layer),
+        ))
         .merge(crate::api_agent_chat::router());
 
     let app = if state.mesh.enabled() {
@@ -485,6 +491,70 @@ pub(crate) fn require_mesh_token(
         }
     }
     None
+}
+
+/// Igualdade em tempo constante (sem dependência nova): não para no primeiro byte diferente.
+/// Mesma semântica do helper do `nginx_plugin`, local a este módulo para não criar dependência
+/// entre os dois routers.
+fn constant_time_eq(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.len() != provided.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in expected.iter().zip(provided.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+/// Token configurado do hub (`--mesh-token`), se houver um valor não vazio.
+fn configured_mesh_token(state: &AppState) -> Option<&str> {
+    state
+        .mesh
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Guard **fail closed**: sem token configurado a rota fica fechada (401); com token configurado
+/// exige o header `x-mesh-token` correto. Query `?token=` nunca autentica.
+pub(crate) fn require_configured_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(StatusCode, Json<Value>)> {
+    let Some(expected) = configured_mesh_token(state) else {
+        return Some((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        ));
+    };
+    let provided = headers
+        .get("x-mesh-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(expected, provided) {
+        return Some((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        ));
+    }
+    None
+}
+
+/// Layer do guard: roda **antes** dos extractors de body, então `POST` sem corpo/inválido sem
+/// token responde `401`, nunca `400`/`415`.
+pub(crate) async fn require_configured_token_layer(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some((status, Json(body))) = require_configured_token(&state, request.headers()) {
+        return (status, Json(body)).into_response();
+    }
+    next.run(request).await
 }
 
 #[derive(Debug, Deserialize)]
