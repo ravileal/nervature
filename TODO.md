@@ -781,7 +781,7 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - NP-T3. [done] Auth fail-closed em `POST /pipelines/{slug}/run` (`3390fd3`, 850/0) e rotas `POST /nerv/run` + `GET /nerv/source` (`1c40e94`, 866/0), com parser único `parse_nerv_source` e allowlist sempre de `state.routes`.
 - NP-T4. [done] CLI `nrv pipeline run [slug] [--from] [--name]`. Prova: `1a4e03d`; suíte 884/0 (82 alvos). Hardening do fetch/erros em `b1c9138` (893/0).
 - NP-T5. [done] `nrv update <nome> [--force]` + hash pin no hub. Prova: `b9992fc` (hub, máquina de estados com DB real) e `a7adf15` (CLI); suíte 907/0 (83 alvos).
-- NP-T6. [in progress] Manifesto `media-stack/nerv.setup.json` (uma pipeline `setup-apply`, stage `sync-stack` docker, sem `setup.sh`) + teste de parse/asserções + gate final. Prova parcial: `tests/nerv_setup_manifest` 6/0; gate final pendente.
+- NP-T6. [done] Manifesto `media-stack/nerv.setup.json` (uma pipeline `setup-apply`, stage `sync-stack` docker, sem `setup.sh`) + teste de parse/asserções (`tests/nerv_setup_manifest` 6/0) + gate final. Prova: commit `a0d63b9`; gate em HEAD `1f57a38` com 915 passed / 0 failed / 0 ignored em 84 alvos, EXIT 0 (baseline `ff3776e`: 821/0 em 78 alvos). `setup-apply` validado só por parse, nunca executado.
 - NP-fix. [done] Dono único de `constant_time_eq` (`refactor(hub)`) e URL raw GitHub autorizada pela regra lógica `github.com/<owner>/<repo>` (`fix(hub)`); commits registrados no gate final.
 
 ## Limitações conhecidas do run nrv-pipeline

@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-11-nrv-pipeline-manifest-design.md`
 
+**Status:** implementado na branch `feat/nrv-pipeline-manifest` (18 commits a partir de `ff3776e`); gate final no HEAD `1f57a38`: 915 passed / 0 failed / 0 ignored em 84 alvos. `setup-apply` validado só por parse; sem deploy/push/merge.
+
 ## Global Constraints
 
 - Manifesto é `RepoConfigFile` JSON; nenhum comando shell arbitrário; regex de comando inalterada.
