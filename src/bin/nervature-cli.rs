@@ -365,6 +365,41 @@ fn print_json(value: &serde_json::Value, compact: bool) {
     println!("{}", format_json(value, compact));
 }
 
+/// Caminho do endpoint de resolução; o token nunca entra na query.
+fn mdns_address_path(name: &str) -> String {
+    format!("/mdns/address?name={}", url_encode(name))
+}
+
+/// Linha padrão `<fqdn> <address>`; resposta fora do contrato é protocolo inválido (1).
+fn mdns_address_line(value: &serde_json::Value) -> Result<String, CliError> {
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+    };
+    let (fqdn, address) = (field("fqdn"), field("address"));
+    if fqdn.is_empty() || address.is_empty() {
+        return Err(CliError {
+            code: 1,
+            message: "protocolo inválido: resposta sem fqdn/address".to_string(),
+        });
+    }
+    Ok(format!("{fqdn} {address}"))
+}
+
+/// `mdns address` exige token: sem ele o hub responderia 401, que pareceria erro de rede.
+fn require_token(token: Option<&str>) -> Result<&str, CliError> {
+    token
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| CliError {
+            code: 3,
+            message: "config inválida: token ausente (defina NERVATURE_TOKEN ou --token)"
+                .to_string(),
+        })
+}
+
 #[derive(Parser)]
 #[command(name = env!("CARGO_BIN_NAME"), version, about = "CLI fino sobre a API do Nervature")]
 struct Cli {
@@ -410,6 +445,11 @@ enum Command {
     Chat {
         #[command(subcommand)]
         command: ChatCommand,
+    },
+    /// Nomes mDNS gerenciados pelo hub
+    Mdns {
+        #[command(subcommand)]
+        command: MdnsCommand,
     },
 }
 
@@ -477,6 +517,12 @@ enum HubCommand {
     /// GET /status (dashboard do hub)
     #[command(visible_alias = "st")]
     Status,
+}
+
+#[derive(Debug, Subcommand)]
+enum MdnsCommand {
+    /// GET /mdns/address — FQDN e IP do nome no domínio da máquina
+    Address { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1175,6 +1221,19 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
             }
         },
+        Command::Mdns { command } => match command {
+            MdnsCommand::Address { name } => {
+                let secret = require_token(token.as_deref())?;
+                let value =
+                    request_json(&base, &mdns_address_path(&name), None, Some(secret)).await?;
+                if compact {
+                    print_json(&value, true);
+                } else {
+                    println!("{}", mdns_address_line(&value)?);
+                }
+                Ok(())
+            }
+        },
     }
 }
 
@@ -1272,7 +1331,7 @@ mod tests {
             .to_string();
         let both = format!("{help}\n{config_help}");
         for token in [
-            "hub", "config", "plan", "apply", "rollback", "validate", "status",
+            "hub", "config", "plan", "apply", "rollback", "validate", "status", "chat", "mdns",
         ] {
             assert!(both.contains(token), "--help não documenta {token}");
         }
@@ -1497,6 +1556,65 @@ mod tests {
             let expected = format!("[alias: {alias}]");
             assert!(help.contains(&expected), "alias {alias} ausente: {help}");
         }
+    }
+
+    #[test]
+    fn mdns_path_encodes_name_and_never_carries_the_token() {
+        assert_eq!(
+            mdns_address_path("plex"),
+            "/mdns/address?name=plex",
+            "nome simples não muda"
+        );
+        assert_eq!(
+            mdns_address_path("a b/c?d"),
+            "/mdns/address?name=a%20b%2Fc%3Fd",
+            "nome precisa ir codificado"
+        );
+        assert!(
+            !mdns_address_path("plex").contains("token"),
+            "token não pode entrar na query"
+        );
+    }
+
+    #[test]
+    fn mdns_line_requires_fqdn_and_address() {
+        let ok = serde_json::json!({
+            "name": "plex",
+            "fqdn": "plex.ravipc-cachy.local",
+            "address": "192.168.1.12",
+            "domain": "ravipc-cachy.local"
+        });
+        assert_eq!(
+            mdns_address_line(&ok).expect("contrato completo"),
+            "plex.ravipc-cachy.local 192.168.1.12"
+        );
+
+        for broken in [
+            serde_json::json!({"name": "plex", "address": "192.168.1.12"}),
+            serde_json::json!({"fqdn": "plex.ravipc-cachy.local"}),
+            serde_json::json!({"fqdn": "  ", "address": "192.168.1.12"}),
+            serde_json::json!({"fqdn": 1, "address": "192.168.1.12"}),
+        ] {
+            let err = mdns_address_line(&broken).expect_err("contrato incompleto falha");
+            assert_eq!(err.code, 1, "protocolo inválido: {}", err.message);
+            assert!(
+                err.message.contains("fqdn") && err.message.contains("address"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn mdns_requires_a_non_empty_token() {
+        for missing in [None, Some(""), Some("   ")] {
+            let err = require_token(missing).expect_err("token ausente é config inválida");
+            assert_eq!(err.code, 3, "{}", err.message);
+        }
+        assert_eq!(
+            require_token(Some("segredo")).expect("token válido"),
+            "segredo"
+        );
     }
 
     #[test]

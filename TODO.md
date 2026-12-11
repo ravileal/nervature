@@ -567,3 +567,13 @@ Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-3-brief.md`. Só `src/
 - [x] Step 3 — implementado: `AppState.mdns`/`mdns_config`, boot lê `--config` antes do mDNS, gating em `enabled`, rota em `api.rs`, `avahi-tools`+`iproute2` na imagem, bloco `mdns` nos 16 nomes em `media-stack/scripts/events.json`, minors 1/2/4/5.
 - [x] Step 4 — GREEN medido: `mdns_address_api` 3/0, `mdns_address` 5/0, `mdns_lifecycle` 5/0, `mdns_cli` 6/0, `repo_config_mdns` 15/0, `minors_tests` 3/0; render headless mantém `mdns` (16 nomes, domínio, IP, refresh).
 - [x] Step 5 — suíte completa `cargo test --no-fail-fast` 684/0 em 69 binários (2×); commit `feat(hub): serve managed mdns addresses`; report e auto-revisão em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-3-report.md`.
+
+## Lane `nervature-mdns-hub` — Task 4: CLI `nrv mdns address`
+
+Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-4-brief.md`. Só `src/bin/nervature-cli.rs` e `tests/nrv_mdns_address.rs`; sem merge/push/deploy; `src/main.rs`, `src/api.rs`, `src/mdns.rs`, config schema, Dockerfile e chat/wait intactos.
+
+- [x] Step 1 — RED em `tests/nrv_mdns_address.rs`: hub falso TCP grava path/header; texto `<fqdn> <address>`; `--json` compacto e determinístico; sem token → 3 sem chamar o hub; 404 → 4; JSON inválido → 1; resposta sem `fqdn`/`address` → 1; `--token` sem env; nome codificado na query.
+- [x] Step 2 — RED medido: `cargo test --test nrv_mdns_address` → EXIT=101, 0/8 (subcomando `mdns` ausente, clap exit 2).
+- [x] Step 3 — implementado: `Command::Mdns`/`MdnsCommand::Address`, `mdns_address_path` (token nunca na query), `mdns_address_line` (contrato estrito), `require_token` (vazio = ausente → 3), saída via `request_json` + `print_json` compacto.
+- [x] Step 4 — GREEN medido: `nrv_mdns_address` 8/0; `--bin nervature-cli` 28/0, `nrv_chat_contract` 4/0, `cli_integration` 4/0; `rustfmt --check` limpo nos dois paths.
+- [x] Step 5 — suíte completa `cargo test --no-fail-fast` → EXIT=0, 698/0 em 70 binários; commit `feat(cli): add nrv mdns address`; report/auto-revisão em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-4-report.md`.
