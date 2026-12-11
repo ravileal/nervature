@@ -393,3 +393,95 @@ lane em modo hub (hub com cap/flag e efeito de rede simulado na lane, dois
 `route-init`) e cobre global, `--only` por env e por flag em lista, irmaos no
 mesmo VIP, idempotencia, alvo desconhecido e backup ausente. O binario real do
 hub e' exercitado em `tests/gateway_tproxy.sh`.
+
+## Checklist G — swap A -> B e recuperacao (auditado)
+
+Esta lista fecha o que a Task 6 exige antes de tocar o anime2. Cada item tem
+comando/verificacao; gate vermelho interrompe o swap.
+
+**G1. Blackhole dos VIPs enquanto o hub esta fora.** As rotas `/32` apontam
+para o hub; sem gateway de pe, o trafego dos VIPs fica em **blackhole** (nao cai
+no backend). Isso e' esperado e so sai com hub de volta ou rollback. Nao trate
+timeout nos VIPs como "stack caiu": cheque `anime2-hub` e o rollback.
+
+**G2. Parar o sidecar ANTES de recriar o hub** (nunca dois donos do listener):
+
+```bash
+docker compose -p anime2 -f /opt/stacks/anime2/docker-compose.hub.yml stop gateway
+docker inspect -f '{{.State.Running}}' anime2-gateway   # precisa imprimir false
+```
+
+**G3. Gates numerados (pare no primeiro vermelho).**
+
+1. Hub healthy e log `gateway TPROXY ouvindo ... targets=4`:
+   `docker exec anime2-hub wget -qO- http://127.0.0.1:8095/health` e
+   `docker logs anime2-hub 2>&1 | grep -F 'gateway TPROXY ouvindo'`.
+2. Health por VIP (4/4) e direto (4/4): nginx `GET /` (aceita 200/301/302),
+   translator `GET /health`, transmission `GET /transmission/web/`,
+   anime-tracker `GET /health`; e os mesmos paths direto no IP do backend.
+3. Span 4/4 legs: request com `traceparent` por cada VIP e
+   `GET /trace/<id>/spans` (header `x-mesh-token`) com `gateway.hop`,
+   `service=nervature-hub-gateway`, `original_dst` e `gateway.backend` corretos.
+4. Ingest: `POST /trace/spans/ingest` com token certo -> 202; token errado -> 401.
+5. Regressao de legs: ao aplicar o alvo N, o span do alvo N-1 continua saindo.
+6. p99 por request com 200 amostras dentro de direto + 0,5 ms.
+
+**G4. Pos-reboot: subir o STACK COMPLETO**, nao so o hub:
+
+```bash
+docker compose -p anime2 -f /opt/stacks/anime2/docker-compose.hub.yml up -d
+```
+
+Recriar so `hub` nao recria as rotas `/32` (elas vivem na netns dos alvos via
+`route-init`). Sem o `up -d` completo, os VIPs ficam em blackhole (G1).
+
+**G5. Re-run manual do route-init** quando um servico for recriado fora de um
+`up` do stack inteiro (`route-init` compartilha a netns do alvo):
+
+```bash
+docker compose -p anime2 -f /opt/stacks/anime2/docker-compose.hub.yml \
+  up -d --force-recreate route-init-<alvo>
+docker exec <container route-init-<alvo>> ip route show <vip>/32
+```
+
+**G6. Marker lista so os alvos APLICADOS e VIPs casam com o JSON.** O campo
+`targets` nao pode ter alvo que nunca recebeu rota, e `vips[alvo]` tem de ser
+igual ao `vip` da entrada correspondente no `GATEWAY_TARGETS`:
+
+```bash
+python3 - <<'PY'
+import json, re
+marker = json.load(open('/opt/stacks/anime2/.gateway-rollout.json'))
+compose = open('/opt/stacks/anime2/docker-compose.hub.yml').read()
+m = re.search(r"--gateway-targets\s+['\"]?(\[.*?\])['\"]?", compose)
+items = json.loads(m.group(1))
+vips = {i['vip'] for i in items}
+assert set(marker['vips'].values()) <= vips, (marker['vips'], vips)
+print('marker ok:', marker['targets'], marker['vips'])
+PY
+```
+
+**G7. Gate vermelho: registre o numero e o valor medido ANTES do rollback**
+(ex.: `gate 6 p99=1,9ms direto=0,7ms`), anexe ao relatorio e so entao rode o
+rollback de modo hub.
+
+**G8. O rollback global em modo hub restaura o compose A (sidecar) mas NAO liga
+o sidecar.** Para voltar ao desenho A de verdade, rode o rollout A de novo
+(`gateway/rollout/rollout.sh --only <alvo>` por alvo, na ordem do
+`targets.anime2.json`); sem isso, os VIPs seguem em blackhole (G1).
+
+**G9. Exemplo de `--only` com `ROLLBACK_TARGETS_FILE`** (obrigatorio para cortar
+a entrada certa quando um VIP tiver mais de um dport):
+
+```bash
+ROLLBACK_STACK_DIR=/opt/stacks/anime2 \
+ROLLBACK_MARKER=/opt/stacks/anime2/.gateway-rollout.json \
+ROLLBACK_PROJECT=anime2 \
+ROLLBACK_NETWORK=anime2_media_net \
+ROLLBACK_TARGETS_FILE=/home/ravi/projects/nervature/gateway/rollout/targets.anime2.json \
+ROLLBACK_HEALTH_SERVICE=translator \
+ROLLBACK_HEALTH_PORT=8080 \
+ROLLBACK_HEALTH_PATH=/health \
+ROLLBACK_DIRECT_URL=http://172.23.0.9:8481/health \
+bash gateway/rollback.sh --only nginx
+```
