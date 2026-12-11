@@ -3,8 +3,11 @@
 //! Config inválida é erro de boot; falha de runtime é `tracing::warn!` e o hub
 //! continua. `none` não cria subprocess. Fake existe só com a feature de teste.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::routes::MdnsConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -123,6 +126,24 @@ pub fn resolve_name(flag: Option<&str>, mesh_name: Option<&str>) -> Result<Strin
 pub trait Backend: Send + Sync {
     fn kind(&self) -> BackendKind;
     fn announce(&self, name: &str, port: u16) -> Result<(), MdnsError>;
+    /// Publica `<name>.<domain>` como registro A, no IP injetado pela config.
+    ///
+    /// O default falha fechado: o backend SRV legado (ou qualquer backend sem
+    /// suporte) nunca vira dono dos registros A por acidente.
+    fn announce_address(
+        &self,
+        _name: &str,
+        _domain: &str,
+        _address: &str,
+    ) -> Result<(), MdnsError> {
+        Err(MdnsError::InvalidState(
+            "backend sem suporte a registros A".to_string(),
+        ))
+    }
+    /// Saúde do publisher para o watchdog. Backend que não inspeciona filho assume vivo.
+    fn publisher_alive(&self, _name: &str) -> bool {
+        true
+    }
     /// Encerramento explícito: TERM → 1s → `start_kill()` + wait.
     fn withdraw(&self);
     /// Limpeza do caminho `Failed`: mesma sequência completa de `withdraw`.
@@ -139,6 +160,15 @@ impl Backend for NoneBackend {
     }
 
     fn announce(&self, _name: &str, _port: u16) -> Result<(), MdnsError> {
+        Ok(())
+    }
+
+    fn announce_address(
+        &self,
+        _name: &str,
+        _domain: &str,
+        _address: &str,
+    ) -> Result<(), MdnsError> {
         Ok(())
     }
 
@@ -210,6 +240,28 @@ impl Backend for FakeBackend {
     }
 }
 
+/// TERM externo (sem dependência nova); com handle, KILL usa `Child::kill()`.
+/// Usado pelo backend SRV e pelo backend de registros A — um único ponto de encerramento.
+fn terminate_child(child: &mut std::process::Child, wait: bool) {
+    let _ = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status();
+    if !wait {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Backend de subprocess para avahi/bonjour (compilado só com a feature).
 #[cfg(any(feature = "mdns-avahi", feature = "mdns-bonjour"))]
 struct ProcessBackend {
@@ -239,27 +291,6 @@ impl ProcessBackend {
             args,
             child: Mutex::new(None),
         }
-    }
-
-    /// TERM externo (sem dependência nova); com handle, KILL usa `Child::kill()`.
-    fn terminate(child: &mut std::process::Child, wait: bool) {
-        let _ = std::process::Command::new("kill")
-            .arg("-TERM")
-            .arg(child.id().to_string())
-            .status();
-        if !wait {
-            return;
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while std::time::Instant::now() < deadline {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                Err(_) => break,
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
 
@@ -293,7 +324,7 @@ impl Backend for ProcessBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(child) = guard.as_mut() {
-            Self::terminate(child, true);
+            terminate_child(child, true);
         }
         *guard = None;
     }
@@ -304,7 +335,7 @@ impl Backend for ProcessBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(child) = guard.as_mut() {
-            Self::terminate(child, true);
+            terminate_child(child, true);
         }
         *guard = None;
     }
@@ -323,11 +354,127 @@ impl Backend for ProcessBackend {
     }
 }
 
+/// Backend dos registros A: um `avahi-publish -a -R <fqdn> <address>` por nome.
+///
+/// O `avahi-daemon` do host continua dono da 5353; cada processo só publica via
+/// D-Bus e morre no `withdraw`. Não há segundo daemon.
+pub struct AddressBackend {
+    command: &'static str,
+    children: Mutex<BTreeMap<String, std::process::Child>>,
+}
+
+impl AddressBackend {
+    pub fn new() -> Self {
+        Self::with_command("avahi-publish")
+    }
+
+    fn with_command(command: &'static str) -> Self {
+        Self {
+            command,
+            children: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn stop_all(&self, wait: bool) {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (_, mut child) in std::mem::take(&mut *children) {
+            terminate_child(&mut child, wait);
+        }
+    }
+}
+
+impl Default for AddressBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Backend for AddressBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Avahi
+    }
+
+    fn announce(&self, _name: &str, _port: u16) -> Result<(), MdnsError> {
+        Err(MdnsError::InvalidState(
+            "backend de registros A não publica SRV".to_string(),
+        ))
+    }
+
+    fn announce_address(&self, name: &str, domain: &str, address: &str) -> Result<(), MdnsError> {
+        let name = name.trim();
+        let fqdn = format!("{name}.{}", domain.trim());
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Um publisher vivo por nome: o anterior (mesmo morto) sai antes do novo.
+        if let Some(mut previous) = children.remove(name) {
+            terminate_child(&mut previous, true);
+        }
+        let child = std::process::Command::new(self.command)
+            .arg("-a")
+            .arg("-R")
+            .arg(&fqdn)
+            .arg(address.trim())
+            .spawn()
+            .map_err(|err| MdnsError::Runtime {
+                backend: "avahi",
+                message: format!("{fqdn}: {err}"),
+            })?;
+        children.insert(name.to_string(), child);
+        Ok(())
+    }
+
+    fn publisher_alive(&self, name: &str) -> bool {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        children
+            .get_mut(name.trim())
+            .map(|child| matches!(child.try_wait(), Ok(None)))
+            .unwrap_or(false)
+    }
+
+    fn withdraw(&self) {
+        self.stop_all(true);
+    }
+
+    fn cleanup(&self) {
+        self.stop_all(true);
+    }
+
+    fn signal_only(&self) {
+        self.stop_all(false);
+    }
+}
+
+/// Estado do modo de registros A: nomes publicados e se o watchdog deve rodar.
+#[derive(Default)]
+struct AddressBook {
+    running: bool,
+    /// nome → (domínio, IP), já trimados no consumo da config.
+    entries: BTreeMap<String, (String, String)>,
+}
+
 struct Inner {
     backend: Box<dyn Backend>,
     state: Mutex<State>,
     spawns: AtomicUsize,
     events: Mutex<Vec<String>>,
+    address: Mutex<AddressBook>,
+}
+
+impl Inner {
+    fn record(&self, event: &str) {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event.to_string());
+    }
 }
 
 pub struct MdnsManager {
@@ -367,6 +514,7 @@ impl MdnsManager {
                 state: Mutex::new(State::Disabled),
                 spawns: AtomicUsize::new(0),
                 events: Mutex::new(Vec::new()),
+                address: Mutex::new(AddressBook::default()),
             }),
         }
     }
@@ -392,11 +540,30 @@ impl MdnsManager {
     }
 
     fn record(&self, event: &str) {
-        self.inner
-            .events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(event.to_string());
+        self.inner.record(event);
+    }
+
+    /// Erro de programação: aviso registrado, nunca `exit 3`.
+    fn invalid_state_error(&self, message: String) -> MdnsError {
+        let kind = self.inner.backend.kind();
+        let err = MdnsError::InvalidState(message);
+        tracing::warn!(
+            backend = kind.as_str(),
+            error = err.message(),
+            "mdns invalid state"
+        );
+        self.record(&format!("warn:{}:{}", kind.as_str(), err.message()));
+        err
+    }
+
+    fn ensure_disabled(&self, operation: &str) -> Result<(), MdnsError> {
+        let current = self.state();
+        if current == State::Disabled {
+            return Ok(());
+        }
+        Err(self.invalid_state_error(format!(
+            "{operation} permitido somente em Disabled, estado atual: {current:?}"
+        )))
     }
 
     fn set_state(&self, state: State) {
@@ -408,21 +575,8 @@ impl MdnsManager {
     }
 
     pub fn announce(&self, name: &str, port: u16) -> Result<(), MdnsError> {
+        self.ensure_disabled("announce")?;
         let kind = self.inner.backend.kind();
-        let current = self.state();
-        if current != State::Disabled {
-            // Erro de programação: aviso, nunca `exit 3`.
-            let err = MdnsError::InvalidState(format!(
-                "announce permitido somente em Disabled, estado atual: {current:?}"
-            ));
-            tracing::warn!(
-                backend = kind.as_str(),
-                error = err.message(),
-                "mdns invalid state"
-            );
-            self.record(&format!("warn:{}:{}", kind.as_str(), err.message()));
-            return Err(err);
-        }
         if kind == BackendKind::None {
             self.record("announce:none");
             return Ok(());
@@ -451,7 +605,160 @@ impl MdnsManager {
         }
     }
 
+    /// Publica um registro A por nome do bloco e liga o watchdog.
+    ///
+    /// `domain`/`address` são trimados aqui: a validação da Task 1 aceita
+    /// whitespace ao redor, mas nunca pode chegar ao `avahi-publish`.
+    pub fn announce_addresses(&self, cfg: &MdnsConfig) -> Result<(), MdnsError> {
+        cfg.validate().map_err(MdnsError::Config)?;
+        if !cfg.enabled {
+            return Err(self.invalid_state_error(
+                "announce_addresses requer bloco mdns habilitado".to_string(),
+            ));
+        }
+        self.ensure_disabled("announce_addresses")?;
+        let kind = self.inner.backend.kind();
+        if kind == BackendKind::None {
+            self.record("announce_addresses:none");
+            return Ok(());
+        }
+
+        let domain = cfg.domain.trim().to_string();
+        let address = cfg.address.trim().to_string();
+        {
+            let mut book = self
+                .inner
+                .address
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for raw_name in &cfg.names {
+                let name = raw_name.trim().to_string();
+                match self
+                    .inner
+                    .backend
+                    .announce_address(&name, &domain, &address)
+                {
+                    Ok(()) => {
+                        book.entries
+                            .insert(name.clone(), (domain.clone(), address.clone()));
+                        self.record(&format!("announce_address:{name}:{domain}:{address}"));
+                        if matches!(kind, BackendKind::Avahi | BackendKind::Bonjour) {
+                            self.inner.spawns.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(err) => {
+                        book.entries.clear();
+                        drop(book);
+                        tracing::warn!(
+                            backend = kind.as_str(),
+                            name = %name,
+                            error = err.message(),
+                            "mdns runtime failure"
+                        );
+                        self.record(&format!("warn:{}:{}", kind.as_str(), err.message()));
+                        // Falha no boot é aviso para o hub (nunca abort); o backend
+                        // limpa o parcial e o estado vira Failed.
+                        self.inner.backend.cleanup();
+                        self.record("cleanup:term:1s:kill:wait");
+                        self.set_state(State::Failed);
+                        return Err(err);
+                    }
+                }
+            }
+            book.running = true;
+        }
+        self.set_state(State::Active);
+        self.spawn_address_watchdog(cfg.refresh_secs);
+        Ok(())
+    }
+
+    /// IP publicado para `name`, ou `None` se o nome não está no bloco ativo.
+    pub fn address_of(&self, name: &str) -> Option<String> {
+        let book = self
+            .inner
+            .address
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        book.entries
+            .get(name.trim())
+            .map(|(_, address)| address.clone())
+    }
+
+    /// Watchdog no intervalo `refresh_secs`: republica só o publisher morto.
+    ///
+    /// Sem runtime tokio (boot síncrono), avisa e segue sem watchdog — falha de
+    /// runtime nunca derruba o hub.
+    fn spawn_address_watchdog(&self, refresh_secs: u64) {
+        let inner = Arc::clone(&self.inner);
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle,
+            Err(_) => {
+                tracing::warn!(
+                    backend = self.inner.backend.kind().as_str(),
+                    "mdns address watchdog sem runtime tokio; seguindo sem republicação"
+                );
+                self.record("warn:watchdog:no-runtime");
+                return;
+            }
+        };
+        let period = std::time::Duration::from_secs(refresh_secs.max(1));
+        handle.spawn(async move {
+            let mut interval = tokio::time::interval(period);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                // Segurar o lock durante o tick serializa com withdraw: nenhum
+                // publisher nasce depois que `withdraw` limpou o book.
+                let book = inner
+                    .address
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !book.running {
+                    break;
+                }
+                for (name, (domain, address)) in book.entries.clone() {
+                    if inner.backend.publisher_alive(&name) {
+                        continue;
+                    }
+                    match inner.backend.announce_address(&name, &domain, &address) {
+                        Ok(()) => {
+                            inner.record(&format!("republish_address:{name}:{address}"));
+                            if matches!(
+                                inner.backend.kind(),
+                                BackendKind::Avahi | BackendKind::Bonjour
+                            ) {
+                                inner.spawns.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                backend = inner.backend.kind().as_str(),
+                                name = %name,
+                                error = err.message(),
+                                "mdns republish failure"
+                            );
+                            inner.record(&format!(
+                                "warn:{}:{}",
+                                inner.backend.kind().as_str(),
+                                err.message()
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     pub fn withdraw(&self) {
+        {
+            let mut book = self
+                .inner
+                .address
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            book.running = false;
+            book.entries.clear();
+        }
         if self.state() != State::Active {
             return;
         }
@@ -481,9 +788,52 @@ pub fn manager_from_kind(kind: BackendKind, _fake_fail: bool) -> Result<MdnsMana
 
 impl Drop for MdnsManager {
     fn drop(&mut self) {
+        {
+            let mut book = self
+                .inner
+                .address
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            book.running = false;
+            book.entries.clear();
+        }
         if self.state() == State::Active {
             self.inner.backend.signal_only();
             self.record("signal_only");
         }
+    }
+}
+
+#[cfg(test)]
+mod address_backend_tests {
+    use super::*;
+
+    /// `avahi-publish` ausente (imagem sem avahi-tools) vira warn/Failed, sem panic.
+    #[test]
+    fn missing_avahi_publish_reports_failed_without_panicking() {
+        let manager = MdnsManager::with_backend(Box::new(AddressBackend::with_command(
+            "nervature-no-such-avahi-publish",
+        )));
+        let cfg = MdnsConfig {
+            enabled: true,
+            names: vec!["plex".to_string()],
+            domain: " ravipc-cachy.local ".to_string(),
+            address: " 192.168.1.12 ".to_string(),
+            refresh_secs: 15,
+        };
+
+        let error = manager
+            .announce_addresses(&cfg)
+            .expect_err("binário ausente não pode publicar");
+        assert!(matches!(error, MdnsError::Runtime { .. }));
+        assert_eq!(manager.state(), State::Failed);
+        assert!(manager
+            .events()
+            .iter()
+            .any(|event| event.starts_with("warn:avahi:")));
+        assert!(manager
+            .events()
+            .iter()
+            .any(|event| event == "cleanup:term:1s:kill:wait"));
     }
 }
