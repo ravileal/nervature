@@ -69,11 +69,11 @@ Caller -> callee:port -> purpose -> class -> capture now.
 
 ### Translator (Python stdlib HTTP server)
 
-- Inbound: `app.py:505` (`class Handler(BaseHTTPRequestHandler)`),
+- Inbound: `app.py:500` (`class Handler(BaseHTTPRequestHandler)`),
   `app.py:597` (`do_GET`), `app.py:608` (`do_POST`). It logs the request line
   (`app.py:618-619`) but does not read `traceparent`.
-- Outbound: Sonarr `app.py:168-171` (`urllib.request` with `X-Api-Key`), hub
-  `app.py:238-241` (`POST /ingest?origem=...`, JSON body).
+- Outbound: Sonarr `app.py:165-166` (`urllib.request` with `X-Api-Key`), hub
+  `app.py:233-237` (`POST /ingest?origem=...`, JSON body).
 - **Task 3 needs** to read `traceparent` in the handler and forward it on the hub post
   (and Sonarr call if that leg is later allowlisted).
 

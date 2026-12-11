@@ -168,11 +168,67 @@ fn capture_invalido_falha_no_boot_com_erro_nomeado() {
     );
 }
 
+fn sem_ansi(texto: &str) -> String {
+    let mut out = String::with_capacity(texto.len());
+    let mut chars = texto.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c2 in chars.by_ref() {
+                if c2.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn boot_userns_until_stdout(args: &[&str], needle: &str, limite: Duration) -> (String, bool) {
+    let mut child = Command::new("unshare")
+        .args(["-Urn", bin()])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn do hub em user+netns");
+    let stdout = child.stdout.take().expect("stdout do hub");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            if tx.send(line.unwrap_or_default()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut acumulado = String::new();
+    let prazo = Instant::now() + limite;
+    let mut achou = false;
+    while Instant::now() < prazo {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) => {
+                acumulado.push_str(&line);
+                acumulado.push('\n');
+                if acumulado.contains(needle) {
+                    achou = true;
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    (acumulado, achou)
+}
+
 #[test]
-fn boot_capture_sem_targets_nao_loga_gateway_desligado() {
+fn boot_capture_sem_targets_sobe_e_loga_captures() {
     let dir = tempfile::tempdir().expect("tmpdir");
     let db = dir.path().join("hub.db");
-    let (stdout, _achou) = boot_until_stdout(
+    let (stdout, achou) = boot_userns_until_stdout(
         &[
             "--db",
             db.to_str().unwrap(),
@@ -180,12 +236,23 @@ fn boot_capture_sem_targets_nao_loga_gateway_desligado() {
             "0",
             "--gateway-capture",
             r#"[{"ip":"172.23.0.9","port":8481}]"#,
+            "--gateway-listen-port",
+            "0",
         ],
         "gateway TPROXY ouvindo",
-        Duration::from_secs(5),
+        Duration::from_secs(10),
+    );
+    assert!(
+        achou,
+        "capture sozinho deve subir o listener; stdout: {stdout}"
+    );
+    let limpo = sem_ansi(&stdout);
+    assert!(
+        limpo.contains("captures=1"),
+        "READY deve mostrar captures=1; stdout: {limpo}"
     );
     assert!(
         !stdout.contains("gateway TPROXY desligado"),
-        "capture sozinho deve iniciar o gateway; stdout: {stdout}"
+        "nao pode logar desligado com capture; stdout: {stdout}"
     );
 }

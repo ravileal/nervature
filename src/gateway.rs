@@ -187,14 +187,14 @@ fn parse_item(item: &Value, index: usize) -> Result<GatewayTarget, String> {
 fn parse_capture_item(item: &Value, index: usize) -> Result<CaptureRule, String> {
     let object = item
         .as_object()
-        .ok_or_else(|| format!("GATEWAY_CAPTURE[{index}] deve ser objeto"))?;
+        .ok_or_else(|| format!("GATEWAY_CAPTURE invalido: [{index}] deve ser objeto"))?;
     let ip = match object.get("ip").and_then(Value::as_str) {
         Some(value) if value.trim().parse::<Ipv4Addr>().is_ok() => value.trim().to_string(),
-        _ => return Err(format!("GATEWAY_CAPTURE[{index}].ip invalido")),
+        _ => return Err(format!("GATEWAY_CAPTURE invalido: [{index}].ip invalido")),
     };
     let port = match object.get("port").and_then(Value::as_u64) {
         Some(port) if (1..=65535).contains(&port) => port as u16,
-        _ => return Err(format!("GATEWAY_CAPTURE[{index}].port fora de 1..65535")),
+        _ => return Err(format!("GATEWAY_CAPTURE invalido: [{index}].port fora de 1..65535")),
     };
     Ok(CaptureRule { ip, port })
 }
@@ -636,12 +636,14 @@ fn hub_identity() -> &'static str {
 fn span_event_to_row(evento: SpanEvent) -> SpanRow {
     let mut attributes = serde_json::json!({
         "gateway.hub": hub_identity(),
-        "gateway.vip": evento.vip,
         "original_dst": evento.original,
         "gateway.backend": evento.backend,
     });
     if evento.capture {
+        // Contrato da captura por IP real: sem `gateway.vip` (nao ha VIP na leg).
         attributes["gateway.capture"] = serde_json::json!("real_ip");
+    } else {
+        attributes["gateway.vip"] = serde_json::json!(evento.vip);
     }
     SpanRow {
         trace_id: evento.trace_id,
@@ -1264,6 +1266,10 @@ mod tests {
         assert!(GatewayConfig::parse_capture("not-json")
             .unwrap_err()
             .starts_with("GATEWAY_CAPTURE invalido"));
+        let ip_err = GatewayConfig::parse_capture(r#"[{"ip":"999.0.0.1","port":80}]"#).unwrap_err();
+        assert!(ip_err.starts_with("GATEWAY_CAPTURE invalido"), "{ip_err}");
+        let port_err = GatewayConfig::parse_capture(r#"[{"ip":"172.23.0.2","port":0}]"#).unwrap_err();
+        assert!(port_err.starts_with("GATEWAY_CAPTURE invalido"), "{port_err}");
     }
 
     #[test]
@@ -1336,6 +1342,10 @@ mod tests {
         let row = span_event_to_row(evento);
         let attrs: serde_json::Value = serde_json::from_str(&row.attributes_json).unwrap();
         assert_eq!(attrs["gateway.capture"], "real_ip");
+        assert!(
+            attrs.get("gateway.vip").is_none(),
+            "captura nao deve carregar gateway.vip: {attrs}"
+        );
 
         let evento_vip = SpanEvent {
             trace_id: "a".repeat(32),
@@ -1351,5 +1361,6 @@ mod tests {
         let row_vip = span_event_to_row(evento_vip);
         let attrs_vip: serde_json::Value = serde_json::from_str(&row_vip.attributes_json).unwrap();
         assert!(attrs_vip.get("gateway.capture").is_none());
+        assert_eq!(attrs_vip["gateway.vip"], "10.99.0.100");
     }
 }
