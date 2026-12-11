@@ -1,4 +1,225 @@
+# Fix wave final — agent-chat stream proto2 (lane `nervature-stream-a`, branch `feat/agent-chat-stream`)
+
+AC-FINAL. [in progress] Seis findings Important da revisão final, um escritor, sem merge/push/deploy/build de imagem.
+   - (1) `src/api_agent_chat.rs`: `synced` só ao fim do backlog de catch-up; controles continuam servidos entre lotes; testes que aceitam `synced` por lote atualizados.
+   - (2) `src/agent_chat.rs`: presença nunca perdida por `try_send` com fila cheia; coalescer o estado final sem travar o loop do peer.
+   - (3) `src/agent_chat.rs`: kick prioritizado em canal próprio, sem timeout ignorado; falha de entrega explicitamente registrada.
+   - (4) `src/agent_chat.rs` + `src/db/agent_chat.rs`: ack com upsert atômico `MAX(ack_id, novo)`, mantendo `invalid_ack` para `id > last_id`.
+   - (5) `src/agent_chat.rs` + `src/api_agent_chat.rs`: substituição da mesma identidade admitida antes do limite de conexões, de forma atômica; nome distinto segue rejeitado com canal cheio.
+   - (6) `src/bin/nervature-cli.rs`: handshake completo obrigatório; close/timeout antes do `synced` = exit 4 (rede), protocolo inválido = 1, config = 3, close limpo pós-handshake = 0.
+   - BAN-LIST: fixtures, spec, plano, ledger SDD, merge/push/deploy, testes alheios a estes 6 achados; `CARGO_TARGET_DIR` sempre em `/home`.
+   - [~] Step 1 — RED de cada um dos 6 achados medido antes da implementação (teste novo ou existente que falha com o comportamento antigo), registrado neste arquivo na mesma ação da medição.
+   - [x] RED (1) medido: `cargo test --test agent_chat_stream_ws proto2_catch_up_emits_one_synced_at_end_and_serves_controls_between_batches -- --exact` → EXIT=101, `test result: FAILED. 0 passed; 1 failed`; `synced` prematuro em `id=69` depois de só 64 ids (`left` 64 ids vs `right` 300). Implementação intacta.
+   - [x] RED (6) medido: `cargo test --test nrv_chat_stream_handshake -- --test-threads=1` → EXIT=101, `2 passed; 3 failed`; close antes do hello e depois do hello saiu `Some(0)` (esperado 4), silêncio no handshake saiu `Some(1)` (esperado 4). Primeira execução travou por runtime `current_thread` bloqueado por `Command::output()`; corrigido para `flavor = "multi_thread"` antes de re-medir o RED.
+   - [x] RED (2–5) medidos na mesma ação, `cargo test --lib agent_chat::tests` → EXIT=101, `0 passed; 4 failed`: presença final `idle` descartada com fila cheia (só `busy` entregue); registro da duplicada travou `502,75 ms` no kick e não o entregou; `set_ack(7)` depois `set_ack(5)` regrediu para 5; reconexão da mesma identidade com limite 1 devolveu `limit_exceeded`. Implementação intacta.
+   - [x] GREEN (6): close/timeout antes do `synced` vira `chat_error(4, ...)`; close depois do handshake completo continua 0; protocolo inválido segue 1. `cargo test --test nrv_chat_stream_handshake` → EXIT=0, `5 passed; 0 failed` em 5,01 s (o harness passou a executar o binário via `spawn_blocking` para não bloquear o servidor falso).
+   - [x] GREEN (2–5): presence com slot coalescido + sinal em mpsc(1) (sem perda do estado final e sem `send` bloqueante); kick em canal exclusivo com prioridade máxima no `select!` e falha de entrega logada; `advance_ack` com UPSERT `MAX` no store; `connect_for_proto2` admite a mesma identidade sob os dois locks antes do limite. Provas: `cargo test --lib agent_chat::tests` → `4 passed; 0 failed` EXIT=0; RED E2E do `get_ws` com `max=1` → 429 (EXIT=101), GREEN `cargo test --test agent_chat_capacity_one` → `1 passed; 0 failed` EXIT=0; relacionados `agent_chat_hub` 6/0, `agent_chat_regression` 3/0, `agent_chat_stream_db` 5/0, `agent_chat_transports` 5/0, `nrv_chat_stream` 10/0.
+   - [x] GREEN (1): `synced` só no fim do backlog (`api_agent_chat.rs` catch-up), `select!` com `biased` e broadcast pausado durante catch-up para controles não competirem; `read_catch_up` e 4 testes ajustados ao contrato de um único `synced`; novo teste com seam `set_catch_up_batch_delay_for_tests` prova ping servido entre lotes. `cargo test --test agent_chat_stream_ws` → EXIT=0, `22 passed; 0 failed` em 3 execuções (3,06 s / 6,09 s / 4,85 s).
+   - [~] Step 2 — GREEN de cada achado com teste focado; suíte completa executada uma vez no fim; `git diff --check` e fmt dos paths tocados.
+   - [x] Fmt medido: `rustfmt --edition 2021 --check` nos 7 paths tocados → 31 diffs, TODOS pré-existentes no baseline `HEAD~3` (27 nos 5 paths do baseline + 4 em `db/agent_chat.rs`); os 4 diffs introduzidos durante a edição (`agent_chat.rs`, `nervature-cli.rs`, `nrv_chat_stream_handshake.rs`) foram corrigidos no commit `8bbc3d9`. Nenhum diff novo.
+   - [ ] Step 3 — commit(s) com paths explícitos, relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/final-fix-report.md` e self-review do diff; sem merge/push/deploy.
+
+---
+
+# Final review wave — branch hub-gateway (base `15e23dd`)
+
+GW-FINAL. [done] Fechar os minors do review final sem reabrir findings aprovados.
+   - (1) TODO.md e plano: marcar itens concluídos como `[done]`/`[x]` e corrigir typo `explícitos`; não marcar rollout em anime2/merge/push como feitos.
+   - (2) `hub-proxy.py`: limitar `head_buf` a 64 KiB com erro controlado.
+   - (3) `route-init.sh`: alinhar default de `VIP` para `10.99.0.100`.
+   - (4) Tightar asserções: `prod_names` por ID + nome; documentar que direto vs gateway muda rota **e** IP de destino; hygiene de log agregar todos os serviços; negativos exigirem `URLError` em vez de qualquer exceção.
+   - BAN-LIST: produção, `/opt/stacks`, anime2, hub 8097, plex, push, deploy, merge; findings já aprovados não reabertos.
+   - [x] Step 1 (done): marcadores/typo corrigidos em TODO e plano (rollout/merge/push seguem explicitamente não executados); `head_buf` limitado a 64 KiB com `header-too-large`; default do `route-init` alinhado a `10.99.0.100`; `prod_names` por ID+nome, hygiene agregando logs de todos os serviços, negativos exigindo `URLError` e ressalva direto-vs-gateway documentada nos dois relatórios.
+   - [x] Step 2 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; `tests/hub_gateway.sh` 21 PASS/0 FAIL; `tests/rollback_gateway.sh` 45 PASS/0 FAIL; `gateway/run.sh` 28 PASS/0 FAIL na execução final (uma execução anterior teve 27/1 por restart externo de `anime2-anime-tracker`, detectado pelo novo ID no `prod_names`; nenhum container de teste tocou na produção). O padrão de anomalia de CPU/RSS/p99 reapareceu nas duas últimas execuções e foi registrado como reforço da invalidação já aprovada.
+   - [x] Step 3 (done): commit `fix(gateway): close final review minors` com paths explícitos; fix report appendado em `task-3-report.md`; self-review do diff; sem produção/push/deploy/merge.
+
+---
+
+# Fix round 1/5 — Task 3 do hub gateway (base `629cc6d`)
+
+GW3F1. [done] Corrigir finding Important do rollback: falhar fechado e não aceitar lista externa como autoridade.
+   - `rollback.sh:34`: `cp` sem `|| fail` sob `set -uo pipefail` — backup ilegível seguia e imprimia `ROLLBACK_OK`.
+   - `rollback.sh:87,122`: recreate e verificação de resíduos usavam `ROLLBACK_SERVICES` externo; alvo omitido mantinha rota e o teste passava.
+   - `rollback.sh:61`: sanitizer não cobria `cap_add: [NET_ADMIN]` flow-style; gate de `NET_ADMIN` precisa ficar **antes** do recreate.
+   - `rollback.sh:16,41,87`: `/health` default não testado, restore de `.env` pode reverter segredos, `--remove-orphans` remove containers ausentes do arquivo, todos os alvos reiniciam juntos — declarar como ressalvas no relatório.
+   - BAN-LIST: produção, `/opt/stacks`, anime2, hub 8097, plex, push, deploy, merge; minors deferidos (name-set equality, TODO `[in progress]`) não abordar.
+   - [x] Step 1 (done): `gateway/rollback.sh` com `cp || fail`, backup de compose obrigatório por default (`ROLLBACK_REQUIRE_BACKUP=1`), sanitizer block+flow style, gate `NET_ADMIN`/sidecar antes do recreate e serviços derivados de `docker compose config --services` menos `$SIDECARS` (`derived services=alvo cliente hub` medido).
+   - [x] Step 2 (done): `tests/rollback_gateway.sh` com backup flow-style (`cap_add: [NET_ADMIN]`), FAIL_CLOSED medido para backup ausente e ilegível (EXIT=1, `ROLLBACK_FAIL`, sem `ROLLBACK_OK`, compose inalterado) e prova de que `ROLLBACK_SERVICES="hub"` é ignorado: alvo derivado e rota `/32` removida. Corrigida asserção de ordem alfabética dos serviços.
+   - [x] Step 3 (done): quatro ressalvas declaradas em `docs/superpowers/reports/2026-12-10-hub-gateway-rollback.md`; duas execuções `RESULT PASS=45 FAIL=0` EXIT=0; `bash -n` EXIT=0, `git diff --check` EXIT=0; self-review do diff; commit `fix(gateway): make rollback fail closed` com paths explícitos; fix report appendado em `task-3-report.md`. Sem produção/push/deploy/merge.
+
+---
+
+# Hub Gateway — Task 3 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `f40f4e0`)
+
+GW3. [done] Preparar e validar rollback na topologia de teste — sem rollout em anime2.
+   - BAN-LIST: `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, push, deploy, merge; nenhuma mudança no host; rollback apenas na topologia isolada `gateway-net`.
+   - [x] Step 1 (done): `gateway/rollback.sh` restaura o backup timestampado mais recente de `docker-compose.hub.yml` e `.env` quando existe, remove `NET_ADMIN` e sidecares do compose via sanitizador, remove tabela nft, recria hub e todos os alvos com `--force-recreate --remove-orphans`, valida health, conectividade direta e resíduos (sidecar, caps, nft, rota `/32` via `/proc/net/route`).
+   - [x] Step 2 (done): `tests/rollback_gateway.sh` com ANTES (rota/nft/NET_ADMIN presentes, tráfego pelo hub e span), DURANTE (restauração e recreate), DEPOIS (caminho direto 200 com SHA idêntico, sem nft/rota/NET_ADMIN/sidecar, sem span novo), asserções positivas e negativas e cleanup por trap. Duas execuções: `RESULT PASS=31 FAIL=0`, EXIT=0 em ambas. Bug corrigido no harness: `docker exec -T` é inválido (é opção de `docker compose exec`); trocado por `docker exec -i` para os scripts inline.
+   - [x] Step 3 (done): relatório `docs/superpowers/reports/2026-12-10-hub-gateway-rollback.md` com gatilhos derivados de medição local (health != healthy, conectividade hub→nginx/tracker/translator, erro em `/health`, p99 > 5 ms sustentado) e declaração explícita de que a causa da anomalia A segue sem diagnóstico e que o limiar não é SLO de produção.
+   - [x] Step 4 (done): `bash -n` EXIT=0, `git diff --check` EXIT=0; self-review do diff (sem `docker exec -T`, nenhum alvo de produção hardcoded no rollback); commit `test(gateway): verify rollback on test topology` com paths explícitos; relatório em `.superpowers/sdd/2026-12-10-hub-gateway/task-3-report.md`. Sem rollout/push/deploy/merge.
+
+---
+
+# Fix round 2/5 — Task 2 do hub gateway (base `1733001`)
+
+GW2F2. [done] Corrigir breakage nova da tabela e commitar o plano da Task 3 pendente.
+   - Finding Important (docs, `report.md:25`): delimiter da tabela principal com 14 células contra 15 no cabeçalho e nas linhas de dados; Markdown não renderiza. Não reabrir findings aprovados do round 1.
+   - [x] Step 1 (done): delimiter corrigido com `---:|` na última coluna; validação por script: uma tabela, 8 linhas, `[15, 15, 15, 15, 15, 15, 15, 15]` → `TABLE_CELLS_OK`. Findings aprovados do round 1 não reabertos; suíte não reexecutada.
+   - [x] Step 2 (done): `git diff --check` EXIT=0; fix report appendado em `task-2-report.md`; plano da Task 3 commitado na mesma ação com path explícito e mensagem `docs(gateway): add authorized rollout with rollback task`; suíte não reexecutada; sem produção/push/deploy/merge.
+
+---
+
+# Fix round 1/5 — Task 2 do hub gateway (base `fc5b00a`)
+
+GW2F1. [done] Corrigir os dois findings Important do review do relatório de custo.
+   - Finding Important 1 (`report.md:21,28`): execução A teve 747 ticks em 1,05 s (~712% CPU) e +43 MB RSS; marcar A como **inválida para CPU/RSS/p99**, nomear a hipótese (thread-leak no proxy ou contaminação de medição) e manter como resultado estável apenas o delta de p50 (+0,56–0,60 ms).
+   - Finding Important 2 (`report.md:28,32`): "55 threads no pico" e ausência de token/payload em log foram afirmados sem instrumento/asserção nesta rodada — instrumentar contagem de threads e asserir token/payload em log, ou remover/rotular como não medido.
+   - BAN-LIST: produção, push, deploy, merge, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex; minors deferidos não abordar (31 vs 32 bytes, `/proc/1` vs PID glob, CLK_TCK não exibido, negativo A aceita qualquer exceção).
+   - [x] Step 1 (done): `gateway/run.sh` passou a amostrar `Threads:` de `/proc/1/status` antes/durante/depois (campo `threads` no JSONL), a receber o payload por argv e a asserir ausência de payload e de `x-mesh-token` em log nas duas células.
+   - [x] Step 2 (done): `N=240 bash gateway/run.sh` → `RESULT PASS=28 FAIL=0` EXIT=0 (JSONL `/tmp/opencode/gateway-measure/results-runfix.jsonl`): threads do hub 2→3→2, payload/token ausentes em log asseridos nas duas células; `bash tests/hub_gateway.sh` → 21 PASS / 0 FAIL EXIT=0.
+   - [x] Step 3 (done): relatório reescrito — seção "Execução A descartada para CPU/RSS/p99" com hipótese nomeada e não diagnosticada; tabela marca A como inválida nessas métricas; único custo estável publicado é o delta de p50 (+0,56–0,60 ms); claim de 55 threads removido/rotulado; token/payload rotulados como medidos só em C.
+   - [x] Step 4 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; self-review do diff; fix report **appendado** em `.superpowers/sdd/2026-12-10-hub-gateway/task-2-report.md`; commit `fix(gateway): invalidate anomalous run and label uninstrumented claims` com paths explícitos. Sem merge/push/deploy.
+
+---
+
+# Hub Gateway — Task 2 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `30552e2`)
+
+GW2. [done] Medir custo do hub gateway e publicar relatorio de riscos.
+   - BAN-LIST: producao, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, merge em develop, push, deploy; carga sintetica local, sem backend externo; cleanup por trap + `down -v` + remocao da rede de teste.
+   - [x] Step 1 (done): `gateway/run.sh` com 240 requests direto vs via gateway, p50/p99, erros, wall, CPU/RSS do hub (`/proc/1/stat` + `VmRSS`) antes/durante/depois, conntrack, contadores nft (tproxy e drops) e spans ingeridos; JSONL em `/tmp/opencode/gateway-measure/results.jsonl`. Duas execuções `RESULT PASS=24 FAIL=0` EXIT=0.
+   - [x] Step 1b (done): contagem de spans por `docker logs` subcontava sob concorrencia (medido: 240 relays, 235 linhas `span ingest ok` e 239 `span ingest trace_id=` na mesma execucao, zero erros de POST). Corrigido com arquivo determinístico `/tmp/hub-gateway-spans.jsonl` escrito pelo sink com lock; `run.sh` conta linhas do arquivo via `docker exec`. Log segue apenas para depuracao e para as asserções de uma request da Task 1.
+   - [x] Step 1a (done): achado de regressao na topologia Task 1 — com VIP dentro da subnet, o hub responde ARP pelo VIP mesmo sem a rota `/32`, então "sem rota" conectava e o hub registrava `original_dst` (medido: STATUS 200, ARP 172.29.0.100 → MAC do hub). Tentativa de `arp_ignore` falhou (`/proc/sys/net/ipv4/conf/*/arp_ignore` read-only no Docker). Corrigido movendo o VIP para fora da subnet (`10.99.0.100`): sem rota o cliente expira (`URLError timed out`), com rota `/32 via hub` volta 200 e `original_dst` correto. Arquivos tocados: `gateway/hub-proxy.py`, `gateway/nftables.conf`, `gateway/docker-compose.yml`, `tests/hub_gateway.sh`, `gateway/run.sh`. Regressao da Task 1 precisa ser re-executada.
+   - [x] Step 2 (done): asserções negativas medidas nas duas execuções — sem rota `/32` cliente expira e hub não registra `original_dst`/span; sem `NET_ADMIN` nft falha e tabela `hub_gateway` ausente; sem regra nft (override com arquivo vazio) cliente expira e nenhum span; conjunto de containers de produção inalterado; rede `gateway-net` removida no cleanup. Task 1 re-executada após as correções: 21 PASS / 0 FAIL.
+   - [x] Step 3 (done): relatorio `docs/superpowers/reports/2026-12-10-hub-gateway.md` com tabela das duas execuções (p50/p99, CPU/RSS, conntrack, nft, drops, spans) e separacao explicita entre **medido no teste** e **nao extrapolado para anime2** (loop, hub down = conectividade down, P2P do Transmission, custo real de midia nao medido).
+   - [x] Step 4 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; commit `docs(gateway): measure hub gateway cost` com paths explícitos; self-review do diff (VIP fora da subnet, sink com arquivo determinístico, nenhum token/payload em log); relatorio em `.superpowers/sdd/2026-12-10-hub-gateway/task-2-report.md`. Sem merge/push/deploy.
+
+---
+
+# Hub Gateway — Task 1 (lane `nervature-hub-gateway`, branch `feat/hub-gateway`, base `4313bda`)
+
+GW1. [done] Topologia de teste com hub gateway: rota `/32` desvia cliente para o hub via TPROXY e gera span local.
+   - BAN-LIST: produção, `/opt/stacks`, `anime2_media_net`, containers ativos, hub 8097, plex, imagem `nervature:local`, push, deploy, merge, mudança no host; `NET_ADMIN` só no hub e no sidecar de rota; span sintético/local; cleanup por trap.
+   - [x] Step 1 (done): `tests/hub_gateway.sh` escrito com ANTES (sem rota: cliente fala direto com o alvo; hub não vê request) e DEPOIS (com rota: hub registra `original_dst`, payload intacto, span com mesmo `trace_id`), asserções positivas e negativas e cleanup por trap.
+   - [x] Step 2 (done): RED medido na mesma ação — `bash tests/hub_gateway.sh` → `RESULT PASS=0 FAIL=1` (EXIT=1, compose ausente); `bash -n` EXIT=0. Nenhuma implementação escrita antes do RED.
+   - [x] Step 3 (done): `gateway/docker-compose.yml` (`gateway-net`, default `172.28.0.0/16`, hub `172.28.0.2`, cliente e sidecar em `network_mode: service:alvo`, `NET_ADMIN` só no hub e no `route-init`), `gateway/nftables.conf` (TPROXY por `ip daddr`, `ct state invalid counter drop` antes do `accept`, sem fwmark), `gateway/hub-proxy.py` (stdlib, `IP_TRANSPARENT`, `SO_ORIGINAL_DST`, relay e POST de span com `x-mesh-token` local), `gateway/route-init.sh` e `gateway/target.py` (alvo HTTP local). Ruling medido: `ip rule to VIP` sequestrava o OUTPUT do hub e o relay morria com `ENETUNREACH`; corrigido para `ip rule iif eth0 to VIP` — somente entrada, sem fwmark. `172.28.0.0/16` esta ocupada por `anime-sandbox-net` com containers ativos; valores do spec ficaram como default e o teste usa fallback `172.29.0.0/16` sem tocar na rede alheia.
+   - [x] Step 4 (done): GREEN medido duas vezes seguidas — `RESULT PASS=21 FAIL=0` (EXIT=0 em ambas). Status 200, SHA do payload idêntico, `original_dst=VIP:8080`, 8 pacotes no contador tproxy, 0 drops, span com mesmo `trace_id` do cliente, nenhum payload/token em log, nenhum container de produção tocado, rede removida no cleanup.
+   - [x] Step 5 (done): `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `docker compose config -q` EXIT=0 (default e fallback), `git diff --check` EXIT=0; GREEN final `RESULT PASS=21 FAIL=0` EXIT=0; self-review com duas correcoes (cabecalho HTTP em multiplos chunks e probe do fallback); commit `feat(gateway): add test topology for hub gateway` com paths explícitos; relatório em `.superpowers/sdd/2026-12-10-hub-gateway/task-1-report.md`. Sem merge/deploy/push.
+
+---
+
+# Fix round 1/5 — Task 2 do spike TPROXY
+
+TP2F1. [done] Medir drops explicitamente em vez de omitir a métrica do spec.
+   - Finding Important (`report:13-18`, `spike/run.sh:92-99`): não havia linha de drop nem declaração da omissão. Decisão: **medir**, não declarar omissão — o custo é baixo (uma regra com `counter drop` escopada ao VIP e uma coluna na tabela).
+   - BAN-LIST: produção, push, deploy, merge; rede isolada com cleanup por trap; minors deferidos não abordar (amostra `during` única, ordem fixa das células, regex de produção).
+   - [x] Step 1 (done): `counter drop` escopado na cadeia prerouting, leitura do contador em `spike/run.sh` e campo `drops` no JSONL.
+   - [x] Step 2 (done): re-medido com `N=240 bash spike/run.sh` → `RESULT PASS=15 FAIL=0`, drops = 0 nas quatro células; teste funcional Task 1 15/0; `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0.
+   - [x] Step 3 (done): coluna `Drops` na tabela do relatório com números medidos (0 em todas as células), fix report appendado ao `task-2-report.md`; commit `fix(spike): account for dropped packets`. Sem merge/deploy/push.
+
+---
+
+# Task 2 — medição e relatório do spike TPROXY (lane `feat/tproxy-spike`, base `e99de75`)
+
+TP2. [done] Medir custo de TPROXY com 200+ requests por cenário e publicar relatório comparativo.
+   - BAN-LIST: produção, push, deploy, merge, hub 8097, `/opt/stacks`, imagem `nervature:local`, containers ativos; span sintético é JSON local, sem envio externo; cleanup por trap + `down -v`.
+   - [x] Step 1 (done): `spike/run.sh` — carga de 200+ requests em direto e tproxy, com e sem span sintético local; medir p50/p99, CPU/RSS do proxy, conntrack, contadores nft, erros/drops; asserções negativas (sem regra, sem `NET_ADMIN`, sem container de produção tocado) e cleanup verificado.
+   - [x] Step 2 (done): `N=240 bash spike/run.sh` → `RESULT PASS=15 FAIL=0`; quatro células de 240 requests, 0 erros, p50/p99 medidos em `/tmp/opencode/tproxy-measure/results.jsonl`; `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; suíte funcional Task 1 15/0 sem regressão.
+   - [x] Step 3 (done): `docs/superpowers/reports/2026-12-09-tproxy-spike.md` com tabela comparativa, números medidos e seção explícita “não é extrapolação para anime2” (regra no datapath, P2P do Transmission, captura de token).
+   - [x] Step 4 (done): commit `docs(spike): measure tproxy cost` com paths explícitos, self-review do diff e relatório completo em `.superpowers/sdd/2026-12-09-tproxy-spike/task-2-report.md`. Sem merge/deploy/push.
+
+---
+
+# Fix round 1/5 — Task 1 do spike TPROXY
+
+TP1F1. [done] Usar o `original_dst` descoberto como destino do relay, não o backend fixo.
+   - Finding Important (`spike/proxy.py:66`): o relay diala `BACKEND_HOST:BACKEND_PORT`; o destino original só é logado. Fix: `connect((dst_host, dst_port))` com fallback ao backend configurado **somente** se a descoberta falhar.
+   - BAN-LIST: produção, push, deploy, merge; rede isolada com cleanup por trap. Minors deferidos não abordar: assertion com VIP fixo, `ip daddr` na regra tproxy, fallback numérico 80, fwmark/table100 mortos.
+   - [x] Step 1 (done): teste discriminante — backend fixo deliberadamente errado no Compose; GREEN exige `backend=<destino original>` no log, nenhum uso do host errado e nenhum fallback; RED com código atual.
+   - [x] Step 2 (done): RED medido na mesma ação — `RESULT PASS=10 FAIL=5` (EXIT=1); com `BACKEND_HOST=deliberately-wrong-host` e `BACKEND_PORT=9` o cliente ficou sem resposta, o alvo nao recebeu POST e `backend=172.30.7.100:8080` nao apareceu no log. `bash -n` EXIT=0. Registrado junto com a medição.
+   - [x] Step 3 (done): `proxy.py` usa `(dst_host, dst_port)` no `socket.connect()` com fallback só na falha de descoberta; DNAT de OUTPUT escopado no proxy para entregar o relay ao alvo real (o VIP é local ao proxy). Log passou a incluir `via=original_dst|fallback`.
+   - [x] Step 4 (done): GREEN medido na mesma ação — `RESULT PASS=15 FAIL=0` (EXIT=0); `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `git diff --check` EXIT=0; commit `fix(spike): forward to discovered original destination`, self-review do diff e fix report appendado ao `task-1-report.md`. Sem merge/deploy/push.
+
+---
+
+# TPROXY spike — Task 1 (lane `nervature-tproxy-spike`, branch `feat/tproxy-spike`, base `1db8361`)
+
+Spec: `docs/superpowers/specs/2026-12-09-tproxy-spike-design.md`. Plano: `docs/superpowers/plans/2026-12-09-tproxy-spike.md`.
+
+TP1. [done] Compose e proxy TPROXY isolados, com RED/GREEN medidos.
+   - BAN-LIST: `anime2_media_net`, `anime-sandbox-net`, containers ativos, hub 8097, `/opt/stacks`, imagem `nervature:local`; sem deploy/push/produção; `NET_ADMIN` só no `spike-proxy`; cleanup obrigatório.
+   - [x] Step 1 (done): escrever `tests/tproxy_spike.sh` — ANTES sem regra (cliente não passa pelo proxy, alvo não recebe), DEPOIS com regra (alvo responde, proxy registra `original_dst`, payload intacto), asserções positivas e negativas, trap de cleanup.
+   - [x] Step 2 (done): RED medido na mesma ação — `RESULT PASS=7 FAIL=5` (EXIT=1); sem regra nft o cliente recebeu `STATUS=ERR`, o proxy nao registrou `original_dst` e o alvo nao recebeu payload. `bash -n` EXIT=0; `python3 -m py_compile` EXIT=0; `docker compose config` EXIT=0. Registrado junto com a medição.
+   - [x] Step 3 (done): Compose (`spike-tproxy-net`, 3 serviços, `NET_ADMIN` só no proxy), `nftables.conf` com `tproxy`, `ip rule`/rota no entrypoint, `proxy.py` com `IP_TRANSPARENT`/`SO_ORIGINAL_DST` e relay TCP, `target.py` HTTP. Decisão medida: sem `meta mark set 1` — mark na resposta era desviado via `lo` e derrubava a conexão.
+   - [x] Step 4 (done): GREEN medido na mesma ação — `RESULT PASS=12 FAIL=0` (EXIT=0); `bash -n` EXIT=0, `python3 -m py_compile` EXIT=0, `docker compose config` EXIT=0, `git diff --check` EXIT=0; commit `feat(spike): add isolated tproxy environment`, self-review do diff e relatório em `.superpowers/sdd/2026-12-09-tproxy-spike/task-1-report.md`. Sem merge/deploy/push.
+
+---
+
+# TODO — gate efêmero: streaming SSE (lane `nervature-gate-sse-stream`, branch `feat/gate-sse-stream`)
+
+Spec: `spec/7.1-gate-sse-stream.md`. Diagnóstico: `media-stack` branch `docs/gate-sse-502`, `docs/gate-sse-502.md`.
+
+1. [done] Root cause confirmado por leitura: `src/ephemeral.rs:84` timeout de 30 s no client; `:515` `resp.bytes().await` agrega corpo infinito → 502 em ~30,002 s. Sem nova investigação salvo evidência contrária.
+2. [done] RED medido: `tests/ephemeral_gate_stream.rs` (1 teste, ANTES/DURANTE/DEPOIS com asserção positiva e negativa). Comando: `PATH=/home/ravi/.cargo/bin:$PATH CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-gate-sse-stream/target cargo test --test ephemeral_gate_stream`. Resultado exato: `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s` — falha no DURANTE: headers 200 SSE não chegam em <2 s com o stream ainda aberto (`Elapsed(())`). Implementação NÃO tocada (`src/ephemeral.rs` intacto); `rustfmt --check` do arquivo novo passou.
+3. [done] GREEN: substituir agregação por streaming de corpo, remover/elevar timeout documentadamente, preservar wake/headers/status. Medir teste, lib, suíte completa e fmt.
+   - [x] Código: `src/ephemeral.rs` — client sem timeout total (mantém só `connect_timeout` de 10 s), `wait_ready` com sonda limitada ao tempo restante de `wake_timeout_ms`, `proxy_handler` com `Body::from_stream(resp.bytes_stream())` no lugar de `resp.bytes().await`.
+   - [x] GREEN medido: comando `PATH=/home/ravi/.cargo/bin:$PATH CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-gate-sse-stream/target cargo test --test ephemeral_gate_stream` → `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s` (exit 0). ANTES/DURANTE/DEPOIS e asserções negativas do teste intactos.
+   - [x] Lib medida: mesmo `PATH`/`CARGO_TARGET_DIR`, `cargo test --lib -q` → `test result: ok. 142 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s` (exit 0).
+   - [x] Suíte completa medida: `CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-gate-sse-stream/target cargo test --no-fail-fast` (sem contenção de cargo/rustc; serial não necessário) → exit 0, soma de todos os `test result:` = **592 passed / 0 failed** (inclui o teste novo e 0 doc-tests), em `/home`, nunca `/tmp`.
+   - [x] Fmt medido: `PATH=/home/ravi/.cargo/bin:$PATH rustfmt --edition 2021 --check src/ephemeral.rs tests/ephemeral_gate_stream.rs` → exit 1 **apenas** com os 3 diffs pré-existentes, agora em `:464`, `:471`, `:476` (= `:456`, `:463`, `:468` + 8 linhas de comentários/timeout); conteúdo idêntico ao baseline, nenhum diff novo; `git diff --check` exit 0.
+   - [x] Achados baixos do reviewer fechados: histórico de 138 linhas restaurado (2 status ajustados com motivo, ver block abaixo) e comando `rustfmt --edition 2021 --check` registrado na seção Verificação.
+4. [done] Reviewer separado, read-only. RED do passo 2 aprovado (reproduzido: `0 passed; 1 failed`, 2,06 s, falha no DURANTE; `src/ephemeral.rs` intacto). Re-review do GREEN aprovado com 3 achados baixos, nenhum bloqueio: streaming em `src/ephemeral.rs:526`, timeout em `:84-87`, wake/`wake_timeout_ms` preservados; lib 142/0, suíte 592/0, teste novo 1/0, fmt só com os 3 diffs pré-existentes, `git diff --check` limpo; escopo/ban list respeitados. Achados registrados como risco de produto: (1) sem timeout de leitura, upstream que trava após headers mantém conexão aberta; (2) erro no meio do stream trunca o corpo sem 502/evento de erro, sem teste dedicado; (3) RED é registro do executor, sem log independente no review.
+5. [pending] Controller: decidir commit conjunto (fix + teste), merge/rebuild/recreate do hub — depende de autorização. Sem push.
+
+Regras: não tocar `src/main.rs`, mDNS, chat, `/stream`, pipelines, mesh, config, protocolo ou imagem dos hubs; não mexer no nginx; sem push/merge sem autorização; um escritor por worktree. Atualizar status na mesma ação que produz a mudança; `done` só com prova medida.
+
+## Verificação — comando correto de formatação (achado baixo do reviewer corrigido)
+
+- Gate de fmt: `PATH=/home/ravi/.cargo/bin:$PATH rustfmt --edition 2021 --check src/ephemeral.rs tests/ephemeral_gate_stream.rs`. `cargo fmt --check` global **não** é gate: rustfmt `1.9.0-stable (48a229ceae 2026-09-01)` reports diffs pré-existentes em todo o repo.
+- Baseline medido ANTES da mudança nesta frente: `src/ephemeral.rs` tinha exatamente 3 diffs pré-existentes, em `:456`, `:463` e `:468`. Nenhum diff novo pode surgir fora da mudança de streaming.
+- Suíte: `CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-gate-sse-stream/target cargo test --no-fail-fast` (serial com `-- --test-threads=1` se houver contenção). `CARGO_TARGET_DIR` sempre em `/home`, nunca em `/tmp`.
+
+---
+
 # TODO — frente prioritizada (wait → mdns → CI → Prometheus)
+
+## Review whole-branch — hub-backend: dono único do span do executor (lane `feat/hub-backend`, HEAD `c7f7727`)
+
+RB. [in progress] Corrigir os findings do review sem merge, push, deploy, recreate ou produção.
+   - Ruling do controller: o **executor é o dono único** de `nervature.executor.task` via `POST /trace/spans/ingest`. O hub não cria nem insere esse span no `docker run`. Risco se errado: spans duplicados no trace e `phases_ms.executor` dobrado em `/wide`.
+   - BAN-LIST: `main`, `develop`, push, deploy, plex, host 8097, recreate de container, porta nova, backend externo, `.env`.
+   - [x] Step 1 (done): escrever testes focados que falham antes do fix: (a) `/run` não pode gravar span `nervature.executor.task`; (b) entrypoint sobrevive a URL/header inválidos e a `TRACEPARENT` vazio sem aviso de malformado; (c) resposta 2xx `{"enabled":false,"accepted":0}` conta como drop; (d) E2E pelo `/run` real prova exatamente um span de executor por run.
+   - [x] Step 2 (done): RED medido na mesma ação — `cargo test --test spanstore_ingest ingest_and_executor_child_cover_all_states` EXIT=101; test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s; primeiro failing: thread 'ingest_and_executor_child_cover_all_states' (892176) panicked at tests/spanstore_ingest.rs:225:5:. Primeira tentativa inválida (tabela `spans` ainda não criada) corrigida no helper do teste antes de re-medir. Registrado no TODO na mesma ação. Entrypoint RED na mesma ação: `bash -n` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=1 (45 PASS / 8 FAIL). E2E RED na mesma ação: `bash -n scripts/hub-backend-e2e.sh` EXIT=0; `bash scripts/hub-backend-e2e.sh` EXIT=1 (falha no /run real, span duplicado).
+   - [x] Step 3 (done): GREEN — remover criação/insert do hub, endurecer `post_batch`, tratar `TRACEPARENT` vazio, atualizar spec/plano/comentários/docs.
+   - [x] Step 4 (done): GREEN focado 1/0 (Rust) e 53 PASS/0 FAIL (entrypoint); suíte completa 608/0 e 609/0 com `otel-mock`; E2E real `/run` `run_task_spans=1 run_trace_spans=1`; `git diff --check`, `bash -n` e `py_compile` EXIT=0; self-review do diff; relatório em `docs/superpowers/reports/2026-12-09-hub-backend-fix.md`.
+
+## Hub as Trace Backend — Task 3: integração, build, E2E e fechamento (lane `feat/hub-backend`)
+
+H3. [in progress] Integrar as duas frentes e fechar o backend de traces sem tocar em produção.
+   - BAN-LIST: main, push, deploy, plex, host 8097, recriação de `anime2-hub`, compose real além da frente W2, `.env`, `src/`, chat/stream/pipelines/mesh/config/protocolo. Merge apenas na lane de integração; rollout final é decisão do operador.
+   - [x] Step 1 (done): merge `--no-ff` de `feat/hub-backend-w1` (525e62e) e `feat/hub-backend-w2` (f460f0a) na lane `feat/hub-backend`, com paths explícitos e conflitos de `TODO.md`/roadmap resolvidos preservando as duas frentes. Prova: merges `062e1cc` e `d2f2db8`, `git status --short` vazio.
+   - [x] Step 2 (done): `git diff --check 557b4b3..HEAD` EXIT=0; `bash -n tests/hub-backend-entrypoint.sh` EXIT=0; `python3 -m py_compile docker/hub-executor-ingest.py` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=0 com `RESULT PASS checks=36`, 36 PASS / 0 FAIL. `git status --short` limpo (pycache ignorado).
+   - [x] Step 3 (done): `docker build -t hub-executor:local-otel -f docker/Dockerfile.hub-executor-otel .` EXIT=0; imagem antiga `882bd83e39fb` 672 MB (~641 MiB) → nova `d6e7c1f41af2` 618 MB (617.521.563 bytes, ~589 MiB), -54 MB. `pip list | grep -i opentelemetry` → 0, `find /usr/local/lib -iname '*opentelemetry*'` → 0; `/otel-entrypoint.py` presente, 5102 bytes, idêntico a `docker/hub-executor-ingest.py` (`diff` EXIT=0), imports apenas stdlib.
+   - [x] Step 4 (done): `scripts/hub-backend-e2e.sh` executado com `E2E_OK flags01_db_rows=1 flags00_spans=0 flags00_db_rows=0 port=42087 token_leak=no` — hub local `--otel-enabled` em DB/porta temporários, entrypoint real da imagem, `/spans` e `/wide` autenticados com `x-mesh-token`, `flags=00` sem linha. Primeira rodada falhou por asserção errada do teste (`parent_id` vs `parent_span_id`), corrigida em `5f83b68`; nenhum container de produção tocado.
+   - [x] Step 5 (done): `git diff --check 557b4b3..HEAD` EXIT=0 nas três lanes, `git status --short` limpo, sem push/deploy/merge na main/recriate. Relatório enviado ao canal `hub-backend-orch` e ao operador; presença encerrada e listener morto. Pendências entregues ao operador: reviewer separado, recreate do `hub`, rollout final e `cargo clean`/remoção das worktrees.
+
+## Hub as Trace Backend — Task 1 (lane `nrv-backend-w1`, branch `feat/hub-backend-w1`)
+
+HB1. [done] Entrypoint stdlib postando spans no hub ingest, sem SDK OTel.
+   - BAN-LIST: `/opt/stacks`, compose, `main`, worktree W2, `src/`, chat/stream/pipelines/mesh/config/protocolo; sem merge, deploy, push ou build de imagem.
+   - [x] Step 1 (done): escrever `tests/hub-backend-entrypoint.sh` com ANTES/DURANTE/DEPOIS e asserção positiva e negativa para `flags=01`, `flags=00`, malformado, erro do runner, token ausente, retry e 401.
+   - [x] Step 2 (done): RED medido na mesma ação — `bash -n tests/hub-backend-entrypoint.sh` EXIT=0; `bash tests/hub-backend-entrypoint.sh` EXIT=1 com 13 PASS / 23 FAIL; primeiro failing: `FAIL modulo docker/hub-executor-ingest.py existe`. Registrado no mesmo comando da medição.
+   - [x] Step 3 (done): remover `pip install opentelemetry-*` do Dockerfile; escrever `docker/hub-executor-ingest.py` (stdlib) e embutir como `/otel-entrypoint.py`.
+   - [x] Step 4 (done): GREEN focado medido na mesma ação — `bash tests/hub-backend-entrypoint.sh` EXIT=0 (36 PASS / 0 FAIL, `RESULT PASS checks=36`); `python3 -m py_compile` EXIT=0; `bash -n` EXIT=0; `git diff --check` EXIT=0; ban-list paths tocados: nenhum. Commit `feat(hub-backend): post executor spans to hub ingest` emitido nesta mesma ação, com 4 paths explícitos.
+
+## Hub as Trace Backend — Task 2 (lane `feat/hub-backend-w2`)
+
+T2. [done] Compose do anime2 preparado para repassar token e URL do hub ao executor, sem expor o segredo.
+   - BAN-LIST: `.env`, host 8097, Dockerfile, `src/`, plex, worktree W1; sem recreate de container, merge, deploy ou push — rollout final é decisão do operador.
+   - [x] Step 1 (done): backup com timestamp `/opt/stacks/anime2/docker-compose.hub.yml.bak-20261209T225929Z`, idêntico ao original no momento da cópia (`BACKUP_IDENTICAL=yes`), SHA256 `53bf3c7266fc8e1595415d0ba59f7fadf3536d7fcd78a8acc0f78d5ed7a66e61`.
+   - [x] Step 2 (done): `environment` do service `hub` ganhou `NERVATURE_TOKEN=${MESH_TOKEN:-}` e `NERVATURE_HUB_URL=${NERVATURE_HUB_URL:-http://hub:8095}`; `command` ganhou `--executor-env NERVATURE_TOKEN` e `--executor-env NERVATURE_HUB_URL`. Diff vs backup: só 2 blocos adicionados, 0 remoções.
+   - [x] Step 3 (done): PyYAML `PY_YAML_OK services=1 env_entries=49 cmd_tokens=102`; `MESH_TOKEN= docker compose -p anime2 -f docker-compose.yml -f docker-compose.hub.yml config` → `COMPOSE_CONFIG_RC=0`, `TOKEN_LEAK=no`, `ENV_TOKEN_EMPTY=yes`, `ENV_HUB_URL_OK=yes`, `CMD_FORWARD_OK=yes`, 4 refs `NERVATURE_` no output. O token de `/home/ravi/.config/event-hub/mesh-token` foi usado só como alvo de `grep -F` redactado, nunca impresso; `MESH_TOKEN=` vazio no shell evitou interpolação do `.env` sem perder `MEDIA_DIR`/`DOWNLOAD_DIR`.
+   - [x] Step 4 (done): `TODO.md` e `docs/roadmap-next.md` atualizados com estado real e pendência de rollout; commit `docs: record hub as trace backend` com paths explícitos; `git diff --check` exit 0.
+   - Pendência de rollout: build da imagem da Task 1 (frente W1), recreate do `hub`, `--otel-enabled`/sampling e E2E `flags=01`/`00` da Task 3. A validação do compose foi feita com `MESH_TOKEN=` vazio; o valor real entra no recreate, decidido pelo operador.
 
 ## Hub Span Store — final review: onda única de minors
 
@@ -103,10 +324,11 @@ T1. [done] Entregar `SpanRow`, `SpanStore`, `wide` e o exporter SQLite assíncro
    - [x] Step 2 (done): RED medido com `PATH=/home/ravi/.cargo/bin:$PATH cargo test --test spanstore` → `EXIT=101`, `error[E0432]` em 2 pontos (`nervature::spanstore` inexistente; `spawn_sqlite_writer`, `spans_writer_active`, `SqliteSpanExporter`, `QUEUE_CAPACITY` ausentes em `nervature::otel`). 6/6 testes não compilam antes da implementação. Registrado na mesma ação da medição.
    - [x] Step 3 (done): `src/spanstore.rs` com `SpanRow` (10 campos), validação antes da transação, PK composta com `DO NOTHING`, `by_trace_id` ordenado por `start_ns` e `wide` derivado; `src/lib.rs` exporta o módulo; `src/otel.rs` troca OTLP por `SqliteSpanExporter` com canal tokio de 1024, writer único de lotes 256, ACK de flush/shutdown e contador de descarte; `Cargo.toml`/`Cargo.lock` sem `opentelemetry-otlp`. Prova: `cargo test --test spanstore --test otel --test otel_configure_failure` → 6/0, 9/0, 1/0.
    - [x] Step 4 (done): GREEN focado 6/0; suíte completa 597/0 e 598/0 com `--features otel-mock` (baseline 591/0 e 592/0 + 6 novos); `rustfmt --check` dos paths da task e `git diff --check` com exit 0; commit `343f1fb feat(spanstore): add sqlite span store and async exporter` com 7 paths explícitos; self-review sem path banido/`wide_events`/dependência OTLP; relatório em `.superpowers/sdd/2026-12-09-hub-span-store/task-1-report.md`; checkpoint `nrv-build-t1` id 13 no canal `spanstore-design`. Sem merge/deploy/push.
+> Histórico das frentes anteriores restaurado integralmente (138 linhas) após reescrita indevida do `TODO.md` nesta lane — conforme `AGENTS-DEVELOPMENT.md:71-73`. Ajustes de status abaixo, com motivo: item 9 passou de `in progress` para `done` (frente `feat/anime2-otel` fechada com merge `55c51db`, provas registradas em seus sub-steps); Step 6 do item 1 da Integração OTel passou de pendente para `dropped` (commit pertence a frente já encerrada, sem evidência nesta worktree e fora do escopo da spec 7.1). Todos os demais status permanecem como no `HEAD:TODO.md` original.
 
 ## Correções pós-review OTel anime2 (lane integração `feat/anime2-otel`)
 
-9. [in progress] Nova manager `nrv-fin-manager` (sessão anterior cancelada). Reverificar as duas frentes no canal `anime2-otel-final` e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push.
+9. [done] Nova manager `nrv-fin-manager` (sessão anterior cancelada). Reverificar as duas frentes no canal `anime2-otel-final` e integrar na main. BAN-LIST: `/opt/stacks`, `src/`, chat/stream/pipelines/mesh/config/protocolo/imagem `nervature:local`; sem deploy/build/push. **Fechada na lane `feat/anime2-otel`: merge `55c51db`, provas nos sub-steps abaixo. Fora do escopo da spec 7.1; não reabrir nesta worktree.**
    - Provas: 4 findings fechados com `git diff --check` limpo; PyYAML ok nos 2 overrides; `git diff --name-only` sem path banido; re-review separado; merge verificado com `git status`.
    - [x] Step 3c (retomada): manager anterior em `1356034` (`fix(anime2): correct rollout manifest details`); manifesto reverificado — 6 flags/11 tokens, 4 flags/8 tokens, default `HUB_EXECUTOR_IMAGE` em `:21`, equivalência das formas de `--executor-env` e distinção do contrato name-only do hub. Prova: PyYAML 2/2, `git diff --check` exit 0, greps no manifesto.
    - [x] Step 3d (retomada): despacho das frentes FIN-W1/FIN-W2 no canal `anime2-otel-final` com nomes `nrv-fin-w1`/`nrv-fin-w2`; announce ids 2 e 3, frentes enviadas em ids 4 e 5; listeners ativos. Prova: `nrv chat wait` com cursor id 5.
@@ -167,7 +389,7 @@ T1. [done] Entregar `SpanRow`, `SpanStore`, `wide` e o exporter SQLite assíncro
    - [x] Step 3: `git mv` de `otel_poc.rs`/`tests/otel_poc.rs`, `configure(...)` com `AtomicBool`, flags em `src/main.rs`, precedência flag > env.
    - [x] Step 4: feature `otel-mock` com `[[bin]] required-features`.
    - [x] Step 5: suíte sem e com feature, `cargo fmt --check`, `cargo build --release` sem feature sem mock.
-   - [ ] Step 6: commit `feat(otel): promote poc module to opt-in feature` com paths explícitos.
+   - [dropped] Step 6: commit `feat(otel): promote poc module to opt-in feature` com paths explícitos. Motivo: frente já encerrada/mergeada; commit pertence a outra lane e não há evidência dele nesta worktree. Fora do escopo da spec 7.1 — não reabrir.
 
 ## POC OpenTelemetry (spike descartável, branch `feat/otel-poc`)
 
@@ -221,11 +443,78 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 - [done] Criar `docker/anime2-hub-otel-override.yml`: override de referência do service `hub` com `--otel-enabled`, `--otel-endpoint` (`${OTEL_EXPORTER_OTLP_ENDPOINT:-http://127.0.0.1:4317}`) e `--otel-sample 0.01`, preservando `--db /data/nervature.db`, `--port 8095` e `--executor-image hub-executor:local`. Prova: PyYAML parseia e `command` contém as 6 flags na ordem.
 - [done] Criar `docs/anime2-otel-hub.md`: contrato operacional (flags, endpoint configurável, sampler 0.01, `--executor-env OTEL_EXPORTER_OTLP_ENDPOINT` para o executor, o que NÃO foi feito: backend B, deploy, push). Prova: seções presentes e sem tocar em `src/`.
 - [done] Validar YAML com PyYAML; `bash -n` se houver script. Prova: `yaml.safe_load` ok em 4 composes; `command` = 6 flags (3 originais + 3 OTel), 11 tokens.
-- [done] Commit com paths explíticos `feat(anime2): prepare hub otel override`. Prova: `git show --stat` só com os 3 paths.
+- [done] Commit com paths explícitos `feat(anime2): prepare hub otel override`. Prova: `git show --stat` só com os 3 paths.
+
+## Agent-chat stream proto2 (contrato 2026-12-10)
+
+- [done] Contrato definido em `docs/superpowers/specs/2026-12-10-agent-chat-stream-design.md` e fechamentos do builder-check aprovados (2026-12-10): `to` anotação, ids nunca reutilizados, conexão proto2 exclusiva por nome, ack após inbox durável, presence só proto2, gap→`since=0`, catch-up pós-lag sem erro, snapshot travado. Prova: spec com as 8 decisões; revisa "sem ack manual" só para proto2.
+- [done] Plano lado A (hub+CLI) em `docs/superpowers/plans/2026-12-10-agent-chat-stream-hub.md` (6 tasks) e lado B (host) em `~/projects/nrv-orch/docs/superpowers/plans/2026-12-10-agent-chat-stream-host.md` (4 tasks). Prova: self-review contra a spec sem gaps.
+- [done] Lado A — hub proto2 + `nrv chat stream` + `--to` + fixtures douradas. Prova: Tasks 1–6 abaixo `done`; suíte completa 646 passed / 0 failed em 64 blocos (`cargo test --no-fail-fast`, EXIT=0); fixtures validadas 57 frames / 0 divergências. Revisão final do branch com triagem dos minors deferidos ainda pendente (lista abaixo).
+- [pending] Lado B — host quente em `~/projects/nrv-orch`: consumo persistente, resume/ack/dedupe, wake da inbox. Prova: testes contra fake com fixtures douradas + run real com hub proto2.
+
+### Lado A — Task 1: sequência persistente por canal + tabela de cursores (lane `nervature-stream-a`)
+
+- [done] Step 1 — escrever `tests/agent_chat_stream_db.rs` com cinco casos: (a) insert após `delete_excess` esvaziar canal devolve id > máximo anterior; (b) `init` rodado três vezes com canal vazio não regressa high-water; (c) backfill semeia `high_water` de banco legado; (d) `set_ack`/`get_ack` round-trip por `(channel, name)` independente por nome e ausente = 0; (e) `oldest_id`/`last_id` em canal vazio = 0 (e não vazio = min/max). Prova: arquivo de teste criado, ANTES/DURANTE/DEPOIS com asserção positiva e negativa.
+- [done] Step 2 — RED: `cargo test --test agent_chat_stream_db` falhou antes da implementação com 21 erros E0599 (`last_id`, `oldest_id`, `get_ack`, `set_ack` ausentes) e `error: could not compile`. Prova: log em `/tmp/opencode/task1-red.log`, capturado antes de `src/db/agent_chat.rs` ganhar os métodos.
+- [done] Step 3 — implementado em `src/db/migration.rs`: `agent_chat_seq(channel PK, high_water)` e `agent_chat_cursors(channel, name, ack_id, updated_at)` (PK `(channel,name)`), backfill `SELECT channel, MAX(id) ... GROUP BY channel ON CONFLICT(channel) DO NOTHING`; em `src/db/agent_chat.rs`, `insert_message` incrementa `high_water` na transação existente e expõe `get_ack`/`set_ack`/`oldest_id`/`last_id`. Prova: diff revisado; `last_id` devolve o high-water (não MAX das linhas retidas), sequência é a única fonte do próximo id e a retenção não toca `agent_chat_seq`.
+- [done] Step 4 — GREEN focado: `cargo test --test agent_chat_stream_db --test agent_chat_db --test agent_chat_retention` → 5+3+4 PASS, 0 FAIL, EXIT=0; suíte completa `cargo test` → 614 passed / 0 failed, EXIT=0 na segunda execução (a primeira foi inválida: build concorrente removeu o binário de `pipelines_config` durante a corrida). Prova: `/tmp/opencode/task1-green.log` e `/tmp/opencode/task1-full2.log`.
+- [done] Step 5 — `git diff --check` EXIT=0, self-review do diff, commit `2be29c8` com os três paths do brief e a mensagem exata, relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/task-1-report.md` com Status DONE_WITH_CONCERNS. Prova: `git show --stat`. Concern registrado: outro processo escreveu/commitou os mesmos arquivos nesta worktree em paralelo; sem merge/push/deploy/build de imagem.
+
+### Lado A — Task 2: handshake proto2 — hello estendido, replay, synced (lane `nervature-stream-a`)
+
+- [done] Step 1 — escrever `tests/agent_chat_stream_ws.rs` (connect): proto2 com `since=2` recebe hello com snapshot, replay `id>2` crescente e `synced` com o mesmo `last_id`; canal vazio (`oldest_id=0`, `truncated=false`, `synced` imediato); convenções `id`/`from` (hello `id=last_id,from=<nome>`; synced `id=last_id,from="server"`; pong `id=<last_id do canal>`); `?token=` com header válido → 401; cliente v1 no mesmo canal não recebe frame proto2. Prova: arquivo criado com 5 testes de connect.
+- [done] Step 2 — testes de replay longo/truncado: 250 msgs com `since=0` chegam todas (sem teto de 200); `since` abaixo do retido com hub `max_msgs_per_channel: 5` → `hello.truncated=true` e `oldest_id` correto; ack gravado > `last_id` → truncado, sem `gap` em loop; `since > last_id` explícito → `error/gap` + close. Prova: 5 testes de replay/truncamento no mesmo arquivo (10 no total).
+- [done] Step 3 — RED: `cargo test --test agent_chat_stream_ws` → FAILED, 1 passed / 9 failed, EXIT=101; hello v1 sem `proto`/`since`/`oldest_id`/`truncated` e ausência de `synced`/replay por frame. Prova: `/tmp/opencode/task2-red.log`.
+- [done] Step 4 — implementado em `src/api_agent_chat.rs` (`proto`/`since` em `WsQuery`, `proto2_handshake` com snapshot + gap + truncamento, ramo proto2 no `get_ws`, live filtrado por posição da conexão, pong com `last_id` do canal) e `src/db/agent_chat.rs` (`replay_after` `id > after AND id <= up_to` ASC sem teto de 200). Truncation com sentinela (`oldest_id==0` com `last_id>0` e `since<last_id` → truncado) coberta por teste próprio. Prova: diff revisado; v1 mantém hello+array+pong idênticos.
+- [done] Step 5 — GREEN: `cargo test --test agent_chat_stream_ws` → 10 passed / 0 failed, EXIT=0; v1 `agent_chat_transports`+`agent_chat_hub`+`nrv_chat_wait` → 5+5+7 PASS, EXIT=0; suíte completa `cargo test` → 624 passed / 0 failed em 63 blocos, EXIT=0. Prova: `/tmp/opencode/task2-green.log`, `task2-v1.log`, `task2-full.log`.
+- [done] Step 6 — commit `feat(agent-chat): handshake proto2 com replay e synced` com os três paths do brief; relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/task-2-report.md`. Prova: `git show --stat`.
+
+- [done] Rodada 1 de fix (reviewer): truncamento derivado do próprio replay (`requested < last_id && (replay vazio || replay[0].id > requested+1)`) fecha a janela TOCTOU com `delete_excess`; `hello.since` passa a ser a posição efetiva (id anterior ao primeiro frame; `last_id` sem replay). Teste novo `proto2_retention_prune_during_handshake_is_declared_truncated` (atraso injetado só no canal `racesync` + poda no meio da janela) prova `truncated=true`, `since=6`, replay `[7,8]`. Achados 2/4/5 deferidos conforme o controller. Prova: 12/12 no arquivo proto2, v1 17/17, commit `b0a8c6d`.
+
+### Lado A — Task 3: frames `ack`, `msg` com `to`, presence proto2 e conexão exclusiva (lane `nervature-stream-a`)
+
+- [done] Step 1/2 — testes escritos no `tests/agent_chat_stream_ws.rs` (ack válido/regressivo/futuro e resume, `msg` com `to` inválido/não-string/válido, snapshot de presence sem o próprio, isolamento v1, `offline` rejeitado do cliente, ack ignorado em v1, duplicada que expulsa a anterior) e no `tests/agent_chat_hub.rs` (broadcast em ordem crescente de id sob publicação concorrente — follow-up do achado 2 da Task 2). Prova: 5 testes novos no disco.
+- [done] Step 3 — RED antes da implementação: `cargo test --test agent_chat_hub --test agent_chat_stream_ws` → `EXIT=101`, E0432/E0061/E0308 (seam, assinatura de `publish` e frames ausentes). Log `/tmp/opencode/task3-red.log`. RED comportamental do follow-up, já com implementação sem serialização: `concurrent_publish_broadcasts_in_ascending_id_order` → ids `[2, 1]`. Log `/tmp/opencode/task3-race-red.log`.
+- [done] Step 4 — `AgentChatHub::ack` centraliza a monotonicidade (`id <=` gravado ignorado, `id > last_id` → `invalid_ack` sem gravar); `publish` ganhou `to: Option<&str>` validado por `valid_token` antes da retenção/INSERT e persistido como `{"text","to"}`. Prova: testes de ack e `to` verdes.
+- [done] Step 5 — registry proto2 no `HubInner` (`Proto2Peer { state, tx, token }`, `Control::Kick` em mpsc cap. 1), snapshot pós-`synced` sem o próprio, kick da duplicada, remoção por token; `publish` mantém commit→broadcast sob lock por canal. Prova: presence/duplicada/ordem verdes.
+- [done] Step 6 — GREEN focado 16/16 (`agent_chat_stream_ws`) e 6/6 (`agent_chat_hub`); regressão v1 33/33 em 7 bins (`agent_chat_transports`, `agent_chat_hub`, `nrv_chat_wait`, `agent_chat_db`, `agent_chat_retention`, `agent_chat_regression`, `agent_chat_stream_db`); suíte completa `cargo test` → 631 passed / 0 failed, EXIT=0 (63 blocos). Logs `/tmp/opencode/task3-green3.log`, `/tmp/opencode/task3-v1.log`, `/tmp/opencode/task3-full.log`.
+- [done] Step 7 — commit `0e485e7` com `src/api_agent_chat.rs`, `src/agent_chat.rs`, `tests/agent_chat_stream_ws.rs` e os dois bins de teste tocados pela assinatura (`agent_chat_hub`, `agent_chat_retention`); relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/task-3-report.md`. Prova: `git show --stat` do commit; `git status` limpo exceto este TODO.
+
+### Lado A — Task 4: catch-up pós-lag proto2 (lane `nervature-stream-a`)
+
+- [done] Step 1/2 — testes no `tests/agent_chat_stream_ws.rs`: lag em live (rajada de 300 no `lagtest` com atraso injetado → catch-up do DB em ordem crescente, `synced` final, nenhum `limit_exceeded`); lag durante o replay inicial (rajada de 300 dentro da janela de 1500 ms do handshake `racesync`, publicada pelo escritor v1 → mesmo catch-up e `synced`); trecho podado pela retenção volta com `truncated=true` no `synced` final (hub de teste com `AgentChatConfig { max_msgs_per_channel: 5, .. }` poda 1..305 para 302..306). Atrasos injetados são estáticos do processo, então os dois testes de atraso de handshake dividem `HANDSHAKE_DELAY_LOCK` e os dois de lag dividem `LAG_DELAY_LOCK`.
+- [done] Step 3 — RED medido antes de tocar `src/api_agent_chat.rs`: `cargo test --test agent_chat_stream_ws proto2_lagged` → `EXIT=101`, 0 passed / 3 failed; as três falhas são o frame `error/limit_exceeded` ("assinante atrasado"). Log `/tmp/opencode/task4-red.log`.
+- [done] Step 4 — `Lagged` proto2: reler `(posição da conexão, last_id]` com `replay_after`, reemitir em ordem crescente e fechar com novo `synced`; repetir enquanto o high-water avançar; `truncated` derivado de `oldest_id` (`retention_gap`) e do primeiro id do replay (`replay_skips_gap`), regra única compartilhada com o handshake; v1 mantém `error/limit_exceeded`. Falha de DB na rodada vira `error/internal` sem `synced` falso.
+- [done] Step 5 — GREEN: `cargo test --test agent_chat_stream_ws` → 19 passed / 0 failed; os 3 testes de lag rodaram 5× isolados (3/3 em todas); `cargo test --test agent_chat_transports` (lagtest v1) → 5 passed / 0 failed; suíte completa `cargo test` → 634 passed / 0 failed em 63 blocos, EXIT=0. Logs `/tmp/opencode/task4-green.log`, `task4-full2.log`, RED em `task4-red.log`.
+- [done] Step 6 — commit `eb29f88` (`src/api_agent_chat.rs`, `tests/agent_chat_stream_ws.rs`) e commit `docs(todo)` com esta seção; relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/task-4-report.md`. Sem merge/push/deploy.
+- [done] Rodada 1 de fix (reviewer) — Important 1: catch-up em lotes de `CATCH_UP_BATCH_LIMIT` (64) com `replay_after_batch` (`LIMIT`), um lote por passo do `select!` e `synced` ao fim de cada lote; o live proto2 só entrega id contíguo (`sent+1`) e nunca avança `sent` sobre buraco (o DB cobre). Important 2: falha de releitura no catch-up marca `connection_truncated=true`, então o próximo `synced` declara a perda. Testes: `proto2_catch_up_is_batched_and_absorbs_publication_during_drain` (300 em um write + 100 durante o drenar → ≥5 lotes de ≤64, ids 6..405 em ordem, `synced` coerente) e `proto2_catch_up_db_failure_declares_loss_after_recovery` (`DROP`/`CREATE agent_chat_seq` → `error/internal` e `synced` final `truncated=true`). RED comportamental contra a implementação anterior: `esperava vários lotes de até 64: 2` e timeout sem reconciliação. GREEN: `agent_chat_stream_ws` 21/21 (3×), os 2 testes novos 5×, `agent_chat_transports` 5/5 e `agent_chat_stream_db` 5/5; commit `0739e24`.
+
+### Lado A — Task 5: CLI `chat stream` e `send --to` (lane `nervature-stream-a`)
+
+- [done] Step 1/2 — escritos `tests/nrv_chat_stream.rs` (hub real sob demanda: router da lib + SQLite temporário em porta efêmera; stream hello/replay/synced/msg como NDJSON; `--ack` grava cursor e nova conexão sem `--since` retoma; `send --to w1` persiste `payload.to`; `gap` → exit 4; close limpo → exit 0; `invalid_ack` → exit 4; canal inválido → 3; linha de ack inválida → 1; unit dos frames `msg`/`ack` e do parser). RED: `cargo test --test nrv_chat_stream` → `EXIT=101`, E0432 (`ack_frame`/`message_frame`/`parse_ack_line` ausentes), log `/tmp/opencode/task5-red.log`.
+- [done] Step 3 — `src/bin/nervature-cli.rs`: `ChatCommand::Stream { channel, name, since, ack }` e `Send --to`; conexão `proto=2[&since=]` via `connect_chat_proto2`, HTTP 400/401 do hub → exit 3; handshake com teto de 5 s e frame não-objeto → exit 1 (hub v1 não pendura); loop imprime o texto cru de cada frame (envelope de 6 chaves com `ts`, nunca `format_json`); thread stdin→WS só com `--ack`, EOF do stdin vira close limpo (drena até close, teto de 5 s) e `gap`/`invalid_ack` → 4. `src/nrv_chat.rs`: `message_frame(text,to)` (com `message_input` delegando), `ack_frame(id)` e `parse_ack_line(line)`.
+- [done] Step 4 — GREEN: `nrv_chat_stream` 10/10 em 3 execuções, `nrv_chat_wait` 4/4, `nrv_chat_contract` 6/6, `nrv_chat_e2e` 7/7; suíte completa `cargo test` → **646 passed / 0 failed** em 64 blocos, EXIT=0. `rustfmt --check` OK nos três arquivos tocados; logs `/tmp/opencode/task5-green-run{1,2,3}.log`, `task5-focused2.log`, `task5-full.log`.
+- [done] Step 5 — commit `0ea7577` `feat(cli): add chat stream proto2 and send --to` com `src/bin/nervature-cli.rs`, `src/nrv_chat.rs`, `tests/nrv_chat_stream.rs`; relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/task-5-report.md`. Sem merge/push/deploy.
+
+### Lado A — Task 6: fixtures douradas e gate final (lane `nervature-stream-a`)
+
+- [done] Step 1 — `docs/superpowers/specs/agent-chat-stream-fixtures.json` com as cinco sequências pedidas (connect limpo + variante de canal vazio, resume por ack, truncated + fronteira, gap, duplicate), o derivado do ack adiantado sem since (`ack_beyond_last_id`) e o cenário `presence`; 57 frames server→client, cada um com o envelope exato de seis chaves (`id, channel, from, ts, type, payload`) e as convenções `id`/`from` da spec. Os dois frames semente da spec (`synced` id 42 e `presence` id 43) aparecem literalmente no cenário `presence`. Conferência por script contra as asserções das Tasks 2–4 terminou `RESULT fixtures=PASS checks_failed=0 server_frames=57`, EXIT=0; nenhuma divergência encontrada e nenhum teste alterado (fixture corrigida, nunca o teste verde). Prova: `/tmp/opencode/task6-verify-fixtures.py`.
+- [done] Step 2 — gate medido: `PATH=/home/ravi/.cargo/bin:$PATH CARGO_TARGET_DIR=/home/ravi/projects/.worktrees/nervature-stream-a/target cargo test --no-fail-fast` → EXIT=0, 64 blocos, **646 passed / 0 failed** (log `/tmp/opencode/task6-full.log`). `cargo fmt --check` global → EXIT=1 por diffs pré-existentes fora dos arquivos desta task (7.126 linhas; nenhum path tocado pela Task 6 é Rust, então o gate de fmt dos arquivos tocados é vazio). `git diff --check` → EXIT=0.
+- [done] Step 3 — commit `docs(agent-chat): fixtures proto2 e TODO atualizado` com os dois paths explícitos; relatório em `.superpowers/sdd/2026-12-10-agent-chat-stream-hub/task-6-report.md`. Sem merge/push/deploy/build de imagem.
+
+### Pendências da revisão final do branch (minors deferidos no ledger — não corrigidos aqui)
+
+Triagem obrigatória antes de fechar o branch; cada item cita o local registrado no ledger. Achados 2 (ordem de broadcast) e 5 (isolamento de presence vácuo) da Task 2 foram resolvidos na Task 3 e não entram como pendência.
+
+- Task 1: asserção `oldest_id=0` no estado durante-esvaziado ausente no teste; backfill `DO NOTHING` não pinado com `high_water > MAX(id)`; upsert+SELECT onde `INSERT...RETURNING` basta; escritor concorrente na worktree (11:24–11:25) durante a Task 1 — lane do outro agente deveria ser só `nrv-orch-stream-b`, manter um escritor por worktree.
+- Task 2: `Query<WsQuery>` antes de `WsAuth` — `?token=&proto=abc` devolve 400 em vez de 401 (`src/api_agent_chat.rs:115,266-267`); teste da janela TOCTOU não pina `hello.oldest_id==1` (`tests/agent_chat_stream_ws.rs:458-461`); seam `set_proto2_handshake_delay_for_tests`/canal `racesync` vivem em produção (`src/api_agent_chat.rs:120-128,174-179`).
+- Task 3: `try_send` cap.1 em presence pode dropar frame (`src/agent_chat.rs:491`); timeout de 500 ms do Kick pode falhar em silêncio (`:367-369`); `publish_locks` sem poda (`:147,228-232`); ack get-then-set não atômico (`:450-464`); `"to": null` tratado como tipo errado (`src/api_agent_chat.rs:438-449`); cobertura de `idle`/ack igual watermark/valor de `presence.id`; `to` em cliente v1 é a única mudança observável; `max_connections_per_channel=1` impede expulsão na reconexão (`src/api_agent_chat.rs:280`).
+- Task 4: teste de replay inicial depende de 300 round-trips em 1500 ms; `error/internal` pós-lote válido; `sent=message.id` antes do `sink.send` no live (`src/api_agent_chat.rs:551`); reset de atraso estático fora de `panic`; locks de atraso só no binário de teste; convergência sob publicação sustentada acima de 64/passo não medida nem com kick explícito durante o drenar.
+- Task 5: `--json` no-op ausente no help; teto de 5 s do handshake classifica silêncio como exit 1; close limpo antes do `hello` devolve 0 sem frame; `println!` em pipe fechado → 101; drain pós-close tem timeout por frame (comentário diz total); testes com sleeps fixos e binário `timeout`; cliente não exige `payload.proto==2` no `hello` (teste cobre, implementação não).
 
 ## Regras das frentes
 
-- WS-only no chat de agentes: sem MCP, HTTP/SSE, `correlation_id` ou ack manual. `nrv chat join >> arquivo` é convenção do harness, não da CLI; `wait` é o caminho nativo do agente; `live` fica para humano com TTY.
+- WS-only no chat de agentes: sem MCP, HTTP/SSE, `correlation_id` ou ack manual no caminho `wait` (proto2 com ack é exceção definida na spec de 2026-12-10). `nrv chat join >> arquivo` é convenção do harness, não da CLI; `wait` é o caminho nativo do agente; `live` fica para humano com TTY.
 - mDNS: falha de runtime é aviso, nunca queda do hub; config inválida aborta com 3.
 - CI: nenhuma mudança em `src/`; nenhum workflow de release renomeado.
 - Prometheus: `/metrics` JSON inalterado; sem novas dependências, OTel ou mudança de DB.
@@ -243,3 +532,8 @@ Status medido na `main`. Cada frente teve spec, plano, executor por subagente e 
 - Imagem `nervature:local` rebuildada; `hub` e `anime2-hub` recriados um de cada vez com `--no-deps --force-recreate`, ambos `healthy` e com `/metrics/prometheus` 200.
 - Verificado nos três: `/health` 200 e `/metrics/prometheus` 200; `nrv chat ping` 0 ms no host; mesh sync `ok=true peers=1 namespaces=2` após o recreate.
 - Rollback disponível: `nervature-bin.bak` no host e imagem anterior identificada por digest no log do build. Sem push.
+
+## Ruling final (review do hub-as-backend)
+
+- Ruling — o check de `phases_ms.executor` no E2E deriva `expected` da mesma soma que compara; ele é fraco, mas a prova real é a contagem de exatamente um `nervature.executor.task` no DB e em `/spans` via `/run`. Aceitar o minor: o custo se errado é um check de fase redundante, não um trace duplicado.
+- Ruling — teste com nome antigo `..._executor_child_...` e checkbox de plano não atualizado são cosméticos; não bloqueiam o merge local.

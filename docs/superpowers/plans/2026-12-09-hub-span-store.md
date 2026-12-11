@@ -4,7 +4,7 @@
 
 **Goal:** armazenar spans técnicos no SQLite do hub e expor `/trace/<id>/spans`, `/trace/<id>/wide` e `POST /trace/spans/ingest`, sem backend externo.
 
-**Architecture:** `src/spanstore.rs` é dono único de `SpanRow`, escrita em batch e leitura; `src/otel.rs` troca o exporter OTLP por um exporter que empurra lotes para uma fila tokio; `src/api.rs` registra as rotas com `x-mesh-token`. O child span do executor é criado no lado do hub no ato do `docker run`.
+**Architecture:** `src/spanstore.rs` é dono único de `SpanRow`, escrita em batch e leitura; `src/otel.rs` troca o exporter OTLP por um exporter que empurra lotes para uma fila tokio; `src/api.rs` registra as rotas com `x-mesh-token`. O child span do executor é criado no lado do hub no ato do `docker run` — **ruling supersedido**: hoje o dono é o entrypoint do executor via `POST /trace/spans/ingest`.
 
 **Tech Stack:** Rust, axum 0.8, sqlx/sqlite, tokio, opentelemetry 0.33, tracing-opentelemetry 0.34.
 

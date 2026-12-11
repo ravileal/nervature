@@ -1,0 +1,82 @@
+# Topologia de teste isolada do hub como gateway. Nada de producao referenciado aqui.
+# O "<alvo>" do spec e o container observado: no teste e o alvo, cuja netns
+# compartilha o cliente que emite o request e o sidecar que injeta a rota /32.
+name: gateway-hub-test
+
+services:
+  hub:
+    image: python:3.12-alpine
+    container_name: gateway-hub
+    # Unico servico de proxy: NET_ADMIN para nftables e policy routing no netns.
+    cap_add:
+      - NET_ADMIN
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache nftables iproute2 >/dev/null 2>&1 && exec python3 -u /gateway/hub-proxy.py"
+    environment:
+      VIP: "${VIP:-10.99.0.100}"
+      HUB_IP: "${HUB_IP:-172.28.0.2}"
+      LISTEN_PORT: "18081"
+      ALVO_HOST: "${ALVO_IP:-172.28.0.4}"
+      ALVO_PORT: "8080"
+      INGEST_PORT: "18082"
+      MESH_TOKEN: "gateway-local-token"
+    volumes:
+      - ./:/gateway:ro
+    networks:
+      gateway-net:
+        ipv4_address: "${HUB_IP:-172.28.0.2}"
+    restart: "no"
+
+  alvo:
+    image: python:3.12-alpine
+    container_name: gateway-alvo
+    command: ["python3", "-u", "/gateway/target.py"]
+    environment:
+      TARGET_PORT: "8080"
+      TARGET_MARKER: "gateway-alvo-v1"
+    volumes:
+      - ./:/gateway:ro
+    networks:
+      gateway-net:
+        ipv4_address: "${ALVO_IP:-172.28.0.4}"
+    restart: "no"
+
+  # Cliente compartilha a netns do alvo observado: e o trafego que queremos desviar.
+  cliente:
+    image: python:3.12-alpine
+    container_name: gateway-cliente
+    network_mode: service:alvo
+    command: ["python3", "-c", "import time; time.sleep(100000)"]
+    restart: "no"
+
+  # Sidecar de injeção de rota: NET_ADMIN somente aqui e no hub.
+  route-init:
+    image: python:3.12-alpine
+    container_name: gateway-route-init
+    network_mode: service:alvo
+    cap_add:
+      - NET_ADMIN
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache iproute2 >/dev/null 2>&1 && exec sh /gateway/route-init.sh"
+    environment:
+      VIP: "${VIP:-10.99.0.100}"
+      HUB_IP: "${HUB_IP:-172.28.0.2}"
+      ROUTE_ENABLE: "${ROUTE_ENABLE:-1}"
+    volumes:
+      - ./:/gateway:ro
+    restart: "no"
+
+networks:
+  gateway-net:
+    name: gateway-net
+    driver: bridge
+    ipam:
+      config:
+        # Valores do spec por default; o teste pode usar outro /16 livre quando
+        # anime-sandbox-net ja ocupa 172.28.0.0/16 (nenhum container tocado).
+        - subnet: "${GATEWAY_SUBNET:-172.28.0.0/16}"
+          gateway: "${GATEWAY_GATEWAY:-172.28.0.1}"

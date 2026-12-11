@@ -1,4 +1,4 @@
-//! Task 3 — `POST /trace/spans/ingest` e child span do executor criado no hub.
+//! Task 3 — `POST /trace/spans/ingest`; dono do span do executor é o executor, não o hub.
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -7,10 +7,8 @@ use nervature::cache::SubscriberCache;
 use nervature::db;
 use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig, ExecutorLimits};
 use nervature::mesh;
-use nervature::otel::{
-    configure, enabled, executor_child_span, spans_dropped_unsampled_total, spans_writer_active,
-};
-use nervature::spanstore::{is_valid_span_id, SpanStore};
+use nervature::otel::{configure, enabled, spans_writer_active};
+use nervature::spanstore::SpanStore;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::sync::Arc;
@@ -171,10 +169,6 @@ async fn ingest_and_executor_child_cover_all_states() {
         0,
         "desligado criou tabela"
     );
-    assert!(
-        executor_child_span(&format!("00-{TRACE}-{SPAN_A}-01")).is_none(),
-        "desligado não pode criar filho"
-    );
     let (status, _) = post(&app, payload(vec![span(SPAN_A)]), false).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -191,13 +185,26 @@ async fn ingest_and_executor_child_cover_all_states() {
         tokio::task::yield_now().await;
     }
 
-    // F4: exercitar o wiring real de `run_command`, não helper + insert direto.
+    // F4: o dono de `nervature.executor.task` é o executor, não o hub. O caminho real
+    // `/run` deve propagar TRACEPARENT e NÃO gravar o span do executor — nem no sucesso,
+    // nem na falha. ANTES: zero linhas. DURANTE/DEPOIS: zero linhas após cada run.
     std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin");
     let run_app = api::router(state_with_local_executor(pool.clone()));
-    let started = std::time::Instant::now();
+    let executor_rows = || async {
+        if table_count(&pool, "spans").await == 0 {
+            return 0;
+        }
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM spans WHERE name = 'nervature.executor.task'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("contagem de spans do executor")
+    };
+    assert_eq!(executor_rows().await, 0, "ANTES já havia span do executor");
+
     let (status, run_body) = post_run(&run_app, "env").await;
     assert_eq!(status, StatusCode::OK, "run falhou: {run_body}");
-    eprintln!("run_command + child insert: {:?}", started.elapsed());
     let stdout = json(&run_body)["stdout"]
         .as_str()
         .expect("stdout do /run")
@@ -209,44 +216,19 @@ async fn ingest_and_executor_child_cover_all_states() {
     let parts: Vec<&str> = traceparent.split('-').collect();
     assert_eq!(parts.len(), 4);
     assert_eq!(parts[3], "01", "sampler 1.0 deve marcar amostrado");
-    let child_store = SpanStore::new(pool.clone());
-    let child_rows = child_store
-        .by_trace_id(parts[1])
-        .await
-        .expect("leitura do child do run");
-    let child_row = child_rows
-        .iter()
-        .find(|row| row.name == "nervature.executor.task")
-        .expect("run_command não gravou o child span");
-    assert_eq!(child_row.trace_id, parts[1]);
-    assert_eq!(child_row.parent_span_id.as_deref(), Some(parts[2]));
-    assert_ne!(child_row.span_id, parts[2]);
-    assert!(child_row.duration_ns > 0, "child sem duração medida");
     assert_eq!(
-        child_row.status, "ok",
-        "child não reflete o resultado do run"
+        executor_rows().await,
+        0,
+        "DURANTE: o hub gravou span do executor no `/run` (dono é o executor)"
     );
 
-    // Falha do executor precisa chegar ao child (e ao wide) como status/error.message.
     let (status, failed_body) = post_run(&run_app, "false").await;
     assert_eq!(status, StatusCode::OK, "run falhou: {failed_body}");
-    // `false` não imprime stdout; localizar o child pelo status gravado.
-    let failed_rows: Vec<_> = sqlx::query_as::<_, nervature::spanstore::SpanRow>(
-        "SELECT trace_id, span_id, parent_span_id, name, start_ns, duration_ns, \
-         status, attributes_json, service, created_at FROM spans \
-         WHERE name = 'nervature.executor.task' AND status = 'error'",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("leitura do child com falha");
-    let failed_child = failed_rows.first().expect("child do run com falha");
-    assert_eq!(failed_child.status, "error");
-    assert!(
-        failed_child.attributes_json.contains("error.message"),
-        "mensagem de erro ausente: {}",
-        failed_child.attributes_json
+    assert_eq!(
+        executor_rows().await,
+        0,
+        "DEPOIS: o hub gravou span do executor no `/run` com falha"
     );
-    assert!(failed_child.duration_ns > 0);
 
     let (status, body) = post(&app, payload(vec![span(SPAN_A), span(SPAN_B)]), true).await;
     assert_eq!(status, StatusCode::ACCEPTED, "lote válido: {body}");
@@ -318,32 +300,10 @@ async fn ingest_and_executor_child_cover_all_states() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(span_count(&pool).await, 2, "sem token gravou linha");
 
-    // Child span do executor: mesmo trace_id, pai recebido, span_id novo; 00 não gera.
-    let child = executor_child_span(&format!("00-{TRACE}-{SPAN_A}-01")).expect("filho amostrado");
-    assert_eq!(child.trace_id, TRACE);
-    assert_eq!(child.parent_span_id.as_deref(), Some(SPAN_A));
-    assert_ne!(child.span_id, SPAN_A);
-    assert!(is_valid_span_id(&child.span_id));
-    assert_eq!(child.name, "nervature.executor.task");
-    assert_eq!(child.status, "unset");
-    assert_eq!(child.service, "nervature");
-
-    let unsampled_before = spans_dropped_unsampled_total();
-    assert!(executor_child_span(&format!("00-{TRACE}-{SPAN_A}-00")).is_none());
-    assert_eq!(spans_dropped_unsampled_total(), unsampled_before + 1);
-    assert!(executor_child_span("traceparent malformado").is_none());
-    assert_eq!(
-        spans_dropped_unsampled_total(),
-        unsampled_before + 1,
-        "malformado não conta como não amostrado"
-    );
-
-    store
-        .insert_batch(vec![child])
-        .await
-        .expect("gravação direta do filho");
+    // Dono único: o hub não expõe helper de criação do span do executor. Toda linha
+    // `nervature.executor.task` deste trace veio do ingest do entrypoint (2 acima).
     let rows = store.by_trace_id(TRACE).await.expect("leitura final");
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 2);
     assert!(rows
         .iter()
         .any(|row| row.parent_span_id.as_deref() == Some(SPAN_A)));

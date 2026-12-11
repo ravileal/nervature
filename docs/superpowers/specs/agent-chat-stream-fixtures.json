@@ -1,0 +1,725 @@
+{
+  "contract": "agent-chat stream proto2",
+  "spec": "docs/superpowers/specs/2026-12-10-agent-chat-stream-design.md",
+  "description": "Sequências canônicas server→client (e os frames client→server que as produzem) derivadas do contrato proto2. Todo frame server→client tem exatamente o envelope de seis chaves. Os cenários de contrato usam os mesmos canais/nomes/ids dos testes de integração das Tasks 2-4 para que a conferência fixture↔teste seja direta; a exceção é o cenário `presence`, que usa os valores das sementes da spec (canal `c`, peers `w1`/`w2`, ids 42/43).",
+  "envelope_keys": ["id", "channel", "from", "ts", "type", "payload"],
+  "conventions": {
+    "hello": "id = last_id do snapshot; from = nome da conexão; payload = {proto, last_id, since, oldest_id, truncated}",
+    "synced": "id = last_id do snapshot; from = \"server\"; payload = {last_id, truncated}",
+    "presence": "id = last_id do canal no momento da emissão; from = nome do sujeito; payload = {name, state}",
+    "pong": "id = last_id do canal no momento do ping; from = nome da conexão; payload = {ok: true}",
+    "error": "id = 0; from = nome da conexão; payload = {error, message}",
+    "msg": "id = id persistido; from = nome do publicador; payload = {text} ou {text, to}",
+    "history_v1": "array puro logo após o hello, somente clientes v1; proto2 nunca envia history"
+  },
+  "spec_seed_frames": [
+    {
+      "id": 42,
+      "channel": "c",
+      "from": "server",
+      "ts": "2026-12-10T10:00:42Z",
+      "type": "synced",
+      "payload": {"last_id": 42, "truncated": false}
+    },
+    {
+      "id": 43,
+      "channel": "c",
+      "from": "w1",
+      "ts": "2026-12-10T10:00:43Z",
+      "type": "presence",
+      "payload": {"name": "w1", "state": "busy"}
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "clean_connect",
+      "description": "Conexão sem perda: hello com snapshot, replay de id > since em ordem crescente, synced com o mesmo snapshot e live em seguida. Variante de canal vazio sincroniza imediatamente.",
+      "test_reference": "tests/agent_chat_stream_ws.rs::proto2_since_replays_after_the_cursor_then_streams_live, ::proto2_empty_channel_syncs_immediately_without_replay",
+      "sequences": [
+        {
+          "name": "with_backlog",
+          "request": "GET /agent-chat/geral/ws?name=agent&proto=2&since=2",
+          "setup": {
+            "channel": "geral",
+            "retained_messages": [
+              {"id": 1, "from": "seed", "payload": {"text": "m1"}},
+              {"id": 2, "from": "seed", "payload": {"text": "m2"}},
+              {"id": 3, "from": "seed", "payload": {"text": "m3"}},
+              {"id": 4, "from": "seed", "payload": {"text": "m4"}},
+              {"id": 5, "from": "seed", "payload": {"text": "m5"}}
+            ]
+          },
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 5,
+                "channel": "geral",
+                "from": "agent",
+                "ts": "2026-12-10T10:00:05Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 5, "since": 2, "oldest_id": 1, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 3,
+                "channel": "geral",
+                "from": "seed",
+                "ts": "2026-12-10T10:00:03Z",
+                "type": "msg",
+                "payload": {"text": "m3"}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 4,
+                "channel": "geral",
+                "from": "seed",
+                "ts": "2026-12-10T10:00:04Z",
+                "type": "msg",
+                "payload": {"text": "m4"}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 5,
+                "channel": "geral",
+                "from": "seed",
+                "ts": "2026-12-10T10:00:05Z",
+                "type": "msg",
+                "payload": {"text": "m5"}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 5,
+                "channel": "geral",
+                "from": "server",
+                "ts": "2026-12-10T10:00:05Z",
+                "type": "synced",
+                "payload": {"last_id": 5, "truncated": false}
+              }
+            },
+            {
+              "direction": "client_to_server",
+              "frame": {"type": "msg", "text": "live"}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 6,
+                "channel": "geral",
+                "from": "agent",
+                "ts": "2026-12-10T10:00:06Z",
+                "type": "msg",
+                "payload": {"text": "live"}
+              }
+            }
+          ]
+        },
+        {
+          "name": "empty_channel",
+          "request": "GET /agent-chat/vazio/ws?name=agent&proto=2",
+          "setup": {"channel": "vazio", "retained_messages": []},
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 0,
+                "channel": "vazio",
+                "from": "agent",
+                "ts": "2026-12-10T10:00:00Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 0, "since": 0, "oldest_id": 0, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 0,
+                "channel": "vazio",
+                "from": "server",
+                "ts": "2026-12-10T10:00:00Z",
+                "type": "synced",
+                "payload": {"last_id": 0, "truncated": false}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "resume_by_ack",
+      "description": "Resume por ack: ack confirma até o id no canal/nome, é monotônico e não apaga mensagem. Nova conexão sem since retoma do ack gravado; ack futuro vira error/invalid_ack sem alterar o watermark.",
+      "test_reference": "tests/agent_chat_stream_ws.rs::proto2_ack_is_monotonic_and_resumes_next_connection",
+      "sequences": [
+        {
+          "name": "first_connection_reads_backlog",
+          "request": "GET /agent-chat/ack-frame/ws?name=agent&proto=2&since=0",
+          "setup": {
+            "channel": "ack-frame",
+            "retained_messages": [
+              {"id": 1, "from": "seed", "payload": {"text": "m1"}},
+              {"id": 2, "from": "seed", "payload": {"text": "m2"}},
+              {"id": 3, "from": "seed", "payload": {"text": "m3"}},
+              {"id": 4, "from": "seed", "payload": {"text": "m4"}},
+              {"id": 5, "from": "seed", "payload": {"text": "m5"}},
+              {"id": 6, "from": "seed", "payload": {"text": "m6"}}
+            ]
+          },
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 6,
+                "channel": "ack-frame",
+                "from": "agent",
+                "ts": "2026-12-10T10:00:06Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 6, "since": 0, "oldest_id": 1, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 1, "channel": "ack-frame", "from": "seed", "ts": "2026-12-10T10:00:01Z", "type": "msg", "payload": {"text": "m1"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 2, "channel": "ack-frame", "from": "seed", "ts": "2026-12-10T10:00:02Z", "type": "msg", "payload": {"text": "m2"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 3, "channel": "ack-frame", "from": "seed", "ts": "2026-12-10T10:00:03Z", "type": "msg", "payload": {"text": "m3"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 4, "channel": "ack-frame", "from": "seed", "ts": "2026-12-10T10:00:04Z", "type": "msg", "payload": {"text": "m4"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 5, "channel": "ack-frame", "from": "seed", "ts": "2026-12-10T10:00:05Z", "type": "msg", "payload": {"text": "m5"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 6, "channel": "ack-frame", "from": "seed", "ts": "2026-12-10T10:00:06Z", "type": "msg", "payload": {"text": "m6"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 6,
+                "channel": "ack-frame",
+                "from": "server",
+                "ts": "2026-12-10T10:00:06Z",
+                "type": "synced",
+                "payload": {"last_id": 6, "truncated": false}
+              }
+            },
+            {"direction": "client_to_server", "frame": {"type": "ack", "id": 4}},
+            {"direction": "client_to_server", "frame": {"type": "ping"}},
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 6,
+                "channel": "ack-frame",
+                "from": "agent",
+                "ts": "2026-12-10T10:00:06Z",
+                "type": "pong",
+                "payload": {"ok": true}
+              }
+            },
+            {"direction": "client_to_server", "frame": {"type": "ack", "id": 2}},
+            {"direction": "client_to_server", "frame": {"type": "ack", "id": 99}},
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 0,
+                "channel": "ack-frame",
+                "from": "agent",
+                "ts": "2026-12-10T10:00:07Z",
+                "type": "error",
+                "payload": {"error": "invalid_ack", "message": "ack 99 passa o last_id 6 do canal"}
+              }
+            }
+          ]
+        },
+        {
+          "name": "reconnect_without_since_resumes_from_ack",
+          "request": "GET /agent-chat/ack-frame/ws?name=agent&proto=2",
+          "setup": {"channel": "ack-frame", "stored_ack": 4, "last_id": 6},
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 6,
+                "channel": "ack-frame",
+                "from": "agent",
+                "ts": "2026-12-10T10:00:08Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 6, "since": 4, "oldest_id": 1, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 5, "channel": "ack-frame", "from": "seed", "ts": "2026-12-10T10:00:05Z", "type": "msg", "payload": {"text": "m5"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 6, "channel": "ack-frame", "from": "seed", "ts": "2026-12-10T10:00:06Z", "type": "msg", "payload": {"text": "m6"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 6,
+                "channel": "ack-frame",
+                "from": "server",
+                "ts": "2026-12-10T10:00:08Z",
+                "type": "synced",
+                "payload": {"last_id": 6, "truncated": false}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "truncated",
+      "description": "Since anterior ao id retido mais antigo: replay do retido em diante com truncated=true no hello e no synced. A posição efetiva do hello é o id imediatamente anterior ao primeiro frame do replay; na fronteira (since = oldest_id - 1) não há perda e truncated=false.",
+      "test_reference": "tests/agent_chat_stream_ws.rs::proto2_since_before_retained_oldest_is_truncated",
+      "sequences": [
+        {
+          "name": "retention_gap",
+          "request": "GET /agent-chat/podado/ws?name=agent&proto=2&since=0",
+          "setup": {
+            "channel": "podado",
+            "retention_cap": 5,
+            "last_id": 8,
+            "oldest_id": 4,
+            "retained_messages": [
+              {"id": 4, "from": "seed", "payload": {"text": "m4"}},
+              {"id": 5, "from": "seed", "payload": {"text": "m5"}},
+              {"id": 6, "from": "seed", "payload": {"text": "m6"}},
+              {"id": 7, "from": "seed", "payload": {"text": "m7"}},
+              {"id": 8, "from": "seed", "payload": {"text": "m8"}}
+            ]
+          },
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 8,
+                "channel": "podado",
+                "from": "agent",
+                "ts": "2026-12-10T10:01:00Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 8, "since": 3, "oldest_id": 4, "truncated": true}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 4, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:04Z", "type": "msg", "payload": {"text": "m4"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 5, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:05Z", "type": "msg", "payload": {"text": "m5"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 6, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:06Z", "type": "msg", "payload": {"text": "m6"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 7, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:07Z", "type": "msg", "payload": {"text": "m7"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 8, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:08Z", "type": "msg", "payload": {"text": "m8"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 8,
+                "channel": "podado",
+                "from": "server",
+                "ts": "2026-12-10T10:01:00Z",
+                "type": "synced",
+                "payload": {"last_id": 8, "truncated": true}
+              }
+            }
+          ]
+        },
+        {
+          "name": "boundary_is_not_truncated",
+          "request": "GET /agent-chat/podado/ws?name=agent&proto=2&since=3",
+          "setup": {"channel": "podado", "retention_cap": 5, "last_id": 8, "oldest_id": 4},
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 8,
+                "channel": "podado",
+                "from": "agent",
+                "ts": "2026-12-10T10:01:01Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 8, "since": 3, "oldest_id": 4, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 4, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:04Z", "type": "msg", "payload": {"text": "m4"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 5, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:05Z", "type": "msg", "payload": {"text": "m5"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 6, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:06Z", "type": "msg", "payload": {"text": "m6"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 7, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:07Z", "type": "msg", "payload": {"text": "m7"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 8, "channel": "podado", "from": "seed", "ts": "2026-12-10T10:00:08Z", "type": "msg", "payload": {"text": "m8"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 8,
+                "channel": "podado",
+                "from": "server",
+                "ts": "2026-12-10T10:01:01Z",
+                "type": "synced",
+                "payload": {"last_id": 8, "truncated": false}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "ack_beyond_last_id",
+      "description": "Ack gravado maior que o last_id do canal, conexão SEM since: replay do retido mais antigo em diante com truncated=true no hello e no synced. Nunca vira gap em loop; a conexão continua viva e responde ao ping.",
+      "test_reference": "tests/agent_chat_stream_ws.rs::proto2_stored_ack_beyond_last_id_truncates_instead_of_gap_looping; spec §Conexão, linha 'ack gravado maior que last_id (sem since)'",
+      "sequences": [
+        {
+          "name": "stored_ack_ahead_of_high_water",
+          "request": "GET /agent-chat/ack-futuro/ws?name=agent&proto=2",
+          "setup": {
+            "channel": "ack-futuro",
+            "retention_cap": 5,
+            "stored_ack": 99,
+            "last_id": 8,
+            "oldest_id": 4,
+            "retained_messages": [
+              {"id": 4, "from": "seed", "payload": {"text": "m4"}},
+              {"id": 5, "from": "seed", "payload": {"text": "m5"}},
+              {"id": 6, "from": "seed", "payload": {"text": "m6"}},
+              {"id": 7, "from": "seed", "payload": {"text": "m7"}},
+              {"id": 8, "from": "seed", "payload": {"text": "m8"}}
+            ]
+          },
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 8,
+                "channel": "ack-futuro",
+                "from": "agent",
+                "ts": "2026-12-10T10:02:30Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 8, "since": 3, "oldest_id": 4, "truncated": true}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 4, "channel": "ack-futuro", "from": "seed", "ts": "2026-12-10T10:00:04Z", "type": "msg", "payload": {"text": "m4"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 5, "channel": "ack-futuro", "from": "seed", "ts": "2026-12-10T10:00:05Z", "type": "msg", "payload": {"text": "m5"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 6, "channel": "ack-futuro", "from": "seed", "ts": "2026-12-10T10:00:06Z", "type": "msg", "payload": {"text": "m6"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 7, "channel": "ack-futuro", "from": "seed", "ts": "2026-12-10T10:00:07Z", "type": "msg", "payload": {"text": "m7"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {"id": 8, "channel": "ack-futuro", "from": "seed", "ts": "2026-12-10T10:00:08Z", "type": "msg", "payload": {"text": "m8"}}
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 8,
+                "channel": "ack-futuro",
+                "from": "server",
+                "ts": "2026-12-10T10:02:30Z",
+                "type": "synced",
+                "payload": {"last_id": 8, "truncated": true}
+              }
+            },
+            {"direction": "client_to_server", "frame": {"type": "ping"}},
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 8,
+                "channel": "ack-futuro",
+                "from": "agent",
+                "ts": "2026-12-10T10:02:31Z",
+                "type": "pong",
+                "payload": {"ok": true}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "gap",
+      "description": "Since explícito maior que o last_id do canal: frame error/gap (id=0, from=nome da conexão), seguido de close. Nunca vem hello, replay ou synced. Ack gravado adiantado sem since não segue este caminho (vira truncated, sem loop de gap).",
+      "test_reference": "tests/agent_chat_stream_ws.rs::proto2_explicit_since_beyond_last_id_errors_gap_and_closes",
+      "sequences": [
+        {
+          "name": "explicit_since_beyond_last_id",
+          "request": "GET /agent-chat/gap/ws?name=agent&proto=2&since=10",
+          "setup": {
+            "channel": "gap",
+            "last_id": 3,
+            "retained_messages": [
+              {"id": 1, "from": "seed", "payload": {"text": "m1"}},
+              {"id": 2, "from": "seed", "payload": {"text": "m2"}},
+              {"id": 3, "from": "seed", "payload": {"text": "m3"}}
+            ]
+          },
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 0,
+                "channel": "gap",
+                "from": "agent",
+                "ts": "2026-12-10T10:02:00Z",
+                "type": "error",
+                "payload": {"error": "gap", "message": "since maior que o last_id do canal"}
+              }
+            },
+            {"direction": "server_to_client", "control": "close", "note": "close imediato após o error; cliente trata como exit 4"}
+          ]
+        }
+      ]
+    },
+    {
+      "name": "duplicate",
+      "description": "No máximo uma conexão proto2 por (channel, name). A nova conexão tem prioridade: a anterior recebe error/duplicate_connection e é fechada; a nova sincroniza normalmente e continua recebendo presence dos demais peers. Conexões v1 não participam da exclusividade.",
+      "test_reference": "tests/agent_chat_stream_ws.rs::proto2_duplicate_connection_kicks_previous_and_keeps_new",
+      "sequences": [
+        {
+          "name": "first_connection",
+          "request": "GET /agent-chat/exclusivo/ws?name=agent&proto=2&since=1",
+          "setup": {"channel": "exclusivo", "last_id": 1},
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 1,
+                "channel": "exclusivo",
+                "from": "agent",
+                "ts": "2026-12-10T10:03:00Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 1, "since": 1, "oldest_id": 1, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 1,
+                "channel": "exclusivo",
+                "from": "server",
+                "ts": "2026-12-10T10:03:00Z",
+                "type": "synced",
+                "payload": {"last_id": 1, "truncated": false}
+              }
+            }
+          ]
+        },
+        {
+          "name": "second_connection_kicks_first",
+          "request": "GET /agent-chat/exclusivo/ws?name=agent&proto=2&since=1",
+          "frames_first_connection": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 0,
+                "channel": "exclusivo",
+                "from": "agent",
+                "ts": "2026-12-10T10:03:01Z",
+                "type": "error",
+                "payload": {"error": "duplicate_connection", "message": "outra conexão proto2 assumiu este nome"}
+              }
+            },
+            {"direction": "server_to_client", "control": "close", "note": "servidor fecha a conexão anterior"}
+          ],
+          "frames_new_connection": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 1,
+                "channel": "exclusivo",
+                "from": "agent",
+                "ts": "2026-12-10T10:03:01Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 1, "since": 1, "oldest_id": 1, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 1,
+                "channel": "exclusivo",
+                "from": "server",
+                "ts": "2026-12-10T10:03:01Z",
+                "type": "synced",
+                "payload": {"last_id": 1, "truncated": false}
+              }
+            }
+          ]
+        },
+        {
+          "name": "new_connection_sees_peer_presence",
+          "description": "Um terceiro peer proto2 (gamma) conecta: a conexão que ficou com o nome agent recebe presence online de gamma; o snapshot de gamma não inclui ele próprio.",
+          "request_peer": "GET /agent-chat/exclusivo/ws?name=gamma&proto=2&since=1",
+          "frames_to_second_connection": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 1,
+                "channel": "exclusivo",
+                "from": "gamma",
+                "ts": "2026-12-10T10:03:02Z",
+                "type": "presence",
+                "payload": {"name": "gamma", "state": "online"}
+              }
+            }
+          ],
+          "frames_to_peer_after_synced": [
+            {
+              "direction": "server_to_client",
+              "frame": {
+                "id": 1,
+                "channel": "exclusivo",
+                "from": "agent",
+                "ts": "2026-12-10T10:03:02Z",
+                "type": "presence",
+                "payload": {"name": "agent", "state": "online"}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "presence",
+      "description": "Presence é só proto2. A conexão w2 recebe hello/synced e, após o synced, um snapshot presence de cada peer proto2 já conectado (aqui w1 online), excluindo o próprio. Depois w1 declara busy e w2 recebe o frame; o próprio w1 não recebe eco. Connect gera online, disconnect gera offline. Os dois frames semente da spec (synced id 42 e presence busy id 43) aparecem literalmente, emitidos para o socket w2.",
+      "test_reference": "tests/agent_chat_stream_ws.rs::proto2_presence_snapshot_is_proto2_only_and_excludes_self; seeds da spec §Frames server→client novos",
+      "sequences": [
+        {
+          "name": "snapshot_then_state_change",
+          "sockets": {
+            "w2": "conexão que abre o WS e recebe todo frame server→client desta sequência",
+            "w1": "peer proto2 já conectado; envia o frame client→server de mudança de estado"
+          },
+          "setup": {"channel": "c", "last_id": 42, "presence": {"w1": "online"}},
+          "frames": [
+            {
+              "direction": "server_to_client",
+              "socket": "w2",
+              "frame": {
+                "id": 42,
+                "channel": "c",
+                "from": "w2",
+                "ts": "2026-12-10T10:00:42Z",
+                "type": "hello",
+                "payload": {"proto": 2, "last_id": 42, "since": 42, "oldest_id": 1, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "socket": "w2",
+              "frame": {
+                "id": 42,
+                "channel": "c",
+                "from": "server",
+                "ts": "2026-12-10T10:00:42Z",
+                "type": "synced",
+                "payload": {"last_id": 42, "truncated": false}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "socket": "w2",
+              "note": "snapshot pós-synced do peer w1; não inclui o próprio w2",
+              "frame": {
+                "id": 42,
+                "channel": "c",
+                "from": "w1",
+                "ts": "2026-12-10T10:00:42Z",
+                "type": "presence",
+                "payload": {"name": "w1", "state": "online"}
+              }
+            },
+            {
+              "direction": "server_to_client",
+              "socket": "w2",
+              "frame": {
+                "id": 43,
+                "channel": "c",
+                "from": "manager-x",
+                "ts": "2026-12-10T10:00:43Z",
+                "type": "msg",
+                "payload": {"text": "frente pronta"}
+              }
+            },
+            {
+              "direction": "client_to_server",
+              "socket": "w1",
+              "frame": {"type": "presence", "state": "busy"}
+            },
+            {
+              "direction": "server_to_client",
+              "socket": "w2",
+              "frame": {
+                "id": 43,
+                "channel": "c",
+                "from": "w1",
+                "ts": "2026-12-10T10:00:43Z",
+                "type": "presence",
+                "payload": {"name": "w1", "state": "busy"}
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "client_frames": [
+    {"type": "msg", "text": "para manager-x: frente pronta", "to": "manager-x"},
+    {"type": "ack", "id": 42},
+    {"type": "presence", "state": "busy"},
+    {"type": "ping"}
+  ],
+  "error_codes": {
+    "v1_existing": ["invalid_name", "invalid_channel", "invalid_message", "limit_exceeded", "internal"],
+    "proto2_new": ["gap", "invalid_ack", "duplicate_connection"],
+    "payload": "{error, message}"
+  }
+}

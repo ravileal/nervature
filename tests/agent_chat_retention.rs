@@ -31,7 +31,7 @@ async fn overflowing_channel_a_does_not_prune_channel_b() {
             .expect("seed B");
     }
     let hub = AgentChatHub::new_with_config(store.clone(), AgentChatConfig::default());
-    hub.publish("a", "agent", "nova").await.expect("publish");
+    hub.publish("a", "agent", "nova", None).await.expect("publish");
 
     assert_eq!(store.count_messages("a").await.expect("count A"), DEFAULT_MAX_MSGS);
     assert_eq!(store.count_messages("b").await.expect("count B"), 3, "canal B não pode ser podado");

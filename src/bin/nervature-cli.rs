@@ -5,8 +5,8 @@ use axum::http::HeaderValue;
 use clap::{CommandFactory, Parser, Subcommand};
 use futures_util::{SinkExt, Stream, StreamExt};
 use nervature::nrv_chat::{
-    channel_endpoint, first_object, message_input, parse_message as parse_chat_message,
-    should_emit, url_encode,
+    ack_frame, channel_endpoint, first_object, message_frame, parse_ack_line,
+    parse_message as parse_chat_message, should_emit, url_encode,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::time::Duration as StdDuration;
@@ -430,6 +430,21 @@ enum ChatCommand {
         name: String,
         #[arg(long)]
         text: String,
+        /// Anotação opcional `to` (não é roteamento; o hub entrega a todos)
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Escuta proto2 e imprime cada frame server→client como linha NDJSON
+    Stream {
+        channel: String,
+        #[arg(long)]
+        name: String,
+        /// Cursor explícito; ausente retoma do ack gravado para (canal, nome)
+        #[arg(long)]
+        since: Option<i64>,
+        /// Lê linhas {"type":"ack","id":N} do stdin e as repassa ao hub
+        #[arg(long)]
+        ack: bool,
     },
     /// Publica [presenca] (sem lease/TTL)
     Announce {
@@ -532,6 +547,42 @@ fn chat_error(code: i32, message: impl Into<String>) -> CliError {
 }
 
 /// Token apenas por header — nunca em query, stdout ou logs.
+async fn connect_socket(
+    url: &str,
+    token: Option<&str>,
+    config_status_as_three: bool,
+) -> Result<ChatSocket, CliError> {
+    let mut request = url
+        .into_client_request()
+        .map_err(|err| chat_error(1, format!("invalid ws url: {err}")))?;
+    if let Some(secret) = token {
+        let header = HeaderValue::from_str(secret)
+            .map_err(|err| chat_error(1, format!("invalid token header: {err}")))?;
+        request.headers_mut().insert("x-mesh-token", header);
+    }
+    let (socket, _) = connect_async(request).await.map_err(|err| {
+        // Recusa de handshake HTTP (nome/canal/token inválidos) é config, não rede.
+        if config_status_as_three {
+            if let tokio_tungstenite::tungstenite::Error::Http(response) = &err {
+                if matches!(
+                    response.status(),
+                    axum::http::StatusCode::BAD_REQUEST | axum::http::StatusCode::UNAUTHORIZED
+                ) {
+                    return chat_error(
+                        3,
+                        format!(
+                            "config inválida: hub recusou a conexão (HTTP {})",
+                            response.status()
+                        ),
+                    );
+                }
+            }
+        }
+        chat_error(4, format!("websocket error: {err}"))
+    })?;
+    Ok(socket)
+}
+
 async fn connect_chat(
     base: &str,
     token: Option<&str>,
@@ -543,18 +594,27 @@ async fn connect_chat(
         channel_endpoint(base, channel),
         url_encode(name)
     );
-    let mut request = url
-        .into_client_request()
-        .map_err(|err| chat_error(1, format!("invalid ws url: {err}")))?;
-    if let Some(secret) = token {
-        let header = HeaderValue::from_str(secret)
-            .map_err(|err| chat_error(1, format!("invalid token header: {err}")))?;
-        request.headers_mut().insert("x-mesh-token", header);
+    connect_socket(&url, token, false).await
+}
+
+/// Conexão proto2: `proto=2` opt-in e `since` só quando informado (ausente
+/// resolve para o ack gravado no hub).
+async fn connect_chat_proto2(
+    base: &str,
+    token: Option<&str>,
+    channel: &str,
+    name: &str,
+    since: Option<i64>,
+) -> Result<ChatSocket, CliError> {
+    let mut url = format!(
+        "{}?name={}&proto=2",
+        channel_endpoint(base, channel),
+        url_encode(name)
+    );
+    if let Some(since) = since {
+        url.push_str(&format!("&since={since}"));
     }
-    let (socket, _) = connect_async(request)
-        .await
-        .map_err(|err| chat_error(4, format!("websocket error: {err}")))?;
-    Ok(socket)
+    connect_socket(&url, token, true).await
 }
 
 async fn next_ws_value_opt<S>(
@@ -645,19 +705,206 @@ fn print_chat_message(message: &nervature::nrv_chat::ChatMessage, compact: bool)
     }
 }
 
+/// Evento do `stream`: frame de texto (cru + parseado) ou close do socket.
+enum StreamEvent {
+    Frame {
+        raw: String,
+        value: serde_json::Value,
+    },
+    Closed,
+}
+
+/// Lê o próximo frame sem timeout de ociosidade: `stream` fica aberto até
+/// close limpo, erro de rede ou sinal.
+async fn next_stream_event<S>(reader: &mut S) -> Result<StreamEvent, CliError>
+where
+    S: Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    loop {
+        match reader.next().await {
+            None => return Ok(StreamEvent::Closed),
+            Some(Err(err)) => return Err(chat_error(4, format!("erro no WS: {err}"))),
+            Some(Ok(WsMessage::Text(text))) => {
+                let value = serde_json::from_str(&text)
+                    .map_err(|err| chat_error(1, format!("JSON inválido no WS: {err}")))?;
+                return Ok(StreamEvent::Frame {
+                    raw: text.to_string(),
+                    value,
+                });
+            }
+            Some(Ok(WsMessage::Close(_))) => return Ok(StreamEvent::Closed),
+            Some(Ok(WsMessage::Binary(_))) => return Err(chat_error(1, "frame WS não é texto")),
+            Some(Ok(_)) => continue,
+        }
+    }
+}
+
+fn frame_type(value: &serde_json::Value) -> &str {
+    value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+}
+
+fn server_error_code(value: &serde_json::Value) -> Option<&str> {
+    if frame_type(value) != "error" {
+        return None;
+    }
+    value
+        .get("payload")
+        .and_then(|payload| payload.get("error"))
+        .and_then(serde_json::Value::as_str)
+}
+
+/// Só `gap`/`invalid_ack` são erros de retomada com exit 4; os demais frames
+/// `error` são impressos e o stream continua (o servidor decide se fecha).
+fn is_retry_error(code: &str) -> bool {
+    matches!(code, "gap" | "invalid_ack")
+}
+
+fn stream_error(code: &str) -> CliError {
+    chat_error(4, format!("erro do servidor: {code}"))
+}
+
+/// `stream`: handshake proto2 (hello/replay/synced) e live, cada frame em uma
+/// linha NDJSON crua. `--ack` liga o thread stdin→WS e o EOF do stdin vira
+/// close limpo (exit 0); sem `--ack` roda até sinal/close do servidor.
+async fn stream_channel(
+    base: &str,
+    token: Option<&str>,
+    channel: &str,
+    name: &str,
+    since: Option<i64>,
+    ack_mode: bool,
+) -> Result<(), CliError> {
+    if let Err(err) = nervature::agent_chat::validate_channel(channel) {
+        return Err(chat_error(3, format!("config inválida: {}", err.message)));
+    }
+    let socket = connect_chat_proto2(base, token, channel, name, since).await?;
+    let (mut writer, mut reader) = socket.split();
+
+    let mut saw_hello = false;
+    loop {
+        // Sem `synced` o stream não começa; um hub v1 (que manda o array
+        // `history`) ou mudo vira protocolo inválido, nunca espera infinita.
+        let event = match timeout(StdDuration::from_secs(5), next_stream_event(&mut reader)).await {
+            Ok(event) => event?,
+            // Silêncio antes do `synced` é falta de rede do handshake, não
+            // frame inválido: exit 4 (o mesmo de gap/invalid_ack).
+            Err(_) => {
+                return Err(chat_error(
+                    4,
+                    "handshake proto2 incompleto: timeout esperando synced",
+                ));
+            }
+        };
+        match event {
+            // Close limpo só existe DEPOIS do handshake completo. Aqui ele
+            // ainda é uma conexão que morreu antes de `synced`: exit 4.
+            StreamEvent::Closed => {
+                return Err(chat_error(4, "canal WS fechado antes do handshake proto2"));
+            }
+            StreamEvent::Frame { raw, value } => {
+                println!("{raw}");
+                if !value.is_object() {
+                    return Err(chat_error(1, "frame proto2 não é objeto"));
+                }
+                if let Some(code) = server_error_code(&value) {
+                    // Handshake que não chega ao `synced` não é close limpo.
+                    return Err(stream_error(code));
+                }
+                let kind = frame_type(&value);
+                if !saw_hello {
+                    if kind != "hello" {
+                        return Err(chat_error(1, "primeiro frame não é hello"));
+                    }
+                    saw_hello = true;
+                }
+                if kind == "synced" {
+                    break;
+                }
+            }
+        }
+    }
+
+    let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<String>(16);
+    if ack_mode {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { return };
+                if ack_tx.blocking_send(line).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    let mut closing = false;
+    loop {
+        if closing {
+            // Close já enviado: drena o que estiver em voo e sai 0 mesmo se o
+            // servidor só derrubar o TCP (sem close reply), com teto de 5s.
+            match timeout(StdDuration::from_secs(5), next_stream_event(&mut reader)).await {
+                Ok(Ok(StreamEvent::Frame { raw, value })) => {
+                    println!("{raw}");
+                    if let Some(code) = server_error_code(&value) {
+                        if is_retry_error(code) {
+                            return Err(stream_error(code));
+                        }
+                    }
+                }
+                Ok(Ok(StreamEvent::Closed)) | Ok(Err(_)) | Err(_) => return Ok(()),
+            }
+            continue;
+        }
+        tokio::select! {
+            event = next_stream_event(&mut reader) => match event? {
+                StreamEvent::Closed => return Ok(()),
+                StreamEvent::Frame { raw, value } => {
+                    println!("{raw}");
+                    if let Some(code) = server_error_code(&value) {
+                        if is_retry_error(code) {
+                            return Err(stream_error(code));
+                        }
+                    }
+                }
+            },
+            line = ack_rx.recv(), if ack_mode => match line {
+                Some(line) => {
+                    let id = parse_ack_line(&line).map_err(|err| {
+                        chat_error(1, format!("linha de ack inválida: {err}"))
+                    })?;
+                    writer
+                        .send(WsMessage::Text(ack_frame(id).to_string().into()))
+                        .await
+                        .map_err(|err| chat_error(4, format!("falha ao enviar ack: {err}")))?;
+                }
+                None => {
+                    closing = true;
+                    // Falha ao enviar o close (servidor já caiu) não é erro:
+                    // a drenagem abaixo fecha com exit 0.
+                    let _ = writer.send(WsMessage::Close(None)).await;
+                }
+            },
+        }
+    }
+}
+
 async fn publish_and_wait(
     base: &str,
     token: Option<&str>,
     channel: &str,
     name: &str,
     text: &str,
+    to: Option<&str>,
     compact: bool,
 ) -> Result<(), CliError> {
     let socket = connect_chat(base, token, channel, name).await?;
     let (mut writer, mut reader) = socket.split();
     let _history = read_ingress(&mut reader).await?;
     writer
-        .send(WsMessage::Text(message_input(text).to_string().into()))
+        .send(WsMessage::Text(message_frame(text, to).to_string().into()))
         .await
         .map_err(|err| chat_error(4, format!("falha ao enviar: {err}")))?;
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -810,10 +1057,37 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 channel,
                 name,
                 text,
-            } => publish_and_wait(&base, token.as_deref(), &channel, &name, &text, compact).await,
+                to,
+            } => {
+                publish_and_wait(
+                    &base,
+                    token.as_deref(),
+                    &channel,
+                    &name,
+                    &text,
+                    to.as_deref(),
+                    compact,
+                )
+                .await
+            }
+            ChatCommand::Stream {
+                channel,
+                name,
+                since,
+                ack,
+            } => stream_channel(&base, token.as_deref(), &channel, &name, since, ack).await,
             ChatCommand::Announce { channel, name } => {
                 let text = format!("[presenca] {name} conectado");
-                publish_and_wait(&base, token.as_deref(), &channel, &name, &text, compact).await
+                publish_and_wait(
+                    &base,
+                    token.as_deref(),
+                    &channel,
+                    &name,
+                    &text,
+                    None,
+                    compact,
+                )
+                .await
             }
             ChatCommand::Ping { channel, name } => {
                 let socket = connect_chat(&base, token.as_deref(), &channel, &name).await?;

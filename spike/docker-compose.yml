@@ -1,0 +1,58 @@
+# Spike isolado: custo de TPROXY transparente. Nada de producao e referenciado aqui.
+name: spike-tproxy
+
+services:
+  spike-client:
+    image: python:3.12-alpine
+    container_name: spike-client
+    command: ["python3", "-c", "import time; time.sleep(100000)"]
+    networks:
+      spike-tproxy-net:
+        ipv4_address: 172.30.7.2
+    restart: "no"
+
+  spike-target:
+    image: python:3.12-alpine
+    container_name: spike-target
+    command: ["python3", "-u", "/spike/target.py"]
+    environment:
+      TARGET_PORT: "8080"
+    volumes:
+      - ./:/spike:ro
+    networks:
+      spike-tproxy-net:
+        ipv4_address: 172.30.7.3
+    restart: "no"
+
+  spike-proxy:
+    image: python:3.12-alpine
+    container_name: spike-proxy
+    # Unico servico com NET_ADMIN; nftables e iproute2 sao instalados no arranque.
+    cap_add:
+      - NET_ADMIN
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache nftables iproute2 conntrack-tools >/dev/null 2>&1 && exec python3 -u /spike/proxy.py"
+    environment:
+      VIP: "172.30.7.100"
+      LISTEN_PORT: "18081"
+      TPROXY_ENABLE: "${TPROXY_ENABLE:-1}"
+      # Deliberadamente errado: o relay deve usar o original_dst descoberto.
+      BACKEND_HOST: "deliberately-wrong-host"
+      BACKEND_PORT: "9"
+    volumes:
+      - ./:/spike:ro
+    networks:
+      spike-tproxy-net:
+        ipv4_address: 172.30.7.4
+    restart: "no"
+
+networks:
+  spike-tproxy-net:
+    name: spike-tproxy-net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.7.0/24
+          gateway: 172.30.7.1

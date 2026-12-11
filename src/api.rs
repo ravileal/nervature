@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, warn, Instrument};
 
@@ -1182,28 +1182,21 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
 
     // Span do cliente cobrindo a chamada Docker; o par W3C vem do contexto dele.
     let executor_span = crate::otel::executor_span(&validado.command);
-    let mut traceparent_for_child = None;
     if let Some(span) = &executor_span {
         span.record("executor.image", ctx.config.image.as_str());
         let entered = span.enter();
         let pair = crate::otel::traceparent_pair();
         let flags = crate::otel::traceparent_flags();
         if let Some(env_pair) = traceparent_env(pair, flags) {
-            traceparent_for_child = Some(env_pair.1.clone());
             env.push(env_pair);
         }
         drop(entered);
     }
 
-    // Ruling: o HUB cria o child span no ato do docker run. A imagem do executor
-    // não recebe SDK nem HTTP; flags 00 não gera linha. A linha fica pendente até
-    // o `execute` terminar, para carregar duração e status medidos.
-    let mut child_pending = None;
-    if let Some(traceparent) = traceparent_for_child {
-        child_pending = crate::otel::executor_child_span(&traceparent);
-    }
+    // Ruling: o executor é o dono único de `nervature.executor.task` e posta o span
+    // em `POST /trace/spans/ingest`. O hub só propaga o TRACEPARENT; não cria nem
+    // insere esse span no `docker run` (evita span duplicado e `phases_ms` dobrado).
 
-    let started = Instant::now();
     let run = command::execute(
         &ctx.executor,
         &ctx.config,
@@ -1220,37 +1213,6 @@ async fn run_command(State(state): State<AppState>, headers: HeaderMap, body: By
     .await;
 
     record_executor_run(executor_span.as_ref(), &run);
-
-    // Exceção documentada (ruling do controller): um único insert síncrono por
-    // `docker run`, não tráfego de spans. Medir latência no E2E (Task 4).
-    if let Some(mut child) = child_pending {
-        let status = executor_run_status(&run);
-        child.duration_ns = i64::try_from(started.elapsed().as_nanos()).unwrap_or(i64::MAX);
-        child.status = status.to_string();
-        if status == "error" {
-            let reason = run.error.as_deref().unwrap_or(&run.detail);
-            let message = if reason.trim().is_empty() {
-                format!(
-                    "executor command failed: code={:?}, timed_out={}",
-                    run.code, run.timed_out
-                )
-            } else {
-                reason.to_string()
-            };
-            child.attributes_json = json!({"error.message": message}).to_string();
-        }
-        let inserted_at = Instant::now();
-        match SpanStore::new(state.pool.clone())
-            .insert_batch(vec![child])
-            .await
-        {
-            Ok(()) => tracing::debug!(
-                elapsed_ns = inserted_at.elapsed().as_nanos() as u64,
-                "child span do executor gravado"
-            ),
-            Err(_) => tracing::warn!("falha ao gravar child span do executor"),
-        }
-    }
 
     tracing::info!(
         command = %validado.command,
@@ -2233,10 +2195,12 @@ fn ingest_i64(value: &Value) -> Option<i64> {
     value.as_u64().and_then(|number| i64::try_from(number).ok())
 }
 
-/// `POST /trace/spans/ingest` — produtor genérico opcional. O executor não usa
-/// este caminho: o hub cria o child span diretamente no `docker run`.
-/// Ruling: fila/retry/drop do produtor genérico são **não aplicáveis** nesta
-/// frente (sem SDK/HTTP na imagem); não é pendência.
+/// `POST /trace/spans/ingest` — caminho canônico do span `nervature.executor.task`.
+/// O executor é o dono único desse span (`docker/hub-executor-ingest.py`); o hub
+/// apenas propaga o `TRACEPARENT` no `docker run` e não cria nem insere o filho.
+/// Ruling: fila/retry/drop internos do produtor genérico são **não aplicáveis**
+/// nesta frente (o entrypoint stdlib já drena retries antes de devolver o exit
+/// code); não é pendência.
 async fn post_trace_spans_ingest(
     State(state): State<AppState>,
     headers: HeaderMap,
