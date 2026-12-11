@@ -115,6 +115,175 @@ fn config_body(namespace: &str, config: &str, dry_run: bool) -> serde_json::Valu
     })
 }
 
+/// 512 KiB: same ceiling as `repo_config`; larger sources are refused before parsing.
+const MANIFEST_MAX_BYTES: usize = 512 * 1024;
+
+/// Fetches a remote manifest: HTTPS (validated by `parse_nerv_source`), 30s timeout, no redirects
+/// (a redirect could leave the pinned host) and a 512 KiB cap. Network/HTTP failures are exit 4.
+async fn fetch_manifest(url: &str) -> Result<String, CliError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| CliError {
+            code: 4,
+            message: format!("network error: {err}"),
+        })?;
+    let response = client.get(url).send().await.map_err(|err| CliError {
+        code: 4,
+        message: format!("network error: {err}"),
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(CliError {
+            code: 4,
+            message: format!("source fetch failed: HTTP {status}"),
+        });
+    }
+    if let Some(len) = response.content_length() {
+        if len > MANIFEST_MAX_BYTES as u64 {
+            return Err(CliError {
+                code: 4,
+                message: format!("source too large ({len} bytes > {MANIFEST_MAX_BYTES} limit)"),
+            });
+        }
+    }
+    let bytes = response.bytes().await.map_err(|err| CliError {
+        code: 4,
+        message: format!("network error: {err}"),
+    })?;
+    if bytes.len() > MANIFEST_MAX_BYTES {
+        return Err(CliError {
+            code: 4,
+            message: format!(
+                "source too large ({} bytes > {MANIFEST_MAX_BYTES} limit)",
+                bytes.len()
+            ),
+        });
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| CliError {
+        code: 4,
+        message: "source is not valid UTF-8".to_string(),
+    })
+}
+
+/// Picks the pipeline slug: the explicit one, or the single one declared in the manifest.
+fn resolve_pipeline_slug(
+    cfg: &nervature::repo_config::RepoConfigFile,
+    slug: Option<String>,
+) -> Result<String, CliError> {
+    if let Some(slug) = slug {
+        return Ok(slug);
+    }
+    let slugs: Vec<&str> = cfg.pipelines.iter().map(|p| p.slug.as_str()).collect();
+    match slugs.as_slice() {
+        [only] => Ok((*only).to_string()),
+        [] => Err(CliError {
+            code: 3,
+            message: "manifest declares no pipeline; pass a slug".to_string(),
+        }),
+        _ => Err(CliError {
+            code: 3,
+            message: format!(
+                "manifest declares multiple pipelines ({}); pass a slug",
+                slugs.join(", ")
+            ),
+        }),
+    }
+}
+
+/// Builds the `POST /nerv/run` body: local mode sends no `source`/`name` (nothing to pin), remote
+/// mode sends the canonical source and the name (default: the slug).
+fn nerv_run_body(
+    cfg: &nervature::repo_config::RepoConfigFile,
+    text: &str,
+    slug: &str,
+    source: Option<&nervature::routes::NervSourceSpec>,
+    name: Option<String>,
+) -> Result<serde_json::Value, CliError> {
+    let mut body = serde_json::json!({
+        "namespace": cfg.namespace,
+        "config": text,
+        "pipeline": slug,
+    });
+    match source {
+        Some(spec) => {
+            body["source"] = serde_json::Value::String(spec.canonical_url.clone());
+            body["name"] = serde_json::Value::String(name.unwrap_or_else(|| slug.to_string()));
+        }
+        None => {
+            if name.is_some() {
+                // A name without a source is meaningless to the hub (it persists source pins only).
+                return Err(CliError {
+                    code: 3,
+                    message: "--name requires --from".to_string(),
+                });
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// `nrv pipeline run`: reads `./nerv.json` (or `--from`), validates it locally with the library,
+/// sends `POST /nerv/run` and prints the `{run_id}` contract.
+///
+/// Local mode sends no `source`/`name`: the hub persists only sources it can pin (HTTPS + allowlist).
+async fn pipeline_run(
+    base: &str,
+    token: Option<&str>,
+    slug: Option<String>,
+    from: Option<String>,
+    name: Option<String>,
+    compact: bool,
+) -> Result<(), CliError> {
+    let Some(secret) = token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return Err(CliError {
+            code: 3,
+            message: "mesh token required (--token or NERVATURE_TOKEN); nothing was sent"
+                .to_string(),
+        });
+    };
+
+    let mut source = None;
+    let text = match from {
+        Some(raw) => {
+            let spec = nervature::routes::parse_nerv_source(&raw).map_err(|err| CliError {
+                code: 3,
+                message: format!("invalid --from: {err}"),
+            })?;
+            let text = fetch_manifest(&spec.canonical_url).await?;
+            source = Some(spec);
+            text
+        }
+        None => std::fs::read_to_string("nerv.json").map_err(|_| CliError {
+            code: 3,
+            message: "nerv.json not found; use --from <source>".to_string(),
+        })?,
+    };
+
+    let cfg = nervature::repo_config::parse(&text).map_err(|err| CliError {
+        code: 3,
+        message: format!("invalid manifest: {err}"),
+    })?;
+    nervature::repo_config::validate(&cfg, &cfg.namespace).map_err(|err| CliError {
+        code: 3,
+        message: format!("invalid manifest: {err}"),
+    })?;
+    let slug = resolve_pipeline_slug(&cfg, slug)?;
+
+    let body = nerv_run_body(&cfg, &text, &slug, source.as_ref(), name)?;
+
+    let value = request_json(base, "/nerv/run", Some(body), Some(secret)).await?;
+    if value.get("run_id").and_then(|v| v.as_i64()).is_none() {
+        return Err(CliError {
+            code: 1,
+            message: "protocol error: response has no run_id".to_string(),
+        });
+    }
+    print_json(&value, compact);
+    Ok(())
+}
+
 /// GET ou POST JSON com timeout; falha de rede/HTTP vira código 4. Token nunca entra na mensagem.
 async fn request_json(
     base_url: &str,
@@ -561,6 +730,26 @@ enum Command {
         peer: Option<String>,
         #[command(subcommand)]
         command: NginxCommand,
+    },
+    /// Pipelines declaradas em um manifesto externo (`nerv.json`)
+    Pipeline {
+        #[command(subcommand)]
+        command: PipelineCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PipelineCommand {
+    /// Lê ./nerv.json (ou --from), aplica o manifesto no hub e dispara a pipeline
+    Run {
+        /// Slug da pipeline; omitido usa a única declarada no manifesto
+        slug: Option<String>,
+        /// Fonte: https://github.com/<owner>/<repo>@<ref>[:<path>] ou URL raw pinada
+        #[arg(long)]
+        from: Option<String>,
+        /// Nome lógico da fonte para `nrv update` (default: slug)
+        #[arg(long)]
+        name: Option<String>,
     },
 }
 
@@ -1222,6 +1411,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 Ok(())
             }
         },
+        Command::Pipeline { command } => match command {
+            PipelineCommand::Run { slug, from, name } => {
+                pipeline_run(&base, token.as_deref(), slug, from, name, compact).await
+            }
+        },
         Command::Chat { command } => match command {
             ChatCommand::Send {
                 channel,
@@ -1419,6 +1613,92 @@ mod tests {
         "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n  anime.legacy: {}\n";
     const AFTER: &str =
         "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n  anime.registry: {}\n";
+
+    const PIPELINE_MANIFEST: &str = r#"{
+  "version": 1,
+  "namespace": "anime2",
+  "pipelines": [{"slug": "anime-tracker", "name": "Anime tracker", "stages": [{"name": "capture", "command": "pipeline-capture"}]}]
+}"#;
+
+    #[test]
+    fn pipeline_body_local_mode_omits_source_and_name() {
+        let cfg = nervature::repo_config::parse(PIPELINE_MANIFEST).expect("manifest");
+        let body = nerv_run_body(&cfg, PIPELINE_MANIFEST, "anime-tracker", None, None)
+            .expect("local body");
+        assert_eq!(body["namespace"], "anime2");
+        assert_eq!(body["config"], PIPELINE_MANIFEST);
+        assert_eq!(body["pipeline"], "anime-tracker");
+        assert!(body.get("source").is_none(), "body: {body}");
+        assert!(body.get("name").is_none(), "body: {body}");
+    }
+
+    #[test]
+    fn pipeline_body_remote_mode_sends_canonical_source_and_name() {
+        let cfg = nervature::repo_config::parse(PIPELINE_MANIFEST).expect("manifest");
+        let spec = nervature::routes::parse_nerv_source(
+            "https://github.com/ravileal/nervature@v1:stacks/nerv.json",
+        )
+        .expect("spec");
+
+        let body = nerv_run_body(&cfg, PIPELINE_MANIFEST, "anime-tracker", Some(&spec), None)
+            .expect("remote body");
+        assert_eq!(
+            body["source"],
+            "https://raw.githubusercontent.com/ravileal/nervature/v1/stacks/nerv.json"
+        );
+        assert_eq!(body["name"], "anime-tracker", "default name = slug");
+
+        let body = nerv_run_body(
+            &cfg,
+            PIPELINE_MANIFEST,
+            "anime-tracker",
+            Some(&spec),
+            Some("anime2-prod".to_string()),
+        )
+        .expect("remote body with name");
+        assert_eq!(body["name"], "anime2-prod");
+
+        // Negative: name without a source is a local config error, not a body field.
+        let err = nerv_run_body(
+            &cfg,
+            PIPELINE_MANIFEST,
+            "anime-tracker",
+            None,
+            Some("anime2-prod".to_string()),
+        )
+        .expect_err("name without source must fail");
+        assert_eq!(err.code, 3);
+    }
+
+    #[test]
+    fn pipeline_slug_resolution_requires_exactly_one_declared() {
+        let single = nervature::repo_config::parse(PIPELINE_MANIFEST).expect("manifest");
+        assert_eq!(
+            resolve_pipeline_slug(&single, None).expect("single"),
+            "anime-tracker"
+        );
+        assert_eq!(
+            resolve_pipeline_slug(&single, Some("explicit".to_string())).expect("explicit"),
+            "explicit"
+        );
+
+        let two = nervature::repo_config::parse(
+            r#"{"version":1,"namespace":"anime2","pipelines":[
+                {"slug":"a","name":"A","stages":[{"name":"s","command":"pipeline-capture"}]},
+                {"slug":"b","name":"B","stages":[{"name":"s","command":"pipeline-capture"}]}
+            ]}"#,
+        )
+        .expect("manifest");
+        let err = resolve_pipeline_slug(&two, None).expect_err("ambiguous");
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("a, b"), "{}", err.message);
+
+        let none = nervature::repo_config::parse(r#"{"version":1,"namespace":"anime2"}"#)
+            .expect("manifest");
+        let err = resolve_pipeline_slug(&none, None).expect_err("no pipeline");
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("no pipeline"), "{}", err.message);
+    }
 
     #[test]
     fn diff_renderer_shows_namespace_sections_and_signals() {
