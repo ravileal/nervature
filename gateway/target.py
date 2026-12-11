@@ -3,10 +3,14 @@
 import hashlib
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("TARGET_PORT", "8080"))
 MARKER = os.environ.get("TARGET_MARKER", "gateway-alvo-v1")
+# Atraso opcional para a prova de threads: mantem conexoes abertas o bastante
+# para medir o pico de threads concorrentes no hub sem depender de timing.
+DELAY_MS = int(os.environ.get("TARGET_DELAY_MS", "0"))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -15,6 +19,8 @@ class Handler(BaseHTTPRequestHandler):
     def _reply(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
+        if DELAY_MS > 0:
+            time.sleep(DELAY_MS / 1000.0)
         result = json.dumps(
             {
                 "ok": True,
