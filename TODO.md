@@ -547,3 +547,13 @@ Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-1-brief.md`. Sem merge
 - [x] Step 3 — implementado: `MdnsConfig` + `mdns_name_valid` em `src/routes.rs`, `EventsConfig.mdns`, campo/`to_events_config`/`validate` em `src/repo_config.rs`, literais de `EventsConfig` em mesh/api_mesh/mesh_sync/ephemeral.
 - [x] Step 4 — GREEN medido: `repo_config_mdns` 15/0, `repo_config` 4/0, `lib` 148/0; `rustfmt --check` limpo nos paths tocados.
 - [x] Step 5 — suíte completa `cargo test` → EXIT=0, 672/0 em 67 binários; commit `900c0f3`; report em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-1-report.md`.
+
+## Lane `nervature-mdns-hub` — Task 2: backend de registros A e watchdog
+
+Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-2-brief.md`. Só `src/mdns.rs` e `tests/mdns_address.rs`; sem merge/push/deploy.
+
+- [x] Step 1 — RED escrito em `tests/mdns_address.rs` (um A record por nome; watchdog republica publisher morto; withdraw encerra todos; `address_of` devolve o IP; backend sem suporte falha fechado).
+- [x] Step 2 — RED medido: `cargo test --test mdns_address` → EXIT=101, 15 erros de compilação (E0599 métodos ausentes, E0407 métodos fora do trait).
+- [x] Step 3 — implementado em `src/mdns.rs`: default fail-closed no trait, `AddressBackend` com `avahi-publish -a -R` e mapa de `Child`, watchdog `tokio::spawn` + `interval(refresh_secs)` + `try_wait`, trim de `domain`/`address` no consumo, withdraw/drop param o watchdog e matam todos.
+- [x] Step 4 — GREEN medido: `mdns_address` 5/0, `mdns_lifecycle` 5/0, `agent_chat_hub` 6/0, unit `missing_avahi_publish...` 1/0; suíte completa `cargo test` → 678/0 em 68 binários; rustfmt limpo.
+- [x] Step 5 — commit `b226c13` (`feat(mdns): publish A records with watchdog`) e report em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-2-report.md`.
