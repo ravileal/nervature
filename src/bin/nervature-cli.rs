@@ -148,20 +148,24 @@ async fn fetch_manifest(url: &str) -> Result<String, CliError> {
             });
         }
     }
-    let bytes = response.bytes().await.map_err(|err| CliError {
-        code: 4,
-        message: format!("network error: {err}"),
-    })?;
-    if bytes.len() > MANIFEST_MAX_BYTES {
-        return Err(CliError {
+    // Stream the body with the cap applied per chunk: a chunked response without a
+    // `content-length` cannot allocate past the limit before being refused.
+    let mut stream = response.bytes_stream();
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|err| CliError {
             code: 4,
-            message: format!(
-                "source too large ({} bytes > {MANIFEST_MAX_BYTES} limit)",
-                bytes.len()
-            ),
-        });
+            message: format!("network error: {err}"),
+        })?;
+        if bytes.len() + chunk.len() > MANIFEST_MAX_BYTES {
+            return Err(CliError {
+                code: 4,
+                message: format!("source too large (> {MANIFEST_MAX_BYTES} bytes limit)"),
+            });
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    String::from_utf8(bytes.to_vec()).map_err(|_| CliError {
+    String::from_utf8(bytes).map_err(|_| CliError {
         code: 4,
         message: "source is not valid UTF-8".to_string(),
     })
@@ -1619,6 +1623,47 @@ mod tests {
   "namespace": "anime2",
   "pipelines": [{"slug": "anime-tracker", "name": "Anime tracker", "stages": [{"name": "capture", "command": "pipeline-capture"}]}]
 }"#;
+
+    fn serve_once(body: &'static [u8], with_length: bool) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let headers = if with_length {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/nerv.json")
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_streams_with_the_512k_cap() {
+        // Chunked/closed response (no content-length): the cap must hold while streaming.
+        static BIG: &[u8] = &[b'a'; 600 * 1024];
+        let url = serve_once(BIG, false);
+        let err = fetch_manifest(&url).await.expect_err("oversized source");
+        assert_eq!(err.code, 4);
+        assert!(err.message.contains("too large"), "{}", err.message);
+
+        // Positive control: a small body without content-length still parses.
+        static SMALL: &[u8] = br#"{"version":1,"namespace":"anime2"}"#;
+        let url = serve_once(SMALL, false);
+        let text = fetch_manifest(&url).await.expect("small source");
+        assert!(text.contains("anime2"), "{text}");
+    }
 
     #[test]
     fn pipeline_body_local_mode_omits_source_and_name() {

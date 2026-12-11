@@ -391,3 +391,34 @@ fn invalid_from_exits_3_without_requests() {
     assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
     assert!(hub.requests().is_empty());
 }
+
+// 11. Manifesto local inválido: exit 3, nenhuma chamada ao hub.
+#[test]
+fn invalid_local_manifest_exits_3_without_requests() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_manifest(dir.path(), "not a manifest {");
+    let hub = FakeHub::healthy();
+
+    let output = cli_in(dir.path(), &hub, &["pipeline", "run"]);
+    assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("invalid manifest"),
+        "{:?}",
+        stderr(&output)
+    );
+    assert!(hub.requests().is_empty());
+    assert_no_token_leak(&output);
+}
+
+// 12. 2xx com JSON sem `run_id`: exit 1 (fora do contrato), não sucesso silencioso.
+#[test]
+fn success_json_without_run_id_is_protocol_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_manifest(dir.path(), MANIFEST);
+    let hub = FakeHub::start(|_| (202, r#"{"applied":true,"hash":"abc"}"#.to_string()));
+
+    let output = cli_in(dir.path(), &hub, &["pipeline", "run"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(stderr(&output).contains("run_id"), "{:?}", stderr(&output));
+    assert_no_token_leak(&output);
+}
