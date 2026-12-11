@@ -4,6 +4,9 @@
 # filho `nervature.executor.task` em POST /trace/spans/ingest com x-mesh-token.
 # Fonte canônica: docker/hub-executor-ingest.py (idêntica ao heredoc abaixo).
 FROM hub-executor:local
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends iproute2 \
+    && rm -rf /var/lib/apt/lists/*
 
 RUN cat > /otel-entrypoint.py <<'PY'
 #!/usr/bin/env python3
@@ -17,9 +20,11 @@ O token de mesh vive apenas no header x-mesh-token — nunca em URL, corpo,
 stdout ou stderr.
 """
 
+import ipaddress
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -38,6 +43,45 @@ HEX = frozenset("0123456789abcdef")
 
 def _warn(message):
     print("hub-executor-ingest: aviso " + message, file=sys.stderr)
+
+
+def _inject_peer_routes():
+    """Best-effort: GATEWAY_PEER_ROUTES="<ip>=<hub_ip> ..." vira rota /32 via hub.
+
+    Roda no netns do executor (cap NET_ADMIN opt-in no spawn). Qualquer falha e'
+    `setup warn` e a task segue: legs east-west degradam, a task nunca quebra.
+    """
+    raw = os.environ.get("GATEWAY_PEER_ROUTES", "").strip()
+    if not raw:
+        return
+    ip_bin = shutil.which("ip")
+    if not ip_bin:
+        _warn("setup warn reason=peer-routes-no-ip")
+        return
+    iface = os.environ.get("GATEWAY_PEER_IFACE", "").strip() or "eth0"
+    for pair in raw.split():
+        ip_str, sep, hub = pair.partition("=")
+        if not sep:
+            _warn("setup warn reason=peer-routes-malformed")
+            continue
+        try:
+            ipaddress.IPv4Address(ip_str)
+            ipaddress.IPv4Address(hub)
+        except ValueError:
+            _warn("setup warn reason=peer-routes-not-ipv4")
+            continue
+        try:
+            proc = subprocess.run(
+                [ip_bin, "route", "replace", ip_str + "/32", "via", hub, "dev", iface],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError:
+            _warn("setup warn reason=peer-routes-exec")
+            continue
+        if proc.returncode != 0:
+            _warn("setup warn reason=peer-routes-rc")
 
 
 def _drop(reason, count):
@@ -170,6 +214,7 @@ def post_batch(spans):
 
 def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
+    _inject_peer_routes()
     parent = parse_traceparent(os.environ.get("TRACEPARENT", ""))
     start_ns = time.time_ns()
     code = subprocess.call(["python3", "/runner.py", *args])
