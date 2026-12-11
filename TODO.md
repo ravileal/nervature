@@ -20,6 +20,44 @@ GW-B-FIX. [done] Fechar as ressalvas (b), (c) e (d) do review de F1 Task 2 sem t
 
 ---
 
+# Frente gw-b ROLLFIX — ressalvas do review da Task 5 (branch `fix/gw-b-rollback-ressalvas`, base `92ea477`)
+
+GW-B-ROLLFIX. [done] Corrigir as 3 ressalvas medias e 3 baixas do review da Task 5 antes da Task 6.
+   - [done] (1) `--only` remove a ENTRADA (vip+dport/backend), nao o VIP: novo `gateway/compose_targets.py` (decisao unica), irmaos no mesmo VIP preservados, "ficaria vazio" so na ultima entrada; prova: bloco 5b2 mede 10 asserts (7 formas + irmaos + ultima).
+   - [done] (2) rewrite aceita env/flag com aspas/`=`/sem aspas/lista YAML/JSON escapado; compose novo montado e validado (`docker compose config -q`) ANTES de remover rota/sidecar, com reversao do original em falha.
+   - [done] (3) marker `mode: hub` documentado no README B-mode (JSON completo) e inferencia fail-closed quando marker falta mas o hub do compose tem flag/NET_ADMIN.
+   - [done] (4) `REQUIRE_BACKUP` morto removido; (5) `hub_wait_ready` so aceita a linha Rust `gateway TPROXY ouvindo` (lane sintetica declara `ROLLBACK_HUB_READY_PATTERN`); (6) teste cobre a forma flag em lista YAML no H5.
+   - [done] Suite medida (commit ccd8cb4): hub-mode 2x PASS=134 FAIL=0; sidecar default PASS=80 FAIL=0; F9 per-target 2x PASS=121 FAIL=0 (primeiro F9 teve 1 flake no bloco sidecar READY grande, nao tocado pelo diff; repeticoes verdes); lane sem residuo e nenhum container anime2-* tocado.
+   - [done] Review round 2: falha depois do marker reduzido agora restaura marker E compose (tail unico de falha; `restore_marker`); teste novo H2b do fail-closed de marker ausente em hub-mode (WARN + FAIL nomeado, sem ROLLBACK_OK, hub/compose intocados); env em lista `- GATEWAY_TARGETS='[json]'` reconhecido (regex de aspas sem backtracking); prova: bloco 5b2 com 11 asserts e suites abaixo.
+   - [done] Suite final (commit pendente): hub-mode 2x PASS=140 FAIL=0; sidecar default PASS=81 FAIL=0.
+   - BAN-LIST: worktree e2e, push, merge, Task 6, anime2/producao.
+
+---
+
+# Frente gw-b FILESET — rollback no fileset real multi-arquivo (branch `fix/gw-b-rollback-fileset`, base `55600d1`)
+
+GW-B-FILESET. [done] Corrigir o rollback B para resolver o compose pelo `COMPOSE_FILE` do `.env` do stack, com regressao da forma real de producao.
+   - [done] RED: `tests/rollback_fileset.sh` reproduz fileset base+hub com `.env`/`COMPOSE_FILE`; a forma antiga (single `-f docker-compose.hub.yml`) mede `invalid compose project` e o rollback antigo falha em `hub nao esta rodando` — `RESULT PASS=11 FAIL=8` (log `/tmp/opencode/gw-b-f14-red.log`).
+   - [done] Fix `gateway/rollback.sh`: `COMPOSE_ARGS` do `COMPOSE_FILE` do `.env` (ou `ROLLBACK_COMPOSE_FILES`/`ROLLBACK_COMPOSE`), `dcs` roda no stack dir, validacao `config --services` fail-closed antes de qualquer mutacao (linhas 52 e 133-196).
+   - [done] README B-mode G2/G4/G5 na forma valida (cd no stack dir + auto-discovery) e nota de `ROLLBACK_COMPOSE_FILES`.
+   - [done] GREEN medido: novo teste `tests/rollback_fileset.sh` PASS=19 FAIL=0 (RED era PASS=11 FAIL=8); sidecar PASS=81 FAIL=0; hub-mode PASS=140 FAIL=0 x2; F9 PASS=122 FAIL=0; lane sem residuo.
+   - [done] Commit unico com paths explicitos; sem push/merge.
+   - BAN-LIST: Rust, worktrees/branches existentes, `/opt/stacks`, anime2, push, merge, Task 6.
+
+# Frente gw-b ROLLFIX — ressalvas do review da Task 5 (branch `fix/gw-b-rollback-ressalvas`, base `92ea477`)
+
+GW-B-ROLLFIX. [done] Corrigir as 3 ressalvas medias e 3 baixas do review da Task 5 antes da Task 6.
+   - [done] (1) `--only` remove a ENTRADA (vip+dport/backend), nao o VIP: novo `gateway/compose_targets.py` (decisao unica), irmaos no mesmo VIP preservados, "ficaria vazio" so na ultima entrada; prova: bloco 5b2 mede 10 asserts (7 formas + irmaos + ultima).
+   - [done] (2) rewrite aceita env/flag com aspas/`=`/sem aspas/lista YAML/JSON escapado; compose novo montado e validado (`docker compose config -q`) ANTES de remover rota/sidecar, com reversao do original em falha.
+   - [done] (3) marker `mode: hub` documentado no README B-mode (JSON completo) e inferencia fail-closed quando marker falta mas o hub do compose tem flag/NET_ADMIN.
+   - [done] (4) `REQUIRE_BACKUP` morto removido; (5) `hub_wait_ready` so aceita a linha Rust `gateway TPROXY ouvindo` (lane sintetica declara `ROLLBACK_HUB_READY_PATTERN`); (6) teste cobre a forma flag em lista YAML no H5.
+   - [done] Suite medida (commit ccd8cb4): hub-mode 2x PASS=134 FAIL=0; sidecar default PASS=80 FAIL=0; F9 per-target 2x PASS=121 FAIL=0 (primeiro F9 teve 1 flake no bloco sidecar READY grande, nao tocado pelo diff; repeticoes verdes); lane sem residuo e nenhum container anime2-* tocado.
+   - [done] Review round 2: falha depois do marker reduzido agora restaura marker E compose (tail unico de falha; `restore_marker`); teste novo H2b do fail-closed de marker ausente em hub-mode (WARN + FAIL nomeado, sem ROLLBACK_OK, hub/compose intocados); env em lista `- GATEWAY_TARGETS='[json]'` reconhecido (regex de aspas sem backtracking); prova: bloco 5b2 com 11 asserts e suites abaixo.
+   - [done] Suite final (commit pendente): hub-mode 2x PASS=140 FAIL=0; sidecar default PASS=81 FAIL=0.
+   - BAN-LIST: worktree e2e, push, merge, Task 6, anime2/producao.
+
+---
+
 # Fix wave final — agent-chat stream proto2 (lane `nervature-stream-a`, branch `feat/agent-chat-stream`)
 
 AC-FINAL. [in progress] Seis findings Important da revisão final, um escritor, sem merge/push/deploy/build de imagem.

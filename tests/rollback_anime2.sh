@@ -1036,6 +1036,90 @@ if [ "$RUN_TARGET_ROLLBACK" -eq 1 ]; then
 fi
 
 
+# --- 5b2. Editor do GATEWAY_TARGETS: formas do compose e corte por ENTRADA. ---
+COMPOSE_TOOL="$ROOT/gateway/compose_targets.py"
+COMPOSE_FORM_DIR="$TMP/compose-forms"
+mkdir -p "$COMPOSE_FORM_DIR"
+TARGETS_TWO='[{"vip":"10.99.0.100","dport":80,"backend_host":"172.30.0.3","backend_port":80},{"vip":"10.99.0.101","dport":8080,"backend_host":"172.30.0.6","backend_port":8080}]'
+[ -r "$COMPOSE_TOOL" ] && pass "compose tool presente" || fail "compose tool ausente: $COMPOSE_TOOL"
+while read -r _ forma veredito motivo; do
+  [ "$veredito" = "OK" ] && pass "compose forma $forma remove por entrada" ||
+    fail "compose forma $forma falhou: $motivo"
+done < <(python3 - "$COMPOSE_TOOL" "$TARGETS_TWO" "$COMPOSE_FORM_DIR" <<'PY'
+import json
+import subprocess
+import sys
+
+tool, targets_json, work = sys.argv[1:4]
+full = targets_json
+removed, sibling = json.loads(full)
+
+
+def run(name, text, dport):
+    path = "%s/%s.yml" % (work, name)
+    out = "%s/%s.json" % (work, name)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    proc = subprocess.run(
+        [sys.executable, tool, "remove", "--file", path, "--vip", "10.99.0.100",
+         "--dport", dport, "--json-out", out],
+        capture_output=True, text=True)
+    kept = None
+    if proc.returncode == 0:
+        try:
+            kept = json.load(open(out, encoding="utf-8"))
+        except Exception:
+            kept = None
+    ok = (proc.returncode == 0 and kept == [sibling]
+          and "10.99.0.100" not in proc.stdout and "10.99.0.101" in proc.stdout)
+    return ok, "rc=%d %s" % (proc.returncode, proc.stderr.strip()[:60])
+
+
+forms = {
+    "env": "services:\n  hub:\n    environment:\n      GATEWAY_TARGETS: '%s'\n" % full,
+    "env-aspas-duplas": 'services:\n  hub:\n    environment:\n      GATEWAY_TARGETS: "%s"\n' % full,
+    "flag-aspas": "services:\n  hub:\n    command: sh -c \"exec nervature --gateway-targets '%s' --gateway-listen-port 18081\"\n" % full,
+    "flag-igual": "services:\n  hub:\n    command: --gateway-targets=%s\n" % full,
+    "flag-sem-aspas": "services:\n  hub:\n    command: --gateway-targets %s\n" % full,
+    "lista-yaml": "services:\n  hub:\n    command:\n      - sh\n      - -c\n      - 'GATEWAY_TARGETS=\"$1\" exec python3 -u /gateway/hub-proxy.py'\n      - sh\n      - \"--gateway-targets\"\n      - '%s'\n" % full,
+    "env-lista": "services:\n  hub:\n    environment:\n      - GATEWAY_TARGETS=%s\n" % full,
+    "json-escapado": 'services:\n  hub:\n    command: sh -c "exec nervature --gateway-targets %s"\n' % full.replace('"', '\\"'),
+}
+for name, text in forms.items():
+    ok, detail = run(name, text, "80")
+    print("FORM %s %s %s" % (name, "OK" if ok else "FAIL", detail))
+
+# Irmaos no mesmo VIP: remove so a entrada 8481 e mantem 9091.
+shared = [
+    {"vip": "10.99.0.100", "dport": 8481, "backend_host": "172.23.0.9", "backend_port": 8481},
+    {"vip": "10.99.0.100", "dport": 9091, "backend_host": "172.23.0.7", "backend_port": 9091},
+]
+path = "%s/shared.yml" % work
+out = "%s/shared.json" % work
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write("services:\n  hub:\n    environment:\n      GATEWAY_TARGETS: '%s'\n"
+             % json.dumps(shared, separators=(",", ":")))
+proc = subprocess.run([sys.executable, tool, "remove", "--file", path, "--vip", "10.99.0.100",
+                       "--dport", "8481", "--json-out", out], capture_output=True, text=True)
+try:
+    kept = json.load(open(out, encoding="utf-8"))
+except Exception:
+    kept = []
+sibling_ok = proc.returncode == 0 and kept == [shared[1]]
+print("FORM irmaos-mesmo-vip %s rc=%d" % ("OK" if sibling_ok else "FAIL", proc.returncode))
+
+# Ultima entrada: exit 3 (rollback global e' o caminho), sem tocar no arquivo.
+single = [{"vip": "10.99.0.100", "dport": 80, "backend_host": "172.30.0.3", "backend_port": 80}]
+path = "%s/ultima.yml" % work
+with open(path, "w", encoding="utf-8") as fh:
+    fh.write("services:\n  hub:\n    environment:\n      GATEWAY_TARGETS: '%s'\n"
+             % json.dumps(single, separators=(",", ":")))
+proc = subprocess.run([sys.executable, tool, "remove", "--file", path, "--vip", "10.99.0.100",
+                       "--dport", "80"], capture_output=True, text=True)
+print("FORM ultima-entrada %s rc=%d" % ("OK" if proc.returncode == 3 else "FAIL", proc.returncode))
+PY
+)
+
 # --- 5c. Task 5: rollback em MODO HUB (gateway TPROXY dentro da netns do hub). --
 # Fase sintetica da lane: o hub e' recriado com cap_add NET_ADMIN e
 # GATEWAY_TARGETS/--gateway-targets, mais route-init sidecars. O papel de rede do
@@ -1049,6 +1133,17 @@ if [ "$RUN_HUB_MODE_ROLLBACK" -eq 1 ]; then
   HUB_MARKER="$STACK/.gateway-rollout-hub.json"
   HUB_COMPOSE="$STACK/docker-compose.hub.yml"
   HUBMODE_BACKUP="$TMP/hubmode-backup.yml"
+  # Imagem da lane com nftables/iproute2 ja' dentro: o hub e' recriado varias
+  # vezes e um `apk add` por start oscilava (setup sem nft = falso negativo).
+  HUBMODE_IMAGE="${HUBMODE_IMAGE:-gw-f2-hubmode:local}"
+  if docker image inspect "$HUBMODE_IMAGE" >/dev/null 2>&1; then
+    pass "HUBMODE imagem base com nft presente (${HUBMODE_IMAGE})"
+  elif printf 'FROM python:3.12-alpine\nRUN apk add --no-cache nftables iproute2\n' |
+    docker build -q -t "$HUBMODE_IMAGE" - >/dev/null 2>&1; then
+    pass "HUBMODE imagem base com nft construida (${HUBMODE_IMAGE})"
+  else
+    fail "HUBMODE build da imagem base com nft falhou"
+  fi
 
   rollback_hub() {
     /usr/bin/env ROLLBACK_STACK_DIR="$STACK" \
@@ -1062,6 +1157,7 @@ if [ "$RUN_HUB_MODE_ROLLBACK" -eq 1 ]; then
       ROLLBACK_HUB_IP="$HUB_IP" \
       ROLLBACK_TARGETS_FILE="$TARGETS_JSON" \
       ROLLBACK_PROBE_IMAGE="${RB_PROBE_IMAGE:-$PROBE_IMAGE}" \
+      ROLLBACK_HUB_READY_PATTERN="${ROLLBACK_HUB_READY_PATTERN:-READY hub proxy}" \
       bash "${F9_ROLLBACK_SH:-$ROOT/gateway/rollback.sh}" "$@"
   }
 
@@ -1082,44 +1178,7 @@ if [ "$RUN_HUB_MODE_ROLLBACK" -eq 1 ]; then
     printf '%s' "$payload" | grep -q -- "$1"
   }
 
-  enter_hub_mode() { # deixa a lane no estado hub-mode com translator+nginx
-    local overlay="$TMP/hubmode-overlay.yml"
-    cat > "$overlay" <<YAML
-services:
-  hub:
-    cap_add:
-      - NET_ADMIN
-    environment:
-      GATEWAY_TARGETS: '$(hubmode_targets_json)'
-      HUB_IP: "${HUB_IP}"
-      LISTEN_PORT: "18081"
-      INGEST_PORT: "18082"
-      MESH_TOKEN: "gw-f2-hubmode-token"
-    volumes:
-      - "${ROOT}/gateway:/gateway:ro"
-    command:
-      - sh
-      - -c
-      - "apk add --no-cache nftables iproute2 >/dev/null 2>&1 && exec python3 -u /gateway/hub-proxy.py"
-  route-init-translator:
-    image: python:3.12-alpine
-    container_name: ${LANE_PREFIX}route-init-translator
-    network_mode: "service:translator"
-    cap_add:
-      - NET_ADMIN
-    command: ["sh", "-c", "apk add --no-cache iproute2 >/dev/null 2>&1 && ip route add ${VIP_TRANSLATOR}/32 via ${HUB_IP} && exec python3 -c 'import time; time.sleep(100000)'"]
-    restart: "no"
-  route-init-nginx:
-    image: python:3.12-alpine
-    container_name: ${LANE_PREFIX}route-init-nginx
-    network_mode: "service:nginx"
-    cap_add:
-      - NET_ADMIN
-    command: ["sh", "-c", "apk add --no-cache iproute2 >/dev/null 2>&1 && ip route add ${VIP_NGINX}/32 via ${HUB_IP} && exec python3 -c 'import time; time.sleep(100000)'"]
-    restart: "no"
-YAML
-    dcb -f "$overlay" config > "$HUB_COMPOSE" 2>/dev/null || return 1
-    cp "$STACK/docker-compose.yml" "$HUBMODE_BACKUP" || return 1
+  write_hub_marker() { # marker mode=hub com translator+nginx
     python3 - "$HUB_MARKER" "$HUBMODE_BACKUP" "$PROJECT" "$NETWORK" "$HUB_IP" \
       "$VIP_TRANSLATOR" "$VIP_NGINX" <<'PY' || return 1
 import json, sys, time
@@ -1142,6 +1201,94 @@ with open(marker, "w", encoding="utf-8") as fh:
     json.dump(doc, fh, indent=2)
     fh.write("\n")
 PY
+  }
+
+  enter_hub_mode() { # deixa a lane no estado hub-mode com translator+nginx
+    local overlay="$TMP/hubmode-overlay.yml"
+    cat > "$overlay" <<YAML
+services:
+  hub:
+    image: ${HUBMODE_IMAGE}
+    cap_add:
+      - NET_ADMIN
+    environment:
+      GATEWAY_TARGETS: '$(hubmode_targets_json)'
+      HUB_IP: "${HUB_IP}"
+      LISTEN_PORT: "18081"
+      INGEST_PORT: "18082"
+      MESH_TOKEN: "gw-f2-hubmode-token"
+    volumes:
+      - "${ROOT}/gateway:/gateway:ro"
+    command:
+      - sh
+      - -c
+      - "exec python3 -u /gateway/hub-proxy.py"
+  route-init-translator:
+    image: ${HUBMODE_IMAGE}
+    container_name: ${LANE_PREFIX}route-init-translator
+    network_mode: "service:translator"
+    cap_add:
+      - NET_ADMIN
+    command: ["sh", "-c", "ip route add ${VIP_TRANSLATOR}/32 via ${HUB_IP} && exec python3 -c 'import time; time.sleep(100000)'"]
+    restart: "no"
+  route-init-nginx:
+    image: ${HUBMODE_IMAGE}
+    container_name: ${LANE_PREFIX}route-init-nginx
+    network_mode: "service:nginx"
+    cap_add:
+      - NET_ADMIN
+    command: ["sh", "-c", "ip route add ${VIP_NGINX}/32 via ${HUB_IP} && exec python3 -c 'import time; time.sleep(100000)'"]
+    restart: "no"
+YAML
+    dcb -f "$overlay" config > "$HUB_COMPOSE" 2>/dev/null || return 1
+    cp "$STACK/docker-compose.yml" "$HUBMODE_BACKUP" || return 1
+    write_hub_marker || return 1
+    hc up -d --no-deps --force-recreate hub route-init-translator route-init-nginx >/dev/null 2>&1 || return 1
+    return 0
+  }
+
+  enter_hub_mode_flag() { # mesma lane, GATEWAY_TARGETS como flag em lista YAML
+    local overlay="$TMP/hubmode-flag-overlay.yml"
+    cat > "$overlay" <<YAML
+services:
+  hub:
+    image: ${HUBMODE_IMAGE}
+    cap_add:
+      - NET_ADMIN
+    environment:
+      HUB_IP: "${HUB_IP}"
+      LISTEN_PORT: "18081"
+      INGEST_PORT: "18082"
+      MESH_TOKEN: "gw-f2-hubmode-token"
+    volumes:
+      - "${ROOT}/gateway:/gateway:ro"
+    command:
+      - sh
+      - -c
+      - 'GATEWAY_TARGETS="\$2" exec python3 -u /gateway/hub-proxy.py'
+      - sh
+      - "--gateway-targets"
+      - '$(hubmode_targets_json)'
+  route-init-translator:
+    image: ${HUBMODE_IMAGE}
+    container_name: ${LANE_PREFIX}route-init-translator
+    network_mode: "service:translator"
+    cap_add:
+      - NET_ADMIN
+    command: ["sh", "-c", "ip route add ${VIP_TRANSLATOR}/32 via ${HUB_IP} && exec python3 -c 'import time; time.sleep(100000)'"]
+    restart: "no"
+  route-init-nginx:
+    image: ${HUBMODE_IMAGE}
+    container_name: ${LANE_PREFIX}route-init-nginx
+    network_mode: "service:nginx"
+    cap_add:
+      - NET_ADMIN
+    command: ["sh", "-c", "ip route add ${VIP_NGINX}/32 via ${HUB_IP} && exec python3 -c 'import time; time.sleep(100000)'"]
+    restart: "no"
+YAML
+    dcb -f "$overlay" config > "$HUB_COMPOSE" 2>/dev/null || return 1
+    cp "$STACK/docker-compose.yml" "$HUBMODE_BACKUP" || return 1
+    write_hub_marker || return 1
     hc up -d --no-deps --force-recreate hub route-init-translator route-init-nginx >/dev/null 2>&1 || return 1
     return 0
   }
@@ -1204,6 +1351,24 @@ PY
   [ "$(hc ps -q hub 2>/dev/null | head -1)" = "$HUB_CID_HUBMODE" ] &&
     pass "HUBMODE fail-closed nao recriou o hub" || fail "HUBMODE fail-closed recriou o hub"
   mv "$HUBMODE_BACKUP.keep" "$HUBMODE_BACKUP"
+
+  # --- H2b. Marker ausente com hub em modo gateway: fail-closed, sem skip. ----
+  HUB_COMPOSE_HASH_NOMARK="$(sha256sum "$HUB_COMPOSE" | cut -d' ' -f1)"
+  mv "$HUB_MARKER" "$HUB_MARKER.keep"
+  OUT_RB="$(rollback_hub 2>&1)"; RC=$?
+  mv "$HUB_MARKER.keep" "$HUB_MARKER"
+  [ "$RC" -ne 0 ] && pass "HUBMODE marker ausente EXIT!=0" ||
+    fail "HUBMODE marker ausente foi aceito (rc=$RC)"
+  printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_WARN marker ausente' &&
+    pass "HUBMODE marker ausente emite ROLLBACK_WARN" || fail "HUBMODE marker ausente sem WARN"
+  printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_FAIL marker ausente com hub em modo gateway' &&
+    pass "HUBMODE marker ausente nomeia o modo gateway" || fail "HUBMODE marker ausente sem FAIL nomeado"
+  printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_OK' &&
+    fail "HUBMODE marker ausente emitiu ROLLBACK_OK" || pass "HUBMODE marker ausente sem ROLLBACK_OK"
+  [ "$(hc ps -q hub 2>/dev/null | head -1)" = "$HUB_CID_HUBMODE" ] &&
+    [ "$(sha256sum "$HUB_COMPOSE" | cut -d' ' -f1)" = "$HUB_COMPOSE_HASH_NOMARK" ] &&
+    pass "HUBMODE marker ausente nao mutou hub nem compose" ||
+    fail "HUBMODE marker ausente alterou hub/compose"
 
   # --- H3. Rollback global em modo hub. ---------------------------------------
   OUT_RB="$(rollback_hub 2>&1)"; RC=$?
@@ -1296,6 +1461,37 @@ PY
     pass "HUBMODE --only alvo desconhecido EXIT!=0 e nomeado" || fail "HUBMODE --only alvo desconhecido foi aceito"
   [ "$(hc ps -q hub 2>/dev/null | head -1)" = "$HUB_CID_ONLY2" ] &&
     pass "HUBMODE --only alvo desconhecido nao recriou o hub" || fail "HUBMODE --only alvo desconhecido alterou o hub"
+
+  # --- H5. --only com GATEWAY_TARGETS como flag em lista YAML (producao). -----
+  if enter_hub_mode_flag && wait_hubmode_ready; then
+    pass "HUBMODE FLAG ANTES lane remontada (lista YAML)"
+  else
+    fail "HUBMODE FLAG ANTES lane nao remontou"
+  fi
+  HUB_CID_FLAG="$(hc ps -q hub 2>/dev/null | head -1)"
+  OUT_RB="$(rollback_hub --only translator 2>&1)"; RC=$?
+  [ "$RC" -eq 0 ] && pass "HUBMODE FLAG --only translator EXIT=0" ||
+    { fail "HUBMODE FLAG --only translator rc=$RC"; printf '%s\n' "$OUT_RB" | tail -6; }
+  [ "$(hc ps -q hub 2>/dev/null | head -1)" != "$HUB_CID_FLAG" ] &&
+    pass "HUBMODE FLAG --only recriou o hub" || fail "HUBMODE FLAG --only nao recriou o hub"
+  hub_has_vip "$VIP_TRANSLATOR"; rrc=$?
+  [ "$rrc" -eq 1 ] && pass "HUBMODE FLAG hub sem o VIP removido" ||
+    fail "HUBMODE FLAG hub ainda tem o VIP removido (rc=$rrc)"
+  hub_has_vip "$VIP_NGINX"; rrc=$?
+  [ "$rrc" -eq 0 ] && pass "HUBMODE FLAG hub mantem o VIP restante" ||
+    fail "HUBMODE FLAG hub perdeu o VIP restante (rc=$rrc)"
+  TR_CID_FLAG="$(cid_of translator)"; NG_CID_FLAG="$(cid_of nginx)"
+  route_present "$TR_CID_FLAG" "$VIP_TRANSLATOR"; rrc=$?
+  [ "$rrc" -eq 1 ] && pass "HUBMODE FLAG rota do translator removida" ||
+    fail "HUBMODE FLAG rota do translator presente (rc=$rrc)"
+  route_present "$NG_CID_FLAG" "$VIP_NGINX" &&
+    pass "HUBMODE FLAG rota do nginx preservada" || fail "HUBMODE FLAG nginx perdeu rota"
+  http_in_netns "$NG_CID_FLAG" "http://${VIP_NGINX}:80/health" 5 &&
+    pass "HUBMODE FLAG nginx health via VIP 200" || fail "HUBMODE FLAG nginx health quebrou"
+  grep -q -- "--gateway-targets" "$HUB_COMPOSE" &&
+    ! grep -q "$VIP_TRANSLATOR" "$HUB_COMPOSE" &&
+    pass "HUBMODE FLAG compose reescrito sem o VIP removido" ||
+    fail "HUBMODE FLAG compose ainda carrega o VIP removido"
 
   # Fecha a lane: rollback global em modo hub limpa o restante.
   OUT_RB="$(rollback_hub 2>&1)"; RC=$?
