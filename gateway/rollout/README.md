@@ -242,3 +242,52 @@ nao muda o modo do compose restaurado nem toca o compose original do stack.
 - Nada de push, merge, `/opt/stacks` ou rede/containers do anime2 nesta frente.
 - Rollout real no anime2 depende de autorizacao do operador e da F1 mergeada.
 - O proxy da `develop` e de 1 alvo; multi-VIP/multi-porta e a F1.
+
+## Rollback por alvo (`rollback.sh --only`)
+
+Quando apenas um alvo precisa sair, use o rollback parcial em vez do global:
+
+```bash
+ROLLBACK_STACK_DIR=/opt/stacks/anime2 \
+ROLLBACK_HEALTH_SERVICE=translator ROLLBACK_HEALTH_PORT=8080 ROLLBACK_HEALTH_PATH=/health \
+ROLLBACK_DIRECT_URL=http://172.23.0.2:8095/health \
+ROLLBACK_TARGETS_FILE=gateway/rollout/targets.anime2.json \
+gateway/rollback.sh --only translator
+```
+
+O que ele desfaz, so daquele alvo: a rota `/32` no netns do alvo, o container
+`route-init-<alvo>`, a entrada do VIP em todas as linhas `GATEWAY_TARGETS` do
+compose gerado, a entrada no marker (que ganha `updated_at`) e os artefatos
+daquele VIP no netns do hub (`ip rule`, rota local da tabela 100). O gateway e
+recriado (`--force-recreate`) para o conjunto restante; os outros alvos e o hub
+nao sao recriados. Sem `--only`, o comportamento global continua identico.
+
+Regras fail-closed:
+
+- marker ausente: `ROLLBACK_OK skip=no-marker`, nada e tocado;
+- backup ausente/vazio/ilegivel: `ROLLBACK_FAIL`, nada e tocado;
+- alvo nao listado no marker: `skip=not-applied` (idempotente); com
+  `ROLLBACK_TARGETS_FILE`, nome fora do JSON e `ROLLBACK_FAIL alvo desconhecido`;
+- alvo declarado no marker mas sem rota `/32` medida (nunca aplicado):
+  `skip=not-applied`, sem recriar gateway nem reescrever compose/marker;
+- unico alvo com rota `/32` medida: recusa (`use o rollback global`), porque nao
+  ha conjunto restante para o gateway servir. A decisao vem da rota medida, nao
+  do marker — o rollout grava todos os alvos declarados no marker mesmo
+  aplicando um so;
+- medicao de rota com falha (rc=2): aborta antes de qualquer mutacao; rota ainda
+  presente depois da limpeza tambem falha;
+- com `ROLLBACK_TARGETS_FILE`, todo alvo restante com rota medida (aplicado)
+  precisa responder health via VIP depois do restart; alvo apenas declarado,
+  sem rota, e informado e nao bloqueia.
+
+O marker lista os alvos **declarados** (o rollout grava a lista inteira mesmo
+com `--only`), nao um historico por alvo; o `applied_at` original e preservado
+e cada remocao grava `updated_at`.
+
+Numeros medidos em 2026-12-10 na lane propria (`gw-f9b-*`, 172.35/172.36):
+`RESULT PASS=105 FAIL=0` EXIT=0 em janela limpa; RED antes do fix da review
+`PASS=99 FAIL=6` (so asserts novos: menor 1, menor 2 e blocker do ultimo alvo);
+regressao da suite com o proxy legado de `a7d9f97` `PASS=68 FAIL=0`; suite com o
+proxy generalizado sem a fase F9 `PASS=66 FAIL=0`. Repeticoes durante o rollout
+real podem fechar `104/1` com o unico FAIL sendo o assert de evento externo
+(`anime2-*` recriado por fora), que falha de proposito nesse caso.

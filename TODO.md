@@ -514,3 +514,28 @@ GW-F9. [in progress] Rollout real autorizado pelo operador: aplicar no anime2 um
    - [pending] Step 8: status.md e canal com cada numero medido; veredito final.
    - [done] Step 9: `gateway/rollout/README.md` com marker so do ultimo `applied_at`, janela livre entre alvos (p99 inflado a 1.135ms por medicao concorrente), regra p99 direto+0.5ms por request com a ressalva do redirect e rollback global hoje / F9 por alvo.
    - [done] Step 10: bug do readiness no apply do nginx real: `logs | grep -q` sob pipefail morria com SIGPIPE (141) quando o log do gateway passava de ~64KB; o gateway estava READY e o rollout abortava em 90s. Fix: log em arquivo + grep no arquivo; regressao em `tests/rollback_anime2.sh` (flood de 1200 requests, reapply). RED `PASS=70 FAIL=2` (1 assert novo + evento externo do tracker) e GREEN `PASS=72 FAIL=0` EXIT=0 duas vezes.
+
+## GW-F9 — rollback por alvo (`rollback.sh --only`)
+
+Base: `96a029c` + cherry-pick local de `e56879d` (F1), sem push/merge.
+
+- [x] F9-1 `done` — worktree `nervature-gw-f4`, branch `feat/gw-f9-rollback-only`; baseline da suite medido em `96a029c`: `RESULT PASS=68 FAIL=0` EXIT=0 (`/tmp/opencode/gw-f9-baseline.log`).
+- [x] F9-2 `done` — parameterizar lane da suite (`GW_LANE_PROJECT/NETWORK/PREFIX`) sem mudar os defaults `gw-f2-*`; fixture usa `${NAME_PREFIX:-gw-f2-}`.
+- [x] F9-3 `done` — integracao local do proxy generalizado (`e56879d`) no branch da F9 (a base `96a029c` ainda tem o proxy legado, sha `9f78e7d2`, 0 ocorrencias de `GATEWAY_TARGETS`); resolver conflito de `TODO.md`.
+- [x] F9-4 `done` — escrever a fase F9 da suite antes do fix (`RUN_TARGET_ROLLBACK=1`): ANTES 2 alvos verdes; DURANTE `--only translator` com nginx intacto; idempotencia; negativos (alvo desconhecido, marker ausente, medicao falhando, ultimo alvo); DEPOIS global limpo. Prova: RED `PASS=84 FAIL=17`, FAILs so nos asserts novos (`gw-f9-red2.log`).
+- [x] F9-5 `done` — implementar `rollback.sh --only NOME`: rota do alvo, route-init, entrada em `GATEWAY_TARGETS`, marker com alvos restantes, restart do gateway so quando o conjunto muda, netns do hub por VIP, fail-closed e medicao tri-state; sem `--only` o comportamento global nao muda.
+- [x] F9-6 `done` — GREEN duas vezes: `RESULT PASS=101 FAIL=0` EXIT=0 (`gw-f9-green2.log`, `gw-f9-green3.log`); regressao com proxy legado `68/0` (`gw-f9-legacy.log`) e generalizado sem F9 `66/0` (`gw-f9-gen-nof9.log`).
+- [x] F9-7 `done` — docs (`gateway/rollout/README.md`) e reporte ao manager (commit, arquivos, numeros, RED/GREEN).
+
+### GW-F9 — resultado medido (2026-12-10)
+
+- `rollback.sh --only <alvo>`: rota /32 do alvo, route-init, entrada no `GATEWAY_TARGETS` do compose gerado, marker reduzido e gateway recriado para o conjunto restante; `--only` sem alvo aplicado = `skip=not-applied`; ultimo alvo = recusa (rollback global); marker ausente = `skip=no-marker`; medicao tri-state falhando aborta antes de mutar.
+- Review do executor-2 (REPROVADO com 1 blocker + 2 menores) corrigida no commit `f9fix`: "ultimo alvo" passa a ser decidido pela rota /32 medida (nao pelo marker, que lista declarados), alvo declarado sem rota vira `skip=not-applied` sem mutar nada, e rerun sem `ROLLBACK_TARGETS_FILE` nao vira alvo desconhecido. RED `99/6` contra `5b1b0a1`; GREEN `105/0`; regressao legado `68/0` e generalizado sem F9 `66/0`.
+- Lane da suite configuravel (`GW_LANE_PROJECT/NETWORK/PREFIX/SUBNETS`), defaults `gw-f2-*` preservados; fixture usa `${NAME_PREFIX:-gw-f2-}`.
+- Numeros: GREEN `101/0` duas vezes; RED `84/17` (so asserts F9); regressao proxy legado `68/0`; generalizado sem F9 `66/0`. Zero container/rede `gw-*` residual; nenhum apply em anime2.
+
+### GW-F9 — follow-up SIGPIPE no restart (review do executor-2, e1e1c6d)
+
+- [x] F9-8 `done` — `dcs logs | grep -q` sob pipefail morre com 141 quando o log do gateway passa de ~64KB; o restart do `--only` nunca via READY. Fix em `gateway/rollback.sh`: log em `mktemp` e `grep` no arquivo. Regressao na suite: (a) flood real de 1200 requests sem traceparent, com retry ate o log passar de 64KB (medido 267442 bytes); (b) shim de `docker` que devolve log de 416065 bytes com READY no inicio no restart do `--only` — necessario porque o `--only` recria o gateway e o log novo nasce pequeno, entao o flood real nao alcanca a primeira leitura; o shim reproduz o estado de producao (log grande no momento do check). RED contra `ecb627b` (F9_ROLLBACK_SH): `PASS=103 FAIL=4`, com `ROLLBACK_FAIL gateway sem READY apos --only` e os 3 FAILs derivados (only_removed, residuo no hub x2); GREEN no fix: `PASS=107 FAIL=0` EXIT=0. Lane `gw-f9b-*` (172.35/172.36), zero residuo.
+- Causa do RED anterior com 73 FAILs: `env` do PATH resolve para `~/.local/bin/env`, um wrapper DE FEVEREIRO sem `exec "$@"` — no-op silencioso (EXIT=0, zero saida). O harness da suite passou a chamar `/usr/bin/env` (absoluto) para nao depender do PATH do host; o arquivo do host NAO foi tocado e foi reportado ao manager.
+- [ ] F10-B `done` (inventario read-only) — ver `status.md`: so `anime-tracker` tem IP fixo no compose real (`.9`, adicionado 20:37); hub/nginx/player/translator/transmission/anime-db sao DHCP numa `/16` sem `ip_range`; JSON versionado ainda diz transmission `.7` (compose gerado ja `.8`). Proposta de fonte de verdade e comparativo custo/risco no `status.md`.

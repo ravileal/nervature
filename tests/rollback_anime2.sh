@@ -10,9 +10,14 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PROJECT="gw-f2-rollout"
-NETWORK="gw-f2-net"
+# Lane configuravel: o default preserva gw-f2-* (suite historica); a prova da F9
+# roda com GW_LANE_* em gw-f9-* para nunca colidir com a lane do rollout real.
+PROJECT="${GW_LANE_PROJECT:-gw-f2-rollout}"
+NETWORK="${GW_LANE_NETWORK:-gw-f2-net}"
+LANE_PREFIX="${GW_LANE_PREFIX:-gw-f2-}"
+LANE_SUBNETS="${GW_LANE_SUBNETS:-172.31 172.32}"
 PROBE_IMAGE="python:3.12-alpine"
+RUN_TARGET_ROLLBACK="${RUN_TARGET_ROLLBACK:-0}"
 PASS=0
 FAIL=0
 
@@ -20,7 +25,7 @@ pass() { PASS=$((PASS + 1)); printf 'PASS %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
 finish() { printf 'RESULT PASS=%d FAIL=%d\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]; }
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/gw-f2-test.XXXXXX")"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/${LANE_PREFIX}test.XXXXXX")"
 STACK="$TMP/stack"
 TARGETS_JSON="$TMP/targets.json"
 TOKEN_FILE="${MESH_TOKEN_FILE:-/home/ravi/.config/event-hub/mesh-token}"
@@ -38,7 +43,7 @@ export GATEWAY_INGEST_URL="$LANE_INGEST"
 purge() {
   docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" 2>/dev/null |
     xargs -r docker rm -f >/dev/null 2>&1 || true
-  docker ps -aq --filter "name=gw-f2-" 2>/dev/null |
+  docker ps -aq --filter "name=$LANE_PREFIX" 2>/dev/null |
     xargs -r docker rm -f >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
 }
@@ -121,8 +126,12 @@ for _ in range(count):
 ' "$2" "$3" >/dev/null 2>&1
 }
 
+# `env` resolvido pelo PATH e' o wrapper quebrado ~/.local/bin/env (sem
+# `exec "$@"`, no-op silencioso: EXIT=0 e zero saida). O harness usa o binario
+# absoluto para nao depender do PATH do host; o wrapper do host e' reportado ao
+# manager e nao e' corrigido por este executor.
 rollout() {
-  env NAME_PREFIX=gw-f2- GATEWAY_SRC="${F2_GATEWAY_SRC:-$ROOT/gateway}" \
+  /usr/bin/env NAME_PREFIX="$LANE_PREFIX" GATEWAY_SRC="${F2_GATEWAY_SRC:-$ROOT/gateway}" \
     MESH_TOKEN_FILE="${MESH_TOKEN_FILE:-$TOKEN_FILE}" \
     GATEWAY_INGEST_URL="${GATEWAY_INGEST_URL:-$LANE_INGEST}" \
     bash "$ROOT/gateway/rollout/rollout.sh" --stack "$STACK" \
@@ -147,13 +156,110 @@ except urllib.error.HTTPError as exc:
 }
 
 rollback() {
-  env ROLLBACK_STACK_DIR="$STACK" \
+  /usr/bin/env ROLLBACK_STACK_DIR="$STACK" \
     ROLLBACK_HEALTH_SERVICE=translator \
     ROLLBACK_HEALTH_PORT=8080 \
     ROLLBACK_HEALTH_PATH=/health \
     ROLLBACK_DIRECT_URL="http://${TRACKER_IP}:8481/health" \
     ROLLBACK_PROBE_IMAGE="${RB_PROBE_IMAGE:-$PROBE_IMAGE}" \
-    bash "$ROOT/gateway/rollback.sh"
+    bash "${F9_ROLLBACK_SH:-$ROOT/gateway/rollback.sh}"
+}
+
+rollback_only_nofile() { # <alvo>, sem ROLLBACK_TARGETS_FILE
+  /usr/bin/env ROLLBACK_STACK_DIR="$STACK" \
+    ROLLBACK_HEALTH_SERVICE=translator \
+    ROLLBACK_HEALTH_PORT=8080 \
+    ROLLBACK_HEALTH_PATH=/health \
+    ROLLBACK_DIRECT_URL="http://${TRACKER_IP}:8481/health" \
+    ROLLBACK_PROBE_IMAGE="${RB_PROBE_IMAGE:-$PROBE_IMAGE}" \
+    bash "${F9_ROLLBACK_SH:-$ROOT/gateway/rollback.sh}" --only "$1"
+}
+
+rollback_only() { # <alvo>
+  /usr/bin/env ROLLBACK_STACK_DIR="$STACK" \
+    ROLLBACK_HEALTH_SERVICE=translator \
+    ROLLBACK_HEALTH_PORT=8080 \
+    ROLLBACK_HEALTH_PATH=/health \
+    ROLLBACK_DIRECT_URL="http://${TRACKER_IP}:8481/health" \
+    ROLLBACK_TARGETS_FILE="$TARGETS_JSON" \
+    ROLLBACK_PROBE_IMAGE="${RB_PROBE_IMAGE:-$PROBE_IMAGE}" \
+    bash "${F9_ROLLBACK_SH:-$ROOT/gateway/rollback.sh}" --only "$1"
+}
+
+marker_targets() {
+  python3 - "$MARKER" <<'PY'
+import json, sys
+try:
+    print(" ".join(json.load(open(sys.argv[1], encoding="utf-8")).get("targets", [])))
+except Exception:
+    print("")
+PY
+}
+
+gw_targets_json() {
+  local cid
+  cid="$(dcr ps -q gateway 2>/dev/null | head -1)"
+  [ -n "$cid" ] || return 1
+  docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" |
+    sed -n 's/^GATEWAY_TARGETS=//p' | head -1
+}
+
+gw_has_vip() { # <vip>: 0 tem, 1 nao tem, 2 medicao falhou
+  local payload
+  payload="$(gw_targets_json)" || return 2
+  python3 -c '
+import json, sys
+try:
+    items = json.loads(sys.argv[1] or "[]")
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if sys.argv[2] in [str(i.get("vip")) for i in items if isinstance(i, dict)] else 1)
+' "$payload" "$1"
+}
+
+flood_gateway_logs() { # <cid> <url> <n>: conexoes sem traceparent geram log por request
+  # Container destacado + `docker wait` com timeout: mesmo se o cliente travar
+  # (VIP fora, docker lento), o `rm -f` final mata o flood e nao sobra orfao.
+  local name="${LANE_PREFIX}flood-$$"
+  docker run -d --name "$name" --network "container:$1" --entrypoint python3 \
+    "$PROBE_IMAGE" -c '
+import sys, urllib.request
+n = int(sys.argv[2])
+for _ in range(n):
+    try:
+        with urllib.request.urlopen(sys.argv[1], timeout=1) as resp:
+            resp.read()
+    except Exception:
+        pass
+' "$2" "$3" >/dev/null 2>&1 || return 0
+  timeout -k 5 60 docker wait "$name" >/dev/null 2>&1 || true
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  return 0
+}
+
+log_shim_dir() { # cria um `docker` que devolve log de gateway > 64KB com READY no inicio
+  local dir="$TMP/logshim"
+  mkdir -p "$dir"
+  cat > "$dir/docker" <<'SHIM'
+#!/bin/bash
+# Shim de `docker` da regressao SIGPIPE: no verbo `logs` emite um log de gateway
+# acima de 64KB com a linha READY no inicio — o estado real de um gateway que ja
+# subiu e recebe trafego quando o restart e' verificado. Todo o resto delega.
+for arg in "$@"; do
+  if [ "$arg" = "logs" ]; then
+    printf 'READY hub proxy listen=15001 vips=10.99.0.100 targets=1 tproxy=1\n'
+    i=0
+    while [ "$i" -lt 4000 ]; do
+      printf 'relay original_dst=10.99.0.100:80 via=original_dst vip=10.99.0.100 backend=pad up=120 down=2048 n=%05d\n' "$i"
+      i=$((i + 1))
+    done
+    exit 0
+  fi
+done
+exec /usr/bin/docker "$@"
+SHIM
+  chmod +x "$dir/docker"
+  printf '%s' "$dir"
 }
 
 prod_snapshot() {
@@ -162,8 +268,8 @@ prod_snapshot() {
 }
 
 # --- 0. Subnet livre, sem tocar em anime2_media_net. ---------------------------
-for prefix in 172.31 172.32; do
-  probe="gw-f2-probe-$$"
+for prefix in $LANE_SUBNETS; do
+  probe="${LANE_PREFIX}probe-$$"
   if docker network create --driver bridge --subnet "${prefix}.0.0/16" --gateway "${prefix}.0.1" "$probe" >/dev/null 2>&1; then
     docker network rm "$probe" >/dev/null 2>&1 || true
     PREFIX="$prefix"
@@ -182,6 +288,7 @@ VIP_NGINX="10.99.0.101"
 VIP_TRANSMISSION="10.99.0.102"
 VIP_TRACKER="10.99.0.103"
 
+export NAME_PREFIX="$LANE_PREFIX"
 export F2_SUBNET="${PREFIX}.0.0/16"
 export F2_GATEWAY="${PREFIX}.0.1"
 export F2_NETWORK="$NETWORK"
@@ -207,14 +314,14 @@ GW_COMPOSE="$STACK/docker-compose.gateway.yml"
 BASE_MODE_BEFORE="$(stat -c '%a' "$BASE_COMPOSE")"
 BASE_HASH_BEFORE="$(sha256sum "$BASE_COMPOSE" | cut -d' ' -f1)"
 
-python3 - "$TARGETS_JSON" "$HUB_IP" "$NGINX_IP" "$TRANSLATOR_IP" "$TRANSMISSION_IP" "$TRACKER_IP" <<'PY'
+python3 - "$TARGETS_JSON" "$HUB_IP" "$NGINX_IP" "$TRANSLATOR_IP" "$TRANSMISSION_IP" "$TRACKER_IP" "$PROJECT" "$NETWORK" <<'PY'
 import json
 import sys
 
 out, hub, nginx, translator, transmission, tracker = sys.argv[1:7]
 doc = {
-    "project": "gw-f2-rollout",
-    "network": "gw-f2-net",
+    "project": "%s" % sys.argv[7],
+    "network": "%s" % sys.argv[8],
     "hub_service": "hub",
     "hub_ip": hub,
     "targets": [
@@ -260,8 +367,12 @@ R_OUT="$(timeout 45 docker run --rm -v "$ROOT/gateway:/gateway:ro" \
 purge >/dev/null 2>&1
 
 # --- 1. ANTES: stack de pe, direto nos alvos, sem gateway. ---------------------
-dcb up -d hub nginx translator transmission anime-tracker >/dev/null 2>&1 ||
-  { fail "stack fixture nao subiu"; finish; exit 1; }
+if ! dcb up -d hub nginx translator transmission anime-tracker >"$TMP/stack-up.log" 2>&1; then
+  tail -6 "$TMP/stack-up.log"
+  fail "stack fixture nao subiu"
+  finish
+  exit 1
+fi
 
 ready=1
 for svc_port in "translator 8080" "nginx 80" "transmission 9091" "anime-tracker 8481"; do
@@ -312,7 +423,7 @@ printf "%s\n" "$n"')" || return 1
   printf '%s\n' "$out"
 }
 
-[ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] &&
+[ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway)" ] &&
   pass "ANTES sem container gateway" || fail "ANTES gateway ja existia"
 [ ! -e "$GW_COMPOSE" ] && pass "ANTES compose gerado ausente" || fail "ANTES compose gerado ja existia"
 route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR"
@@ -368,7 +479,7 @@ RC=$?
 [ "$RC" -ne 0 ] || M2_OK=0
 printf '%s\n' "$OUT_UNC" | grep -q 'nao confirmado' || M2_OK=0
 printf '%s\n' "$OUT_UNC" | grep -q 'nginx' || M2_OK=0
-[ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] || M2_OK=0
+[ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway)" ] || M2_OK=0
 [ ! -f "$STACK/docker-compose.gateway.yml" ] || M2_OK=0
 [ "$M2_OK" -eq 1 ] && pass "M2 --all recusa alvo confirmed!=true sem criar artefato" ||
   fail "M2 --all aceitou alvo nao confirmado"
@@ -387,7 +498,7 @@ OUT_TOK="$(MESH_TOKEN= MESH_TOKEN_FILE="$TMP/sem-token" rollout --only translato
 RC=$?
 [ "$RC" -ne 0 ] || M3_OK=0
 printf '%s\n' "$OUT_TOK" | grep -q 'ROLLOUT_FAIL MESH_TOKEN' || M3_OK=0
-[ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] || M3_OK=0
+[ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway)" ] || M3_OK=0
 [ "$M3_OK" -eq 1 ] && pass "M3 sem token falha fechado antes de tocar em container" ||
   fail "M3 rodou sem MESH_TOKEN"
 
@@ -415,7 +526,7 @@ printf '%s\n' "$OUT_TOK" | grep -qF -- "$DUMMY_TOKEN" && M3_OK=0
   fail "M3 token do ambiente nao usado"
 
 M3_OK=1
-OUT_URL="$(env -u GATEWAY_INGEST_URL MESH_TOKEN_FILE="$TOKEN_FILE" \
+OUT_URL="$(/usr/bin/env -u GATEWAY_INGEST_URL MESH_TOKEN_FILE="$TOKEN_FILE" \
   bash "$ROOT/gateway/rollout/rollout.sh" --stack "$STACK" --targets "$TARGETS_JSON" \
   --only translator --dry-run 2>&1)"
 RC=$?
@@ -471,7 +582,8 @@ fi
   fail "M9 rollout alterou o compose original do stack"
 
 [ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] && pass "DURANTE gateway rodando" || fail "DURANTE gateway nao subiu"
-dcr logs --no-color gateway 2>&1 | grep -q 'READY hub proxy' &&
+dcr logs --no-color gateway >"$TMP/gateway-ready.log" 2>&1
+grep -q 'READY hub proxy' "$TMP/gateway-ready.log" &&
   pass "DURANTE gateway READY" || fail "DURANTE gateway sem READY"
 
 GW_CID="$(dcr ps -q gateway 2>/dev/null | head -1)"
@@ -559,7 +671,7 @@ else
 fi
 http_in_netns "$NGINX_CID" "http://${VIP_NGINX}:80/health" 2 &&
   fail "DURANTE VIP de alvo nao aplicado acessivel" || pass "DURANTE alvo nao aplicado nao interceptado"
-[ -z "$(docker ps -aq --filter name=gw-f2-gateway-route-init-nginx)" ] &&
+[ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway-route-init-nginx)" ] &&
   pass "DURANTE route-init apenas do alvo aplicado" || fail "DURANTE sidecar de outro alvo subiu"
 
 [ "$(net_admin_count)" -eq 2 ] &&
@@ -593,7 +705,7 @@ else
     pass "DEPOIS falha de health nomeada" || fail "DEPOIS falha sem causa de health"
   http_in_netns "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 5 &&
     pass "DEPOIS alvo ja validado segue saudavel apos bloqueio" || fail "DEPOIS bloqueio derrubou alvo validado"
-  [ -z "$(docker ps -aq --filter name=gw-f2-gateway-route-init-anime-tracker)" ] &&
+  [ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway-route-init-anime-tracker)" ] &&
     pass "DEPOIS ampliacao parou antes do ultimo alvo" || fail "DEPOIS ampliacao seguiu apos falha"
 fi
 
@@ -650,8 +762,8 @@ dcr config -q >/dev/null 2>&1 &&
   pass "DEPOIS compose original do stack segue intocado" ||
   fail "DEPOIS compose original do stack mudou"
 
-[ -z "$(docker ps -aq --filter name=gw-f2-gateway)" ] &&
-  [ -z "$(docker ps -aq --filter name=gw-f2-gateway-route-init)" ] &&
+[ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway)" ] &&
+  [ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway-route-init)" ] &&
   pass "DEPOIS containers gateway/route-init removidos" || fail "DEPOIS container de rollout remanescente"
 
 ROUTES_CLEAN=1
@@ -716,10 +828,217 @@ OUT_RB_READY="$(rollback 2>&1)"; RC=$?
   { fail "READY grande rollback de limpeza rc=$RC"; printf '%s\n' "$OUT_RB_READY" | tail -5; }
 
 # --- 6. Residuos e nenhum container de producao tocado. -----------------------
+# --- 5b. F9: rollback POR ALVO (`--only`) na mesma lane isolada. --------------
+if [ "$RUN_TARGET_ROLLBACK" -eq 1 ]; then
+  if ! grep -q 'GATEWAY_TARGETS' "${F2_GATEWAY_SRC:-$ROOT/gateway}/hub-proxy.py"; then
+    fail "F9 exige o proxy generalizado (GATEWAY_TARGETS) na fonte do rollout"
+  else
+    OUT="$(rollout --only translator 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && pass "F9 ANTES apply translator EXIT=0" ||
+      { fail "F9 ANTES apply translator rc=$RC"; printf '%s\n' "$OUT" | tail -5; }
+    OUT="$(rollout --only nginx 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && pass "F9 ANTES apply nginx EXIT=0" ||
+      { fail "F9 ANTES apply nginx rc=$RC"; printf '%s\n' "$OUT" | tail -5; }
+
+    F9_OK=1
+    route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR" || F9_OK=0
+    route_present "$NGINX_CID" "$VIP_NGINX" || F9_OK=0
+    http_in_netns "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 5 || F9_OK=0
+    http_in_netns "$NGINX_CID" "http://${VIP_NGINX}:80/health" 5 || F9_OK=0
+    [ "$F9_OK" -eq 1 ] && pass "F9 ANTES 2 alvos com rota e health via VIP" ||
+      fail "F9 ANTES 2 alvos incompletos (medicao)"
+    [ "$(marker_targets)" = "translator nginx transmission anime-tracker" ] &&
+      pass "F9 ANTES marker lista os 4 alvos declarados" ||
+      fail "F9 ANTES marker inesperado ($(marker_targets))"
+
+    # Regressao SIGPIPE (F9-8): `logs | grep -q` sob pipefail morre com 141 quando
+    # o log do gateway passa de ~64KB; o restart do `--only` entao nunca ve READY.
+    # (1) flood real, sem traceparent: prova que o log de producao cresce assim.
+    flood_gateway_logs "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 1200
+    GW_LOG_BYTES=0
+    for _i in $(seq 1 20); do
+      GW_LOG_BYTES="$(dcr logs --no-color gateway 2>&1 | wc -c)"
+      [ "${GW_LOG_BYTES:-0}" -gt 65536 ] && break
+      sleep 0.5
+    done
+    [ "${GW_LOG_BYTES:-0}" -gt 65536 ] &&
+      pass "F9 flood deixa o log do gateway acima de 64KB (${GW_LOG_BYTES} bytes)" ||
+      fail "F9 log do gateway pequeno demais para pinar SIGPIPE (${GW_LOG_BYTES:-0} bytes)"
+    # (2) O restart do `--only` recria o gateway, cujo log novo começa pequeno; por
+    # isso o flood acima nao alcanca a primeira leitura do restart. O shim de
+    # `docker` injeta o log ja grande (READY no inicio + >64KB depois), que e' o
+    # estado medido em producao quando o restart falhava mesmo com o gateway de pe.
+    SHIM_DIR="$(log_shim_dir)"
+    SHIM_LOG_BYTES="$("$SHIM_DIR/docker" compose logs gateway | wc -c)"
+    [ "${SHIM_LOG_BYTES:-0}" -gt 65536 ] &&
+      pass "F9 shim reproduz log >64KB com READY no inicio (${SHIM_LOG_BYTES} bytes)" ||
+      fail "F9 shim de log grande curto demais (${SHIM_LOG_BYTES:-0} bytes)"
+
+    GW_CID_BEFORE="$(dcr ps -q gateway 2>/dev/null | head -1)"
+    F9_COMPOSE_HASH="$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)"
+
+    # DURANTE: remove SO o translator, com o log grande no restart (shim no PATH).
+    OUT_RB="$(PATH="$SHIM_DIR:$PATH" rollback_only translator 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && pass "F9 DURANTE --only translator EXIT=0 (log >64KB)" ||
+      { fail "F9 DURANTE --only translator rc=$RC com log >64KB (SIGPIPE)"; printf '%s\n' "$OUT_RB" | tail -6; }
+    printf '%s\n' "$OUT_RB" | grep -q 'only_removed=translator' &&
+      pass "F9 DURANTE nomeia o alvo removido" || fail "F9 DURANTE sem only_removed"
+
+    route_present "$TRANSLATOR_CID" "$VIP_TRANSLATOR"; rrc=$?
+    [ "$rrc" -eq 1 ] && pass "F9 DURANTE rota do translator ausente (medida)" ||
+      fail "F9 DURANTE rota do translator nao ausente (rc=$rrc)"
+    route_present "$NGINX_CID" "$VIP_NGINX" &&
+      pass "F9 DURANTE rota do nginx preservada" || fail "F9 DURANTE nginx perdeu rota"
+    http_in_netns "$NGINX_CID" "http://${VIP_NGINX}:80/health" 5 &&
+      pass "F9 DURANTE nginx health via VIP 200" || fail "F9 DURANTE nginx health quebrou"
+    [ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway-route-init-translator)" ] &&
+      pass "F9 DURANTE route-init do translator removido" ||
+      fail "F9 DURANTE route-init do translator residual"
+    [ -n "$(docker ps -aq --filter name=${LANE_PREFIX}gateway-route-init-nginx)" ] &&
+      pass "F9 DURANTE route-init do nginx preservado" ||
+      fail "F9 DURANTE route-init do nginx sumiu"
+
+    gw_has_vip "$VIP_TRANSLATOR"; rrc=$?
+    [ "$rrc" -eq 1 ] && pass "F9 DURANTE GATEWAY_TARGETS sem o VIP removido" ||
+      fail "F9 DURANTE GATEWAY_TARGETS ainda tem o VIP removido (rc=$rrc)"
+    gw_has_vip "$VIP_NGINX" &&
+      pass "F9 DURANTE GATEWAY_TARGETS mantem o nginx" || fail "F9 DURANTE GATEWAY_TARGETS perdeu o nginx"
+
+    GW_CID_AFTER="$(dcr ps -q gateway 2>/dev/null | head -1)"
+    [ -n "$GW_CID_AFTER" ] && [ "$GW_CID_AFTER" != "$GW_CID_BEFORE" ] &&
+      pass "F9 DURANTE gateway recriado para o conjunto restante" ||
+      fail "F9 DURANTE gateway nao foi recriado"
+    dcr config -q >/dev/null 2>&1 &&
+      pass "F9 DURANTE compose reduzido valido" || fail "F9 DURANTE compose reduzido invalido"
+    [ "$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)" != "$F9_COMPOSE_HASH" ] &&
+      pass "F9 DURANTE compose reduzido mudou" || fail "F9 DURANTE compose nao mudou"
+    [ "$(marker_targets)" = "nginx transmission anime-tracker" ] &&
+      pass "F9 DURANTE marker reduzido (sem translator)" ||
+      fail "F9 DURANTE marker nao reduzido ($(marker_targets))"
+
+    HUB_MEASURED=1
+    HUB_STATE="$(hub_state)" || HUB_MEASURED=0
+    if [ "$HUB_MEASURED" -eq 1 ] && ! printf '%s\n' "$HUB_STATE" | grep -q "$VIP_TRANSLATOR"; then
+      pass "F9 DURANTE hub sem ip rule/rota do VIP removido"
+    else
+      fail "F9 DURANTE residuo do VIP removido no hub (medido=$HUB_MEASURED)"
+    fi
+    printf '%s\n' "$HUB_STATE" | grep -q "$VIP_NGINX" &&
+      pass "F9 DURANTE hub mantem o VIP do nginx" || fail "F9 DURANTE hub perdeu o nginx"
+    [ "$(cid_of nginx)" = "$NGINX_CID" ] && [ "$(cid_of hub)" = "$HUB_CID" ] &&
+      pass "F9 DURANTE alvos restantes e hub nao recriados" ||
+      fail "F9 DURANTE alvo/hub recriado"
+
+    # Idempotencia: segundo --only no mesmo alvo nao toca em nada.
+    OUT_RB="$(rollback_only translator 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'skip=not-applied' &&
+      pass "F9 idempotente: segundo --only sai skip=not-applied" ||
+      fail "F9 idempotente falhou (rc=$RC)"
+    [ "$(dcr ps -q gateway 2>/dev/null | head -1)" = "$GW_CID_AFTER" ] &&
+      pass "F9 idempotente nao recria o gateway" || fail "F9 idempotente recriou o gateway"
+    route_present "$NGINX_CID" "$VIP_NGINX" &&
+      pass "F9 idempotente preserva o nginx" || fail "F9 idempotente afetou o nginx"
+
+    # Negativo: alvo desconhecido falha antes de tocar em qualquer coisa.
+    OUT_RB="$(rollback_only ghost 2>&1)"; RC=$?
+    [ "$RC" -ne 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'alvo desconhecido' &&
+      pass "F9 negativo: alvo desconhecido EXIT!=0 e nomeado" ||
+      fail "F9 negativo: alvo desconhecido foi aceito"
+    [ "$(dcr ps -q gateway 2>/dev/null | head -1)" = "$GW_CID_AFTER" ] &&
+      pass "F9 negativo: alvo desconhecido nao recriou o gateway" ||
+      fail "F9 negativo: alvo desconhecido alterou o gateway"
+
+    # Negativo: marker ausente nao toca em nada.
+    mv "$MARKER" "$MARKER.keep"
+    OUT_RB="$(rollback_only nginx 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'skip=no-marker' &&
+      pass "F9 negativo: marker ausente sai skip=no-marker" ||
+      fail "F9 negativo: marker ausente nao foi tratado (rc=$RC)"
+    route_present "$NGINX_CID" "$VIP_NGINX" &&
+      [ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] &&
+      pass "F9 negativo: marker ausente preservou o estado" ||
+      fail "F9 negativo: marker ausente alterou o estado"
+    mv "$MARKER.keep" "$MARKER"
+
+    # Negativo: medicao quebrada aborta ANTES de mutar (rc=2 nao e "limpo").
+    OUT_RB="$(RB_PROBE_IMAGE=scratch rollback_only nginx 2>&1)"; RC=$?
+    [ "$RC" -ne 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'nao foi possivel medir a rota' &&
+      pass "F9 negativo: medicao falhando falha fechado" ||
+      fail "F9 negativo: medicao falhando foi aceita (rc=$RC)"
+    route_present "$NGINX_CID" "$VIP_NGINX" &&
+      [ "$(dcr ps -q gateway 2>/dev/null | head -1)" = "$GW_CID_AFTER" ] &&
+      pass "F9 negativo: medicao falhando nao mutou nada" ||
+      fail "F9 negativo: medicao falhando alterou o estado"
+
+    # Menor 1: alvo declarado e nunca aplicado (sem rota) nao muta nada.
+    HASH_NOW="$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)"
+    MARKER_NOW="$(marker_targets)"
+    OUT_RB="$(rollback_only transmission 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'skip=not-applied' &&
+      pass "F9 menor: alvo declarado sem rota sai skip=not-applied" ||
+      fail "F9 menor: alvo declarado sem rota nao foi skip (rc=$RC)"
+    [ "$(dcr ps -q gateway 2>/dev/null | head -1)" = "$GW_CID_AFTER" ] &&
+      [ "$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)" = "$HASH_NOW" ] &&
+      [ "$(marker_targets)" = "$MARKER_NOW" ] &&
+      pass "F9 menor: alvo sem rota nao recria gateway nem reescreve compose/marker" ||
+      fail "F9 menor: alvo sem rota mutou gateway/compose/marker"
+
+    # Menor 2: repetir --only sem ROLLBACK_TARGETS_FILE nao vira alvo desconhecido.
+    OUT_RB="$(rollback_only_nofile translator 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'skip=not-applied' &&
+      pass "F9 menor: rerun sem arquivo de alvos sai skip=not-applied" ||
+      fail "F9 menor: rerun sem arquivo virou erro (rc=$RC)"
+
+    # BLOCKER do reviewer: marker real lista os alvos declarados e so o nginx
+    # esta roteado. --only no unico alvo com rota tem de recusar (caminho global).
+    [ "$(marker_targets)" = "nginx transmission anime-tracker" ] &&
+      pass "F9 BLOCKER: pre-condicao marker 3 declarados/1 roteado" ||
+      fail "F9 BLOCKER: pre-condicao do marker nao bate ($(marker_targets))"
+    HASH_NOW="$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)"
+    MARKER_NOW="$(marker_targets)"
+    BW_CID="$(dcr ps -q gateway 2>/dev/null | head -1)"
+    OUT_RB="$(rollback_only nginx 2>&1)"; RC=$?
+    [ "$RC" -ne 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'unico alvo com rota' &&
+      pass "F9 BLOCKER: marker com 4 alvos e 1 rota recusa --only" ||
+      fail "F9 BLOCKER: unico alvo roteado foi removido (rc=$RC)"
+    route_present "$NGINX_CID" "$VIP_NGINX" &&
+      [ "$(dcr ps -q gateway 2>/dev/null | head -1)" = "$BW_CID" ] &&
+      [ "$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)" = "$HASH_NOW" ] &&
+      [ "$(marker_targets)" = "$MARKER_NOW" ] &&
+      pass "F9 BLOCKER: recusa nao muta rota, gateway, compose nem marker" ||
+      fail "F9 BLOCKER: recusa do unico alvo roteado mutou o estado"
+
+    # DEPOIS: o rollback global (sem --only) continua fechando tudo.
+    OUT_RB="$(rollback 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && pass "F9 DEPOIS rollback global EXIT=0" ||
+      { fail "F9 DEPOIS rollback global rc=$RC"; printf '%s\n' "$OUT_RB" | tail -5; }
+    [ ! -f "$MARKER" ] && [ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway)" ] &&
+      pass "F9 DEPOIS marker e containers do gateway removidos" ||
+      fail "F9 DEPOIS residuo de marker/gateway"
+    ROUTES_CLEAN=1
+    for pair in "$TRANSLATOR_CID $VIP_TRANSLATOR" "$NGINX_CID $VIP_NGINX"; do
+      set -- $pair
+      route_present "$1" "$2"; rrc=$?
+      [ "$rrc" -eq 1 ] || ROUTES_CLEAN=0
+    done
+    [ "$ROUTES_CLEAN" -eq 1 ] && pass "F9 DEPOIS nenhuma rota /32 nos alvos" ||
+      fail "F9 DEPOIS rota /32 residual"
+    HUB_MEASURED=1
+    HUB_STATE="$(hub_state)" || HUB_MEASURED=0
+    F9_HUB_CLEAN=1
+    for vip in "$VIP_TRANSLATOR" "$VIP_NGINX"; do
+      printf '%s\n' "$HUB_STATE" | grep -q "$vip" && F9_HUB_CLEAN=0
+    done
+    [ "$HUB_MEASURED" -eq 1 ] && [ "$F9_HUB_CLEAN" -eq 1 ] &&
+      pass "F9 DEPOIS netns do hub limpo" || fail "F9 DEPOIS residuo no hub (medido=$HUB_MEASURED)"
+  fi
+fi
+
+
 dcb down -v --remove-orphans >/dev/null 2>&1 || true
 docker network rm "$NETWORK" >/dev/null 2>&1 || true
-[ -z "$(docker ps -aq --filter name=gw-f2-)" ] &&
-  pass "DEPOIS cleanup removeu containers de teste" || fail "DEPOIS container gw-f2 residual"
+[ -z "$(docker ps -aq --filter name=${LANE_PREFIX})" ] &&
+  pass "DEPOIS cleanup removeu containers de teste" || fail "DEPOIS container ${LANE_PREFIX} residual"
 docker network inspect "$NETWORK" >/dev/null 2>&1 &&
   fail "DEPOIS rede de teste residual" || pass "DEPOIS rede de teste removida"
 
