@@ -783,3 +783,9 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - NP-T5. [done] `nrv update <nome> [--force]` + hash pin no hub. Prova: `b9992fc` (hub, máquina de estados com DB real) e `a7adf15` (CLI); suíte 907/0 (83 alvos).
 - NP-T6. [in progress] Manifesto `media-stack/nerv.setup.json` (uma pipeline `setup-apply`, stage `sync-stack` docker, sem `setup.sh`) + teste de parse/asserções + gate final. Prova parcial: `tests/nerv_setup_manifest` 6/0; gate final pendente.
 - NP-fix. [done] Dono único de `constant_time_eq` (`refactor(hub)`) e URL raw GitHub autorizada pela regra lógica `github.com/<owner>/<repo>` (`fix(hub)`); commits registrados no gate final.
+
+## Limitações conhecidas do run nrv-pipeline
+
+- Namespace não é pinado no registro de `nerv_sources`: `nrv update --force` aplica no namespace declarado pelo manifesto baixado, então uma troca de manifesto pode aplicar em outro namespace sob o mesmo nome.
+- `apply_text` e o upsert do pin não são atômicos: uma falha de banco no upsert deixa a config aplicada com o hash antigo.
+- O fetch HTTPS real do `--from` não tem E2E (o corpo é pinado por unit test do bin e a falha de rede é coberta; sem CA local, conforme decisão do operador).
