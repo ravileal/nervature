@@ -101,6 +101,27 @@ impl GatewayConfig {
         Ok(rules)
     }
 
+    /// Config de boot aceitando targets OU capture como fonte: sem targets o
+    /// `--gateway-targets` fica vazio, mas a captura por IP real ainda sobe o
+    /// listener. `parse` continua exigindo lista de targets nao vazia.
+    pub fn from_flags(
+        targets_json: &str,
+        capture: Vec<CaptureRule>,
+        listen_port: u16,
+    ) -> Result<Self, String> {
+        let mut cfg = if targets_json.trim().is_empty() {
+            Self {
+                targets: Vec::new(),
+                capture: Vec::new(),
+                listen_port,
+            }
+        } else {
+            Self::parse(targets_json, listen_port)?
+        };
+        cfg.capture = capture;
+        Ok(cfg)
+    }
+
     /// Destinos unicos que precisam de policy route e drop-invalid: VIPs e IPs
     /// de captura, na ordem de declaracao e sem repetir IP.
     pub fn destinations(&self) -> Vec<String> {
@@ -176,6 +197,12 @@ fn parse_capture_item(item: &Value, index: usize) -> Result<CaptureRule, String>
         _ => return Err(format!("GATEWAY_CAPTURE[{index}].port fora de 1..65535")),
     };
     Ok(CaptureRule { ip, port })
+}
+
+/// O gateway sobe quando ha targets OU captura; sem nenhum dos dois o boot e'
+/// byte-identico ao hub sem a feature.
+pub fn gateway_boot_enabled(targets_json: &str, capture_json: &str) -> bool {
+    !targets_json.trim().is_empty() || !capture_json.trim().is_empty()
 }
 
 /// Esqueleto unico das regras nft (mesmo de `gateway/nftables.conf`): o hub
@@ -1270,6 +1297,27 @@ mod tests {
             Some(Resolved::Capture(_))
         ));
         assert!(resolve_capture(&cfg, Some((Ipv4Addr::new(172, 23, 0, 9), 8482))).is_none());
+    }
+
+    #[test]
+    fn boot_liga_por_targets_ou_captura_e_from_flags_aceita_so_captura() {
+        assert!(gateway_boot_enabled("", r#"[{"ip":"172.23.0.9","port":8481}]"#));
+        assert!(gateway_boot_enabled(
+            r#"[{"vip":"10.99.0.100","dport":80,"backend_host":"172.23.0.3","backend_port":80}]"#,
+            ""
+        ));
+        assert!(!gateway_boot_enabled("", ""));
+        let capture = GatewayConfig::parse_capture(r#"[{"ip":"172.23.0.9","port":8481}]"#).unwrap();
+        let cfg = GatewayConfig::from_flags("", capture, 18081).unwrap();
+        assert!(cfg.targets.is_empty());
+        assert_eq!(cfg.capture.len(), 1);
+        let cfg2 = GatewayConfig::from_flags(
+            r#"[{"vip":"10.99.0.100","dport":80,"backend_host":"172.23.0.3","backend_port":80}]"#,
+            Vec::new(),
+            18081,
+        )
+        .unwrap();
+        assert_eq!(cfg2.targets.len(), 1);
     }
 
     #[test]

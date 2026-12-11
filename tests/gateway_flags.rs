@@ -167,3 +167,25 @@ fn capture_invalido_falha_no_boot_com_erro_nomeado() {
         "stderr deve nomear o erro; stderr: {stderr}"
     );
 }
+
+#[test]
+fn boot_capture_sem_targets_nao_loga_gateway_desligado() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let db = dir.path().join("hub.db");
+    let (stdout, _achou) = boot_until_stdout(
+        &[
+            "--db",
+            db.to_str().unwrap(),
+            "--port",
+            "0",
+            "--gateway-capture",
+            r#"[{"ip":"172.23.0.9","port":8481}]"#,
+        ],
+        "gateway TPROXY ouvindo",
+        Duration::from_secs(5),
+    );
+    assert!(
+        !stdout.contains("gateway TPROXY desligado"),
+        "capture sozinho deve iniciar o gateway; stdout: {stdout}"
+    );
+}
