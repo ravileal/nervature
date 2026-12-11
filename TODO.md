@@ -539,3 +539,17 @@ Base: `96a029c` + cherry-pick local de `e56879d` (F1), sem push/merge.
 - [x] F9-8 `done` — `dcs logs | grep -q` sob pipefail morre com 141 quando o log do gateway passa de ~64KB; o restart do `--only` nunca via READY. Fix em `gateway/rollback.sh`: log em `mktemp` e `grep` no arquivo. Regressao na suite: (a) flood real de 1200 requests sem traceparent, com retry ate o log passar de 64KB (medido 267442 bytes); (b) shim de `docker` que devolve log de 416065 bytes com READY no inicio no restart do `--only` — necessario porque o `--only` recria o gateway e o log novo nasce pequeno, entao o flood real nao alcanca a primeira leitura; o shim reproduz o estado de producao (log grande no momento do check). RED contra `ecb627b` (F9_ROLLBACK_SH): `PASS=103 FAIL=4`, com `ROLLBACK_FAIL gateway sem READY apos --only` e os 3 FAILs derivados (only_removed, residuo no hub x2); GREEN no fix: `PASS=107 FAIL=0` EXIT=0. Lane `gw-f9b-*` (172.35/172.36), zero residuo.
 - Causa do RED anterior com 73 FAILs: `env` do PATH resolve para `~/.local/bin/env`, um wrapper DE FEVEREIRO sem `exec "$@"` — no-op silencioso (EXIT=0, zero saida). O harness da suite passou a chamar `/usr/bin/env` (absoluto) para nao depender do PATH do host; o arquivo do host NAO foi tocado e foi reportado ao manager.
 - [ ] F10-B `done` (inventario read-only) — ver `status.md`: so `anime-tracker` tem IP fixo no compose real (`.9`, adicionado 20:37); hub/nginx/player/translator/transmission/anime-db sao DHCP numa `/16` sem `ip_range`; JSON versionado ainda diz transmission `.7` (compose gerado ja `.8`). Proposta de fonte de verdade e comparativo custo/risco no `status.md`.
+
+---
+
+# Frente F2 — Task 4 E2E + Task 5 rollback hub-mode (branch `feat/gw-b-e2e`, base `1aa575f`)
+
+GW-B2. [in progress] Fechar Task 4 (E2E isolado do hub Rust) e Task 5 (rollback hub-mode) da integracao TPROXY opcao B, com reviewer separado (executor-1) e sem push/merge.
+   - [x] Step 1: worktree `/home/ravi/projects/.worktrees/nervature-gw-b-e2e`, branch `feat/gw-b-e2e` de develop `1aa575f`; lane `gw-b-test`/`gw-b-net` (172.35/172.36) isolada de producao.
+   - [x] Step 2: escrever `tests/gateway_tproxy.sh` ANTES do codigo: hub Rust com `NET_ADMIN` + `--gateway-targets`, 2 alvos VIP `10.99.0.100:8481`/`:9091`, spans em `GET /trace/<id>/spans` (hub com `--otel-enabled`), negativos (dport 7000, sem rota, sem NET_ADMIN) e burst 200 com threads de volta ao baseline +-2.
+   - [x] Step 3: escrever a fase hub-mode de `tests/rollback_anime2.sh` guardada por `RUN_HUB_MODE_ROLLBACK=1` (global, `--only`, backup ausente) ANTES de `gateway/rollback.sh` conhecer o modo.
+   - [ ] Step 4: registrar o RED medido do binario atual (Task 4) e da suite com a fase hub-mode ligada (Task 5).
+   - [ ] Step 5: GREEN da Task 4 duas vezes consecutivas (`RESULT PASS=<n> FAIL=0`) apos F1 Task 3 entrar no branch.
+   - [ ] Step 6: implementar Task 5 em `gateway/rollback.sh` (deteccao `mode: hub|sidecar`; global restaura compose+recria hub+zera rotas/sidecars; `--only` regenera targets e recria hub so quando o conjunto muda) e a secao B-mode de `gateway/rollout/README.md`.
+   - [ ] Step 7: GREEN da Task 5 com a suite sidecar preservada (baseline medido) e commit por task com paths explicitos.
+   - BAN-LIST: push, merge, anime2/`/opt/stacks`, plex, hub 8097, arquivos de executor-1/worktree `nervature-gw-b-impl`, Task 6.
