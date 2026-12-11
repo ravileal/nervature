@@ -11,8 +11,9 @@
 //! query e nunca aparece em log/stdout.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -22,7 +23,7 @@ use serde_json::{json, Value};
 
 use crate::api::AppState;
 use crate::docker_plugin::{DockerControl, DockerError};
-use crate::routes::{NginxConfig, NginxMode};
+use crate::routes::{dns_label_valid, http_url_valid, NginxConfig, NginxMode};
 
 /// Header do token da mesh: única credencial aceita por `/nginx/*`.
 const MESH_TOKEN_HEADER: &str = "x-mesh-token";
@@ -119,9 +120,15 @@ pub fn router() -> Router<AppState> {
 /// sem ser usado, para o CLI (T5) já falar o shape final.
 #[derive(Debug, Default, Deserialize)]
 struct NginxActionRequest {
-    /// Alvo do modo `remote-nerv` (T4); aqui o T3 só aceita o shape final do corpo.
+    /// Alvo do modo `remote-nerv`: nome lógico (resolvido em `mesh_peers`) ou URL absoluta.
     #[serde(default)]
-    #[allow(dead_code)]
+    peer: Option<String>,
+}
+
+/// `GET /nginx/status?peer=<nome|url>`: mesmo alvo do corpo de `plan`/`apply`.
+#[derive(Debug, Default, Deserialize)]
+struct NginxPeerQuery {
+    #[serde(default)]
     peer: Option<String>,
 }
 
@@ -172,12 +179,245 @@ async fn current_hash(path: &str) -> Option<String> {
     Some(crate::mesh::sha256_hex(&bytes))
 }
 
+/// Cliente das chamadas de proxy: timeout de apply/recreate e sem seguir redirect (um 3xx do
+/// peer significa "não é uma rota de plugin", não um novo alvo).
+fn peer_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// Token do proxy: o guard já garantiu que existe e não é vazio.
+fn peer_token(state: &AppState) -> Result<&str, (StatusCode, Json<Value>)> {
+    state
+        .mesh
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "nginx: mesh token is not configured; remote-nerv is closed",
+            )
+        })
+}
+
+/// Resolve o alvo: URL absoluta explícita ou nome lógico na mesma fonte do `GET /mesh/peers`
+/// (`mesh_peers`), aceitando também o `node_id` como identificador estável.
+async fn resolve_peer(state: &AppState, peer: &str) -> Result<String, (StatusCode, Json<Value>)> {
+    let peer = peer.trim();
+    if peer.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "nginx: `peer` is empty"));
+    }
+    if http_url_valid(peer) {
+        return Ok(peer.trim_end_matches('/').to_string());
+    }
+    if !dns_label_valid(peer) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("nginx: invalid peer {peer:?} (mesh name or absolute http(s) URL)"),
+        ));
+    }
+    let peers = crate::db::mesh::list_peers(&state.pool)
+        .await
+        .map_err(|err| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("nginx: listing mesh peers: {err}"),
+            )
+        })?;
+    let found = peers
+        .iter()
+        .find(|row| row.name == peer)
+        .or_else(|| peers.iter().find(|row| row.node_id == peer));
+    let Some(row) = found else {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("nginx: unknown mesh peer {peer:?}"),
+        ));
+    };
+    let base = row.base_url.trim().trim_end_matches('/');
+    if !http_url_valid(base) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("nginx: mesh peer {peer:?} has no valid `base_url`"),
+        ));
+    }
+    Ok(base.to_string())
+}
+
+/// Antes de repassar escrita, o peer precisa ser dono `host-docker` de verdade: `mode` e
+/// `host_mode=true` no `/nginx/status` remoto, senão `400` sem qualquer chamada de escrita.
+async fn require_host_docker_peer(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let url = format!("{base}/nginx/status");
+    let response = client
+        .get(&url)
+        .header(MESH_TOKEN_HEADER, token)
+        .send()
+        .await
+        .map_err(|err| {
+            error(
+                StatusCode::BAD_GATEWAY,
+                format!("nginx: peer {base} unreachable: {err}"),
+            )
+        })?;
+    let status = response.status();
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("nginx: peer {base} rejected the mesh token"),
+        ));
+    }
+    if !status.is_success() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("nginx: peer {base} does not expose the nginx plugin ({status})"),
+        ));
+    }
+    let body: Value = response.json().await.map_err(|_| {
+        error(
+            StatusCode::BAD_REQUEST,
+            format!("nginx: peer {base} status is not JSON"),
+        )
+    })?;
+    let mode_ok = body.get("mode").and_then(Value::as_str) == Some("host-docker");
+    let host_ok = body.get("host_mode").and_then(Value::as_bool) == Some(true);
+    if !(mode_ok && host_ok) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "nginx: peer {base} is not a host-docker nginx owner (mode={}, host_mode={})",
+                body.get("mode")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "missing".to_string()),
+                body.get("host_mode")
+                    .map(Value::to_string)
+                    .unwrap_or_else(|| "missing".to_string()),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Repassa `plan`/`apply` ao peer dono. O corpo vai limpo (`{}`) para o peer não interpretar
+/// o próprio `peer` e entrar em recursão; o token viaja só no header.
+async fn proxy_action(state: &AppState, peer: &str, action: &str) -> (StatusCode, Json<Value>) {
+    let base = match resolve_peer(state, peer).await {
+        Ok(base) => base,
+        Err(err) => return err,
+    };
+    let token = match peer_token(state) {
+        Ok(token) => token,
+        Err(err) => return err,
+    };
+    let client = match peer_client() {
+        Ok(client) => client,
+        Err(err) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("nginx: building peer client: {err}"),
+            )
+        }
+    };
+    if let Err(err) = require_host_docker_peer(&client, &base, token).await {
+        return err;
+    }
+
+    let url = format!("{base}/nginx/{action}");
+    let response = match client
+        .post(&url)
+        .header(MESH_TOKEN_HEADER, token)
+        .json(&json!({}))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                format!("nginx: peer {base} unreachable: {err}"),
+            )
+        }
+    };
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "error": "nginx: peer returned a non-JSON body" }));
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            format!("nginx: peer {base} rejected the mesh token ({status})"),
+        );
+    }
+    (status, Json(body))
+}
+
+/// `GET /nginx/status?peer=`: devolve o status do peer como está (é o próprio probe de
+/// capability); rede fora vira `502`, token recusado vira `502`.
+async fn proxy_status(state: &AppState, peer: &str) -> (StatusCode, Json<Value>) {
+    let base = match resolve_peer(state, peer).await {
+        Ok(base) => base,
+        Err(err) => return err,
+    };
+    let token = match peer_token(state) {
+        Ok(token) => token,
+        Err(err) => return err,
+    };
+    let client = match peer_client() {
+        Ok(client) => client,
+        Err(err) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("nginx: building peer client: {err}"),
+            )
+        }
+    };
+    let url = format!("{base}/nginx/status");
+    let response = match client
+        .get(&url)
+        .header(MESH_TOKEN_HEADER, token)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => {
+            return error(
+                StatusCode::BAD_GATEWAY,
+                format!("nginx: peer {base} unreachable: {err}"),
+            )
+        }
+    };
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "error": "nginx: peer returned a non-JSON body" }));
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            format!("nginx: peer {base} rejected the mesh token ({status})"),
+        );
+    }
+    (status, Json(body))
+}
+
 async fn nginx_status(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<NginxPeerQuery>,
 ) -> (StatusCode, Json<Value>) {
     if let Err(err) = nginx_guard(&state, &headers) {
         return err;
+    }
+    if let Some(peer) = query.peer.as_deref() {
+        return proxy_status(&state, peer).await;
     }
     let Some(runtime) = state.nginx.as_ref() else {
         return error(
@@ -237,10 +477,13 @@ fn diff_text(current: &str, desired: &str) -> String {
 async fn nginx_plan(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(_request): Json<NginxActionRequest>,
+    Json(request): Json<NginxActionRequest>,
 ) -> (StatusCode, Json<Value>) {
     if let Err(err) = nginx_guard(&state, &headers) {
         return err;
+    }
+    if let Some(peer) = request.peer.as_deref() {
+        return proxy_action(&state, peer, "plan").await;
     }
     let Some(runtime) = state.nginx.as_ref() else {
         return error(
@@ -307,10 +550,13 @@ fn docker_status(err: &DockerError) -> StatusCode {
 async fn nginx_apply(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(_request): Json<NginxActionRequest>,
+    Json(request): Json<NginxActionRequest>,
 ) -> (StatusCode, Json<Value>) {
     if let Err(err) = nginx_guard(&state, &headers) {
         return err;
+    }
+    if let Some(peer) = request.peer.as_deref() {
+        return proxy_action(&state, peer, "apply").await;
     }
     let Some(runtime) = state.nginx.as_ref() else {
         return error(

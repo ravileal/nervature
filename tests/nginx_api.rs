@@ -579,8 +579,9 @@ async fn failed_nginx_test_maps_to_an_error_and_no_last_apply() {
 }
 
 #[tokio::test]
-async fn plan_and_apply_accept_the_peer_field_without_using_it_yet() {
-    // Forward compatibility with the CLI (T5a): the field travels, but remote proxying is T4.
+async fn peer_field_takes_the_remote_path_instead_of_the_local_runtime() {
+    // T4: `{peer}`/`?peer=` desviam para o proxy remoto; um peer desconhecido falha em 400
+    // antes de tocar no runtime local (que está saudável aqui de propósito).
     let (pool, _dir) = pool_temporario().await;
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
@@ -593,23 +594,12 @@ async fn plan_and_apply_accept_the_peer_field_without_using_it_yet() {
     ));
     let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
 
-    let (status, body) = send(
-        &app,
-        Method::POST,
-        "/nginx/plan",
-        Some(json!({"peer": "anime2"})),
-        Some("secret"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-
-    let (status, _) = send(
-        &app,
-        Method::GET,
-        "/nginx/status?peer=anime2",
-        None,
-        Some("secret"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    for (method, uri, body) in [
+        (Method::POST, "/nginx/plan", Some(json!({"peer": "ghost"}))),
+        (Method::POST, "/nginx/apply", Some(json!({"peer": "ghost"}))),
+        (Method::GET, "/nginx/status?peer=ghost", None),
+    ] {
+        let (status, payload) = send(&app, method.clone(), uri, body, Some("secret")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {payload}");
+    }
 }
