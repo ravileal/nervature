@@ -414,7 +414,7 @@ docker inspect -f '{{.State.Running}}' anime2-gateway   # precisa imprimir false
 **G3. Gates numerados (pare no primeiro vermelho).**
 
 1. Hub healthy e log `gateway TPROXY ouvindo ... targets=4`:
-   `docker exec anime2-hub wget -qO- http://127.0.0.1:8095/health` e
+   `docker exec anime2-hub curl -fsS http://127.0.0.1:8095/health` e
    `docker logs anime2-hub 2>&1 | grep -F 'gateway TPROXY ouvindo'`.
 2. Health por VIP (4/4) e direto (4/4): nginx `GET /` (aceita 200/301/302),
    translator `GET /health`, transmission `GET /transmission/web/`,
@@ -453,8 +453,13 @@ python3 - <<'PY'
 import json, re
 marker = json.load(open('/opt/stacks/anime2/.gateway-rollout.json'))
 compose = open('/opt/stacks/anime2/docker-compose.hub.yml').read()
-m = re.search(r"--gateway-targets\s+['\"]?(\[.*?\])['\"]?", compose)
-items = json.loads(m.group(1))
+# Aceita as duas formas do swap: flag --gateway-targets '[...]' ou env
+# GATEWAY_TARGETS: '[...]'.
+m = re.search(r"--gateway-targets[^[]*(\[.*?\])", compose) or \
+    re.search(r"GATEWAY_TARGETS:[^[]*(\[.*?\])", compose)
+if not m:
+    raise SystemExit("GATEWAY_TARGETS nao encontrado (flag ou env) no compose")
+items = json.loads(m.group(1).replace('\\"', '"'))
 vips = {i['vip'] for i in items}
 assert set(marker['vips'].values()) <= vips, (marker['vips'], vips)
 print('marker ok:', marker['targets'], marker['vips'])
@@ -469,6 +474,11 @@ rollback de modo hub.
 o sidecar.** Para voltar ao desenho A de verdade, rode o rollout A de novo
 (`gateway/rollout/rollout.sh --only <alvo>` por alvo, na ordem do
 `targets.anime2.json`); sem isso, os VIPs seguem em blackhole (G1).
+
+Se uma falha do `--only` acontecer **depois** de remover rota/route-init e
+recriar o hub com o conjunto menor, restaurar compose+marker nao desfaz a rede:
+reaplique o alvo (rollout A) ou rode o rollback global. Um rerun do `--only`
+vera a rota ausente e saira `skip=not-applied`.
 
 **G9. Exemplo de `--only` com `ROLLBACK_TARGETS_FILE`** (obrigatorio para cortar
 a entrada certa quando um VIP tiver mais de um dport):
