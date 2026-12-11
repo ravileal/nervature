@@ -98,10 +98,34 @@ pub struct NervSourceRule {
 }
 
 impl NervSourcesConfig {
+    /// Canonical allowlist decision: does `url` point at a repo this config trusts?
+    ///
+    /// Normalization is owned here (single source of truth): scheme must be HTTPS, the host is
+    /// compared case-insensitively with the default port `443` normalized away, userinfo is
+    /// refused, and the first two path segments must be `owner/repo` (case-insensitive, `.git`
+    /// suffix ignored). Any URL whose host/repo pair is not listed fails closed.
+    pub fn allows(&self, url: &str) -> bool {
+        let Some((host, owner, repo)) = parse_https_repo(url) else {
+            return false;
+        };
+        self.allowed.iter().any(|rule| {
+            normalize_host(&rule.domain).as_deref() == Some(host.as_str())
+                && rule.repos.iter().any(|entry| {
+                    let entry = entry.trim();
+                    let mut parts = entry.split('/');
+                    let owner_rule = parts.next().unwrap_or_default();
+                    let repo_rule = parts.next().unwrap_or_default();
+                    parts.next().is_none()
+                        && owner_rule.eq_ignore_ascii_case(&owner)
+                        && repo_rule.eq_ignore_ascii_case(&repo)
+                })
+        })
+    }
+
     /// Canonical validation of the block, shared by `RepoConfigFile::validate` and the boot-time
     /// `EventsConfig::validate`. An empty block is inert, never an error.
     pub fn validate(&self) -> Result<(), String> {
-        let mut domains: BTreeSet<&str> = BTreeSet::new();
+        let mut domains: BTreeSet<String> = BTreeSet::new();
         for rule in &self.allowed {
             let domain = rule.domain.trim();
             if !domain.starts_with("https://") {
@@ -127,10 +151,13 @@ impl NervSourcesConfig {
                     "nerv_sources: domain {domain:?}: `repos` must list at least one owner/repo entry"
                 ));
             }
-            if !domains.insert(domain) {
+            // Duplicates are decided on the normalized host: `https://GitHub.com` and
+            // `https://github.com` (or `:443`) are the same origin and must collide.
+            let domain_key = normalize_host(domain).unwrap_or_else(|| domain.to_ascii_lowercase());
+            if !domains.insert(domain_key) {
                 return Err(format!("nerv_sources: duplicate domain {domain:?}"));
             }
-            let mut repos: BTreeSet<&str> = BTreeSet::new();
+            let mut repos: BTreeSet<String> = BTreeSet::new();
             for repo in &rule.repos {
                 let repo = repo.trim();
                 let mut parts = repo.split('/');
@@ -147,7 +174,7 @@ impl NervSourcesConfig {
                         "nerv_sources: repo {repo:?} under {domain:?} must be owner/repo (no ref, path or spaces)"
                     ));
                 }
-                if !repos.insert(repo) {
+                if !repos.insert(repo.to_ascii_lowercase()) {
                     return Err(format!(
                         "nerv_sources: duplicate repo {repo:?} under {domain:?}"
                     ));
@@ -156,6 +183,72 @@ impl NervSourcesConfig {
         }
         Ok(())
     }
+}
+
+/// Normalized HTTPS origin host: lowercase, default `443` port removed.
+///
+/// Returns `None` for anything that is not a bare HTTPS origin, so a malformed rule can never
+/// match a URL (fail closed).
+fn normalize_host(domain: &str) -> Option<String> {
+    let domain = domain.trim();
+    let (scheme, rest) = domain.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if matches!(port, Some(port) if port != "443") {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    Some(host)
+}
+
+/// Parses `https://host[:443]/owner/repo[/...]` into `(host, owner, repo)`.
+///
+/// Returns `None` for a non-HTTPS scheme, userinfo, a non-default port, or a path without two
+/// segments; callers treat that as "not allowed".
+fn parse_https_repo(url: &str) -> Option<(String, String, String)> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if matches!(port, Some(port) if port != "443") {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let owner = segments.next()?;
+    let repo = segments.next()?.trim_end_matches(".git");
+    if repo.is_empty() {
+        return None;
+    }
+    Some((host, owner.to_string(), repo.to_string()))
 }
 
 /// Managed mDNS publisher (section `mdns`): `<name>.<domain>` -> `address` as an A record.

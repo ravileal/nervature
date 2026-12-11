@@ -62,9 +62,19 @@ fn valid_https_block_parses_and_propagates() {
     assert_eq!(rule.domain, "https://github.com");
     assert_eq!(rule.repos, vec!["ravileal/nervature".to_string()]);
 
-    // Negative: nothing beyond what was declared.
-    assert_eq!(cfg.nerv_sources.allowed.len(), 1, "no extra rules");
-    assert_ne!(rule.domain, "http://github.com");
+    // Negative: the allowlist trusts exactly the declared pair, never anything else.
+    assert!(cfg
+        .nerv_sources
+        .allows("https://github.com/ravileal/nervature"));
+    assert!(
+        !cfg.nerv_sources.allows("https://github.com/outro/repo"),
+        "repo outside the list must not be allowed"
+    );
+    assert!(
+        !cfg.nerv_sources
+            .allows("https://evil.example/ravileal/nervature"),
+        "host outside the list must not be allowed"
+    );
 
     // Propagation: the same block reaches `EventsConfig` (single source of validation).
     let events = repo_config::to_events_config(&cfg);
@@ -81,6 +91,13 @@ fn empty_allowed_list_is_valid_and_inert() {
     assert!(cfg.nerv_sources.allowed.is_empty());
     let events = repo_config::to_events_config(&cfg);
     assert!(events.nerv_sources.allowed.is_empty());
+
+    // Negative: an empty allowlist trusts nothing, not even a well-formed URL.
+    assert!(
+        !cfg.nerv_sources
+            .allows("https://github.com/ravileal/nervature"),
+        "empty allowlist must reject every URL"
+    );
 }
 
 #[test]
@@ -219,7 +236,8 @@ fn secret_scan_still_covers_serialization_with_block_present() {
 
 #[test]
 fn events_config_field_is_propagated_from_the_same_type() {
-    // Compile-time + runtime check that `EventsConfig` carries the same typed block.
+    // Compile-time + runtime check that `EventsConfig` carries the same typed block and that the
+    // decision travels with it: the declared pair passes, everything else fails.
     let block: nervature::routes::NervSourcesConfig =
         serde_json::from_str(VALID_BLOCK).expect("block parses standalone");
     let events = EventsConfig {
@@ -227,8 +245,114 @@ fn events_config_field_is_propagated_from_the_same_type() {
         ..Default::default()
     };
     assert_eq!(events.nerv_sources, block);
-    assert_eq!(
-        events.nerv_sources.allowed[0].repos,
-        vec!["ravileal/nervature".to_string()]
+    assert!(events
+        .nerv_sources
+        .allows("https://github.com/ravileal/nervature"));
+    assert!(
+        !events
+            .nerv_sources
+            .allows("https://github.com/ravileal/outro"),
+        "propagated block must keep rejecting undeclared repos"
     );
+}
+
+#[test]
+fn empty_repo_entry_is_rejected() {
+    let err = validation_error(r#"{"allowed":[{"domain":"https://github.com","repos":[""]}]}"#);
+    assert!(
+        err.contains("owner/repo"),
+        "empty repo entry must fail with the shape rule: {err}"
+    );
+
+    // Negative control: a real owner/repo entry stays valid.
+    let cfg = parse_ok(Some(
+        r#"{"allowed":[{"domain":"https://github.com","repos":["a/b"]}]}"#,
+    ));
+    repo_config::validate(&cfg, "a").expect("valid entry must pass");
+}
+
+#[test]
+fn host_case_fold_collides_as_duplicate() {
+    let err = validation_error(
+        r#"{"allowed":[
+            {"domain":"https://github.com","repos":["a/b"]},
+            {"domain":"https://GitHub.com","repos":["c/d"]}
+        ]}"#,
+    );
+    assert!(
+        err.contains("duplicate"),
+        "host differing only by case must be a duplicate: {err}"
+    );
+
+    // Negative control: a genuinely different host is not a duplicate.
+    let cfg = parse_ok(Some(
+        r#"{"allowed":[
+            {"domain":"https://github.com","repos":["a/b"]},
+            {"domain":"https://gitlab.com","repos":["a/b"]}
+        ]}"#,
+    ));
+    repo_config::validate(&cfg, "a").expect("distinct hosts must stay valid");
+}
+
+#[test]
+fn default_port_443_is_equivalent_to_no_port() {
+    // Duplicate detection normalizes the default port away.
+    let err = validation_error(
+        r#"{"allowed":[
+            {"domain":"https://github.com","repos":["a/b"]},
+            {"domain":"https://github.com:443","repos":["c/d"]}
+        ]}"#,
+    );
+    assert!(
+        err.contains("duplicate"),
+        "default port must normalize to no port: {err}"
+    );
+
+    let cfg = parse_ok(Some(
+        r#"{"allowed":[{"domain":"https://github.com","repos":["ravileal/nervature"]}]}"#,
+    ));
+    repo_config::validate(&cfg, "a").expect("host-only rule must validate");
+
+    // `allows` accepts the same host with :443 and with case-folded host.
+    assert!(cfg
+        .nerv_sources
+        .allows("https://github.com:443/ravileal/nervature"));
+    assert!(cfg
+        .nerv_sources
+        .allows("https://GitHub.COM/ravileal/nervature"));
+}
+
+#[test]
+fn allows_requires_https_listed_host_and_listed_repo() {
+    let cfg = parse_ok(Some(VALID_BLOCK));
+    repo_config::validate(&cfg, "a").expect("valid allowlist must validate");
+
+    // Positive: any path/ref under the declared repo is trusted.
+    assert!(cfg
+        .nerv_sources
+        .allows("https://github.com/ravileal/nervature/blob/main/nerv.json"));
+    // Repo case-fold is insensitive (GitHub semantics).
+    assert!(cfg
+        .nerv_sources
+        .allows("https://github.com/RAVILEAL/Nervature"));
+
+    // Negative: scheme, host, repo and shape are each required.
+    assert!(!cfg
+        .nerv_sources
+        .allows("http://github.com/ravileal/nervature"));
+    assert!(!cfg
+        .nerv_sources
+        .allows("ftp://github.com/ravileal/nervature"));
+    assert!(!cfg
+        .nerv_sources
+        .allows("https://gitlab.com/ravileal/nervature"));
+    assert!(!cfg.nerv_sources.allows("https://github.com/ravileal/outro"));
+    assert!(!cfg.nerv_sources.allows("https://github.com/ravileal"));
+    assert!(!cfg.nerv_sources.allows("https://github.com"));
+    assert!(!cfg
+        .nerv_sources
+        .allows("https://user@github.com/ravileal/nervature"));
+    assert!(!cfg
+        .nerv_sources
+        .allows("https://github.com:8443/ravileal/nervature"));
 }
