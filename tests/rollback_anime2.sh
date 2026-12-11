@@ -110,8 +110,12 @@ with urllib.request.urlopen("http://127.0.0.1:%s%s" % (sys.argv[1], sys.argv[2])
 ' "$2" "$3" >/dev/null 2>&1
 }
 
+# `env` resolvido pelo PATH e' o wrapper quebrado ~/.local/bin/env (sem
+# `exec "$@"`, no-op silencioso: EXIT=0 e zero saida). O harness usa o binario
+# absoluto para nao depender do PATH do host; o wrapper do host e' reportado ao
+# manager e nao e' corrigido por este executor.
 rollout() {
-  env NAME_PREFIX="$LANE_PREFIX" GATEWAY_SRC="${F2_GATEWAY_SRC:-$ROOT/gateway}" \
+  /usr/bin/env NAME_PREFIX="$LANE_PREFIX" GATEWAY_SRC="${F2_GATEWAY_SRC:-$ROOT/gateway}" \
     MESH_TOKEN_FILE="${MESH_TOKEN_FILE:-$TOKEN_FILE}" \
     GATEWAY_INGEST_URL="${GATEWAY_INGEST_URL:-$LANE_INGEST}" \
     bash "$ROOT/gateway/rollout/rollout.sh" --stack "$STACK" \
@@ -136,7 +140,7 @@ except urllib.error.HTTPError as exc:
 }
 
 rollback() {
-  env ROLLBACK_STACK_DIR="$STACK" \
+  /usr/bin/env ROLLBACK_STACK_DIR="$STACK" \
     ROLLBACK_HEALTH_SERVICE=translator \
     ROLLBACK_HEALTH_PORT=8080 \
     ROLLBACK_HEALTH_PATH=/health \
@@ -146,7 +150,7 @@ rollback() {
 }
 
 rollback_only_nofile() { # <alvo>, sem ROLLBACK_TARGETS_FILE
-  env ROLLBACK_STACK_DIR="$STACK" \
+  /usr/bin/env ROLLBACK_STACK_DIR="$STACK" \
     ROLLBACK_HEALTH_SERVICE=translator \
     ROLLBACK_HEALTH_PORT=8080 \
     ROLLBACK_HEALTH_PATH=/health \
@@ -156,7 +160,7 @@ rollback_only_nofile() { # <alvo>, sem ROLLBACK_TARGETS_FILE
 }
 
 rollback_only() { # <alvo>
-  env ROLLBACK_STACK_DIR="$STACK" \
+  /usr/bin/env ROLLBACK_STACK_DIR="$STACK" \
     ROLLBACK_HEALTH_SERVICE=translator \
     ROLLBACK_HEALTH_PORT=8080 \
     ROLLBACK_HEALTH_PATH=/health \
@@ -195,6 +199,51 @@ except ValueError:
     sys.exit(2)
 sys.exit(0 if sys.argv[2] in [str(i.get("vip")) for i in items if isinstance(i, dict)] else 1)
 ' "$payload" "$1"
+}
+
+flood_gateway_logs() { # <cid> <url> <n>: conexoes sem traceparent geram log por request
+  # Container destacado + `docker wait` com timeout: mesmo se o cliente travar
+  # (VIP fora, docker lento), o `rm -f` final mata o flood e nao sobra orfao.
+  local name="${LANE_PREFIX}flood-$$"
+  docker run -d --name "$name" --network "container:$1" --entrypoint python3 \
+    "$PROBE_IMAGE" -c '
+import sys, urllib.request
+n = int(sys.argv[2])
+for _ in range(n):
+    try:
+        with urllib.request.urlopen(sys.argv[1], timeout=1) as resp:
+            resp.read()
+    except Exception:
+        pass
+' "$2" "$3" >/dev/null 2>&1 || return 0
+  timeout -k 5 60 docker wait "$name" >/dev/null 2>&1 || true
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  return 0
+}
+
+log_shim_dir() { # cria um `docker` que devolve log de gateway > 64KB com READY no inicio
+  local dir="$TMP/logshim"
+  mkdir -p "$dir"
+  cat > "$dir/docker" <<'SHIM'
+#!/bin/bash
+# Shim de `docker` da regressao SIGPIPE: no verbo `logs` emite um log de gateway
+# acima de 64KB com a linha READY no inicio — o estado real de um gateway que ja
+# subiu e recebe trafego quando o restart e' verificado. Todo o resto delega.
+for arg in "$@"; do
+  if [ "$arg" = "logs" ]; then
+    printf 'READY hub proxy listen=15001 vips=10.99.0.100 targets=1 tproxy=1\n'
+    i=0
+    while [ "$i" -lt 4000 ]; do
+      printf 'relay original_dst=10.99.0.100:80 via=original_dst vip=10.99.0.100 backend=pad up=120 down=2048 n=%05d\n' "$i"
+      i=$((i + 1))
+    done
+    exit 0
+  fi
+done
+exec /usr/bin/docker "$@"
+SHIM
+  chmod +x "$dir/docker"
+  printf '%s' "$dir"
 }
 
 prod_snapshot() {
@@ -461,7 +510,7 @@ printf '%s\n' "$OUT_TOK" | grep -qF -- "$DUMMY_TOKEN" && M3_OK=0
   fail "M3 token do ambiente nao usado"
 
 M3_OK=1
-OUT_URL="$(env -u GATEWAY_INGEST_URL MESH_TOKEN_FILE="$TOKEN_FILE" \
+OUT_URL="$(/usr/bin/env -u GATEWAY_INGEST_URL MESH_TOKEN_FILE="$TOKEN_FILE" \
   bash "$ROOT/gateway/rollout/rollout.sh" --stack "$STACK" --targets "$TARGETS_JSON" \
   --only translator --dry-run 2>&1)"
 RC=$?
@@ -517,7 +566,8 @@ fi
   fail "M9 rollout alterou o compose original do stack"
 
 [ -n "$(dcr ps -q gateway 2>/dev/null | head -1)" ] && pass "DURANTE gateway rodando" || fail "DURANTE gateway nao subiu"
-dcr logs --no-color gateway 2>&1 | grep -q 'READY hub proxy' &&
+dcr logs --no-color gateway >"$TMP/gateway-ready.log" 2>&1
+grep -q 'READY hub proxy' "$TMP/gateway-ready.log" &&
   pass "DURANTE gateway READY" || fail "DURANTE gateway sem READY"
 
 GW_CID="$(dcr ps -q gateway 2>/dev/null | head -1)"
@@ -762,13 +812,36 @@ if [ "$RUN_TARGET_ROLLBACK" -eq 1 ]; then
       pass "F9 ANTES marker lista os 4 alvos declarados" ||
       fail "F9 ANTES marker inesperado ($(marker_targets))"
 
+    # Regressao SIGPIPE (F9-8): `logs | grep -q` sob pipefail morre com 141 quando
+    # o log do gateway passa de ~64KB; o restart do `--only` entao nunca ve READY.
+    # (1) flood real, sem traceparent: prova que o log de producao cresce assim.
+    flood_gateway_logs "$TRANSLATOR_CID" "http://${VIP_TRANSLATOR}:8080/health" 1200
+    GW_LOG_BYTES=0
+    for _i in $(seq 1 20); do
+      GW_LOG_BYTES="$(dcr logs --no-color gateway 2>&1 | wc -c)"
+      [ "${GW_LOG_BYTES:-0}" -gt 65536 ] && break
+      sleep 0.5
+    done
+    [ "${GW_LOG_BYTES:-0}" -gt 65536 ] &&
+      pass "F9 flood deixa o log do gateway acima de 64KB (${GW_LOG_BYTES} bytes)" ||
+      fail "F9 log do gateway pequeno demais para pinar SIGPIPE (${GW_LOG_BYTES:-0} bytes)"
+    # (2) O restart do `--only` recria o gateway, cujo log novo começa pequeno; por
+    # isso o flood acima nao alcanca a primeira leitura do restart. O shim de
+    # `docker` injeta o log ja grande (READY no inicio + >64KB depois), que e' o
+    # estado medido em producao quando o restart falhava mesmo com o gateway de pe.
+    SHIM_DIR="$(log_shim_dir)"
+    SHIM_LOG_BYTES="$("$SHIM_DIR/docker" compose logs gateway | wc -c)"
+    [ "${SHIM_LOG_BYTES:-0}" -gt 65536 ] &&
+      pass "F9 shim reproduz log >64KB com READY no inicio (${SHIM_LOG_BYTES} bytes)" ||
+      fail "F9 shim de log grande curto demais (${SHIM_LOG_BYTES:-0} bytes)"
+
     GW_CID_BEFORE="$(dcr ps -q gateway 2>/dev/null | head -1)"
     F9_COMPOSE_HASH="$(sha256sum "$GW_COMPOSE" | cut -d' ' -f1)"
 
-    # DURANTE: remove SO o translator.
-    OUT_RB="$(rollback_only translator 2>&1)"; RC=$?
-    [ "$RC" -eq 0 ] && pass "F9 DURANTE --only translator EXIT=0" ||
-      { fail "F9 DURANTE --only translator rc=$RC"; printf '%s\n' "$OUT_RB" | tail -6; }
+    # DURANTE: remove SO o translator, com o log grande no restart (shim no PATH).
+    OUT_RB="$(PATH="$SHIM_DIR:$PATH" rollback_only translator 2>&1)"; RC=$?
+    [ "$RC" -eq 0 ] && pass "F9 DURANTE --only translator EXIT=0 (log >64KB)" ||
+      { fail "F9 DURANTE --only translator rc=$RC com log >64KB (SIGPIPE)"; printf '%s\n' "$OUT_RB" | tail -6; }
     printf '%s\n' "$OUT_RB" | grep -q 'only_removed=translator' &&
       pass "F9 DURANTE nomeia o alvo removido" || fail "F9 DURANTE sem only_removed"
 

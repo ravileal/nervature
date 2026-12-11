@@ -263,7 +263,7 @@ PY
 # sem declarar limpo. O gateway so e recriado porque o conjunto de alvos muda.
 target_rollback() {
   local target="$1" vip tc rc cid sidecar_cid gw_cid remaining line
-  local other ovip ocid rrc routed_others
+  local other ovip ocid rrc routed_others ready_log
   case " $M_TARGETS " in
     *" $target "*)
       ;;
@@ -424,14 +424,21 @@ PY
       fail "remocao da tabela nft falhou antes do restart"
     dcs up -d --no-deps --force-recreate "$GATEWAY_SERVICE" >/dev/null 2>&1 ||
       fail "restart do gateway apos --only falhou"
+    # `logs | grep -q` sob pipefail morre com 141 (SIGPIPE) quando o log passa de
+    # ~64KB: grep casa cedo, fecha o pipe e o docker compose leva SIGPIPE. Log em
+    # arquivo, grep no arquivo.
     ready=0
+    ready_log="$(mktemp "${TMPDIR:-/tmp}/gw-rollback-ready.XXXXXX")" ||
+      fail "mktemp do log de READY falhou"
     for _i in $(seq 1 90); do
-      if dcs logs --no-color "$GATEWAY_SERVICE" 2>&1 | grep -q 'READY hub proxy'; then
+      dcs logs --no-color "$GATEWAY_SERVICE" >"$ready_log" 2>&1 || true
+      if grep -q 'READY hub proxy' "$ready_log"; then
         ready=1
         break
       fi
       sleep 1
     done
+    rm -f "$ready_log"
     [ "$ready" -eq 1 ] || fail "gateway sem READY apos --only"
     gateway_cid="$(dcs ps -q "$GATEWAY_SERVICE" 2>/dev/null | head -1)"
     info "gateway recriado para o conjunto [$remaining]"
@@ -441,12 +448,26 @@ PY
 
   hub_netns "while ip rule del iif eth0 to ${vip}/32 lookup 100 2>/dev/null; do :; done; ip route del local ${vip}/32 dev lo table 100 2>/dev/null || true" >/dev/null 2>&1 ||
     fail "limpeza do netns do hub falhou para ${vip}"
-  hub_state="$(hub_measure)" || fail "medicao do netns do hub falhou apos --only"
+  # O gateway recriado ainda pode estar no `apk add` do entrypoint (sem ip/nft
+  # para o exec da medicao): repetir ate a medicao ser valida, fail-closed ao fim.
+  hub_state=""
+  for _try in $(seq 1 30); do
+    hub_state="$(hub_measure 2>/dev/null || true)"
+    if printf '%s\n' "$hub_state" | grep -q '^T100$' &&
+       printf '%s\n' "$hub_state" | grep -q '^NFT$' &&
+       ! printf '%s\n' "$hub_state" | grep -q '_FAIL'; then
+      break
+    fi
+    sleep 1
+  done
+  printf '%s\n' "$hub_state" | grep -q '^T100$' ||
+    fail "medicao da tabela 100 invalida apos --only"
+  printf '%s\n' "$hub_state" | grep -q '^NFT$' ||
+    fail "medicao do nft invalida apos --only"
+  printf '%s\n' "$hub_state" | grep -q '_FAIL' &&
+    fail "medicao do netns do hub invalida apos --only"
   printf '%s\n' "$hub_state" | grep -q "$vip" &&
     fail "residuo de ${vip} no netns do hub apos --only"
-  printf '%s\n' "$hub_state" | grep -q '^T100$' || fail "medicao da tabela 100 invalida"
-  printf '%s\n' "$hub_state" | grep -q '^NFT$' || fail "medicao do nft invalida"
-  printf '%s\n' "$hub_state" | grep -q '_FAIL' && fail "medicao do netns do hub invalida"
   printf '%s\n' "$hub_state" | grep -q '^table ip hub_gateway' ||
     fail "tabela nft ausente apos restart do gateway"
   info "netns do hub sem residuo do VIP ${vip}"

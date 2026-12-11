@@ -530,3 +530,7 @@ Base: `96a029c` + cherry-pick local de `e56879d` (F1), sem push/merge.
 - Review do executor-2 (REPROVADO com 1 blocker + 2 menores) corrigida no commit `f9fix`: "ultimo alvo" passa a ser decidido pela rota /32 medida (nao pelo marker, que lista declarados), alvo declarado sem rota vira `skip=not-applied` sem mutar nada, e rerun sem `ROLLBACK_TARGETS_FILE` nao vira alvo desconhecido. RED `99/6` contra `5b1b0a1`; GREEN `105/0`; regressao legado `68/0` e generalizado sem F9 `66/0`.
 - Lane da suite configuravel (`GW_LANE_PROJECT/NETWORK/PREFIX/SUBNETS`), defaults `gw-f2-*` preservados; fixture usa `${NAME_PREFIX:-gw-f2-}`.
 - Numeros: GREEN `101/0` duas vezes; RED `84/17` (so asserts F9); regressao proxy legado `68/0`; generalizado sem F9 `66/0`. Zero container/rede `gw-*` residual; nenhum apply em anime2.
+
+### GW-F9 — follow-up SIGPIPE no restart (review do executor-2, e1e1c6d)
+
+- [ ] F9-8 `in progress` — `dcs logs | grep -q` sob pipefail morre com 141 quando o log do gateway passa de ~64KB; o restart do `--only` nunca veria READY. Fix: log em arquivo e grep no arquivo. Regressao nova na suite: flood de 1200 requests sem traceparent (>64KB de log) antes do `--only`, com assert do tamanho; RED contra `ecb627b`, GREEN depois. Lane `gw-f9b-*`.
