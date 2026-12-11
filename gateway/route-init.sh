@@ -60,24 +60,42 @@ if [ -z "$pairs" ]; then
     pairs="${VIP:-10.99.0.100}=$HUB_IP"
 fi
 
+# PEER_ROUTES: mesma gramatica de ROUTES, aplicada ALEM da rota propria do alvo.
+# Usada pelo complete-tracing (Task 2) para entregar legs east-west de IP real ao
+# hub. Toda a lista (propria e peers) e' validada ANTES de qualquer `ip`, para uma
+# entrada malformada nao deixar rota parcial.
+peer_pairs="${PEER_ROUTES:-}"
+
+validate_pairs() { # <lista> <rotulo>; 0 ok, 1 reject (imprime e sai no chamador)
+    for pair in $1; do
+        vip="${pair%%=*}"
+        hub="${pair#*=}"
+        if [ "$vip" = "$pair" ] || [ -z "$vip" ] || [ -z "$hub" ]; then
+            echo "ROUTE reject reason=malformed-${2} pair=${pair}"
+            return 1
+        fi
+        if ! is_ipv4 "$vip" || ! is_ipv4 "$hub"; then
+            echo "ROUTE reject reason=not-ipv4-${2} pair=${pair}"
+            return 1
+        fi
+        # Nunca instala default nem rota de rede: o prefixo e sempre /32 e o
+        # destino nao pode ser endereco universal.
+        if [ "$vip" = "0.0.0.0" ] || [ "$vip" = "255.255.255.255" ]; then
+            echo "ROUTE reject reason=invalid-${2} pair=${pair}"
+            return 1
+        fi
+    done
+    return 0
+}
+
+validate_pairs "$pairs" "route" || exit 1
+validate_pairs "$peer_pairs" "peer" || exit 1
+
 applied=0
-for pair in $pairs; do
+for pair in $pairs $peer_pairs; do
     vip="${pair%%=*}"
     hub="${pair#*=}"
-    if [ "$vip" = "$pair" ] || [ -z "$vip" ] || [ -z "$hub" ]; then
-        echo "ROUTE reject reason=malformed pair=${pair}"
-        exit 1
-    fi
-    if ! is_ipv4 "$vip" || ! is_ipv4 "$hub"; then
-        echo "ROUTE reject reason=not-ipv4 pair=${pair}"
-        exit 1
-    fi
-    # Nunca instala default nem rota de rede: o prefixo e sempre /32 e o VIP
-    # nao pode ser endereco universal.
-    if [ "$vip" = "0.0.0.0" ] || [ "$vip" = "255.255.255.255" ]; then
-        echo "ROUTE reject reason=invalid-vip vip=${vip}"
-        exit 1
-    fi
+    # `replace` e' idempotente: re-run do route-init nao falha com "File exists".
     ip route replace "${vip}/32" via "$hub" dev eth0
     echo "ROUTE add ${vip}/32 via ${hub}"
     applied=$((applied + 1))
