@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "namespace": "media-stack",
+  "pipelines": [
+    {
+      "slug": "setup-apply",
+      "name": "Media stack setup (declarative)",
+      "description": "Aplica as configs versionadas do stack e delega o restart ao helper pipeline-restart-hub chamado pelo proprio pipeline-sync-stack. Nunca executa o provisionador interativo do host.",
+      "stages": [
+        {
+          "name": "sync-stack",
+          "command": "pipeline-sync-stack",
+          "docker": true,
+          "timeout_ms": 900000,
+          "env": [
+            "EVENT_HUB_ARTIFACT",
+            "STACK_DIR",
+            "PIPELINE_STACK_RENDER_ARGS",
+            "PIPELINE_RESTART_SCRIPT"
+          ]
+        }
+      ],
+      "environments": {
+        "anime2": {
+          "STACK_DIR": "/opt/stacks/anime2",
+          "PIPELINE_RESTART_SCRIPT": "/scripts/pipeline-restart-hub.sh"
+        }
+      }
+    }
+  ]
+}
