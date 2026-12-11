@@ -167,9 +167,519 @@ pub fn render_nftables(config: &GatewayConfig) -> String {
         .replace("@@GATEWAY_RELAY_OUTPUT@@", &relay_output.join("\n"))
 }
 
+// ---------------------------------------------------------------------------
+// Helpers puros (testaveis sem socket) + relay L4
+// ---------------------------------------------------------------------------
+
+use crate::spanstore::{self, SpanRow, SpanStore};
+use std::io;
+use std::net::Ipv4Addr;
+use std::os::unix::io::AsRawFd;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, watch};
+
+/// Teto do acumulo de cabecalho para extracao do traceparent (paridade Python).
+pub const MAX_HEAD_BYTES: usize = 65_536;
+/// Fila limitada: o relay nunca bloqueia na escrita do span (incidente de pile-up).
+pub const SPAN_QUEUE_CAPACITY: usize = 2048;
+/// Lote maximo por INSERT do worker de spans.
+const SPAN_BATCH: usize = 64;
+/// `SOL_IP` e o numero de `SO_ORIGINAL_DST` no Linux (libc nao expoe o segundo).
+const SOL_IP: libc::c_int = 0;
+const SO_ORIGINAL_DST: libc::c_int = 80;
+const IP_TRANSPARENT: libc::c_int = 19;
+const SERVICE_NAME: &str = "nervature-hub-gateway";
+const SPAN_NAME: &str = "gateway.hop";
+
+/// Desempacota o `sockaddr_in` de `SO_ORIGINAL_DST`: family (le), porta (be), IPv4.
+pub fn parse_original_dst(raw: &[u8]) -> Option<(Ipv4Addr, u16)> {
+    if raw.len() < 16 {
+        return None;
+    }
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    Some((Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]), port))
+}
+
+/// Extrai `(trace_id, parent_id)` do W3C `traceparent` do head HTTP, sem tocar
+/// nos bytes. So aceita IDs W3C validos (hex minusculo) — o `SpanStore` rejeita
+/// o resto e um span invalido derrubaria o lote inteiro.
+pub fn extract_traceparent(head: &[u8]) -> Option<(String, String)> {
+    let fim = head.windows(4).position(|janela| janela == b"\r\n\r\n")?;
+    for line in head[..fim].split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // Nome do header case-insensitive; valor preservado (IDs W3C sao minusculos).
+        let Some(sep) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        if !line[..sep].eq_ignore_ascii_case(b"traceparent") {
+            continue;
+        }
+        let valor = String::from_utf8_lossy(&line[sep + 1..]);
+        let partes: Vec<&str> = valor.trim().split('-').collect();
+        if partes.len() < 3 || partes[0].len() != 2 {
+            continue;
+        }
+        if crate::spanstore::is_valid_trace_id(partes[1])
+            && crate::spanstore::is_valid_span_id(partes[2])
+        {
+            return Some((partes[1].to_string(), partes[2].to_string()));
+        }
+    }
+    None
+}
+
+/// Decisao unica do mapeamento: `(vip, dport) -> backend`. Sem destino original,
+/// so o fallback legado de exatamente 1 alvo; fora disso, falha fechado.
+pub fn resolve(
+    config: &GatewayConfig,
+    orig: Option<(Ipv4Addr, u16)>,
+) -> Option<GatewayTarget> {
+    match orig {
+        Some((ip, port)) => {
+            let vip = ip.to_string();
+            config
+                .targets
+                .iter()
+                .find(|target| target.vip == vip && target.dport == port)
+                .cloned()
+        }
+        None if config.targets.len() == 1 => config.targets.first().cloned(),
+        None => None,
+    }
+}
+
+/// Span sintetico de um hop, enfileirado sem bloquear o relay.
+#[derive(Clone, Debug)]
+pub struct SpanEvent {
+    pub trace_id: String,
+    pub parent_id: String,
+    pub start_ns: i64,
+    pub duration_ns: i64,
+    pub status: String,
+    pub original: String,
+    pub vip: String,
+    pub backend: String,
+}
+
+/// Resultado observavel de uma conexao relayada (log + testes).
+#[derive(Clone, Debug)]
+pub struct RelayOutcome {
+    pub trace_id: Option<String>,
+    pub header_too_large: bool,
+    pub original: String,
+    pub vip: String,
+    pub backend: String,
+    pub via: &'static str,
+    pub up: u64,
+    pub down: u64,
+}
+
+struct HeadTap {
+    buf: Vec<u8>,
+    head_bytes: usize,
+    trace: Option<(String, String)>,
+    done: bool,
+    too_large: bool,
+}
+
+impl HeadTap {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            head_bytes: 0,
+            trace: None,
+            done: false,
+            too_large: false,
+        }
+    }
+
+    /// Acumula so ate `\r\n\r\n`/64 KiB; nao altera nem atrasa os bytes.
+    fn feed(&mut self, chunk: &[u8]) {
+        if self.done || self.too_large {
+            return;
+        }
+        if self.buf.len() + chunk.len() > MAX_HEAD_BYTES {
+            self.head_bytes = self.buf.len();
+            self.too_large = true;
+            self.buf.clear();
+            return;
+        }
+        self.buf.extend_from_slice(chunk);
+        if self.buf.windows(4).any(|janela| janela == b"\r\n\r\n") {
+            self.head_bytes = self.buf.len();
+            self.trace = extract_traceparent(&self.buf);
+            self.done = true;
+            self.buf.clear();
+        }
+    }
+}
+
+fn now_ns() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX),
+        Err(error) => -i64::try_from(error.duration().as_nanos()).unwrap_or(i64::MAX),
+    }
+}
+
+/// Copia crua nos dois sentidos; a direcao cliente->backend alimenta o tap do
+/// cabecalho. Retorna o desfecho da conexao e enfileira o span quando valido.
+pub async fn relay_conn<S, B>(
+    client: S,
+    backend: B,
+    target: GatewayTarget,
+    via: &'static str,
+    original: String,
+    span_tx: &mpsc::Sender<SpanEvent>,
+) -> io::Result<RelayOutcome>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let start_ns = now_ns();
+    let began = Instant::now();
+    let backend_label = target.backend();
+    let vip = target.vip.clone();
+
+    let (client_read, client_write) = tokio::io::split(client);
+    let (backend_read, backend_write) = tokio::io::split(backend);
+
+    let mut tap = HeadTap::new();
+    let up_counter = AtomicU64::new(0);
+    let down_counter = AtomicU64::new(0);
+
+    let up = async {
+        let mut reader = client_read;
+        let mut writer = backend_write;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let lidos = reader.read(&mut buf).await?;
+            if lidos == 0 {
+                break;
+            }
+            tap.feed(&buf[..lidos]);
+            writer.write_all(&buf[..lidos]).await?;
+            up_counter.fetch_add(lidos as u64, Ordering::Relaxed);
+        }
+        writer.shutdown().await?;
+        Ok::<(), io::Error>(())
+    };
+    let down = async {
+        let mut reader = backend_read;
+        let mut writer = client_write;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let lidos = reader.read(&mut buf).await?;
+            if lidos == 0 {
+                break;
+            }
+            writer.write_all(&buf[..lidos]).await?;
+            down_counter.fetch_add(lidos as u64, Ordering::Relaxed);
+        }
+        writer.shutdown().await?;
+        Ok::<(), io::Error>(())
+    };
+
+    tokio::select! {
+        result = up => result?,
+        result = down => result?,
+    }
+
+    let up_bytes = up_counter.load(Ordering::Relaxed);
+    let down_bytes = down_counter.load(Ordering::Relaxed);
+    let head_bytes = tap.head_bytes;
+    let header_too_large = tap.too_large;
+    let trace = tap.trace.take();
+
+    tracing::info!(
+        original_dst = %original,
+        via,
+        vip = %vip,
+        backend = %backend_label,
+        up = up_bytes,
+        down = down_bytes,
+        "relay"
+    );
+    if header_too_large {
+        tracing::info!(
+            original_dst = %original,
+            head_bytes,
+            "span skip reason=header-too-large"
+        );
+    } else if trace.is_none() {
+        tracing::info!(
+            original_dst = %original,
+            head_bytes,
+            "span skip reason=no-traceparent"
+        );
+    }
+
+    let trace_id = trace.as_ref().map(|(trace_id, _)| trace_id.clone());
+    if let Some((trace_id, parent_id)) = trace {
+        let evento = SpanEvent {
+            trace_id,
+            parent_id,
+            start_ns,
+            duration_ns: i64::try_from(began.elapsed().as_nanos()).unwrap_or(i64::MAX),
+            status: if down_bytes > 0 { "ok" } else { "error" }.to_string(),
+            original: original.clone(),
+            vip: vip.clone(),
+            backend: backend_label.clone(),
+        };
+        if span_tx.try_send(evento).is_err() {
+            spanstore::note_span_dropped();
+            tracing::warn!("span drop reason=queue_full");
+        }
+    }
+
+    Ok(RelayOutcome {
+        trace_id,
+        header_too_large,
+        original,
+        vip,
+        backend: backend_label,
+        via,
+        up: up_bytes,
+        down: down_bytes,
+    })
+}
+
+/// Identidade do hub no atributo `gateway.hub`: `HUB_IP` ou o IP da rota default.
+fn hub_identity() -> String {
+    if let Ok(valor) = std::env::var("HUB_IP") {
+        if !valor.trim().is_empty() {
+            return valor.trim().to_string();
+        }
+    }
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("10.255.255.255:1")?;
+            socket.local_addr()
+        })
+        .map(|endereco| endereco.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+fn span_event_to_row(evento: SpanEvent) -> SpanRow {
+    let attributes = serde_json::json!({
+        "gateway.hub": hub_identity(),
+        "gateway.vip": evento.vip,
+        "original_dst": evento.original,
+        "gateway.backend": evento.backend,
+    });
+    SpanRow {
+        trace_id: evento.trace_id,
+        span_id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
+        parent_span_id: Some(evento.parent_id),
+        name: SPAN_NAME.to_string(),
+        start_ns: evento.start_ns,
+        duration_ns: evento.duration_ns,
+        status: evento.status,
+        attributes_json: attributes.to_string(),
+        service: SERVICE_NAME.to_string(),
+        created_at: crate::db::now(),
+    }
+}
+
+/// Worker unico: drena a fila em lotes e escreve direto no SpanStore.
+async fn span_worker(mut rx: mpsc::Receiver<SpanEvent>, store: SpanStore) {
+    let mut eventos: Vec<SpanEvent> = Vec::with_capacity(SPAN_BATCH);
+    loop {
+        let recebidos = rx.recv_many(&mut eventos, SPAN_BATCH).await;
+        if recebidos == 0 {
+            break;
+        }
+        let rows: Vec<SpanRow> = eventos.drain(..).map(span_event_to_row).collect();
+        let trace_ids: Vec<String> = rows.iter().map(|row| row.trace_id.clone()).collect();
+        if let Err(error) = store.insert_batch(rows).await {
+            for trace_id in trace_ids {
+                tracing::warn!(error = %error, trace_id = %trace_id, "span post error");
+            }
+        }
+    }
+}
+
+fn run_cmd(argv: &[&str]) {
+    match Command::new(argv[0]).args(&argv[1..]).status() {
+        Ok(status) if status.success() => {}
+        Ok(_) => tracing::warn!(cmd = argv[0], error = "CalledProcessError", "setup warn"),
+        Err(error) => tracing::warn!(cmd = argv[0], error = %error.kind(), "setup warn"),
+    }
+}
+
+/// Entrega cada VIP no hub e aplica o TPROXY escopado por destino. Falha de
+/// comando e' warn: o listener ainda sobe (paridade com o sidecar Python).
+fn setup_network(config: &GatewayConfig) {
+    for vip in config.vips() {
+        let cidr = format!("{vip}/32");
+        run_cmd(&[
+            "/sbin/ip", "rule", "add", "iif", "eth0", "to", &cidr, "lookup", "100",
+        ]);
+        run_cmd(&[
+            "/sbin/ip", "route", "add", "local", &cidr, "dev", "lo", "table", "100",
+        ]);
+    }
+    let path = "/tmp/hub-gateway-nftables.conf";
+    match std::fs::write(path, render_nftables(config)) {
+        Ok(()) => run_cmd(&["/usr/sbin/nft", "-f", path]),
+        Err(error) => tracing::warn!(cmd = "/usr/sbin/nft", error = %error.kind(), "setup warn"),
+    }
+}
+
+fn bind_transparent(port: u16) -> anyhow::Result<std::net::TcpListener> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_reuse_address(true)?;
+    let ligado: libc::c_int = 1;
+    // SAFETY: fd valido do socket recem-criado; ponteiro/len de um c_int local.
+    let rc = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            SOL_IP,
+            IP_TRANSPARENT,
+            &ligado as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let endereco = std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    socket.bind(&endereco.into())?;
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+fn original_dst_of<S: AsRawFd>(stream: &S) -> Option<(Ipv4Addr, u16)> {
+    let mut raw = [0u8; 16];
+    let mut len = raw.len() as libc::socklen_t;
+    // SAFETY: buffer fixo de 16 bytes e len coerente com ele.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            SOL_IP,
+            SO_ORIGINAL_DST,
+            raw.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    parse_original_dst(&raw[..len as usize])
+}
+
+/// Sobe o gateway: rede (warn-not-die), listener transparente, relay por
+/// conexao e worker unico de spans. Sai no sinal de shutdown do hub.
+pub async fn serve(
+    config: GatewayConfig,
+    store: SpanStore,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    setup_network(&config);
+    let (span_tx, span_rx) = mpsc::channel(SPAN_QUEUE_CAPACITY);
+    let worker = tokio::spawn(span_worker(span_rx, store));
+    let listener = tokio::net::TcpListener::from_std(bind_transparent(config.listen_port)?)?;
+    tracing::info!(
+        listen = config.listen_port,
+        vips = %config.vips().join(","),
+        targets = config.targets.len(),
+        tproxy = 1,
+        "gateway TPROXY ouvindo"
+    );
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            aceito = listener.accept() => {
+                let (stream, _peer) = aceito?;
+                let orig = original_dst_of(&stream);
+                let original = orig
+                    .map(|(ip, porta)| format!("{ip}:{porta}"))
+                    .unwrap_or_else(|| "unavailable".to_string());
+                let target = match resolve(&config, orig) {
+                    Some(target) => target,
+                    None => {
+                        if orig.is_some() {
+                            tracing::warn!(
+                                original_dst = %original,
+                                targets = config.targets.len(),
+                                "relay error=unmapped_target"
+                            );
+                        } else {
+                            tracing::warn!(
+                                targets = config.targets.len(),
+                                "relay error=no_original_dst"
+                            );
+                        }
+                        continue;
+                    }
+                };
+                let via = if orig.is_some() { "original_dst" } else { "fallback" };
+                let span_tx = span_tx.clone();
+                tokio::spawn(async move {
+                    let backend_label = target.backend();
+                    let backend = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        tokio::net::TcpStream::connect((
+                            target.backend_host.as_str(),
+                            target.backend_port,
+                        )),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(error)) => {
+                            tracing::warn!(
+                                error = ?error.kind(),
+                                original_dst = %original,
+                                via,
+                                backend = %backend_label,
+                                "relay error=connect"
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                original_dst = %original,
+                                via,
+                                backend = %backend_label,
+                                "relay error=connect timeout"
+                            );
+                            return;
+                        }
+                    };
+                    if let Err(error) =
+                        relay_conn(stream, backend, target, via, original.clone(), &span_tx).await
+                    {
+                        tracing::warn!(
+                            error = ?error.kind(),
+                            original_dst = %original,
+                            "relay error"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    drop(span_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+    Ok(())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
+    use tokio::io::DuplexStream;
 
     #[test]
     fn parse_rejeita_json_invalido_e_item_incompleto() {
@@ -231,5 +741,196 @@ mod tests {
         assert_eq!(nft.matches("dnat to 172.23.0.9:8481").count(), 1);
         assert_eq!(nft.matches("dnat to 172.23.0.7:9091").count(), 1);
         assert!(!nft.contains("@@GATEWAY_"));
+    }
+
+    fn two_target_config() -> GatewayConfig {
+        GatewayConfig::parse(
+            r#"[{"vip":"10.99.0.100","dport":8481,"backend_host":"172.23.0.9","backend_port":8481},{"vip":"10.99.0.100","dport":9091,"backend_host":"172.23.0.7","backend_port":9091}]"#,
+            18081,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn original_dst_desempacota_sockaddr_in() {
+        // bytes de sockaddr_in para 10.99.0.101:8080 (porta big-endian na rede)
+        let raw = [2, 0, 0x1F, 0x90, 10, 99, 0, 101, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            parse_original_dst(&raw),
+            Some((Ipv4Addr::new(10, 99, 0, 101), 8080))
+        );
+        assert_eq!(parse_original_dst(&raw[..8]), None);
+    }
+
+    #[test]
+    fn traceparent_extraido_do_head_sem_alterar_bytes() {
+        let head = b"POST /health HTTP/1.1\r\nHost: x\r\nTraceParent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01\r\n\r\n";
+        assert_eq!(
+            extract_traceparent(head),
+            Some((
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                "bbbbbbbbbbbbbbbb".to_string()
+            ))
+        );
+        assert_eq!(extract_traceparent(b"GET / HTTP/1.1\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn traceparent_so_vale_com_id_w3c_valido() {
+        // header valido so quando trace/parent sao hex minusculo (SpanRow rejeitaria o resto).
+        let invalido = b"GET / HTTP/1.1\r\nTraceParent: 00-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ-bbbbbbbbbbbbbbbb-01\r\n\r\n";
+        assert_eq!(extract_traceparent(invalido), None);
+        let maiusculo = b"GET / HTTP/1.1\r\nTraceParent: 00-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA-bbbbbbbbbbbbbbbb-01\r\n\r\n";
+        assert_eq!(extract_traceparent(maiusculo), None);
+    }
+
+    #[test]
+    fn resolve_falha_fechado_em_destino_nao_mapeado() {
+        let cfg = two_target_config();
+        assert_eq!(resolve(&cfg, Some((Ipv4Addr::new(10, 99, 0, 100), 7000))), None);
+        assert_eq!(resolve(&cfg, None), None);
+        assert_eq!(
+            resolve(&cfg, Some((Ipv4Addr::new(10, 99, 0, 100), 8481)))
+                .map(|target| target.backend()),
+            Some("172.23.0.9:8481".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_fallback_legado_so_sem_original_dst_e_um_alvo() {
+        let unico = GatewayConfig::parse(
+            r#"[{"vip":"10.99.0.100","dport":8481,"backend_host":"172.23.0.9","backend_port":8481}]"#,
+            18081,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(&unico, None).map(|target| target.backend()),
+            Some("172.23.0.9:8481".to_string())
+        );
+    }
+
+    struct RelayFixture {
+        client: DuplexStream,
+        backend: DuplexStream,
+        relay: tokio::task::JoinHandle<RelayOutcome>,
+        spans: tokio::sync::mpsc::Receiver<SpanEvent>,
+    }
+
+    fn spawn_relay() -> RelayFixture {
+        let (client, relay_client) = tokio::io::duplex(128 * 1024);
+        let (relay_backend, backend) = tokio::io::duplex(128 * 1024);
+        let (span_tx, spans) = tokio::sync::mpsc::channel(8);
+        let cfg = two_target_config();
+        let orig = Some((Ipv4Addr::new(10, 99, 0, 100), 8481));
+        let target = resolve(&cfg, orig).expect("alvo mapeado");
+        let relay = tokio::spawn(async move {
+            relay_conn(
+                relay_client,
+                relay_backend,
+                target,
+                "original_dst",
+                "10.99.0.100:8481".to_string(),
+                &span_tx,
+            )
+            .await
+            .expect("relay duplex")
+        });
+        RelayFixture {
+            client,
+            backend,
+            relay,
+            spans,
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_duplex_preserva_payload_e_emite_span() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut fixture = spawn_relay();
+        let request = b"POST /health HTTP/1.1\r\nHost: x\r\nTraceParent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01\r\n\r\nhello";
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+        fixture.client.write_all(request).await.unwrap();
+        let mut chegou = vec![0u8; request.len()];
+        fixture.backend.read_exact(&mut chegou).await.unwrap();
+        // Bytes inalterados nos dois sentidos (relay e copia crua).
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(&chegou)),
+            hex::encode(sha2::Sha256::digest(request))
+        );
+
+        fixture.backend.write_all(reply).await.unwrap();
+        fixture.backend.shutdown().await.unwrap();
+        let mut voltou = Vec::new();
+        fixture.client.read_to_end(&mut voltou).await.unwrap();
+        assert_eq!(voltou, reply);
+
+        let outcome = fixture.relay.await.unwrap();
+        assert_eq!(outcome.up, request.len() as u64);
+        assert_eq!(outcome.down, reply.len() as u64);
+        assert_eq!(outcome.via, "original_dst");
+        assert_eq!(outcome.vip, "10.99.0.100");
+        assert_eq!(outcome.backend, "172.23.0.9:8481");
+
+        let span = fixture.spans.recv().await.expect("span emitido");
+        assert_eq!(span.trace_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(span.parent_id, "bbbbbbbbbbbbbbbb");
+        assert_eq!(span.status, "ok");
+        assert_eq!(span.original, "10.99.0.100:8481");
+        assert_eq!(span.vip, "10.99.0.100");
+        assert_eq!(span.backend, "172.23.0.9:8481");
+        assert!(fixture.spans.try_recv().is_err(), "span duplicado");
+    }
+
+    #[tokio::test]
+    async fn relay_sem_traceparent_nao_emite_span() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut fixture = spawn_relay();
+        let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        fixture.client.write_all(request).await.unwrap();
+        let mut chegou = vec![0u8; request.len()];
+        fixture.backend.read_exact(&mut chegou).await.unwrap();
+        fixture.backend.write_all(reply).await.unwrap();
+        fixture.backend.shutdown().await.unwrap();
+        let mut voltou = Vec::new();
+        fixture.client.read_to_end(&mut voltou).await.unwrap();
+
+        let outcome = fixture.relay.await.unwrap();
+        assert!(outcome.trace_id.is_none());
+        assert!(!outcome.header_too_large);
+        assert!(
+            fixture.spans.try_recv().is_err(),
+            "trafego sem traceparent nao pode gerar span"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_head_acima_de_64k_pula_span_e_encaminha_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut fixture = spawn_relay();
+        // Sem \r\n\r\n: acumular passaria de 64 KiB e o span e pulado, sem afetar o trafego.
+        let request = vec![b'A'; 70_000];
+        fixture.client.write_all(&request).await.unwrap();
+        let mut chegou = vec![0u8; request.len()];
+        fixture.backend.read_exact(&mut chegou).await.unwrap();
+        assert_eq!(chegou, request);
+        fixture.backend.write_all(b"ok").await.unwrap();
+        fixture.backend.shutdown().await.unwrap();
+        let mut voltou = Vec::new();
+        fixture.client.read_to_end(&mut voltou).await.unwrap();
+        assert_eq!(voltou, b"ok");
+
+        let outcome = fixture.relay.await.unwrap();
+        assert!(outcome.header_too_large);
+        assert!(outcome.trace_id.is_none());
+        assert_eq!(outcome.up, request.len() as u64);
+        assert!(
+            fixture.spans.try_recv().is_err(),
+            "header grande demais nao pode gerar span"
+        );
     }
 }
