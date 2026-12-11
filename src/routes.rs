@@ -281,14 +281,12 @@ pub struct NervSourceSpec {
 }
 
 impl NervSourceSpec {
-    /// Logical GitHub URL (`https://github.com/<owner>/<repo>`) of the canonical raw form.
+    /// Logical GitHub URL (`https://github.com/<owner>/<repo>`) of a canonical raw GitHub URL.
     ///
-    /// Lets a hub rule written against `github.com` authorize the shorthand source even though
-    /// the fetched URL lives on `raw.githubusercontent.com`. Only `kind == "github"` has one.
+    /// Lets a hub rule written against `github.com` authorize both the shorthand source and a raw
+    /// `raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` input, even though the fetched URL
+    /// lives on the raw host. Other hosts have no logical GitHub form.
     pub fn github_logical_url(&self) -> Option<String> {
-        if self.kind != "github" {
-            return None;
-        }
         let rest = self
             .canonical_url
             .strip_prefix("https://raw.githubusercontent.com/")?;

@@ -1173,3 +1173,54 @@ async fn nerv_update_fetch_failure_is_502() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(record["hash"], "a".repeat(64));
 }
+
+// F6d — a raw.githubusercontent.com input URL is authorized by the github.com logical rule.
+#[tokio::test]
+async fn raw_github_input_is_authorized_by_the_logical_rule() {
+    let pool = pool_test("nerv-raw-input").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes_with(json!([
+            {"domain":"https://github.com","repos":["ravileal/nervature"]}
+        ]))),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": "https://raw.githubusercontent.com/ravileal/nervature/v1/nerv.json",
+            "pipeline": SLUG
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let (status, record) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record["source"], json!(CANONICAL_SOURCE));
+
+    // Negative: a raw URL on another host is not covered by the github.com rule.
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "outro",
+            "source": "https://cdn.example.com/ravileal/nervature/raw/v1/nerv.json"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("source_not_allowed"));
+}
