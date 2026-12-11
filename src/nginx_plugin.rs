@@ -24,6 +24,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::api::constant_time_eq;
 use crate::api::AppState;
 use crate::docker_plugin::{DockerControl, DockerError};
 use crate::nginx_health::{backup_conf, decide_rollback, probe_health, restore_conf, Backup};
@@ -159,20 +160,6 @@ fn unauthorized(message: &str) -> (StatusCode, Json<Value>) {
 
 fn error(status: StatusCode, message: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": message.to_string() })))
-}
-
-/// Igualdade em tempo constante (sem dependência nova): não para no primeiro byte diferente.
-fn constant_time_eq(expected: &str, provided: &str) -> bool {
-    let expected = expected.as_bytes();
-    let provided = provided.as_bytes();
-    if expected.len() != provided.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (left, right) in expected.iter().zip(provided.iter()) {
-        diff |= left ^ right;
-    }
-    diff == 0
 }
 
 /// Guard fail closed: token configurado **e** header válido, senão `401`.

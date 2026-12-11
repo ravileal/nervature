@@ -170,9 +170,10 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::api_agent_chat::router())
         // `/nerv/*`: same fail-closed token layer as the pipeline trigger.
         .merge(
-            crate::nerv_api::router().route_layer(
-                axum::middleware::from_fn_with_state(state.clone(), require_configured_token_layer),
-            ),
+            crate::nerv_api::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                require_configured_token_layer,
+            )),
         );
 
     let app = if state.mesh.enabled() {
@@ -500,9 +501,8 @@ pub(crate) fn require_mesh_token(
 }
 
 /// Igualdade em tempo constante (sem dependência nova): não para no primeiro byte diferente.
-/// Mesma semântica do helper do `nginx_plugin`, local a este módulo para não criar dependência
-/// entre os dois routers.
-fn constant_time_eq(expected: &str, provided: &str) -> bool {
+/// Único dono do primitivo — o plugin Nginx consome este helper.
+pub(crate) fn constant_time_eq(expected: &str, provided: &str) -> bool {
     let expected = expected.as_bytes();
     let provided = provided.as_bytes();
     if expected.len() != provided.len() {
