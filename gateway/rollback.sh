@@ -70,6 +70,7 @@ def put(name, value):
     print("%s=%s" % (name, shlex.quote("" if value is None else str(value))))
 
 put("M_COMPOSE", doc.get("compose", "docker-compose.gateway.yml"))
+put("M_MODE", doc.get("mode", "sidecar"))
 put("M_BACKUP", doc.get("backup", ""))
 put("M_PROJECT", doc.get("project", ""))
 put("M_NETWORK", doc.get("network", ""))
@@ -96,6 +97,7 @@ python3 -c 'import sys; open(sys.argv[1], encoding="utf-8").read(1)' "$M_BACKUP"
 COMPOSE_NAME="${COMPOSE_NAME:-$M_COMPOSE}"
 PROJECT="${PROJECT:-$M_PROJECT}"
 NETWORK="${NETWORK:-$M_NETWORK}"
+MODE="${M_MODE:-sidecar}"
 HUB_IP="${ROLLBACK_HUB_IP:-$M_HUB_IP}"
 COMPOSE_FILE="$STACK_DIR/$COMPOSE_NAME"
 
@@ -514,6 +516,385 @@ PY
   ok "only_removed=$target vip=$vip remaining=[$remaining] compose=$(basename "$COMPOSE_FILE")"
 }
 
+probe_url() { # <cid> <url>
+  timeout 45 docker run --rm --network "container:$1" --entrypoint python3 "$PROBE_IMAGE" -c '
+import sys, urllib.request
+try:
+    with urllib.request.urlopen(sys.argv[1], timeout=5) as resp:
+        print("HTTP_STATUS=%d" % resp.status)
+        sys.exit(0 if resp.status == 200 else 1)
+except Exception as exc:
+    print("HTTP_STATUS=ERR type=%s" % type(exc).__name__)
+    sys.exit(1)
+' "$2"
+}
+
+# ---------------------------------------------------------------------------
+# Modo hub (Task 5): o proprio hub Rust e' o gateway TPROXY. Sem sidecar
+# `gateway`; os route-init dos alvos continuam existindo. O marker carrega
+# `mode: hub`; markers antigos (sem campo) seguem no caminho sidecar.
+# ---------------------------------------------------------------------------
+hub_live_targets_json() { # GATEWAY_TARGETS do hub em modo live (env ou flag)
+  local cid
+  cid="${hub_cid:-$(dcs ps -q "$HUB_SERVICE" 2>/dev/null | head -1)}"
+  [ -n "$cid" ] || return 1
+  docker inspect "$cid" --format '{{json .Config}}' 2>/dev/null | python3 -c '
+import json
+import sys
+
+cfg = json.load(sys.stdin)
+env = {}
+for item in cfg.get("Env") or []:
+    if "=" in item:
+        key, value = item.split("=", 1)
+        env[key] = value
+if env.get("GATEWAY_TARGETS", "").strip():
+    print(env["GATEWAY_TARGETS"])
+    raise SystemExit(0)
+args = cfg.get("Cmd") or []
+for index, arg in enumerate(args):
+    if arg == "--gateway-targets" and index + 1 < len(args):
+        print(args[index + 1])
+        raise SystemExit(0)
+    if arg.startswith("--gateway-targets="):
+        print(arg.split("=", 1)[1])
+        raise SystemExit(0)
+raise SystemExit(1)
+'
+}
+
+hub_targets_has_vip() { # <vip>: 0 tem, 1 nao tem, 2 medicao falhou
+  local payload
+  payload="$(hub_live_targets_json)" || return 2
+  python3 -c '
+import json
+import sys
+try:
+    items = json.loads(sys.argv[1] or "[]")
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if sys.argv[2] in [str(item.get("vip")) for item in items if isinstance(item, dict)] else 1)
+' "$payload" "$1"
+}
+
+hub_wait_ready() { # espera a linha de listener do hub live; log em arquivo (SIGPIPE)
+  local ready_log ready=0 i
+  ready_log="$(mktemp "${TMPDIR:-/tmp}/gw-hub-rollback-ready.XXXXXX")" ||
+    fail "mktemp do log do hub falhou"
+  for i in $(seq 1 120); do
+    dcs logs --no-color "$HUB_SERVICE" >"$ready_log" 2>&1 || true
+    if grep -qE 'gateway TPROXY ouvindo|READY hub proxy' "$ready_log"; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  rm -f "$ready_log"
+  [ "$ready" -eq 1 ] || fail "hub sem gateway TPROXY ouvindo apos o rollback"
+}
+
+hub_wait_health() { # health service local + conectividade direta, apos recreate
+  local cid
+  for _i in $(seq 1 120); do
+    cid="$(dcs ps -q "$HEALTH_SERVICE" 2>/dev/null | head -1)"
+    if [ -n "$cid" ] && probe_url "$cid" "http://127.0.0.1:${HEALTH_PORT}${HEALTH_PATH}" >/dev/null 2>&1 &&
+       probe_url "$cid" "$DIRECT_URL" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+hub_measure_retry() { # <tentativas>: imprime estado medido ou falha fechado
+  local state
+  for _try in $(seq 1 "${1:-30}"); do
+    state="$(hub_measure 2>/dev/null || true)"
+    if printf '%s\n' "$state" | grep -q '^T100$' &&
+       printf '%s\n' "$state" | grep -q '^NFT$' &&
+       ! printf '%s\n' "$state" | grep -q '_FAIL'; then
+      printf '%s\n' "$state"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+hub_rollback_only() { # <alvo> em modo hub
+  local target="$1" vip tc rc sidecar_cid remaining state
+  case " $M_TARGETS " in
+    *" $target "*)
+      ;;
+    *)
+      if target_known_in_file "$target"; then
+        ok "skip=not-applied target=$target applied=[$M_TARGETS]"
+        return 0
+      fi
+      if [ -n "${ROLLBACK_TARGETS_FILE:-}" ]; then
+        fail "alvo desconhecido em --only: $target (declarados: [$M_TARGETS])"
+      fi
+      ok "skip=not-applied target=$target applied=[$M_TARGETS]"
+      return 0
+      ;;
+  esac
+
+  vip=""
+  for pair in $VIPS; do
+    [ "${pair%%=*}" = "$target" ] && vip="${pair#*=}"
+  done
+  [ -n "$vip" ] || fail "VIP do alvo $target ausente no marker"
+  [ "$M_TARGETS" != "$target" ] ||
+    fail "alvo $target e o unico alvo; use o rollback global (sem --only)"
+
+  tc="$(dcs ps -q "$target" 2>/dev/null | head -1)"
+  [ -n "$tc" ] || fail "alvo $target nao esta rodando; rota ${vip}/32 nao pode ser medida/removida"
+  probe_route "$tc" "$vip"
+  rc=$?
+  [ "$rc" -eq 2 ] && fail "nao foi possivel medir a rota ${vip}/32 em $target"
+  if [ "$rc" -eq 1 ]; then
+    ok "skip=not-applied target=$target (sem rota ${vip}/32; nada mutado)"
+    return 0
+  fi
+
+  sidecar_cid="$(dcs ps -q "route-init-${target}" 2>/dev/null | head -1)"
+  if [ -n "$sidecar_cid" ]; then
+    docker exec "$sidecar_cid" ip route del "${vip}/32" >/dev/null 2>&1 ||
+      info "rota ${vip}/32 ja ausente em $target (sidecar)"
+  else
+    timeout 45 docker run --rm --network "container:$tc" --cap-add NET_ADMIN \
+      --entrypoint sh "$PROBE_IMAGE" \
+      -c "apk add --no-cache iproute2 >/dev/null 2>&1; ip route del ${vip}/32" \
+      >/dev/null 2>&1 || info "rota ${vip}/32 ja ausente em $target (helper)"
+  fi
+  probe_route "$tc" "$vip"
+  rc=$?
+  [ "$rc" -eq 2 ] && fail "nao foi possivel remedir a rota ${vip}/32 em $target"
+  [ "$rc" -eq 0 ] && fail "rota ${vip}/32 ainda presente em $target depois da limpeza"
+  info "rota ${vip}/32 ausente em $target"
+
+  for cid in $(dcs ps -aq "route-init-${target}" 2>/dev/null || true); do
+    docker rm -f "$cid" >/dev/null 2>&1 || fail "falha ao remover route-init-${target}"
+  done
+
+  # Regenera os alvos do hub SEM o removido, aceitando as duas formas do modo
+  # hub: env `GATEWAY_TARGETS:` (teste/lane) ou flag `--gateway-targets` no
+  # comando (stack de producao). Remove tambem o bloco do route-init do alvo.
+  if ! python3 - "$COMPOSE_FILE" "$target" "$vip" <<'PY'
+import json
+import re
+import sys
+
+path, target, vip = sys.argv[1:4]
+text = open(path, encoding="utf-8").read()
+removed = [0]
+
+
+def keep_without_vip(payload_text):
+    payload = json.loads(payload_text)
+    if not isinstance(payload, list):
+        raise SystemExit("GATEWAY_TARGETS nao e lista")
+    kept = [item for item in payload if str(item.get("vip")) != vip]
+    if len(kept) == len(payload):
+        raise SystemExit("GATEWAY_TARGETS sem item vip %s" % vip)
+    if not kept:
+        raise SystemExit("GATEWAY_TARGETS ficaria vazio; use o rollback global")
+    removed[0] += 1
+    return json.dumps(kept, separators=(",", ":"))
+
+
+def env_line(match):
+    return match.group(1) + match.group(2) + keep_without_vip(match.group(3)) + match.group(2)
+
+
+text = re.sub(
+    r"(?m)^(\s*GATEWAY_TARGETS:\s*)(['\"])(.*?)\2\s*$", env_line, text
+)
+
+
+def flag_single(match):
+    return match.group(1) + keep_without_vip(match.group(2)) + match.group(3)
+
+
+def flag_double(match):
+    return match.group(1) + keep_without_vip(match.group(2)) + match.group(3)
+
+
+text = re.sub(r"(--gateway-targets[ \t]+')(\[[^']*\])((?:'|\s))", flag_single, text)
+text = re.sub(r'(--gateway-targets[ \t]+")(\[[^"]*\])((?:\\"|"|\s))', flag_double, text)
+
+lines = text.splitlines()
+out, index, blocks = [], 0, 0
+while index < len(lines):
+    line = lines[index]
+    if line.rstrip() == "  route-init-%s:" % target:
+        index += 1
+        while index < len(lines) and (lines[index].startswith("    ") or not lines[index].strip()):
+            index += 1
+        out.append("  # servico route-init-%s removido pelo rollback --only (modo hub)" % target)
+        blocks += 1
+        continue
+    out.append(line)
+    index += 1
+text = "\n".join(out) + "\n"
+if removed[0] < 1:
+    raise SystemExit("GATEWAY_TARGETS editado %d vez(es), esperado 1" % removed[0])
+open(path, "w", encoding="utf-8").write(text)
+PY
+  then
+    fail "remocao do alvo no compose falhou (modo hub)"
+  fi
+  dcs config -q || fail "compose apos --only invalido (modo hub)"
+  info "compose reduzido: alvo $target fora do GATEWAY_TARGETS do hub"
+
+  remaining="$(printf '%s\n' $M_TARGETS | grep -vx "$target" | tr '\n' ' ')"
+  remaining="${remaining% }"
+
+  python3 - "$MARKER" "$target" <<'PY' || fail "atualizacao do marker falhou"
+import json
+import sys
+import time
+
+path, target = sys.argv[1:3]
+doc = json.load(open(path, encoding="utf-8"))
+targets = list(doc.get("targets", []))
+if target not in targets:
+    raise SystemExit("alvo %s ausente no marker" % target)
+targets.remove(target)
+if not targets:
+    raise SystemExit("marker ficaria sem alvos")
+doc["targets"] = targets
+vips = doc.get("vips") or {}
+vips.pop(target, None)
+doc["vips"] = vips
+doc["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+PY
+  info "marker reduzido: restantes=[$remaining]"
+
+  dcs up -d --no-deps --force-recreate "$HUB_SERVICE" >/dev/null 2>&1 ||
+    fail "restart do hub apos --only falhou (modo hub)"
+  hub_cid="$(dcs ps -q "$HUB_SERVICE" 2>/dev/null | head -1)"
+  [ -n "$hub_cid" ] || fail "hub ausente apos --only (modo hub)"
+  hub_wait_ready
+  info "hub recriado para o conjunto [$remaining]"
+
+  hub_targets_has_vip "$vip"
+  rc=$?
+  [ "$rc" -eq 2 ] && fail "nao foi possivel ler GATEWAY_TARGETS do hub apos --only"
+  [ "$rc" -eq 0 ] && fail "hub ainda carrega o VIP removido ${vip}"
+
+  state="$(hub_measure_retry 30)" || fail "medicao do netns do hub invalida apos --only"
+  printf '%s\n' "$state" | grep -q "$vip" &&
+    fail "residuo de ${vip} no netns do hub apos --only"
+  for pair in $VIPS; do
+    [ "${pair%%=*}" = "$target" ] && continue
+    printf '%s\n' "$state" | grep -q "${pair#*=}" ||
+      fail "VIP ${pair#*=} do alvo restante ausente no netns do hub"
+  done
+  info "netns do hub sem residuo do VIP ${vip}"
+
+  if [ -n "${ROLLBACK_TARGETS_FILE:-}" ]; then
+    local line svc2 vip2 port2 path2 accept2 ip2 cid2
+    while read -r svc2 vip2 port2 path2 accept2 ip2; do
+      [ -n "$svc2" ] || continue
+      cid2="$(dcs ps -q "$svc2" 2>/dev/null | head -1)"
+      [ -n "$cid2" ] || fail "alvo restante $svc2 nao esta rodando"
+      probe_route "$cid2" "$vip2"
+      rc=$?
+      [ "$rc" -eq 2 ] && fail "nao foi possivel medir a rota ${vip2}/32 em $svc2"
+      if [ "$rc" -eq 0 ]; then
+        probe_http_accept "$cid2" "http://${vip2}:${port2}${path2}" "$accept2" >/dev/null 2>&1 ||
+          fail "health do alvo restante $svc2 falhou via ${vip2}"
+        info "alvo restante $svc2 verde via ${vip2}"
+      else
+        info "alvo restante $svc2 declarado mas nao aplicado (sem rota ${vip2}/32)"
+      fi
+    done <<< "$(remaining_health_lines)"
+  fi
+
+  ok "mode=hub only_removed=$target vip=$vip remaining=[$remaining] compose=$(basename "$COMPOSE_FILE")"
+}
+
+hub_rollback_global() {
+  local target pair vip cid rc caps state
+  for target in $M_TARGETS; do
+    for cid in $(dcs ps -aq "route-init-${target}" 2>/dev/null || true); do
+      docker rm -f "$cid" >/dev/null 2>&1 || fail "falha ao remover route-init-${target}"
+    done
+  done
+  info "route-init sidecars removidos (modo hub)"
+
+  COMPOSE_MODE_BEFORE="$(stat -c '%a' "$COMPOSE_FILE" 2>/dev/null || true)"
+  cp "$M_BACKUP" "$COMPOSE_FILE" || fail "restore do compose falhou"
+  if [ -n "$COMPOSE_MODE_BEFORE" ]; then
+    chmod "$COMPOSE_MODE_BEFORE" "$COMPOSE_FILE" || fail "chmod do compose restaurado falhou"
+  else
+    chmod 0600 "$COMPOSE_FILE" || fail "chmod do compose restaurado falhou"
+  fi
+  dcs config -q || fail "compose restaurado invalido (modo hub)"
+
+  # Sem flags/cap_add do gateway, o hub volta a ser um hub comum. So ele e' recriado
+  # aqui; os alvos sao recriados logo abaixo para zerar a rota /32 da netns.
+  dcs up -d --no-deps --force-recreate "$HUB_SERVICE" >/dev/null 2>&1 ||
+    fail "restart do hub no rollback global falhou (modo hub)"
+  hub_cid="$(dcs ps -q "$HUB_SERVICE" 2>/dev/null | head -1)"
+  [ -n "$hub_cid" ] || fail "hub ausente apos o rollback global (modo hub)"
+  info "hub recriado sem flags do gateway"
+
+  dcs up -d --no-deps --force-recreate $M_TARGETS >/dev/null 2>&1 ||
+    fail "recreate dos alvos no rollback global falhou (modo hub)"
+  info "alvos recriados: rotas /32 morreram com as netns"
+
+  hub_wait_health || fail "health direto falhou apos o rollback global (modo hub)"
+  info "health direto verde"
+
+  caps="$(docker inspect -f '{{json .HostConfig.CapAdd}}' "$hub_cid" 2>/dev/null)"
+  case "$caps" in
+    *NET_ADMIN*) fail "hub manteve NET_ADMIN apos o rollback global" ;;
+  esac
+  if hub_live_targets_json >/dev/null 2>&1; then
+    fail "hub ainda carrega GATEWAY_TARGETS apos o rollback global"
+  fi
+  info "hub sem NET_ADMIN e sem flags do gateway"
+
+  state="$(hub_measure_retry 30)" || fail "medicao do netns do hub invalida apos o rollback global"
+  for pair in $VIPS; do
+    vip="${pair#*=}"
+    printf '%s\n' "$state" | grep -q "$vip" &&
+      fail "residuo de ${vip} no netns do hub apos o rollback global"
+  done
+  printf '%s\n' "$state" | grep -q '^table ip hub_gateway' &&
+    fail "tabela nft ainda presente no hub apos o rollback global"
+  info "netns do hub sem residuo"
+
+  for pair in $VIPS; do
+    target="${pair%%=*}"
+    vip="${pair#*=}"
+    cid="$(dcs ps -q "$target" 2>/dev/null | head -1)"
+    [ -n "$cid" ] || continue
+    probe_route "$cid" "$vip"
+    rc=$?
+    [ "$rc" -eq 2 ] && fail "nao foi possivel medir a rota ${vip}/32 em ${target}"
+    [ "$rc" -eq 0 ] && fail "rota ${vip}/32 ainda presente em ${target} apos o rollback global"
+  done
+  info "rotas /32 ausentes nos alvos"
+
+  rm -f "$MARKER" || fail "marker nao removido"
+  ok "mode=hub restored_compose=$(basename "$COMPOSE_FILE") project=$PROJECT network=$NETWORK targets=[$M_TARGETS]"
+}
+
+if [ "$MODE" = "hub" ]; then
+  if [ -n "$ONLY" ]; then
+    hub_rollback_only "$ONLY"
+  else
+    hub_rollback_global
+  fi
+  exit $?
+fi
+
 if [ -n "$ONLY" ]; then
   target_rollback "$ONLY"
   exit $?
@@ -645,18 +1026,6 @@ done
 # --- 5. Health e conectividade direta, sem gateway no caminho. -----------------
 health_cid="$(dcs ps -q "$HEALTH_SERVICE" 2>/dev/null | head -1)"
 [ -n "$health_cid" ] || fail "servico de health nao esta rodando"
-probe_url() { # <cid> <url>
-  timeout 45 docker run --rm --network "container:$1" --entrypoint python3 "$PROBE_IMAGE" -c '
-import sys, urllib.request
-try:
-    with urllib.request.urlopen(sys.argv[1], timeout=5) as resp:
-        print("HTTP_STATUS=%d" % resp.status)
-        sys.exit(0 if resp.status == 200 else 1)
-except Exception as exc:
-    print("HTTP_STATUS=ERR type=%s" % type(exc).__name__)
-    sys.exit(1)
-' "$2"
-}
 probe_url "$health_cid" "http://127.0.0.1:${HEALTH_PORT}${HEALTH_PATH}" >/dev/null 2>&1 ||
   fail "health falhou service=$HEALTH_SERVICE"
 probe_url "$health_cid" "$DIRECT_URL" >/dev/null 2>&1 ||

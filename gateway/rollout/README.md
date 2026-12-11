@@ -291,3 +291,63 @@ regressao da suite com o proxy legado de `a7d9f97` `PASS=68 FAIL=0`; suite com o
 proxy generalizado sem a fase F9 `PASS=66 FAIL=0`. Repeticoes durante o rollout
 real podem fechar `104/1` com o unico FAIL sendo o assert de evento externo
 (`anime2-*` recriado por fora), que falha de proposito nesse caso.
+
+## Modo hub (opcao B): hub Rust como gateway TPROXY
+
+Quando o TPROXY roda no proprio hub (`--gateway-targets`/`--gateway-listen-port`,
+schema do plano `docs/superpowers/plans/2026-12-11-hub-tproxy-integration.md`),
+nao existe mais o servico sidecar `gateway`; os `route-init-<alvo>` continuam.
+O rollback detecta o modo pelo campo `mode` do marker (`hub`; marker antigo sem
+o campo continua `sidecar`), entao o mesmo `gateway/rollback.sh` serve aos dois
+desenhos.
+
+Procedimento de swap A -> B (somente com autorizacao expressa do operador):
+
+1. dry-run e backup `docker-compose.hub.yml.bak-<ts>` (mais `.env`, se tocado),
+   registrando hashes/modos; originais intocados ate o passo 2.
+2. parar o sidecar `gateway` ANTES de recriar o hub (nunca os dois donos do
+   listener), adicionar `cap_add: [NET_ADMIN]` e
+   `--gateway-targets '<JSON atual>' --gateway-listen-port 18081` ao `hub`,
+   remover o bloco do servico `gateway` e recriar somente `hub`.
+3. gates: hub healthy com a linha `gateway TPROXY ouvindo` e o numero de alvos;
+   health por VIP e direto de cada alvo; span `gateway.hop` com
+   `original_dst`/`gateway.backend` por leg via `GET /trace/<id>/spans`; ingest
+   com token certo 202 e errado 401; p99 por request dentro de direto +0,5 ms.
+   Qualquer gate vermelho dispara o rollback de modo hub imediatamente.
+
+Rollback global em modo hub (`gateway/rollback.sh`, sem `--only`):
+
+- remove os containers `route-init-<alvo>` e restaura o compose timestampado do
+  backup (hub sem `NET_ADMIN` e sem flags do gateway);
+- recria somente o `hub` e depois recria os alvos (as rotas `/32` morrem com as
+  netns dos alvos, sem depender de sidecar);
+- valida health direto, ausencia de `NET_ADMIN`/`GATEWAY_TARGETS` no hub e zero
+  residuo no netns do hub (`ip rule`, tabela 100, tabela `ip hub_gateway`);
+- emite `ROLLBACK_OK mode=hub restored_compose=... targets=[...]`.
+
+`--only <alvo>` em modo hub:
+
+- mede a rota `/32` do alvo (tri-state: presente/ausente/medicao falhou);
+  ausente = `skip=not-applied` sem mutar nada; medicao falhou aborta;
+- remove a rota do netns do alvo, o `route-init-<alvo>` e a entrada do VIP nas
+  linhas `GATEWAY_TARGETS` do compose (env do servico ou flag
+  `--gateway-targets` no comando), mantendo os demais alvos;
+- recria somente o hub (o conjunto de alvos mudou), espera
+  `gateway TPROXY ouvindo`, confere que o VIP removido sumiu do hub e da netns
+  (e que os VIPs restantes continuam la) e valida health via VIP dos alvos
+  restantes quando `ROLLBACK_TARGETS_FILE` e' fornecido;
+- segunda chamada no mesmo alvo sai `skip=not-applied` sem recriar o hub.
+
+Recuperacao de reboot: o netns do hub nasce limpo; o hub reaplica `ip rule`,
+tabela 100 e nft no boot a partir das flags. Se um servico for recriado fora de
+um `up` do stack inteiro, o `route-init` correspondente precisa ser reexecutado
+(mesma ressalva do modo A).
+
+Fail-closed vale igual nos dois modos: marker ausente `skip=no-marker`; backup
+ausente/vazio/ilegivel `ROLLBACK_FAIL` sem tocar em nada; alvo desconhecido com
+`ROLLBACK_TARGETS_FILE` falha fechado.
+
+Prova sintetica: `RUN_HUB_MODE_ROLLBACK=1 bash tests/rollback_anime2.sh` monta a
+lane em modo hub (hub com cap/flag e efeito de rede simulado na lane, dois
+`route-init`) e cobre global, `--only`, idempotencia, alvo desconhecido e backup
+ausente. O binario real do hub e' exercitado em `tests/gateway_tproxy.sh`.
