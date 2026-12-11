@@ -91,12 +91,27 @@ validate_pairs() { # <lista> <rotulo>; 0 ok, 1 reject (imprime e sai no chamador
 validate_pairs "$pairs" "route" || exit 1
 validate_pairs "$peer_pairs" "peer" || exit 1
 
+# O hub pode ainda nao estar com a interface pronta quando o route-init sobe
+# (service_started nao garante rede): tenta por ate ~10s antes de falhar.
+apply_route() { # <ip> <hub>
+    _i=0
+    while [ "$_i" -lt 50 ]; do
+        if ip route replace "$1/32" via "$2" dev eth0 2>/dev/null; then
+            return 0
+        fi
+        _i=$((_i + 1))
+        sleep 0.2
+    done
+    return 1
+}
+
 applied=0
 for pair in $pairs $peer_pairs; do
     vip="${pair%%=*}"
     hub="${pair#*=}"
     # `replace` e' idempotente: re-run do route-init nao falha com "File exists".
-    ip route replace "${vip}/32" via "$hub" dev eth0
+    apply_route "$vip" "$hub" ||
+        { echo "ROUTE reject reason=apply-failed pair=${pair}"; exit 1; }
     echo "ROUTE add ${vip}/32 via ${hub}"
     applied=$((applied + 1))
 done
