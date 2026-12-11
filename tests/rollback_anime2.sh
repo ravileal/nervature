@@ -18,6 +18,7 @@ LANE_PREFIX="${GW_LANE_PREFIX:-gw-f2-}"
 LANE_SUBNETS="${GW_LANE_SUBNETS:-172.31 172.32}"
 PROBE_IMAGE="python:3.12-alpine"
 RUN_TARGET_ROLLBACK="${RUN_TARGET_ROLLBACK:-0}"
+RUN_HUB_MODE_ROLLBACK="${RUN_HUB_MODE_ROLLBACK:-0}"
 PASS=0
 FAIL=0
 
@@ -1034,6 +1035,276 @@ if [ "$RUN_TARGET_ROLLBACK" -eq 1 ]; then
   fi
 fi
 
+
+# --- 5c. Task 5: rollback em MODO HUB (gateway TPROXY dentro da netns do hub). --
+# Fase sintetica da lane: o hub e' recriado com cap_add NET_ADMIN e
+# GATEWAY_TARGETS/--gateway-targets, mais route-init sidecars. O papel de rede do
+# hub e' feito pelo proxy TPROXY do proprio repo (gateway/hub-proxy.py) dentro da
+# netns do hub — a forma de deploy e' a mesma do hub Rust (o binario real e'
+# exercitado em tests/gateway_tproxy.sh). O rollback tem de detectar mode=hub no
+# marker, restaurar o compose do backup, recriar so o hub, zerar rotas/sidecars e
+# provar health direto + ausencia de residuo. --only regenera targets sem o alvo
+# e recria o hub so quando o conjunto muda. Fail-closed vale em modo hub.
+if [ "$RUN_HUB_MODE_ROLLBACK" -eq 1 ]; then
+  HUB_MARKER="$STACK/.gateway-rollout-hub.json"
+  HUB_COMPOSE="$STACK/docker-compose.hub.yml"
+  HUBMODE_BACKUP="$TMP/hubmode-backup.yml"
+
+  rollback_hub() {
+    /usr/bin/env ROLLBACK_STACK_DIR="$STACK" \
+      ROLLBACK_MARKER="$HUB_MARKER" \
+      ROLLBACK_PROJECT="$PROJECT" \
+      ROLLBACK_NETWORK="$NETWORK" \
+      ROLLBACK_HEALTH_SERVICE=translator \
+      ROLLBACK_HEALTH_PORT=8080 \
+      ROLLBACK_HEALTH_PATH=/health \
+      ROLLBACK_DIRECT_URL="http://${TRACKER_IP}:8481/health" \
+      ROLLBACK_HUB_IP="$HUB_IP" \
+      ROLLBACK_TARGETS_FILE="$TARGETS_JSON" \
+      ROLLBACK_PROBE_IMAGE="${RB_PROBE_IMAGE:-$PROBE_IMAGE}" \
+      bash "${F9_ROLLBACK_SH:-$ROOT/gateway/rollback.sh}" "$@"
+  }
+
+  hc() { # compose do modo hub
+    docker compose -p "$PROJECT" -f "$HUB_COMPOSE" "$@"
+  }
+
+  hubmode_targets_json() {
+    printf '[{"vip":"%s","dport":8080,"backend_host":"%s","backend_port":8080},{"vip":"%s","dport":80,"backend_host":"%s","backend_port":80}]' \
+      "$VIP_TRANSLATOR" "$TRANSLATOR_IP" "$VIP_NGINX" "$NGINX_IP"
+  }
+
+  hub_has_vip() { # <vip> no comando/env do hub em modo live: 0 sim, 1 nao, 2 falhou
+    local cid payload
+    cid="$(hc ps -q hub 2>/dev/null | head -1)"
+    [ -n "$cid" ] || return 2
+    payload="$(docker inspect -f '{{json .Config.Env}} {{json .Config.Cmd}}' "$cid" 2>/dev/null)" || return 2
+    printf '%s' "$payload" | grep -q -- "$1"
+  }
+
+  enter_hub_mode() { # deixa a lane no estado hub-mode com translator+nginx
+    local overlay="$TMP/hubmode-overlay.yml"
+    cat > "$overlay" <<YAML
+services:
+  hub:
+    cap_add:
+      - NET_ADMIN
+    environment:
+      GATEWAY_TARGETS: '$(hubmode_targets_json)'
+      HUB_IP: "${HUB_IP}"
+      LISTEN_PORT: "18081"
+      INGEST_PORT: "18082"
+      MESH_TOKEN: "gw-f2-hubmode-token"
+    volumes:
+      - "${ROOT}/gateway:/gateway:ro"
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache nftables iproute2 >/dev/null 2>&1 && exec python3 -u /gateway/hub-proxy.py"
+  route-init-translator:
+    image: python:3.12-alpine
+    container_name: ${LANE_PREFIX}route-init-translator
+    network_mode: "service:translator"
+    cap_add:
+      - NET_ADMIN
+    command: ["sh", "-c", "apk add --no-cache iproute2 >/dev/null 2>&1 && ip route add ${VIP_TRANSLATOR}/32 via ${HUB_IP} && exec python3 -c 'import time; time.sleep(100000)'"]
+    restart: "no"
+  route-init-nginx:
+    image: python:3.12-alpine
+    container_name: ${LANE_PREFIX}route-init-nginx
+    network_mode: "service:nginx"
+    cap_add:
+      - NET_ADMIN
+    command: ["sh", "-c", "apk add --no-cache iproute2 >/dev/null 2>&1 && ip route add ${VIP_NGINX}/32 via ${HUB_IP} && exec python3 -c 'import time; time.sleep(100000)'"]
+    restart: "no"
+YAML
+    dcb -f "$overlay" config > "$HUB_COMPOSE" 2>/dev/null || return 1
+    cp "$STACK/docker-compose.yml" "$HUBMODE_BACKUP" || return 1
+    python3 - "$HUB_MARKER" "$HUBMODE_BACKUP" "$PROJECT" "$NETWORK" "$HUB_IP" \
+      "$VIP_TRANSLATOR" "$VIP_NGINX" <<'PY' || return 1
+import json, sys, time
+marker, backup, project, network, hub_ip, vip_t, vip_n = sys.argv[1:8]
+doc = {
+    "mode": "hub",
+    "applied_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "compose": "docker-compose.hub.yml",
+    "backup": backup,
+    "code_dir": "",
+    "code_backup": None,
+    "project": project,
+    "network": network,
+    "hub_service": "hub",
+    "hub_ip": hub_ip,
+    "targets": ["translator", "nginx"],
+    "vips": {"translator": vip_t, "nginx": vip_n},
+}
+with open(marker, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=2)
+    fh.write("\n")
+PY
+    hc up -d --no-deps --force-recreate hub route-init-translator route-init-nginx >/dev/null 2>&1 || return 1
+    return 0
+  }
+
+  wait_hubmode_ready() { # hub live + rotas nos dois alvos
+    local i tcid ncid
+    for i in $(seq 1 120); do
+      hc logs --no-color hub 2>/dev/null | grep -qE 'gateway TPROXY ouvindo|READY hub proxy' || { sleep 1; continue; }
+      tcid="$(cid_of translator)"; ncid="$(cid_of nginx)"
+      [ -n "$tcid" ] && [ -n "$ncid" ] || { sleep 1; continue; }
+      route_present "$tcid" "$VIP_TRANSLATOR" && route_present "$ncid" "$VIP_NGINX" && return 0
+      sleep 1
+    done
+    return 1
+  }
+
+  wait_direct_health() { # <tentativas>
+    local i
+    for i in $(seq 1 "${1:-90}"); do
+      direct_http translator 8080 /health && direct_http nginx 80 /health &&
+        return 0
+      sleep 1
+    done
+    return 1
+  }
+
+  # --- H1. ANTES do modo hub: stack limpo, sem gateway. -----------------------
+  H1_OK=1
+  [ -z "$(docker ps -aq --filter name=${LANE_PREFIX}gateway)" ] || H1_OK=0
+  [ "$(net_admin_count)" -eq 0 ] || H1_OK=0
+  [ "$H1_OK" -eq 1 ] && pass "HUBMODE ANTES stack limpo (sem gateway/NET_ADMIN)" ||
+    fail "HUBMODE ANTES stack com residuo de gateway"
+
+  if ! enter_hub_mode; then
+    fail "HUBMODE nao foi possivel montar a lane em modo hub"
+  else
+    pass "HUBMODE lane montada (hub NET_ADMIN + 2 route-init + marker mode=hub)"
+    if wait_hubmode_ready; then
+      pass "HUBMODE DURANTE hub live e 2 rotas /32 presentes"
+    else
+      fail "HUBMODE DURANTE hub/rotas nao subiram"
+      hc logs --no-color hub 2>&1 | tail -8
+    fi
+  fi
+
+  HUB_CID_HUBMODE="$(hc ps -q hub 2>/dev/null | head -1)"
+  [ -n "$HUB_CID_HUBMODE" ] && pass "HUBMODE hub em modo live tem cid" || fail "HUBMODE hub em modo live ausente"
+  cap_live="$(docker inspect -f '{{json .HostConfig.CapAdd}}' "$HUB_CID_HUBMODE" 2>/dev/null)"
+  case "$cap_live" in *NET_ADMIN*) pass "HUBMODE DURANTE hub com NET_ADMIN" ;; *) fail "HUBMODE DURANTE hub sem NET_ADMIN ($cap_live)" ;; esac
+  hub_has_vip "$VIP_TRANSLATOR" && pass "HUBMODE DURANTE hub carrega o VIP no comando/env" || fail "HUBMODE DURANTE hub sem o VIP"
+  hc exec -T hub nft list table ip hub_gateway 2>/dev/null | grep -q 'table ip hub_gateway' &&
+    pass "HUBMODE DURANTE tabela nft presente no hub" || fail "HUBMODE DURANTE tabela nft ausente"
+
+  # --- H2. Fail-closed em modo hub: backup ausente nao toca em nada. ----------
+  mv "$HUBMODE_BACKUP" "$HUBMODE_BACKUP.keep"
+  OUT_RB="$(rollback_hub 2>&1)"; RC=$?
+  [ "$RC" -ne 0 ] && pass "HUBMODE rollback sem backup EXIT!=0" || fail "HUBMODE rollback sem backup passou"
+  printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_OK' && fail "HUBMODE fail-closed emitiu ROLLBACK_OK" || pass "HUBMODE fail-closed sem ROLLBACK_OK"
+  printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_FAIL backup' && pass "HUBMODE fail-closed nomeia backup ausente" || fail "HUBMODE fail-closed sem motivo"
+  [ "$(hc ps -q hub 2>/dev/null | head -1)" = "$HUB_CID_HUBMODE" ] &&
+    pass "HUBMODE fail-closed nao recriou o hub" || fail "HUBMODE fail-closed recriou o hub"
+  mv "$HUBMODE_BACKUP.keep" "$HUBMODE_BACKUP"
+
+  # --- H3. Rollback global em modo hub. ---------------------------------------
+  OUT_RB="$(rollback_hub 2>&1)"; RC=$?
+  [ "$RC" -eq 0 ] && pass "HUBMODE rollback global EXIT=0" || { fail "HUBMODE rollback global rc=$RC"; printf '%s\n' "$OUT_RB" | tail -6; }
+  printf '%s\n' "$OUT_RB" | grep -q 'mode=hub' && pass "HUBMODE rollback reporta mode=hub" || fail "HUBMODE rollback sem mode=hub"
+  HUB_CID_AFTER="$(dcb ps -q hub 2>/dev/null | head -1)"
+  [ -n "$HUB_CID_AFTER" ] && [ "$HUB_CID_AFTER" != "$HUB_CID_HUBMODE" ] &&
+    pass "HUBMODE rollback recriou apenas o hub" || fail "HUBMODE rollback nao recriou o hub"
+  cap_after="$(docker inspect -f '{{json .HostConfig.CapAdd}}' "$HUB_CID_AFTER" 2>/dev/null)"
+  case "$cap_after" in *NET_ADMIN*) fail "HUBMODE hub manteve NET_ADMIN apos rollback" ;; *) pass "HUBMODE hub sem NET_ADMIN apos rollback" ;; esac
+  docker inspect -f '{{json .Config.Cmd}}' "$HUB_CID_AFTER" 2>/dev/null | grep -q 'gateway-targets' &&
+    fail "HUBMODE hub manteve --gateway-targets apos rollback" || pass "HUBMODE hub sem --gateway-targets apos rollback"
+  [ "$(sha256sum "$HUB_COMPOSE" | cut -d' ' -f1)" = "$(sha256sum "$HUBMODE_BACKUP" | cut -d' ' -f1)" ] &&
+    pass "HUBMODE compose restaurado identico ao backup" || fail "HUBMODE compose restaurado difere do backup"
+  [ -z "$(docker ps -aq --filter name=${LANE_PREFIX}route-init- 2>/dev/null)" ] &&
+    pass "HUBMODE route-init sidecars removidos" || fail "HUBMODE route-init residual"
+  [ "$(net_admin_count)" -eq 0 ] && pass "HUBMODE nenhum NET_ADMIN apos rollback" || fail "HUBMODE NET_ADMIN residual"
+  HUBMODE_ROUTES=1
+  TR_CID_AFTER="$(dcb ps -q translator 2>/dev/null | head -1)"
+  NG_CID_AFTER="$(dcb ps -q nginx 2>/dev/null | head -1)"
+  [ -n "$TR_CID_AFTER" ] && [ -n "$NG_CID_AFTER" ] || HUBMODE_ROUTES=0
+  route_present "$TR_CID_AFTER" "$VIP_TRANSLATOR"; rrc=$?
+  [ "$rrc" -eq 1 ] || HUBMODE_ROUTES=0
+  route_present "$NG_CID_AFTER" "$VIP_NGINX"; rrc=$?
+  [ "$rrc" -eq 1 ] || HUBMODE_ROUTES=0
+  [ "$HUBMODE_ROUTES" -eq 1 ] && pass "HUBMODE rotas /32 sumiram (alvos recriados)" || fail "HUBMODE rota /32 residual"
+  wait_direct_health 120 && pass "HUBMODE health direto 200 apos rollback" || fail "HUBMODE health direto quebrou"
+  HUB_CID="$HUB_CID_AFTER"
+  HUB_MEASURED=0
+  for _try in $(seq 1 20); do
+    HUB_STATE="$(hub_state 2>/dev/null)" && { HUB_MEASURED=1; break; }
+    sleep 1
+  done
+  HUBMODE_HUB_CLEAN=1
+  printf '%s\n' "$HUB_STATE" | grep -q "$VIP_TRANSLATOR" && HUBMODE_HUB_CLEAN=0
+  printf '%s\n' "$HUB_STATE" | grep -q "$VIP_NGINX" && HUBMODE_HUB_CLEAN=0
+  printf '%s\n' "$HUB_STATE" | grep -q '^table ip hub_gateway' && HUBMODE_HUB_CLEAN=0
+  [ "$HUB_MEASURED" -eq 1 ] && [ "$HUBMODE_HUB_CLEAN" -eq 1 ] &&
+    pass "HUBMODE netns do hub sem residuo" || fail "HUBMODE residuo no netns do hub (medido=$HUB_MEASURED)"
+  [ ! -f "$HUB_MARKER" ] && pass "HUBMODE marker removido" || fail "HUBMODE marker remanescente"
+
+  # --- H4. --only em modo hub: regenera targets e recria o hub uma vez. ------
+  if enter_hub_mode && wait_hubmode_ready; then
+    pass "HUBMODE --only ANTES lane remontada em modo hub"
+  else
+    fail "HUBMODE --only ANTES lane nao remontou"
+  fi
+  HUB_CID_ONLY="$(hc ps -q hub 2>/dev/null | head -1)"
+  HUB_COMPOSE_HASH_ONLY="$(sha256sum "$HUB_COMPOSE" | cut -d' ' -f1)"
+  OUT_RB="$(rollback_hub --only translator 2>&1)"; RC=$?
+  [ "$RC" -eq 0 ] && pass "HUBMODE --only translator EXIT=0" || { fail "HUBMODE --only translator rc=$RC"; printf '%s\n' "$OUT_RB" | tail -6; }
+  printf '%s\n' "$OUT_RB" | grep -q 'only_removed=translator' &&
+    pass "HUBMODE --only nomeia o alvo removido" || fail "HUBMODE --only sem only_removed=translator"
+  [ "$(hc ps -q hub 2>/dev/null | head -1)" != "$HUB_CID_ONLY" ] &&
+    pass "HUBMODE --only recriou o hub (conjunto mudou)" || fail "HUBMODE --only nao recriou o hub"
+  [ "$(sha256sum "$HUB_COMPOSE" | cut -d' ' -f1)" != "$HUB_COMPOSE_HASH_ONLY" ] &&
+    pass "HUBMODE --only reescreveu GATEWAY_TARGETS no compose" || fail "HUBMODE --only nao mudou o compose"
+  hc config -q >/dev/null 2>&1 && pass "HUBMODE --only compose continua valido" || fail "HUBMODE --only compose invalido"
+  hub_has_vip "$VIP_TRANSLATOR" && fail "HUBMODE --only hub ainda tem o VIP removido" || pass "HUBMODE --only hub sem o VIP removido"
+  hub_has_vip "$VIP_NGINX" && pass "HUBMODE --only hub mantem o VIP restante" || fail "HUBMODE --only hub perdeu o VIP restante"
+  python3 - "$HUB_MARKER" <<'PY' >/dev/null 2>&1 &&
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+raise SystemExit(0 if doc.get("targets") == ["nginx"] else 1)
+PY
+    pass "HUBMODE --only marker reduzido para [nginx]" || fail "HUBMODE --only marker nao reduzido"
+  TR_CID_ONLY="$(cid_of translator)"; NG_CID_ONLY="$(cid_of nginx)"
+  route_present "$TR_CID_ONLY" "$VIP_TRANSLATOR"; rrc=$?
+  [ "$rrc" -eq 1 ] && pass "HUBMODE --only rota do translator removida" || fail "HUBMODE --only rota do translator presente (rc=$rrc)"
+  route_present "$NG_CID_ONLY" "$VIP_NGINX" &&
+    pass "HUBMODE --only rota do nginx preservada" || fail "HUBMODE --only nginx perdeu rota"
+  http_in_netns "$NG_CID_ONLY" "http://${VIP_NGINX}:80/health" 5 &&
+    pass "HUBMODE --only nginx health via VIP 200" || fail "HUBMODE --only nginx health quebrou"
+  [ -z "$(docker ps -aq --filter name=${LANE_PREFIX}route-init-translator 2>/dev/null)" ] &&
+    pass "HUBMODE --only route-init do translator removido" || fail "HUBMODE --only route-init do translator residual"
+  [ -n "$(docker ps -aq --filter name=${LANE_PREFIX}route-init-nginx 2>/dev/null)" ] &&
+    pass "HUBMODE --only route-init do nginx preservado" || fail "HUBMODE --only route-init do nginx sumiu"
+
+  # Idempotencia: segundo --only no mesmo alvo nao recria o hub.
+  HUB_CID_ONLY2="$(hc ps -q hub 2>/dev/null | head -1)"
+  OUT_RB="$(rollback_hub --only translator 2>&1)"; RC=$?
+  [ "$RC" -eq 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'skip=not-applied' &&
+    pass "HUBMODE --only idempotente sai skip=not-applied" || fail "HUBMODE --only idempotente falhou (rc=$RC)"
+  [ "$(hc ps -q hub 2>/dev/null | head -1)" = "$HUB_CID_ONLY2" ] &&
+    pass "HUBMODE --only idempotente nao recria o hub" || fail "HUBMODE --only idempotente recriou o hub"
+
+  # Negativo: alvo fora do marker em modo hub falha sem tocar em nada.
+  OUT_RB="$(rollback_hub --only ghost 2>&1)"; RC=$?
+  [ "$RC" -ne 0 ] && printf '%s\n' "$OUT_RB" | grep -q 'alvo desconhecido' &&
+    pass "HUBMODE --only alvo desconhecido EXIT!=0 e nomeado" || fail "HUBMODE --only alvo desconhecido foi aceito"
+  [ "$(hc ps -q hub 2>/dev/null | head -1)" = "$HUB_CID_ONLY2" ] &&
+    pass "HUBMODE --only alvo desconhecido nao recriou o hub" || fail "HUBMODE --only alvo desconhecido alterou o hub"
+
+  # Fecha a lane: rollback global em modo hub limpa o restante.
+  OUT_RB="$(rollback_hub 2>&1)"; RC=$?
+  [ "$RC" -eq 0 ] && pass "HUBMODE DEPOIS rollback global EXIT=0" || { fail "HUBMODE DEPOIS rollback global rc=$RC"; printf '%s\n' "$OUT_RB" | tail -5; }
+  [ -z "$(docker ps -aq --filter name=${LANE_PREFIX}route-init- 2>/dev/null)" ] &&
+    [ ! -f "$HUB_MARKER" ] &&
+    pass "HUBMODE DEPOIS lane limpa (sem sidecars/marker)" || fail "HUBMODE DEPOIS residuo na lane"
+  wait_direct_health 120 && pass "HUBMODE DEPOIS health direto 200 (lane final)" || fail "HUBMODE DEPOIS health direto quebrou"
+fi
 
 dcb down -v --remove-orphans >/dev/null 2>&1 || true
 docker network rm "$NETWORK" >/dev/null 2>&1 || true

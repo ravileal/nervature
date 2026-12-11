@@ -548,8 +548,8 @@ GW-B2. [in progress] Fechar Task 4 (E2E isolado do hub Rust) e Task 5 (rollback 
    - [x] Step 1: worktree `/home/ravi/projects/.worktrees/nervature-gw-b-e2e`, branch `feat/gw-b-e2e` de develop `1aa575f`; lane `gw-b-test`/`gw-b-net` (172.35/172.36) isolada de producao.
    - [x] Step 2: escrever `tests/gateway_tproxy.sh` ANTES do codigo: hub Rust com `NET_ADMIN` + `--gateway-targets`, 2 alvos VIP `10.99.0.100:8481`/`:9091`, spans em `GET /trace/<id>/spans` (hub com `--otel-enabled`), negativos (dport 7000, sem rota, sem NET_ADMIN) e burst 200 com threads de volta ao baseline +-2.
    - [x] Step 3: escrever a fase hub-mode de `tests/rollback_anime2.sh` guardada por `RUN_HUB_MODE_ROLLBACK=1` (global, `--only`, backup ausente) ANTES de `gateway/rollback.sh` conhecer o modo.
-   - [ ] Step 4: registrar o RED medido do binario atual (Task 4) e da suite com a fase hub-mode ligada (Task 5).
-   - [ ] Step 5: GREEN da Task 4 duas vezes consecutivas (`RESULT PASS=<n> FAIL=0`) apos F1 Task 3 entrar no branch.
-   - [ ] Step 6: implementar Task 5 em `gateway/rollback.sh` (deteccao `mode: hub|sidecar`; global restaura compose+recria hub+zera rotas/sidecars; `--only` regenera targets e recria hub so quando o conjunto muda) e a secao B-mode de `gateway/rollout/README.md`.
-   - [ ] Step 7: GREEN da Task 5 com a suite sidecar preservada (baseline medido) e commit por task com paths explicitos.
+   - [x] Step 4: RED medido — Task 4 `PASS=32 FAIL=29` com `unexpected argument '--gateway-targets'` no boot; Task 5 `PASS=97 FAIL=17`, todos os FAILs nos asserts novos de hub-mode.
+   - [x] Step 5: GREEN da Task 4 duas vezes consecutivas contra a worktree da F1 sem merge: `PASS=61 FAIL=0` EXIT=0 nas duas (imagem `nervature:gw-b-e2e-f1`); commit `833c07c`.
+   - [x] Step 6: `gateway/rollback.sh` detecta `mode: hub` (default `sidecar`); global restaura compose, remove route-init, recria hub e alvos e verifica health/residuo; `--only` mede rota, remove sidecar/VIP do env ou da flag `--gateway-targets`, reduz marker e recria so o hub. Secao B-mode em `gateway/rollout/README.md`.
+   - [x] Step 7: GREEN hub-mode `PASS=114 FAIL=0` EXIT=0 duas vezes (`gw-b-green-task5-run{1,2}.log`) e sidecar sem a fase `PASS=70 FAIL=0` EXIT=0; commit `feat(gateway): hub-mode rollback with per-target support` com paths explicitos.
    - BAN-LIST: push, merge, anime2/`/opt/stacks`, plex, hub 8097, arquivos de executor-1/worktree `nervature-gw-b-impl`, Task 6.
