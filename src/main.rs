@@ -495,6 +495,20 @@ async fn main() -> Result<()> {
     let (recarga_tx, recarga_rx) = watch::channel(0u64);
     let (encerrar_tx, encerrar_rx) = watch::channel(false);
 
+    // Captura east-west (Task 1): as regras alimentam o gateway e as rotas de peer
+    // que o executor injeta no proprio netns. `GATEWAY_PEER_ROUTES` e override manual.
+    let capture_rules = if args.gateway_capture.trim().is_empty() {
+        Vec::new()
+    } else {
+        gateway::GatewayConfig::parse_capture(&args.gateway_capture)
+            .map_err(|erro| anyhow::anyhow!(erro))?
+    };
+    let peer_routes = gateway::peer_routes(
+        &capture_rules,
+        &gateway::hub_address(),
+        std::env::var("GATEWAY_PEER_ROUTES").ok().as_deref(),
+    );
+
     let executor = match bollard::Docker::connect_with_socket(
         &args.docker_socket,
         120,
@@ -582,7 +596,7 @@ async fn main() -> Result<()> {
             network: args.executor_network.clone(),
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
-            peer_routes: std::env::var("GATEWAY_PEER_ROUTES").unwrap_or_default(),
+            peer_routes: peer_routes.clone(),
             scripts: executor_scripts.clone(),
             stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,
@@ -903,15 +917,9 @@ async fn main() -> Result<()> {
         info!("gateway TPROXY desligado (sem --gateway-targets/--gateway-capture)");
         None
     } else {
-        let capture = if args.gateway_capture.trim().is_empty() {
-            Vec::new()
-        } else {
-            gateway::GatewayConfig::parse_capture(&args.gateway_capture)
-                .map_err(|erro| anyhow::anyhow!(erro))?
-        };
         let cfg = gateway::GatewayConfig::from_flags(
             &args.gateway_targets,
-            capture,
+            capture_rules,
             args.gateway_listen_port,
         )
         .map_err(|erro| anyhow::anyhow!(erro))?;

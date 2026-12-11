@@ -400,6 +400,42 @@ pub fn resolve_route(config: &GatewayConfig, orig: Option<(Ipv4Addr, u16)>) -> O
     resolve_capture(config, orig).map(Resolved::Capture)
 }
 
+/// IP do hub para as rotas de peer: `HUB_IP` ou a rota default (mesma identidade
+/// do atributo `gateway.hub`).
+pub fn hub_address() -> String {
+    hub_identity().to_string()
+}
+
+/// Rotas de peer (`<ip>=<hub> ...`) derivadas da captura. `GATEWAY_PEER_ROUTES`
+/// continua override manual; sem override e sem captura, vazio (captura off).
+/// Um mesmo IP de captura vira uma unica rota, mesmo com varios dports.
+pub fn peer_routes(rules: &[CaptureRule], hub: &str, env_override: Option<&str>) -> String {
+    // Sem captura habilitada nao ha rota de peer: rotear peers para o hub sem
+    // TPROXY criaria blackhole. O override so vale junto da captura.
+    if rules.is_empty() {
+        return String::new();
+    }
+    if let Some(value) = env_override {
+        if !value.trim().is_empty() {
+            return value.trim().to_string();
+        }
+    }
+    let hub = hub.trim();
+    if hub.is_empty() {
+        return String::new();
+    }
+    let mut ips: Vec<&str> = Vec::new();
+    for rule in rules {
+        if !ips.contains(&rule.ip.as_str()) {
+            ips.push(rule.ip.as_str());
+        }
+    }
+    ips.iter()
+        .map(|ip| format!("{ip}={hub}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Span sintetico de um hop, enfileirado sem bloquear o relay.
 #[derive(Clone, Debug)]
 pub struct SpanEvent {
@@ -1324,6 +1360,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg2.targets.len(), 1);
+
+    }
+
+    #[test]
+    fn peer_routes_derivam_da_captura_e_env_e_override() {
+        let rules = vec![
+            CaptureRule { ip: "172.23.0.9".to_string(), port: 8481 },
+            CaptureRule { ip: "172.23.0.9".to_string(), port: 9091 },
+            CaptureRule { ip: "172.23.0.6".to_string(), port: 8080 },
+        ];
+        assert_eq!(
+            peer_routes(&rules, "172.23.0.2", None),
+            "172.23.0.9=172.23.0.2 172.23.0.6=172.23.0.2"
+        );
+        assert_eq!(
+            peer_routes(&rules, "172.23.0.2", Some(" 10.0.0.9=10.0.0.2 ")),
+            "10.0.0.9=10.0.0.2"
+        );
+        assert_eq!(peer_routes(&[], "172.23.0.2", None), "");
+        // Override nao liga captura sozinho: sem regras, sem rotas.
+        assert_eq!(peer_routes(&[], "172.23.0.2", Some("10.0.0.9=10.0.0.2")), "");
     }
 
     #[test]

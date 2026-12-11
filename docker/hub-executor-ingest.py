@@ -47,6 +47,7 @@ def _inject_peer_routes():
     if not ip_bin:
         _warn("setup warn reason=peer-routes-no-ip")
         return
+    iface = os.environ.get("GATEWAY_PEER_IFACE", "").strip() or "eth0"
     for pair in raw.split():
         ip_str, sep, hub = pair.partition("=")
         if not sep:
@@ -60,7 +61,7 @@ def _inject_peer_routes():
             continue
         try:
             proc = subprocess.run(
-                [ip_bin, "route", "replace", ip_str + "/32", "via", hub, "dev", "eth0"],
+                [ip_bin, "route", "replace", ip_str + "/32", "via", hub, "dev", iface],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
