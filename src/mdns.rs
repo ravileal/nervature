@@ -325,10 +325,8 @@ impl ProcessBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(child) = guard.as_mut() {
-            // Pid já colhido não recebe TERM: mesmo contrato de `terminate_child`.
-            if child_running(child) {
-                send_term(child.id());
-            }
+            // Pid já colhido não recebe TERM: mesmo ponto de decisão de `terminate_child`.
+            terminate_child_with(child, false, send_term);
         }
     }
 }
@@ -1008,6 +1006,74 @@ mod minors_tests {
         );
         // O wait=true retorna sem bloquear: nada a colher.
         assert!(child.try_wait().expect("try_wait").is_some());
+    }
+
+    /// O caminho do `signal_only` passa `wait=false`; pid colhido continua sem TERM.
+    ///
+    /// É o teste ungated que dá dente à guarda no caminho usado pelo `Drop` do backend.
+    #[test]
+    fn reaped_child_is_not_signaled_without_wait() {
+        let mut child = reap(
+            std::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .expect("spawn sh"),
+        );
+        assert!(
+            !child_running(&mut child),
+            "filho colhido não pode contar como vivo"
+        );
+
+        let signals = signal_probe();
+        let probe = Arc::clone(&signals);
+        terminate_child_with(&mut child, false, &move |pid| {
+            probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(pid);
+        });
+
+        assert!(
+            recorded(&signals).is_empty(),
+            "pid colhido não pode receber TERM no caminho wait=false: {:?}",
+            recorded(&signals)
+        );
+        assert!(
+            child.try_wait().expect("try_wait").is_some(),
+            "wait=false não colhe nem descarta o filho"
+        );
+    }
+
+    /// Contraprova do caminho `wait=false`: filho vivo recebe exatamente um TERM.
+    #[test]
+    fn live_child_is_signaled_once_without_wait() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        assert!(child_running(&mut child), "sleep deve estar vivo");
+
+        let signals = signal_probe();
+        let probe = Arc::clone(&signals);
+        terminate_child_with(&mut child, false, &move |pid| {
+            probe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(pid);
+        });
+
+        assert_eq!(
+            recorded(&signals),
+            vec![pid],
+            "filho vivo recebe exatamente um TERM"
+        );
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "wait=false não pode colher o filho"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// Mesma guarda no `Drop` do backend SRV: pid colhido não recebe TERM.

@@ -1,3 +1,13 @@
+# Spec 22 — guarda de pid colhido no teste default (lane `nervature-mdns-minors`, branch `fix/mdns-minors`, base `7128694`)
+
+M22. [done] Cobrir a guarda de pid colhido do caminho `signal_only` na suíte default, sem tocar features.
+   - BAN-LIST: `Cargo.toml`, features, `src/main.rs`, API, CLI, chat, config, compose, Dockerfile; sem push/merge/deploy. Um escritor por worktree.
+   - [x] Step 1 (done): testes ungated em `minors_tests` — filho colhido com `wait=false` não recebe TERM; filho vivo com `wait=false` recebe exatamente um TERM. RED medido com a guarda de `terminate_child_with` desligada: `cargo test --lib minors_tests -v` → `test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 149 filtered out`, EXIT=101, falha `pid colhido não pode receber TERM no caminho wait=false: [pid]`.
+   - [x] Step 2 (done): `signal_only_with` delega a `terminate_child_with(child, false, send_term)` e a guarda duplicada sai (ponto de decisão único). GREEN medido: mesmo comando → `5 passed; 0 failed`, EXIT=0.
+   - [x] Step 3 (done): suíte completa `cargo test --no-fail-fast` com `CARGO_TARGET_DIR` no worktree, sob `/home` → EXIT=0 em duas execuções consecutivas, 700 passed / 0 failed por execução (baseline `7128694`: 698/0). `rustfmt --edition 2021 --check src/mdns.rs` EXIT=0; `git diff --check` EXIT=0.
+   - [x] Step 4 (done): relatório em `spec/22-mdns-default-tests-report.md`; commit `test(mdns): pin reaped-child guard in default suite` com paths explícitos; sem push/merge/deploy.
+   - Ressalva: as duas primeiras execuções da suíte completa falharam em `tests/nrv_chat_wait.rs::cursor_ahead_of_hub_is_a_gap_error` (hub real, `send` estourou 10 s); passa serial, passa no HEAD e nas 2 execuções finais com a mudança — flake intermitente alheio a mDNS, sem alteração nesse teste.
+
 # Fix wave final — agent-chat stream proto2 (lane `nervature-stream-a`, branch `feat/agent-chat-stream`)
 
 AC-FINAL. [in progress] Seis findings Important da revisão final, um escritor, sem merge/push/deploy/build de imagem.
