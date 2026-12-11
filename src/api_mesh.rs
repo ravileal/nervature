@@ -306,6 +306,7 @@ fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
         // Mesh manifests do not carry the hub-local mDNS/nginx blocks.
         mdns: Default::default(),
         nginx: Default::default(),
+        nerv_sources: Default::default(),
     }
 }
 

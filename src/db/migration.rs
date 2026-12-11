@@ -392,6 +392,18 @@ CREATE TABLE IF NOT EXISTS agent_chat_cursors (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (channel, name)
 );
+
+-- Fontes externas de manifesto (`nrv pipeline run --from`/`nrv update`). PK por nome
+-- logico; a linha fixa origem, ref, caminho e o SHA-256 do manifesto aplicado.
+CREATE TABLE IF NOT EXISTS nerv_sources (
+    name TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    git_ref TEXT NOT NULL DEFAULT '',
+    manifest_path TEXT NOT NULL DEFAULT '',
+    hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 "#;
 
 /// E13 etapa 2 — o PAYLOAD das requests.

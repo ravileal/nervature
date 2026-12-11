@@ -22,8 +22,8 @@ use tracing::error;
 use crate::api::{self, AppState};
 use crate::db;
 
-/// All pipeline routes. The read handlers live next to the write trigger so `api.rs` keeps a
-/// single merge point and the route tree stays in one file.
+/// All pipeline read/approval routes. The write trigger lives in [`run_router`] so `api.rs` can
+/// attach the fail-closed token layer to that route alone.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/pipelines", get(list))
@@ -32,7 +32,12 @@ pub fn router() -> Router<AppState> {
         .route("/pipeline-runs/{id}", get(run_detail))
         .route("/pipeline-runs/{id}/approve", post(approve))
         .route("/pipeline-runs/{id}/reject", post(reject))
-        .route("/pipelines/{slug}/run", post(run))
+}
+
+/// Write trigger isolated in its own router: `POST /pipelines/{slug}/run` requires the configured
+/// `x-mesh-token` (fail closed). Keeping it apart avoids an auth layer over the read routes.
+pub fn run_router() -> Router<AppState> {
+    Router::new().route("/pipelines/{slug}/run", post(run))
 }
 
 async fn approve(

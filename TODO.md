@@ -771,3 +771,21 @@ Sem push/merge/deploy; um escritor por worktree; baseline da suite no inicio: 71
 - Risco aceito (non-goal da spec): a mesh usa um unico `x-mesh-token` compartilhado, sem escopos/roles. O plugin reduz a exposicao (token so no header, nunca em query/log, e URL explicita precisa ser peer registrado), mas quem tem o token pode operar qualquer peer `host-docker` da mesh. Escopos ficam fora desta frente.
 - [ ] Reviewer separado do run — pendente (gestor despacha).
 - [ ] Bootstrap `setup.sh` (repo media-stack) — patch pronto sem commit: `artifacts/setup-nginx-plugin.patch`; decisao do operador (sem write no media-stack neste run).
+
+# Run nrv-pipeline — manifesto versionado + `nrv pipeline run/update`
+
+Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunca domain-only); `setup-apply` é validado **somente por parse/manifest**, jamais executado; deploy/push/merge ficam com o operador. Um escritor por worktree (`/home/ravi/projects/.worktrees/nervature-nrv-pipeline`, branch `feat/nrv-pipeline-manifest`, base `ff3776e`).
+
+- NP-T1. [done] Allowlist `nerv_sources` (schema, validação https-only/owner-repo, `EventsConfig` propagado). Prova: commit `a350e07`; suíte 833/0 (79 alvos).
+- NP-T2. [done] Persistência `nerv_sources` (`AgentNervSourcesStore`, PK name, DDL idempotente). Prova: commit `f5b5132`; suíte 840/0 (80 alvos). Correção de normalização da allowlist em `02ca7b9` (844/0).
+- NP-T3. [done] Auth fail-closed em `POST /pipelines/{slug}/run` (`3390fd3`, 850/0) e rotas `POST /nerv/run` + `GET /nerv/source` (`1c40e94`, 866/0), com parser único `parse_nerv_source` e allowlist sempre de `state.routes`.
+- NP-T4. [done] CLI `nrv pipeline run [slug] [--from] [--name]`. Prova: `1a4e03d`; suíte 884/0 (82 alvos). Hardening do fetch/erros em `b1c9138` (893/0).
+- NP-T5. [done] `nrv update <nome> [--force]` + hash pin no hub. Prova: `b9992fc` (hub, máquina de estados com DB real) e `a7adf15` (CLI); suíte 907/0 (83 alvos).
+- NP-T6. [done] Manifesto `media-stack/nerv.setup.json` (uma pipeline `setup-apply`, stage `sync-stack` docker, sem `setup.sh`) + teste de parse/asserções (`tests/nerv_setup_manifest` 6/0) + gate final. Prova: commit `a0d63b9`; gate em HEAD `1f57a38` com 915 passed / 0 failed / 0 ignored em 84 alvos, EXIT 0 (baseline `ff3776e`: 821/0 em 78 alvos). `setup-apply` validado só por parse, nunca executado.
+- NP-fix. [done] Dono único de `constant_time_eq` (`refactor(hub)`) e URL raw GitHub autorizada pela regra lógica `github.com/<owner>/<repo>` (`fix(hub)`); commits registrados no gate final.
+
+## Limitações conhecidas do run nrv-pipeline
+
+- Namespace não é pinado no registro de `nerv_sources`: `nrv update --force` aplica no namespace declarado pelo manifesto baixado, então uma troca de manifesto pode aplicar em outro namespace sob o mesmo nome.
+- `apply_text` e o upsert do pin não são atômicos: uma falha de banco no upsert deixa a config aplicada com o hash antigo.
+- O fetch HTTPS real do `--from` não tem E2E (o corpo é pinado por unit test do bin e a falha de rede é coberta; sem CA local, conforme decisão do operador).
