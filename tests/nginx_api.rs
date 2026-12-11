@@ -35,6 +35,8 @@ struct FakeDocker {
     write_to_disk: bool,
     exec_script: tokio::sync::Mutex<VecDeque<bool>>,
     default_exec: bool,
+    /// Diretório cujo `*.bak.*` é corrompido no `exec` (para provar restore falho).
+    corrupt_backup_dir: Option<std::path::PathBuf>,
 }
 
 impl FakeDocker {
@@ -44,6 +46,7 @@ impl FakeDocker {
             write_to_disk,
             exec_script: tokio::sync::Mutex::new(VecDeque::new()),
             default_exec: exec_result,
+            corrupt_backup_dir: None,
         }
     }
 
@@ -53,7 +56,13 @@ impl FakeDocker {
             write_to_disk,
             exec_script: tokio::sync::Mutex::new(results.into()),
             default_exec: true,
+            corrupt_backup_dir: None,
         }
+    }
+
+    fn corrupting_backups(mut self, dir: std::path::PathBuf) -> Self {
+        self.corrupt_backup_dir = Some(dir);
+        self
     }
 
     async fn calls(&self) -> Vec<String> {
@@ -125,6 +134,26 @@ impl DockerControl for FakeDocker {
                 .lock()
                 .await
                 .push(format!("exec {project}/{service} {}", cmd.join(" ")));
+            if let Some(dir) = self.corrupt_backup_dir.as_ref() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let is_backup = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .map(|name| name.contains(".bak."))
+                            .unwrap_or(false);
+                        if is_backup {
+                            use std::io::Write;
+                            if let Ok(mut file) =
+                                std::fs::OpenOptions::new().append(true).open(&path)
+                            {
+                                let _ = file.write_all(b"corrupt");
+                            }
+                        }
+                    }
+                }
+            }
             Ok(scripted.unwrap_or(self.default_exec))
         })
     }
@@ -584,9 +613,10 @@ async fn apply_removes_the_written_conf_when_it_was_the_first_install_and_failed
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("nginx.conf");
     let health = spawn_health(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let docker = Arc::new(FakeDocker::new(true, true));
     let runtime = Arc::new(NginxRuntime::new(
         host_config(&conf, &health),
-        Arc::new(FakeDocker::new(true, true)),
+        docker.clone(),
         true,
         Arc::new(StaticRenderer("new conf\n".into())),
     ));
@@ -604,6 +634,102 @@ async fn apply_removes_the_written_conf_when_it_was_the_first_install_and_failed
     assert!(
         !conf.exists(),
         "no previous conf: the rejected file is removed"
+    );
+    let calls = docker.calls().await;
+    let recreates = calls.iter().filter(|c| c.starts_with("recreate")).count();
+    assert_eq!(
+        recreates, 1,
+        "first install has no conf to restore: do not recreate again: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn apply_reports_restore_failure_and_never_claims_recovered() {
+    let (pool, _dir) = pool_temporario().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conf = dir.path().join("nginx.conf");
+    tokio::fs::write(&conf, "old conf\n").await.unwrap();
+    // `nginx -t` falha antes do recreate e o fake corrompe o backup no exec: o restore falha.
+    let docker = Arc::new(
+        FakeDocker::with_exec_script(true, vec![false])
+            .corrupting_backups(dir.path().to_path_buf()),
+    );
+    let runtime = Arc::new(NginxRuntime::new(
+        host_config(&conf, "http://127.0.0.1:1/healthz"),
+        docker.clone(),
+        true,
+        Arc::new(StaticRenderer("new conf\n".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nginx/apply",
+        Some(json!({})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "body: {body}");
+    let message = body["error"].as_str().unwrap_or_default();
+    assert!(message.contains("restore_failed"), "body: {body}");
+    assert!(
+        !message.contains("conf restored"),
+        "must not claim a recovery that did not happen: {body}"
+    );
+    assert!(
+        !docker
+            .calls()
+            .await
+            .iter()
+            .any(|c| c.starts_with("recreate")),
+        "restore failed: do not recreate with an unknown state"
+    );
+}
+
+#[tokio::test]
+async fn apply_reports_the_partial_instances_when_a_later_instance_fails() {
+    let (pool, _dir) = pool_temporario().await;
+    let dir = tempfile::tempdir().unwrap();
+    let conf_a = dir.path().join("nginx-a.conf");
+    let conf_b = dir.path().join("nginx-b.conf");
+    let health_ok = spawn_health(StatusCode::OK).await;
+    let health_bad = spawn_health(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    let mut config = host_config(&conf_a, &health_ok);
+    config.instances.push(NginxInstanceConfig {
+        name: "anime2-b".into(),
+        compose_project: "anime2".into(),
+        service: "nginx-b".into(),
+        config_path: conf_b.display().to_string(),
+        health_url: health_bad,
+    });
+    let docker = Arc::new(FakeDocker::new(true, true));
+    let runtime = Arc::new(NginxRuntime::new(
+        config,
+        docker.clone(),
+        true,
+        Arc::new(StaticRenderer("rendered\n".into())),
+    ));
+    let app = api::router(state_with(pool, Some("secret"), Some(runtime)));
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nginx/apply",
+        Some(json!({})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert_eq!(body["applied"], json!(["anime2"]));
+    assert_eq!(body["failed"], "anime2-b");
+    assert!(body["error"].as_str().is_some());
+
+    let (_, status_body) = send(&app, Method::GET, "/nginx/status", None, Some("secret")).await;
+    assert_eq!(
+        status_body["last_apply"]["instance"], "anime2",
+        "the successful instance stays recorded: {status_body}"
     );
 }
 

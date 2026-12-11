@@ -245,15 +245,45 @@ fn write_allowed(path: &Path, stack: &str) -> bool {
 
 /// Restaura o conf anterior. Sem backup (primeira instalação), remove o arquivo que acabamos
 /// de escrever: o host volta ao estado em que estava, não fica com um conf rejeitado no disco.
-fn restore_previous(backup: &Option<Backup>, path: &Path) {
+///
+/// A falha é propagada: quem chama responde `restore_failed` e nunca alega recuperação.
+fn restore_previous(backup: &Option<Backup>, path: &Path) -> Result<(), String> {
     match backup {
-        Some(backup) => {
-            let _ = restore_conf(backup);
-        }
-        None => {
-            let _ = std::fs::remove_file(path);
-        }
+        Some(backup) => restore_conf(backup).map_err(|err| err.to_string()),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("{}: {err}", path.display())),
+        },
     }
+}
+
+/// Rollback do apply: restaura/remover o conf e, quando o container já foi recriado e existe
+/// conf anterior, recria de novo para reler o restaurado. Primeira instalação (sem backup)
+/// nunca recria: não há o que restaurar e um recreate sem conf só pioraria o estado.
+async fn rollback_conf(
+    backend: &dyn DockerControl,
+    backup: &Option<Backup>,
+    path: &Path,
+    project: &str,
+    service: &str,
+    recreate: bool,
+) -> Result<(), String> {
+    restore_previous(backup, path)?;
+    if recreate && backup.is_some() {
+        backend
+            .recreate(project, service)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn restore_failed(detail: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("nginx: restore_failed: {detail}"),
+    )
 }
 
 /// Aplica uma instância com backup + `nginx -t` + recreate + sonda HTTP + rollback.
@@ -300,43 +330,70 @@ async fn apply_instance(
     };
 
     if let Err(err) = backend.write_bind_file(path, rendered).await {
-        restore_previous(&backup, path);
+        if let Err(detail) = rollback_conf(backend, &backup, path, project, service, false).await {
+            return Err(restore_failed(format!(
+                "{detail} (after write error: {err})"
+            )));
+        }
         return Err(error(docker_status(&err), err));
     }
 
     let test_before = match backend.exec_ok(project, service, &["nginx", "-t"]).await {
         Ok(ok) => ok,
         Err(err) => {
-            restore_previous(&backup, path);
+            if let Err(detail) =
+                rollback_conf(backend, &backup, path, project, service, false).await
+            {
+                return Err(restore_failed(format!(
+                    "{detail} (after nginx -t error: {err})"
+                )));
+            }
             return Err(error(docker_status(&err), err));
         }
     };
     if !test_before {
-        restore_previous(&backup, path);
+        if let Err(detail) = rollback_conf(backend, &backup, path, project, service, false).await {
+            return Err(restore_failed(format!(
+                "{detail} (nginx -t failed before recreate)"
+            )));
+        }
+        let outcome = if backup.is_some() {
+            "conf restored"
+        } else {
+            "written conf removed"
+        };
         return Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "nginx: `nginx -t` failed before recreate (conf restored)",
+            format!("nginx: `nginx -t` failed before recreate ({outcome})"),
         ));
     }
 
     if let Err(err) = backend.recreate(project, service).await {
-        restore_previous(&backup, path);
+        if let Err(detail) = rollback_conf(backend, &backup, path, project, service, false).await {
+            return Err(restore_failed(format!(
+                "{detail} (after recreate error: {err})"
+            )));
+        }
         return Err(error(docker_status(&err), err));
     }
 
     let test_after = match backend.exec_ok(project, service, &["nginx", "-t"]).await {
         Ok(ok) => ok,
         Err(err) => {
-            restore_previous(&backup, path);
-            let _ = backend.recreate(project, service).await;
+            if let Err(detail) = rollback_conf(backend, &backup, path, project, service, true).await
+            {
+                return Err(restore_failed(format!(
+                    "{detail} (after nginx -t error: {err})"
+                )));
+            }
             return Err(error(docker_status(&err), err));
         }
     };
-    let probe = probe_health(&instance.health_url, APPLY_PROBE_TIMEOUT).await;
+    let probe = probe_health(instance.health_url.trim(), APPLY_PROBE_TIMEOUT).await;
     if decide_rollback(test_after, &probe) {
-        restore_previous(&backup, path);
-        // Recria de novo: o container precisa reler o conf restaurado.
-        let _ = backend.recreate(project, service).await;
+        if let Err(detail) = rollback_conf(backend, &backup, path, project, service, true).await {
+            return Err(restore_failed(format!("{detail} (health rollback)")));
+        }
         let detail = if !test_after {
             "`nginx -t` failed after recreate".to_string()
         } else {
@@ -345,9 +402,14 @@ async fn apply_instance(
                 Ok(_) => "health probe failed".to_string(),
             }
         };
+        let outcome = if backup.is_some() {
+            "conf restored"
+        } else {
+            "written conf removed"
+        };
         return Err(error(
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("nginx: {detail} (conf restored)"),
+            format!("nginx: {detail} ({outcome})"),
         ));
     }
 
@@ -386,15 +448,6 @@ async fn resolve_peer(state: &AppState, peer: &str) -> Result<String, (StatusCod
     if peer.is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "nginx: `peer` is empty"));
     }
-    if http_url_valid(peer) {
-        return Ok(peer.trim_end_matches('/').to_string());
-    }
-    if !dns_label_valid(peer) {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            format!("nginx: invalid peer {peer:?} (mesh name or absolute http(s) URL)"),
-        ));
-    }
     let peers = crate::db::mesh::list_peers(&state.pool)
         .await
         .map_err(|err| {
@@ -403,6 +456,27 @@ async fn resolve_peer(state: &AppState, peer: &str) -> Result<String, (StatusCod
                 format!("nginx: listing mesh peers: {err}"),
             )
         })?;
+    if http_url_valid(peer) {
+        // URL explícita só é aceita se for o `base_url` de um peer registrado: o secret único
+        // da mesh nunca é enviado a um endereço arbitrário do chamador (SSRF/exfiltração).
+        let normalized = peer.trim_end_matches('/');
+        let registered = peers
+            .iter()
+            .any(|row| row.base_url.trim().trim_end_matches('/') == normalized);
+        if !registered {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                format!("nginx: peer URL {normalized} is not a registered mesh peer"),
+            ));
+        }
+        return Ok(normalized.to_string());
+    }
+    if !dns_label_valid(peer) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("nginx: invalid peer {peer:?} (mesh name or absolute http(s) URL)"),
+        ));
+    }
     let found = peers
         .iter()
         .find(|row| row.name == peer)
@@ -757,13 +831,27 @@ async fn nginx_apply(
     };
     let hash = crate::nginx_render::render_hash(&rendered);
 
+    // Aplicação sequencial: uma falha interrompe as seguintes, mas o erro diz exatamente
+    // quais instâncias já mudaram (`applied`) e qual falhou (`failed`).
+    let mut applied: Vec<String> = Vec::new();
     for instance in &config.instances {
-        if let Err(err) =
-            apply_instance(runtime.backend.as_ref(), config, instance, &rendered).await
-        {
-            return err;
+        match apply_instance(runtime.backend.as_ref(), config, instance, &rendered).await {
+            Ok(()) => {
+                runtime.record_apply(&instance.name, &hash);
+                applied.push(instance.name.clone());
+            }
+            Err((status, Json(body))) => {
+                let message = body.get("error").cloned().unwrap_or(Value::Null);
+                return (
+                    status,
+                    Json(json!({
+                        "error": message,
+                        "applied": applied,
+                        "failed": instance.name,
+                    })),
+                );
+            }
         }
-        runtime.record_apply(&instance.name, &hash);
     }
 
     (

@@ -374,10 +374,12 @@ async fn valid_peer_forwards_apply_and_returns_its_contract() {
 }
 
 #[tokio::test]
-async fn explicit_base_url_peer_skips_mesh_lookup() {
+async fn registered_base_url_is_accepted_as_explicit_peer() {
+    // URL explícita só vale quando é o `base_url` de um peer registrado (o secret único não
+    // vai para endereço arbitrário). O mesmo endereço, registrado, é aceito.
     let (base, peer) = fake_peer(PeerState::new(StatusCode::OK, host_docker_status())).await;
-    let (pool, _dir) = pool_com_peer("anime2", "http://127.0.0.1:1").await;
-    let app = api::router(state_with_peer(pool, "anime2", "http://127.0.0.1:1"));
+    let (pool, _dir) = pool_com_peer("anime2", &base).await;
+    let app = api::router(state_with_peer(pool, "anime2", &base));
 
     let (status, body) = send(
         &app,
@@ -389,6 +391,28 @@ async fn explicit_base_url_peer_skips_mesh_lookup() {
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(peer.calls().await.len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_base_url_outside_the_mesh_is_rejected_without_sending_the_token() {
+    let (base, peer) = fake_peer(PeerState::new(StatusCode::OK, host_docker_status())).await;
+    // O peer registrado aponta para outro endereço: a URL avulsa não está na mesh.
+    let (pool, _dir) = pool_com_peer("anime2", "http://127.0.0.1:1").await;
+    let app = api::router(state_with_peer(pool, "anime2", "http://127.0.0.1:1"));
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nginx/plan",
+        Some(json!({"peer": base})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        peer.calls().await.is_empty(),
+        "token must not be sent to an unregistered URL"
+    );
 }
 
 #[tokio::test]
