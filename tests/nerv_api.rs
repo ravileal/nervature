@@ -67,14 +67,19 @@ fn inert_worker(pool: &SqlitePool) -> Arc<PipelineWorker> {
     ))
 }
 
-fn state(pool: SqlitePool, token: Option<&str>, worker: Option<Arc<PipelineWorker>>) -> AppState {
+fn state(
+    pool: SqlitePool,
+    token: Option<&str>,
+    worker: Option<Arc<PipelineWorker>>,
+    routes: Option<Arc<EventsConfig>>,
+) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes,
         fila: FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
@@ -95,7 +100,7 @@ fn state(pool: SqlitePool, token: Option<&str>, worker: Option<Arc<PipelineWorke
 }
 
 async fn app(pool: SqlitePool, token: Option<&str>, worker: Option<Arc<PipelineWorker>>) -> Router {
-    nervature::api::router(state(pool, token, worker))
+    nervature::api::router(state(pool, token, worker, None))
 }
 
 async fn seed_pipeline(pool: &SqlitePool) {
@@ -322,4 +327,474 @@ async fn empty_body_without_token_is_401_not_400_or_415() {
     assert_ne!(status, StatusCode::BAD_REQUEST);
     assert_ne!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(runs_count(&pool).await, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task 3 half B — `POST /nerv/run` + `GET /nerv/source`.
+// ---------------------------------------------------------------------------------------------
+
+const MANIFEST: &str = r#"{
+  "version": 1,
+  "namespace": "anime2",
+  "pipelines": [{
+    "slug": "anime-tracker",
+    "name": "Anime tracker",
+    "stages": [{"name": "capture", "command": "pipeline-capture"}]
+  }]
+}"#;
+
+const GITHUB_SOURCE: &str = "https://github.com/ravileal/nervature@v1:nerv.json";
+const CANONICAL_SOURCE: &str = "https://raw.githubusercontent.com/ravileal/nervature/v1/nerv.json";
+
+/// Active hub config with the canonical raw host allowlisted for the sample repo.
+fn hub_routes() -> Arc<EventsConfig> {
+    let cfg: EventsConfig = serde_json::from_value(json!({
+        "nerv_sources": {"allowed":[{"domain":"https://raw.githubusercontent.com","repos":["ravileal/nervature"]}]}
+    }))
+    .expect("routes config");
+    Arc::new(cfg)
+}
+
+async fn app_with_hub(
+    pool: SqlitePool,
+    token: Option<&str>,
+    worker: Option<Arc<PipelineWorker>>,
+    routes: Option<Arc<EventsConfig>>,
+) -> Router {
+    nervature::api::router(state(pool, token, worker, routes))
+}
+
+async fn pipeline_slugs(app: &Router) -> Vec<String> {
+    let (status, body) = send(app, Method::GET, "/pipelines", Some("secret"), None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    body.as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|p| p["slug"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn source_record(app: &Router, name: &str) -> (StatusCode, Value) {
+    send(
+        app,
+        Method::GET,
+        &format!("/nerv/source?name={name}"),
+        Some("secret"),
+        None,
+    )
+    .await
+}
+
+// 1. Valid run: applies the manifest, persists the source (hash pinned) and starts the pipeline.
+#[tokio::test]
+async fn nerv_run_applies_persists_and_starts_the_pipeline() {
+    let pool = pool_test("nerv-ok").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": SLUG,
+            "input": {"url": "episode-1"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    assert!(body["run_id"].as_i64().is_some(), "body: {body}");
+    assert_eq!(runs_count(&pool).await, 1);
+
+    // Positive: the config landed and the source record carries the canonical form + SHA-256.
+    assert!(pipeline_slugs(&app).await.contains(&SLUG.to_string()));
+    let (status, record) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::OK, "record: {record}");
+    assert_eq!(record["kind"], json!("github"));
+    assert_eq!(record["source"], json!(CANONICAL_SOURCE));
+    assert_eq!(record["git_ref"], json!("v1"));
+    assert_eq!(record["manifest_path"], json!("nerv.json"));
+    assert_eq!(record["hash"].as_str().map(str::len), Some(64));
+
+    // Negative: nothing was stored under another name.
+    let (status, _) = source_record(&app, "outro").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// 2. Invalid manifest: 400 before touching SQLite.
+#[tokio::test]
+async fn nerv_run_invalid_manifest_writes_nothing() {
+    let pool = pool_test("nerv-bad-manifest").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": "not a manifest {",
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": SLUG
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("invalid_manifest"));
+
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+    let (status, _) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// 3. Source outside the allowlist: 400, nothing applied/stored/run.
+#[tokio::test]
+async fn nerv_run_source_outside_allowlist_is_rejected() {
+    let pool = pool_test("nerv-not-allowed").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": "https://github.com/evil/repo@v1:nerv.json",
+            "pipeline": SLUG
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("source_not_allowed"));
+
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(
+        pipeline_slugs(&app).await.is_empty(),
+        "config must not be applied"
+    );
+    let (status, _) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// 4. A domain-only URL (`https://host/nerv.json`) has no owner/repo and is refused.
+#[tokio::test]
+async fn nerv_run_domain_only_source_is_rejected() {
+    let pool = pool_test("nerv-domain-only").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "source": "https://cdn.example.com/nerv.json"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("invalid_source"));
+
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+}
+
+// 5. Unknown pipeline slug: 404 before apply, no orphan run/source.
+#[tokio::test]
+async fn nerv_run_unknown_pipeline_is_404_before_apply() {
+    let pool = pool_test("nerv-unknown-pipeline").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": "ghost"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_eq!(body["error"], json!("pipeline_not_found"));
+
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(
+        pipeline_slugs(&app).await.is_empty(),
+        "nothing may be applied on a 404"
+    );
+    let (status, _) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// 6. `name` without `source`: 400 and no side effect.
+#[tokio::test]
+async fn nerv_run_name_without_source_is_rejected() {
+    let pool = pool_test("nerv-name-no-source").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("source_required"));
+
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+}
+
+// 7. No pipeline requested: apply + persist only, 200 with the hash.
+#[tokio::test]
+async fn nerv_run_without_pipeline_applies_and_returns_hash() {
+    let pool = pool_test("nerv-apply-only").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["applied"], json!(true));
+    assert_eq!(body["hash"].as_str().map(str::len), Some(64));
+
+    assert_eq!(runs_count(&pool).await, 0, "no pipeline requested, no run");
+    assert!(pipeline_slugs(&app).await.contains(&SLUG.to_string()));
+    let (status, record) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record["hash"], body["hash"]);
+}
+
+// 8. `GET /nerv/source`: token required, unknown name 404, missing name 400.
+#[tokio::test]
+async fn nerv_source_requires_token_and_reports_missing() {
+    let pool = pool_test("nerv-source").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(&app, Method::GET, "/nerv/source?name=anime2", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        "/nerv/source?name=naoexiste",
+        Some("secret"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_eq!(body["error"], json!("not_found"));
+
+    let (status, body) = send(&app, Method::GET, "/nerv/source", Some("secret"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+}
+
+// 9. A query token never authenticates `/nerv/run`.
+#[tokio::test]
+async fn nerv_run_query_token_never_authenticates() {
+    let pool = pool_test("nerv-query-token").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run?token=secret",
+        None,
+        Some(json!({"namespace": "anime2", "config": MANIFEST})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+}
+
+// 10. No active hub config: the allowlist is unknown, so any source fails closed.
+#[tokio::test]
+async fn nerv_run_without_active_routes_rejects_source() {
+    let pool = pool_test("nerv-no-routes").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        None,
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("source_not_allowed"));
+
+    assert!(pipeline_slugs(&app).await.is_empty());
+    let (status, _) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------------------------
+// `parse_nerv_source` — single owner of the accepted source shapes (reused by the CLI in Task 4).
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn parse_nerv_source_github_shorthand_is_canonicalized() {
+    let spec = nervature::routes::parse_nerv_source(
+        "https://github.com/ravileal/nervature@v1:stacks/anime2/nerv.json",
+    )
+    .expect("shorthand parses");
+    assert_eq!(spec.kind, "github");
+    assert_eq!(
+        spec.canonical_url,
+        "https://raw.githubusercontent.com/ravileal/nervature/v1/stacks/anime2/nerv.json"
+    );
+    assert_eq!(spec.git_ref.as_deref(), Some("v1"));
+    assert_eq!(spec.manifest_path, "stacks/anime2/nerv.json");
+
+    // Default path when `:path` is omitted.
+    let spec = nervature::routes::parse_nerv_source("https://github.com/ravileal/nervature@main")
+        .expect("shorthand without path parses");
+    assert_eq!(spec.manifest_path, "nerv.json");
+    assert_eq!(spec.git_ref.as_deref(), Some("main"));
+}
+
+#[test]
+fn parse_nerv_source_raw_url_needs_an_explicit_ref() {
+    let spec = nervature::routes::parse_nerv_source(
+        "https://github.com/ravileal/nervature/raw/main/nerv.json",
+    )
+    .expect("raw form parses");
+    assert_eq!(spec.kind, "https");
+    assert_eq!(spec.git_ref.as_deref(), Some("main"));
+    assert_eq!(spec.manifest_path, "nerv.json");
+
+    let spec = nervature::routes::parse_nerv_source(
+        "https://cdn.example.com/ravileal/nervature@v2/nerv.json",
+    )
+    .expect("@ref form parses");
+    assert_eq!(spec.git_ref.as_deref(), Some("v2"));
+
+    // Negative: a raw URL without any pinned-ref marker is refused.
+    assert!(
+        nervature::routes::parse_nerv_source(
+            "https://raw.githubusercontent.com/ravileal/nervature/main/nerv.json"
+        )
+        .is_err(),
+        "unpinned raw URL must not parse"
+    );
+}
+
+#[test]
+fn parse_nerv_source_rejects_domain_only_http_and_bad_ports() {
+    for bad in [
+        "https://cdn.example.com/nerv.json",
+        "https://cdn.example.com/",
+        "http://github.com/ravileal/nervature@v1",
+        "https://github.com/ravileal/nervature",
+        "https://github.com/ravileal/nervature@:nerv.json",
+        "https://github.com:8443/ravileal/nervature@v1",
+        "",
+    ] {
+        assert!(
+            nervature::routes::parse_nerv_source(bad).is_err(),
+            "{bad:?} must be refused"
+        );
+    }
 }

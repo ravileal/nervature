@@ -179,12 +179,7 @@ impl NervSourcesConfig {
                 let mut parts = repo.split('/');
                 let owner = parts.next().unwrap_or_default();
                 let name = parts.next().unwrap_or_default();
-                let shaped = !owner.is_empty()
-                    && !name.is_empty()
-                    && parts.next().is_none()
-                    && repo
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'));
+                let shaped = parts.next().is_none() && valid_owner_repo(owner, name);
                 if !shaped {
                     return Err(format!(
                         "nerv_sources: repo {repo:?} under {domain:?} must be owner/repo (no ref, path or spaces)"
@@ -267,6 +262,159 @@ fn parse_https_repo(url: &str) -> Option<(String, String, String)> {
         return None;
     }
     Some((host, owner.to_string(), repo.to_string()))
+}
+
+/// Parsed, canonical form of one external manifest source.
+///
+/// Single owner of the accepted source shapes; the hub and the CLI (Task 4) both use this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NervSourceSpec {
+    /// `github` for the shorthand `https://github.com/owner/repo@ref[:path]`, `https` for a raw
+    /// HTTPS URL with an explicit pinned ref.
+    pub kind: &'static str,
+    /// URL the hub/CLI actually fetches (canonical raw URL for the GitHub shorthand).
+    pub canonical_url: String,
+    /// Pinned ref; present on every accepted shape (no floating branch).
+    pub git_ref: Option<String>,
+    /// Manifest path inside the source; never empty (`nerv.json` default).
+    pub manifest_path: String,
+}
+
+/// `owner/repo` shape shared by the allowlist rules and the source parser.
+fn valid_owner_repo(owner: &str, repo: &str) -> bool {
+    !owner.is_empty()
+        && !repo.is_empty()
+        && owner != "."
+        && owner != ".."
+        && repo != "."
+        && repo != ".."
+        && owner
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Parses an external manifest source into its canonical form.
+///
+/// Accepted (operator decision — the allowlist keeps `owner/repo`, no domain-only form):
+/// - `https://github.com/<owner>/<repo>@<ref>[:<path>]` -> `github`, canonical
+///   `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>`;
+/// - an HTTPS raw URL containing `/<owner>/<repo>/` with an explicit pinned ref
+///   (`/raw/<ref>/...`, `/refs/<ref>/...` or `<repo>@<ref>`), which stays canonical as-is.
+///
+/// Anything else (including `https://host/nerv.json`) is an error, never a silent accept.
+pub fn parse_nerv_source(source: &str) -> Result<NervSourceSpec, String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err("source is empty".to_string());
+    }
+    let (scheme, rest) = source
+        .split_once("://")
+        .ok_or_else(|| format!("source {source:?} must be an absolute https:// URL"))?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!("source {source:?} must use https://"));
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = rest.split_once('/').ok_or_else(|| {
+        format!(
+            "source {source:?} must contain /<owner>/<repo>/ (domain-only URLs are not accepted)"
+        )
+    })?;
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!(
+            "source {source:?} must be a bare HTTPS host (no userinfo)"
+        ));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return Err(format!("source {source:?} has an empty host"));
+    }
+    if let Some(port) = port {
+        if port != "443" {
+            return Err(format!(
+                "source {source:?} has an invalid port {port:?} (only the default 443 is accepted)"
+            ));
+        }
+    }
+    let host = host.to_ascii_lowercase();
+
+    // Shorthand: https://github.com/<owner>/<repo>@<ref>[:<path>]
+    if host == "github.com" {
+        let (repo_part, explicit_path) = match path.split_once(':') {
+            Some((repo_part, explicit_path)) => (repo_part, Some(explicit_path)),
+            None => (path, None),
+        };
+        let segments: Vec<&str> = repo_part.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() == 2 {
+            if let Some((repo, git_ref)) = segments[1].split_once('@') {
+                if !git_ref.is_empty() && valid_owner_repo(segments[0], repo) {
+                    let manifest_path = explicit_path
+                        .map(str::trim)
+                        .map(|p| p.trim_start_matches('/'))
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or("nerv.json")
+                        .to_string();
+                    let canonical_url = format!(
+                        "https://raw.githubusercontent.com/{}/{}/{}/{}",
+                        segments[0], repo, git_ref, manifest_path
+                    );
+                    return Ok(NervSourceSpec {
+                        kind: "github",
+                        canonical_url,
+                        git_ref: Some(git_ref.to_string()),
+                        manifest_path,
+                    });
+                }
+            }
+        }
+    }
+
+    // Raw HTTPS URL with an explicit pinned ref.
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 3 {
+        return Err(format!(
+            "source {source:?} must contain /<owner>/<repo>/<ref>/... (domain-only URLs such as https://host/nerv.json are not accepted)"
+        ));
+    }
+    let (owner, repo_segment) = (segments[0], segments[1]);
+    let (repo, at_ref) = match repo_segment.split_once('@') {
+        Some((repo, git_ref)) => (repo, Some(git_ref)),
+        None => (repo_segment, None),
+    };
+    if !valid_owner_repo(owner, repo) {
+        return Err(format!(
+            "source {source:?} must contain /<owner>/<repo>/ (got {owner:?}/{repo:?})"
+        ));
+    }
+    let tail = &segments[2..];
+    let (git_ref, manifest_segments) = if let Some(git_ref) = at_ref {
+        if git_ref.is_empty() {
+            return Err(format!("source {source:?} has an empty ref after '@'"));
+        }
+        (git_ref.to_string(), tail.to_vec())
+    } else if tail.len() >= 2 && (tail[0] == "raw" || tail[0] == "refs") {
+        (tail[1].to_string(), tail[2..].to_vec())
+    } else {
+        return Err(format!(
+            "source {source:?} must pin an explicit ref (/raw/<ref>/..., /refs/<ref>/... or <repo>@<ref>)"
+        ));
+    };
+    let manifest_path = if manifest_segments.is_empty() {
+        "nerv.json".to_string()
+    } else {
+        manifest_segments.join("/")
+    };
+    Ok(NervSourceSpec {
+        kind: "https",
+        canonical_url: source.to_string(),
+        git_ref: Some(git_ref),
+        manifest_path,
+    })
 }
 
 /// Managed mDNS publisher (section `mdns`): `<name>.<domain>` -> `address` as an A record.

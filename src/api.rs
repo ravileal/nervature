@@ -167,7 +167,13 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::api_pipelines::run_router().route_layer(
             axum::middleware::from_fn_with_state(state.clone(), require_configured_token_layer),
         ))
-        .merge(crate::api_agent_chat::router());
+        .merge(crate::api_agent_chat::router())
+        // `/nerv/*`: same fail-closed token layer as the pipeline trigger.
+        .merge(
+            crate::nerv_api::router().route_layer(
+                axum::middleware::from_fn_with_state(state.clone(), require_configured_token_layer),
+            ),
+        );
 
     let app = if state.mesh.enabled() {
         app.merge(crate::api_mesh::router())

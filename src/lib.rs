@@ -27,6 +27,7 @@ pub mod models;
 pub mod nginx_health;
 pub mod nginx_plugin;
 pub mod nginx_render;
+pub mod nerv_api;
 pub mod nrv_chat;
 pub mod otel;
 pub mod outputs;
