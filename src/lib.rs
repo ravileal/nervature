@@ -24,6 +24,7 @@ pub mod mesh_group;
 pub mod mesh_sync;
 pub mod metrics_prometheus;
 pub mod models;
+pub mod nginx_health;
 pub mod nginx_plugin;
 pub mod nginx_render;
 pub mod nrv_chat;
