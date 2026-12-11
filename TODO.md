@@ -546,4 +546,4 @@ Fonte: `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-1-brief.md`. Sem merge
 - [x] Step 2 — RED medido: `cargo test --test repo_config_mdns` → EXIT=101, 26 erros de compilação (`no field mdns`, import `MdnsConfig` ausente).
 - [x] Step 3 — implementado: `MdnsConfig` + `mdns_name_valid` em `src/routes.rs`, `EventsConfig.mdns`, campo/`to_events_config`/`validate` em `src/repo_config.rs`, literais de `EventsConfig` em mesh/api_mesh/mesh_sync/ephemeral.
 - [x] Step 4 — GREEN medido: `repo_config_mdns` 15/0, `repo_config` 4/0, `lib` 148/0; `rustfmt --check` limpo nos paths tocados.
-- [ ] Step 5 — suíte completa, commit com paths explícitos e report em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-1-report.md`.
+- [x] Step 5 — suíte completa `cargo test` → EXIT=0, 672/0 em 67 binários; commit `900c0f3`; report em `.superpowers/sdd/2026-12-11-mdns-hub-managed/task-1-report.md`.
