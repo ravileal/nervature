@@ -771,14 +771,68 @@ fn parse_nerv_source_raw_url_needs_an_explicit_ref() {
     .expect("@ref form parses");
     assert_eq!(spec.git_ref.as_deref(), Some("v2"));
 
-    // Negative: a raw URL without any pinned-ref marker is refused.
+    // Negative: a generic raw URL without any pinned-ref marker is refused.
     assert!(
         nervature::routes::parse_nerv_source(
             "https://raw.githubusercontent.com/ravileal/nervature/main/nerv.json"
         )
-        .is_err(),
-        "unpinned raw URL must not parse"
+        .is_ok(),
+        "canonical raw.githubusercontent.com form is a pinned GitHub source"
     );
+    assert!(
+        nervature::routes::parse_nerv_source(
+            "https://cdn.example.com/ravileal/nervature/nerv.json"
+        )
+        .is_err(),
+        "unpinned generic raw URL must not parse"
+    );
+}
+
+#[test]
+fn parse_nerv_source_canonical_raw_github_form_is_github_kind() {
+    let spec = nervature::routes::parse_nerv_source(
+        "https://raw.githubusercontent.com/ravileal/nervature/v1/stacks/anime2/nerv.json",
+    )
+    .expect("canonical raw form parses");
+    assert_eq!(spec.kind, "github");
+    assert_eq!(
+        spec.canonical_url,
+        "https://raw.githubusercontent.com/ravileal/nervature/v1/stacks/anime2/nerv.json"
+    );
+    assert_eq!(spec.git_ref.as_deref(), Some("v1"));
+    assert_eq!(spec.manifest_path, "stacks/anime2/nerv.json");
+
+    // No path segment: the default manifest name applies.
+    let spec = nervature::routes::parse_nerv_source(
+        "https://raw.githubusercontent.com/ravileal/nervature/main",
+    )
+    .expect("canonical raw form without path parses");
+    assert_eq!(spec.manifest_path, "nerv.json");
+    assert_eq!(spec.git_ref.as_deref(), Some("main"));
+
+    // Negative: the same URL under a non-GitHub host keeps needing an explicit marker.
+    assert!(nervature::routes::parse_nerv_source(
+        "https://cdn.example.com/ravileal/nervature/v1/nerv.json"
+    )
+    .is_err());
+}
+
+#[test]
+fn parse_nerv_source_is_idempotent_on_its_own_canonical_url() {
+    // `nrv update` re-parses the stored canonical URL: parse(parse(x).canonical) must be stable.
+    for x in [
+        "https://github.com/ravileal/nervature@v1:stacks/nerv.json",
+        "https://github.com/ravileal/nervature@main",
+        "https://raw.githubusercontent.com/ravileal/nervature/v1/stacks/nerv.json",
+        "https://raw.githubusercontent.com/ravileal/nervature/main/nerv.json",
+        "https://github.com/ravileal/nervature/raw/main/nerv.json",
+    ] {
+        let first = nervature::routes::parse_nerv_source(x)
+            .unwrap_or_else(|e| panic!("{x} must parse: {e}"));
+        let second = nervature::routes::parse_nerv_source(&first.canonical_url)
+            .unwrap_or_else(|e| panic!("canonical {} must reparse: {e}", first.canonical_url));
+        assert_eq!(first, second, "parse must be idempotent for {x}");
+    }
 }
 
 #[test]

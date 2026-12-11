@@ -374,6 +374,29 @@ pub fn parse_nerv_source(source: &str) -> Result<NervSourceSpec, String> {
         }
     }
 
+    // Canonical GitHub raw form written by this very parser:
+    // https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>
+    // (`ref` is the segment right after the repo; a missing path defaults to `nerv.json`).
+    if host == "raw.githubusercontent.com" {
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.len() >= 3 {
+            let (owner, repo, git_ref) = (segments[0], segments[1], segments[2]);
+            if valid_owner_repo(owner, repo) && !git_ref.is_empty() {
+                let manifest_path = if segments.len() > 3 {
+                    segments[3..].join("/")
+                } else {
+                    "nerv.json".to_string()
+                };
+                return Ok(NervSourceSpec {
+                    kind: "github",
+                    canonical_url: source.to_string(),
+                    git_ref: Some(git_ref.to_string()),
+                    manifest_path,
+                });
+            }
+        }
+    }
+
     // Raw HTTPS URL with an explicit pinned ref.
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segments.len() < 3 {
