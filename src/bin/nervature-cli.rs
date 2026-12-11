@@ -289,12 +289,14 @@ async fn pipeline_run(
 }
 
 /// GET ou POST JSON com timeout; falha de rede/HTTP vira código 4. Token nunca entra na mensagem.
-async fn request_json(
+/// Sends one request and returns `(status, body_text)` even for non-2xx, so callers can special
+/// case a status (e.g. 409 `hash_mismatch`). Network failures are exit 4.
+async fn request_raw(
     base_url: &str,
     path: &str,
     body: Option<serde_json::Value>,
     token: Option<&str>,
-) -> Result<serde_json::Value, CliError> {
+) -> Result<(reqwest::StatusCode, String), CliError> {
     let url = format!("{}{path}", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -316,6 +318,16 @@ async fn request_json(
     })?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
+    Ok((status, text))
+}
+
+async fn request_json(
+    base_url: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+    token: Option<&str>,
+) -> Result<serde_json::Value, CliError> {
+    let (status, text) = request_raw(base_url, path, body, token).await?;
     if !status.is_success() {
         return Err(CliError {
             code: 4,
@@ -326,6 +338,45 @@ async fn request_json(
         code: 1,
         message: format!("invalid JSON response: {err}"),
     })
+}
+
+/// `nrv update`: re-fetches the stored source and applies it only when the hub's hash pin allows.
+async fn update_source(
+    base: &str,
+    token: Option<&str>,
+    name: String,
+    force: bool,
+    compact: bool,
+) -> Result<(), CliError> {
+    let Some(secret) = token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return Err(CliError {
+            code: 3,
+            message: "mesh token required (--token or NERVATURE_TOKEN); nothing was sent"
+                .to_string(),
+        });
+    };
+    let body = serde_json::json!({ "name": name, "force": force });
+    let (status, text) = request_raw(base, "/nerv/update", Some(body), Some(secret)).await?;
+    if status == reqwest::StatusCode::CONFLICT {
+        return Err(CliError {
+            code: 4,
+            message: format!(
+                "hash_mismatch: source {name:?} changed since it was pinned; re-run with --force to apply"
+            ),
+        });
+    }
+    if !status.is_success() {
+        return Err(CliError {
+            code: 4,
+            message: http_error_message(status, &text, Some(secret)),
+        });
+    }
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| CliError {
+        code: 1,
+        message: format!("invalid JSON response: {err}"),
+    })?;
+    print_json(&value, compact);
+    Ok(())
 }
 
 const REDACTED: &str = "***REDACTED***";
@@ -739,6 +790,14 @@ enum Command {
     Pipeline {
         #[command(subcommand)]
         command: PipelineCommand,
+    },
+    /// Re-busca a fonte salva de um manifesto e reaplica se o hash permitir
+    Update {
+        /// Nome lógico salvo por `nrv pipeline run --from`
+        name: String,
+        /// Aceita um hash diferente do salvo (re-aplica o manifesto)
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -1420,6 +1479,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 pipeline_run(&base, token.as_deref(), slug, from, name, compact).await
             }
         },
+        Command::Update { name, force } => {
+            update_source(&base, token.as_deref(), name, force, compact).await
+        }
         Command::Chat { command } => match command {
             ChatCommand::Send {
                 channel,
