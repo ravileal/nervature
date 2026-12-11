@@ -7,6 +7,53 @@ M22. [done] Cobrir a guarda de pid colhido do caminho `signal_only` na suíte de
    - [x] Step 3 (done): suíte completa `cargo test --no-fail-fast` com `CARGO_TARGET_DIR` no worktree, sob `/home` → EXIT=0 em duas execuções consecutivas, 700 passed / 0 failed por execução (baseline `7128694`: 698/0). `rustfmt --edition 2021 --check src/mdns.rs` EXIT=0; `git diff --check` EXIT=0.
    - [x] Step 4 (done): relatório em `spec/22-mdns-default-tests-report.md`; commit `test(mdns): pin reaped-child guard in default suite` com paths explícitos; sem push/merge/deploy.
    - Ressalva: as duas primeiras execuções da suíte completa falharam em `tests/nrv_chat_wait.rs::cursor_ahead_of_hub_is_a_gap_error` (hub real, `send` estourou 10 s); passa serial, passa no HEAD e nas 2 execuções finais com a mudança — flake intermitente alheio a mDNS, sem alteração nesse teste.
+# Frente gw-b F1 — hub TPROXY no Rust (branch `feat/gw-b-hub-tproxy`, base `1aa575f`)
+
+GW-B-F1. [done] Tasks 1-3 do plano `docs/superpowers/plans/2026-12-11-hub-tproxy-integration.md` (worktree `/home/ravi/projects/.worktrees/nervature-gw-b-impl`).
+   - [done] Task 1: `GatewayConfig::parse` + `render_nftables` + unit tests; prova: `cargo test --lib gateway::` falha antes (módulo ausente) e passa depois.
+   - [done] Task 2: helpers puros (`parse_original_dst`, `extract_traceparent`, `resolve`) + relay `duplex` + listener IP_TRANSPARENT/SO_ORIGINAL_DST + fila 2048/worker; prova: `cargo test --lib gateway::` verde incluindo teste duplex.
+   - [done] Task 3: flags `--gateway-targets`/`--gateway-listen-port` + boot wiring reusando pool; prova: `cargo test --test gateway_flags` verde e `cargo test` completo verde.
+   - [done] Cada task: commit próprio com paths explícitos e report do contrato ao manager (arquivos, SHA, comando, número).
+   - BAN-LIST: push, merge, Task 6, anime2/produção, `/opt/stacks`, hub 8097, plex, worktree de executor-2, edição em `tests/gateway_tproxy.sh`.
+
+---
+
+# Frente gw-b FIX — ressalvas do review da Task 2 (branch `fix/gw-b-gateway-ressalvas`, base `c6d37b6`)
+
+GW-B-FIX. [done] Fechar as ressalvas (b), (c) e (d) do review de F1 Task 2 sem tocar a branch em review.
+   - [done] (b) relay com erro de I/O ainda loga e enfileira o span (paridade com o `finally` do Python); prova: teste duplex com backend que falha na escrita -> `relay_conn` devolve Err e o canal recebe 1 span `status=error`.
+   - [done] (c) erro transiente de `accept` loga e o laco continua; prova: `aceitar(Err(ConnectionAborted)) == None` e `aceitar(Ok(v)) == Some(v)`.
+   - [done] (d) `hub_identity()` cacheada em `OnceLock`; prova: duas chamadas devolvem o mesmo buffer (ponteiro igual), sem socket UDP por span.
+   - Verificação: `cargo test --lib gateway::` = 14 passed / 0 failed; `cargo test --test gateway_flags` = 3 passed / 0 failed; suíte completa `cargo test --no-fail-fast` = 626 passed / 0 failed em 62 targets.
+   - BAN-LIST: branch `feat/gw-b-hub-tproxy` e worktree impl, push, merge, Task 6, anime2.
+
+---
+
+# Frente gw-b ROLLFIX — ressalvas do review da Task 5 (branch `fix/gw-b-rollback-ressalvas`, base `92ea477`)
+
+GW-B-ROLLFIX. [done] Corrigir as 3 ressalvas medias e 3 baixas do review da Task 5 antes da Task 6.
+   - [done] (1) `--only` remove a ENTRADA (vip+dport/backend), nao o VIP: novo `gateway/compose_targets.py` (decisao unica), irmaos no mesmo VIP preservados, "ficaria vazio" so na ultima entrada; prova: bloco 5b2 mede 10 asserts (7 formas + irmaos + ultima).
+   - [done] (2) rewrite aceita env/flag com aspas/`=`/sem aspas/lista YAML/JSON escapado; compose novo montado e validado (`docker compose config -q`) ANTES de remover rota/sidecar, com reversao do original em falha.
+   - [done] (3) marker `mode: hub` documentado no README B-mode (JSON completo) e inferencia fail-closed quando marker falta mas o hub do compose tem flag/NET_ADMIN.
+   - [done] (4) `REQUIRE_BACKUP` morto removido; (5) `hub_wait_ready` so aceita a linha Rust `gateway TPROXY ouvindo` (lane sintetica declara `ROLLBACK_HUB_READY_PATTERN`); (6) teste cobre a forma flag em lista YAML no H5.
+   - [done] Suite medida (commit ccd8cb4): hub-mode 2x PASS=134 FAIL=0; sidecar default PASS=80 FAIL=0; F9 per-target 2x PASS=121 FAIL=0 (primeiro F9 teve 1 flake no bloco sidecar READY grande, nao tocado pelo diff; repeticoes verdes); lane sem residuo e nenhum container anime2-* tocado.
+   - [done] Review round 2: falha depois do marker reduzido agora restaura marker E compose (tail unico de falha; `restore_marker`); teste novo H2b do fail-closed de marker ausente em hub-mode (WARN + FAIL nomeado, sem ROLLBACK_OK, hub/compose intocados); env em lista `- GATEWAY_TARGETS='[json]'` reconhecido (regex de aspas sem backtracking); prova: bloco 5b2 com 11 asserts e suites abaixo.
+   - [done] Suite final (commit pendente): hub-mode 2x PASS=140 FAIL=0; sidecar default PASS=81 FAIL=0.
+   - BAN-LIST: worktree e2e, push, merge, Task 6, anime2/producao.
+
+---
+
+# Frente gw-b FILESET — rollback no fileset real multi-arquivo (branch `fix/gw-b-rollback-fileset`, base `55600d1`)
+
+GW-B-FILESET. [done] Corrigir o rollback B para resolver o compose pelo `COMPOSE_FILE` do `.env` do stack, com regressao da forma real de producao.
+   - [done] RED: `tests/rollback_fileset.sh` reproduz fileset base+hub com `.env`/`COMPOSE_FILE`; a forma antiga (single `-f docker-compose.hub.yml`) mede `invalid compose project` e o rollback antigo falha em `hub nao esta rodando` — `RESULT PASS=11 FAIL=8` (log `/tmp/opencode/gw-b-f14-red.log`).
+   - [done] Fix `gateway/rollback.sh`: `COMPOSE_ARGS` do `COMPOSE_FILE` do `.env` (ou `ROLLBACK_COMPOSE_FILES`/`ROLLBACK_COMPOSE`), `dcs` roda no stack dir, validacao `config --services` fail-closed antes de qualquer mutacao (linhas 52 e 133-196).
+   - [done] README B-mode G2/G4/G5 na forma valida (cd no stack dir + auto-discovery) e nota de `ROLLBACK_COMPOSE_FILES`.
+   - [done] GREEN medido: novo teste `tests/rollback_fileset.sh` PASS=19 FAIL=0 (RED era PASS=11 FAIL=8); sidecar PASS=81 FAIL=0; hub-mode PASS=140 FAIL=0 x2; F9 PASS=122 FAIL=0; lane sem residuo.
+   - [done] Commit unico com paths explicitos; sem push/merge.
+   - BAN-LIST: Rust, worktrees/branches existentes, `/opt/stacks`, anime2, push, merge, Task 6.
+
+---
 
 # Fix wave final — agent-chat stream proto2 (lane `nervature-stream-a`, branch `feat/agent-chat-stream`)
 
@@ -687,3 +734,18 @@ Base: `96a029c` + cherry-pick local de `e56879d` (F1), sem push/merge.
 - [x] F9-8 `done` — `dcs logs | grep -q` sob pipefail morre com 141 quando o log do gateway passa de ~64KB; o restart do `--only` nunca via READY. Fix em `gateway/rollback.sh`: log em `mktemp` e `grep` no arquivo. Regressao na suite: (a) flood real de 1200 requests sem traceparent, com retry ate o log passar de 64KB (medido 267442 bytes); (b) shim de `docker` que devolve log de 416065 bytes com READY no inicio no restart do `--only` — necessario porque o `--only` recria o gateway e o log novo nasce pequeno, entao o flood real nao alcanca a primeira leitura; o shim reproduz o estado de producao (log grande no momento do check). RED contra `ecb627b` (F9_ROLLBACK_SH): `PASS=103 FAIL=4`, com `ROLLBACK_FAIL gateway sem READY apos --only` e os 3 FAILs derivados (only_removed, residuo no hub x2); GREEN no fix: `PASS=107 FAIL=0` EXIT=0. Lane `gw-f9b-*` (172.35/172.36), zero residuo.
 - Causa do RED anterior com 73 FAILs: `env` do PATH resolve para `~/.local/bin/env`, um wrapper DE FEVEREIRO sem `exec "$@"` — no-op silencioso (EXIT=0, zero saida). O harness da suite passou a chamar `/usr/bin/env` (absoluto) para nao depender do PATH do host; o arquivo do host NAO foi tocado e foi reportado ao manager.
 - [ ] F10-B `done` (inventario read-only) — ver `status.md`: so `anime-tracker` tem IP fixo no compose real (`.9`, adicionado 20:37); hub/nginx/player/translator/transmission/anime-db sao DHCP numa `/16` sem `ip_range`; JSON versionado ainda diz transmission `.7` (compose gerado ja `.8`). Proposta de fonte de verdade e comparativo custo/risco no `status.md`.
+
+---
+
+# Frente F2 — Task 4 E2E + Task 5 rollback hub-mode (branch `feat/gw-b-e2e`, base `1aa575f`)
+
+GW-B2. [in progress] Fechar Task 4 (E2E isolado do hub Rust) e Task 5 (rollback hub-mode) da integracao TPROXY opcao B, com reviewer separado (executor-1) e sem push/merge.
+   - [x] Step 1: worktree `/home/ravi/projects/.worktrees/nervature-gw-b-e2e`, branch `feat/gw-b-e2e` de develop `1aa575f`; lane `gw-b-test`/`gw-b-net` (172.35/172.36) isolada de producao.
+   - [x] Step 2: escrever `tests/gateway_tproxy.sh` ANTES do codigo: hub Rust com `NET_ADMIN` + `--gateway-targets`, 2 alvos VIP `10.99.0.100:8481`/`:9091`, spans em `GET /trace/<id>/spans` (hub com `--otel-enabled`), negativos (dport 7000, sem rota, sem NET_ADMIN) e burst 200 com threads de volta ao baseline +-2.
+   - [x] Step 3: escrever a fase hub-mode de `tests/rollback_anime2.sh` guardada por `RUN_HUB_MODE_ROLLBACK=1` (global, `--only`, backup ausente) ANTES de `gateway/rollback.sh` conhecer o modo.
+   - [x] Step 4: RED medido — Task 4 `PASS=32 FAIL=29` com `unexpected argument '--gateway-targets'` no boot; Task 5 `PASS=97 FAIL=17`, todos os FAILs nos asserts novos de hub-mode.
+   - [x] Step 5: GREEN da Task 4 duas vezes consecutivas contra a worktree da F1 sem merge: `PASS=61 FAIL=0` EXIT=0 nas duas (imagem `nervature:gw-b-e2e-f1`); commit `833c07c`.
+   - [x] Step 6: `gateway/rollback.sh` detecta `mode: hub` (default `sidecar`); global restaura compose, remove route-init, recria hub e alvos e verifica health/residuo; `--only` mede rota, remove sidecar/VIP do env ou da flag `--gateway-targets`, reduz marker e recria so o hub. Secao B-mode em `gateway/rollout/README.md`.
+   - [x] Step 7: GREEN hub-mode `PASS=114 FAIL=0` EXIT=0 duas vezes (`gw-b-green-task5-run{1,2}.log`) e sidecar sem a fase `PASS=70 FAIL=0` EXIT=0; commit `feat(gateway): hub-mode rollback with per-target support` com paths explicitos.
+   - BAN-LIST: push, merge, anime2/`/opt/stacks`, plex, hub 8097, arquivos de executor-1/worktree `nervature-gw-b-impl`, Task 6.
+   - [x] Step 8 (review): negativo E2E sem traceparent (200, zero span no banco lido por sqlite no cliente, skip contado), request de sucesso pos-burst com span, scan de token/payload tambem nas fases sem rota e sem NET_ADMIN, `span_assert` falha com span duplicado; `PASS=74 FAIL=0` EXIT=0 em duas execucoes.
