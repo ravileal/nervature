@@ -28,6 +28,10 @@ pub struct RepoConfigFile {
     /// Absent keeps every pre-existing file valid and leaves mDNS to the legacy flags.
     #[serde(default)]
     pub mdns: crate::routes::MdnsConfig,
+    /// Managed Nginx plugin: mode/instances/render inputs owned by the host nerv in
+    /// `host-docker` mode. Absent keeps every pre-existing file valid (`container` mode).
+    #[serde(default)]
+    pub nginx: crate::routes::NginxConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +95,8 @@ pub fn validate(cfg: &RepoConfigFile, expected_namespace: &str) -> Result<()> {
     // Single source of the mDNS rules lives in `MdnsConfig::validate` (also called by
     // `EventsConfig::validate`). An inactive block stays inert.
     events.mdns.validate().map_err(anyhow::Error::msg)?;
+    // Same single-source rule as mDNS: `NginxConfig::validate` owns the nginx rules.
+    events.nginx.validate().map_err(anyhow::Error::msg)?;
     // Validate pipeline/topic references the same way provision expects.
     validate_references(&events)?;
     Ok(())
@@ -173,6 +179,7 @@ pub fn to_events_config(cfg: &RepoConfigFile) -> EventsConfig {
         pipelines: cfg.pipelines.clone(),
         ephemeral_services: cfg.ephemeral_services.clone(),
         mdns: cfg.mdns.clone(),
+        nginx: cfg.nginx.clone(),
     }
 }
 
