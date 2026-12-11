@@ -174,6 +174,7 @@ pub fn render_nftables(config: &GatewayConfig) -> String {
 use crate::spanstore::{self, SpanRow, SpanStore};
 use std::io;
 use std::net::Ipv4Addr;
+use std::os::raw::{c_int, c_void};
 use std::os::unix::io::AsRawFd;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -187,10 +188,29 @@ pub const MAX_HEAD_BYTES: usize = 65_536;
 pub const SPAN_QUEUE_CAPACITY: usize = 2048;
 /// Lote maximo por INSERT do worker de spans.
 const SPAN_BATCH: usize = 64;
-/// `SOL_IP` e o numero de `SO_ORIGINAL_DST` no Linux (libc nao expoe o segundo).
-const SOL_IP: libc::c_int = 0;
-const SO_ORIGINAL_DST: libc::c_int = 80;
-const IP_TRANSPARENT: libc::c_int = 19;
+/// `SOL_IP`/`SO_ORIGINAL_DST`/`IP_TRANSPARENT` no Linux. O repo pina em teste
+/// que `Cargo.toml` nao ganha `libc` (mdns_lifecycle), entao as duas syscalls
+/// sao declaradas direto no ABI do sistema — sem dependencia nova.
+const SOL_IP: c_int = 0;
+const SO_ORIGINAL_DST: c_int = 80;
+const IP_TRANSPARENT: c_int = 19;
+
+extern "C" {
+    fn setsockopt(
+        fd: c_int,
+        level: c_int,
+        optname: c_int,
+        optval: *const c_void,
+        optlen: u32,
+    ) -> c_int;
+    fn getsockopt(
+        fd: c_int,
+        level: c_int,
+        optname: c_int,
+        optval: *mut c_void,
+        optlen: *mut u32,
+    ) -> c_int;
+}
 const SERVICE_NAME: &str = "nervature-hub-gateway";
 const SPAN_NAME: &str = "gateway.hop";
 
@@ -233,10 +253,7 @@ pub fn extract_traceparent(head: &[u8]) -> Option<(String, String)> {
 
 /// Decisao unica do mapeamento: `(vip, dport) -> backend`. Sem destino original,
 /// so o fallback legado de exatamente 1 alvo; fora disso, falha fechado.
-pub fn resolve(
-    config: &GatewayConfig,
-    orig: Option<(Ipv4Addr, u16)>,
-) -> Option<GatewayTarget> {
+pub fn resolve(config: &GatewayConfig, orig: Option<(Ipv4Addr, u16)>) -> Option<GatewayTarget> {
     match orig {
         Some((ip, port)) => {
             let vip = ip.to_string();
@@ -535,15 +552,15 @@ fn bind_transparent(port: u16) -> anyhow::Result<std::net::TcpListener> {
         Some(socket2::Protocol::TCP),
     )?;
     socket.set_reuse_address(true)?;
-    let ligado: libc::c_int = 1;
+    let ligado: c_int = 1;
     // SAFETY: fd valido do socket recem-criado; ponteiro/len de um c_int local.
     let rc = unsafe {
-        libc::setsockopt(
+        setsockopt(
             socket.as_raw_fd(),
             SOL_IP,
             IP_TRANSPARENT,
-            &ligado as *const libc::c_int as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            &ligado as *const c_int as *const c_void,
+            std::mem::size_of::<c_int>() as u32,
         )
     };
     if rc != 0 {
@@ -558,14 +575,14 @@ fn bind_transparent(port: u16) -> anyhow::Result<std::net::TcpListener> {
 
 fn original_dst_of<S: AsRawFd>(stream: &S) -> Option<(Ipv4Addr, u16)> {
     let mut raw = [0u8; 16];
-    let mut len = raw.len() as libc::socklen_t;
+    let mut len = raw.len() as u32;
     // SAFETY: buffer fixo de 16 bytes e len coerente com ele.
     let rc = unsafe {
-        libc::getsockopt(
+        getsockopt(
             stream.as_raw_fd(),
             SOL_IP,
             SO_ORIGINAL_DST,
-            raw.as_mut_ptr() as *mut libc::c_void,
+            raw.as_mut_ptr() as *mut c_void,
             &mut len,
         )
     };
@@ -674,7 +691,6 @@ pub async fn serve(
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,23 +720,35 @@ mod tests {
     #[test]
     fn parse_espelha_mensagens_do_parser_python() {
         assert_eq!(
-            GatewayConfig::parse(r#"[{"vip":"","dport":8481,"backend_host":"h","backend_port":1}]"#, 18081)
-                .unwrap_err(),
+            GatewayConfig::parse(
+                r#"[{"vip":"","dport":8481,"backend_host":"h","backend_port":1}]"#,
+                18081
+            )
+            .unwrap_err(),
             "GATEWAY_TARGETS[0].vip ausente ou vazio"
         );
         assert_eq!(
-            GatewayConfig::parse(r#"[{"vip":"10.99.0.100","dport":"x","backend_host":"h","backend_port":1}]"#, 18081)
-                .unwrap_err(),
+            GatewayConfig::parse(
+                r#"[{"vip":"10.99.0.100","dport":"x","backend_host":"h","backend_port":1}]"#,
+                18081
+            )
+            .unwrap_err(),
             "GATEWAY_TARGETS[0].dport nao e inteiro"
         );
         assert_eq!(
-            GatewayConfig::parse(r#"[{"vip":"10.99.0.100","dport":0,"backend_host":"h","backend_port":1}]"#, 18081)
-                .unwrap_err(),
+            GatewayConfig::parse(
+                r#"[{"vip":"10.99.0.100","dport":0,"backend_host":"h","backend_port":1}]"#,
+                18081
+            )
+            .unwrap_err(),
             "GATEWAY_TARGETS[0].dport fora de 1..65535"
         );
         assert_eq!(
-            GatewayConfig::parse(r#"[{"vip":"10.99.0.100","dport":8481,"backend_host":"","backend_port":1}]"#, 18081)
-                .unwrap_err(),
+            GatewayConfig::parse(
+                r#"[{"vip":"10.99.0.100","dport":8481,"backend_host":"","backend_port":1}]"#,
+                18081
+            )
+            .unwrap_err(),
             "GATEWAY_TARGETS[0].backend_host ausente ou vazio"
         );
     }
@@ -787,7 +815,10 @@ mod tests {
     #[test]
     fn resolve_falha_fechado_em_destino_nao_mapeado() {
         let cfg = two_target_config();
-        assert_eq!(resolve(&cfg, Some((Ipv4Addr::new(10, 99, 0, 100), 7000))), None);
+        assert_eq!(
+            resolve(&cfg, Some((Ipv4Addr::new(10, 99, 0, 100), 7000))),
+            None
+        );
         assert_eq!(resolve(&cfg, None), None);
         assert_eq!(
             resolve(&cfg, Some((Ipv4Addr::new(10, 99, 0, 100), 8481)))
