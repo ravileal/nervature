@@ -29,6 +29,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+COMPOSE_TOOL="${ROLLBACK_COMPOSE_TOOL:-$ROOT/gateway/compose_targets.py}"
 STACK_DIR="${ROLLBACK_STACK_DIR:?ROLLBACK_STACK_DIR obrigatorio}"
 MARKER="${ROLLBACK_MARKER:-$STACK_DIR/.gateway-rollout.json}"
 COMPOSE_NAME="${ROLLBACK_COMPOSE:-}"
@@ -40,7 +42,6 @@ HEALTH_PORT="${ROLLBACK_HEALTH_PORT:?ROLLBACK_HEALTH_PORT obrigatorio}"
 DIRECT_URL="${ROLLBACK_DIRECT_URL:?ROLLBACK_DIRECT_URL obrigatorio}"
 GATEWAY_SERVICE="${ROLLBACK_GATEWAY_SERVICE:-gateway}"
 PROBE_IMAGE="${ROLLBACK_PROBE_IMAGE:-python:3.12-alpine}"
-REQUIRE_BACKUP="${ROLLBACK_REQUIRE_BACKUP:-1}"
 
 info() { printf 'ROLLBACK_STEP %s\n' "$1"; }
 ok() { printf 'ROLLBACK_OK %s\n' "$1"; }
@@ -52,6 +53,31 @@ dcs() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
 
 # --- 0. Marker e backup: nada e tocado antes dos dois passarem. ----------------
 if [ ! -f "$MARKER" ]; then
+  # Sem marker nao ha backup nem project/rede conhecidos. Antes de declarar
+  # "nada a desfazer", detecta stack com o hub em modo gateway: ai o skip
+  # silencioso esconderia um hub com flags/NET_ADMIN que ninguem desfaz.
+  HUB_GUESS_COMPOSE="${ROLLBACK_COMPOSE:-docker-compose.hub.yml}"
+  if [ -f "$STACK_DIR/$HUB_GUESS_COMPOSE" ] &&
+     python3 - "$STACK_DIR/$HUB_GUESS_COMPOSE" "${ROLLBACK_HUB_SERVICE:-hub}" <<'PY'
+import re
+import sys
+
+path, hub = sys.argv[1:3]
+inside = False
+for line in open(path, encoding="utf-8").read().splitlines():
+    if re.match(r"^  %s:\s*$" % re.escape(hub), line):
+        inside = True
+        continue
+    if inside and re.match(r"^  [A-Za-z0-9_.-]+:\s*$", line):
+        break
+    if inside and ("--gateway-targets" in line or "NET_ADMIN" in line):
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+  then
+    printf 'ROLLBACK_WARN marker ausente mas hub em modo gateway no compose %s\n' "$HUB_GUESS_COMPOSE" >&2
+    fail "marker ausente com hub em modo gateway; crie o marker mode=hub antes do rollback"
+  fi
   ok "skip=no-marker stack=$STACK_DIR"
   exit 0
 fi
@@ -563,34 +589,75 @@ raise SystemExit(1)
 '
 }
 
-hub_targets_has_vip() { # <vip>: 0 tem, 1 nao tem, 2 medicao falhou
+hub_targets_match() { # <arquivo json esperado>: 0 igual, 1 diferente, 2 falha de leitura
   local payload
   payload="$(hub_live_targets_json)" || return 2
   python3 -c '
 import json
 import sys
 try:
-    items = json.loads(sys.argv[1] or "[]")
-except ValueError:
+    live = json.loads(sys.argv[1] or "[]")
+    expected = json.load(open(sys.argv[2], encoding="utf-8"))
+except Exception:
     sys.exit(2)
-sys.exit(0 if sys.argv[2] in [str(item.get("vip")) for item in items if isinstance(item, dict)] else 1)
+sys.exit(0 if live == expected else 1)
 ' "$payload" "$1"
+}
+
+target_entry_fields() { # <alvo> -> "dport ip" do targets file; vazio quando nao listado
+  [ -n "${ROLLBACK_TARGETS_FILE:-}" ] || return 0
+  [ -r "$ROLLBACK_TARGETS_FILE" ] || return 2
+  python3 - "$ROLLBACK_TARGETS_FILE" "$1" <<'PY'
+import json
+import sys
+
+try:
+    doc = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(2)
+for target in doc.get("targets", []):
+    if not isinstance(target, dict) or str(target.get("service")) != sys.argv[2]:
+        continue
+    dport = target.get("dport", target.get("health_port", ""))
+    print("%s %s" % (dport, target.get("ip", "")))
+    raise SystemExit(0)
+raise SystemExit(0)
+PY
+}
+
+vip_still_targeted() { # <json restante> <vip>: 0 ainda tem entrada, 1 nao tem, 2 invalido
+  python3 -c '
+import json
+import sys
+try:
+    items = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(2)
+sys.exit(0 if any(isinstance(i, dict) and str(i.get("vip")) == sys.argv[2] for i in items) else 1)
+' "$1" "$2"
 }
 
 hub_wait_ready() { # espera a linha de listener do hub live; log em arquivo (SIGPIPE)
   local ready_log ready=0 i
+  # Em producao o modo hub so pode ser dado pelo binario Rust; a lane sintetica
+  # (hub-proxy.py) declara o padrao dela via ROLLBACK_HUB_READY_PATTERN.
+  local padrao="${ROLLBACK_HUB_READY_PATTERN:-gateway TPROXY ouvindo}"
   ready_log="$(mktemp "${TMPDIR:-/tmp}/gw-hub-rollback-ready.XXXXXX")" ||
     fail "mktemp do log do hub falhou"
   for i in $(seq 1 120); do
     dcs logs --no-color "$HUB_SERVICE" >"$ready_log" 2>&1 || true
-    if grep -qE 'gateway TPROXY ouvindo|READY hub proxy' "$ready_log"; then
+    if grep -qE "$padrao" "$ready_log"; then
       ready=1
       break
     fi
     sleep 1
   done
   rm -f "$ready_log"
-  [ "$ready" -eq 1 ] || fail "hub sem gateway TPROXY ouvindo apos o rollback"
+  [ "$ready" -eq 1 ] || fail "hub sem listener do gateway apos o rollback (padrao: $padrao)"
+}
+
+restore_compose() { # <orig> <dest>: volta o compose aplicado quando um passo seguinte falha
+  cp "$1" "$2" >/dev/null 2>&1 && info "compose revertido ao original apos falha"
 }
 
 hub_wait_health() { # health service local + conectividade direta, apos recreate
@@ -622,7 +689,8 @@ hub_measure_retry() { # <tentativas>: imprime estado medido ou falha fechado
 }
 
 hub_rollback_only() { # <alvo> em modo hub
-  local target="$1" vip tc rc sidecar_cid remaining state
+  local target="$1" vip tc rc sidecar_cid cid remaining state fields kept_json tmp_new tmp_orig
+  local entry_dport entry_ip sidecar_cids
   case " $M_TARGETS " in
     *" $target "*)
       ;;
@@ -657,7 +725,86 @@ hub_rollback_only() { # <alvo> em modo hub
     return 0
   fi
 
-  sidecar_cid="$(dcs ps -q "route-init-${target}" 2>/dev/null | head -1)"
+  # A entrada e' vip + dport (ou backend_host) do targets file. Sem o arquivo,
+  # so um VIP com UMA entrada pode ser removido; VIP compartilhado aborta antes
+  # de qualquer mutacao em vez de levar os irmaos junto.
+  entry_dport=""
+  entry_ip=""
+  if [ -n "${ROLLBACK_TARGETS_FILE:-}" ]; then
+    fields="$(target_entry_fields "$target")" ||
+      fail "ROLLBACK_TARGETS_FILE invalido: $ROLLBACK_TARGETS_FILE"
+    if [ -n "$fields" ]; then
+      set -- $fields
+      entry_dport="${1:-}"
+      entry_ip="${2:-}"
+    fi
+  fi
+
+  # 1) Monta e valida o compose novo ANTES de remover rota/sidecar: se o rewrite
+  #    falhar, o estado fica intacto.
+  # O CID do sidecar e' lido ANTES do rewrite: depois dele o servico some do
+  # compose e `dcs ps` nao o encontraria mais.
+  sidecar_cids="$(dcs ps -aq "route-init-${target}" 2>/dev/null || true)"
+  sidecar_cid="$(printf '%s\n' "$sidecar_cids" | head -1)"
+
+  [ -r "$COMPOSE_TOOL" ] || fail "editor de compose ausente: $COMPOSE_TOOL"
+  tmp_new="$(mktemp "${TMPDIR:-/tmp}/gw-rollback-new.XXXXXX")" || fail "mktemp do compose novo falhou"
+  tmp_orig="$(mktemp "${TMPDIR:-/tmp}/gw-rollback-orig.XXXXXX")" || fail "mktemp do compose original falhou"
+  kept_json="$(mktemp "${TMPDIR:-/tmp}/gw-rollback-kept.XXXXXX")" || fail "mktemp da lista restante falhou"
+  cp "$COMPOSE_FILE" "$tmp_orig" || {
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "copia do compose original falhou"
+  }
+
+  local -a tool_args=(remove --file "$COMPOSE_FILE" --vip "$vip" --json-out "$kept_json")
+  [ -n "$entry_dport" ] && tool_args+=(--dport "$entry_dport")
+  if [ -z "$entry_dport" ] && [ -n "$entry_ip" ]; then
+    tool_args+=(--ip "$entry_ip")
+  fi
+  if ! python3 "$COMPOSE_TOOL" "${tool_args[@]}" >"$tmp_new"; then
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "rewrite do GATEWAY_TARGETS falhou para $target; nada mutado"
+  fi
+
+  if ! python3 - "$tmp_new" "$target" <<'PY'
+import sys
+
+path, target = sys.argv[1:3]
+lines = open(path, encoding="utf-8").read().splitlines()
+out, index = [], 0
+while index < len(lines):
+    line = lines[index]
+    if line.rstrip() == "  route-init-%s:" % target:
+        index += 1
+        while index < len(lines) and (lines[index].startswith("    ") or not lines[index].strip()):
+            index += 1
+        out.append("  # servico route-init-%s removido pelo rollback --only (modo hub)" % target)
+        continue
+    out.append(line)
+    index += 1
+open(path, "w", encoding="utf-8").write("\n".join(out) + "\n")
+PY
+  then
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "remocao do bloco route-init-$target do compose falhou"
+  fi
+
+  if ! (cd "$STACK_DIR" && docker compose -p "$PROJECT" -f "$tmp_new" config -q); then
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "compose reescrito invalido; nada mutado"
+  fi
+  cp "$tmp_new" "$COMPOSE_FILE" || {
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "escrita do compose falhou"
+  }
+  if ! dcs config -q; then
+    restore_compose "$tmp_orig" "$COMPOSE_FILE"
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "compose aplicado invalido; revertido"
+  fi
+  info "compose reduzido: alvo $target fora do GATEWAY_TARGETS do hub"
+
+  # 2) Daqui pra frente mexe em rede/containers; falha reverte o compose.
   if [ -n "$sidecar_cid" ]; then
     docker exec "$sidecar_cid" ip route del "${vip}/32" >/dev/null 2>&1 ||
       info "rota ${vip}/32 ja ausente em $target (sidecar)"
@@ -669,88 +816,30 @@ hub_rollback_only() { # <alvo> em modo hub
   fi
   probe_route "$tc" "$vip"
   rc=$?
-  [ "$rc" -eq 2 ] && fail "nao foi possivel remedir a rota ${vip}/32 em $target"
-  [ "$rc" -eq 0 ] && fail "rota ${vip}/32 ainda presente em $target depois da limpeza"
+  [ "$rc" -eq 2 ] && {
+    restore_compose "$tmp_orig" "$COMPOSE_FILE"
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "nao foi possivel remedir a rota ${vip}/32 em $target"
+  }
+  [ "$rc" -eq 0 ] && {
+    restore_compose "$tmp_orig" "$COMPOSE_FILE"
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "rota ${vip}/32 ainda presente em $target depois da limpeza"
+  }
   info "rota ${vip}/32 ausente em $target"
 
-  for cid in $(dcs ps -aq "route-init-${target}" 2>/dev/null || true); do
-    docker rm -f "$cid" >/dev/null 2>&1 || fail "falha ao remover route-init-${target}"
+  for cid in $sidecar_cids; do
+    docker rm -f "$cid" >/dev/null 2>&1 || {
+      restore_compose "$tmp_orig" "$COMPOSE_FILE"
+      rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+      fail "falha ao remover route-init-${target}"
+    }
   done
-
-  # Regenera os alvos do hub SEM o removido, aceitando as duas formas do modo
-  # hub: env `GATEWAY_TARGETS:` (teste/lane) ou flag `--gateway-targets` no
-  # comando (stack de producao). Remove tambem o bloco do route-init do alvo.
-  if ! python3 - "$COMPOSE_FILE" "$target" "$vip" <<'PY'
-import json
-import re
-import sys
-
-path, target, vip = sys.argv[1:4]
-text = open(path, encoding="utf-8").read()
-removed = [0]
-
-
-def keep_without_vip(payload_text):
-    payload = json.loads(payload_text)
-    if not isinstance(payload, list):
-        raise SystemExit("GATEWAY_TARGETS nao e lista")
-    kept = [item for item in payload if str(item.get("vip")) != vip]
-    if len(kept) == len(payload):
-        raise SystemExit("GATEWAY_TARGETS sem item vip %s" % vip)
-    if not kept:
-        raise SystemExit("GATEWAY_TARGETS ficaria vazio; use o rollback global")
-    removed[0] += 1
-    return json.dumps(kept, separators=(",", ":"))
-
-
-def env_line(match):
-    return match.group(1) + match.group(2) + keep_without_vip(match.group(3)) + match.group(2)
-
-
-text = re.sub(
-    r"(?m)^(\s*GATEWAY_TARGETS:\s*)(['\"])(.*?)\2\s*$", env_line, text
-)
-
-
-def flag_single(match):
-    return match.group(1) + keep_without_vip(match.group(2)) + match.group(3)
-
-
-def flag_double(match):
-    return match.group(1) + keep_without_vip(match.group(2)) + match.group(3)
-
-
-text = re.sub(r"(--gateway-targets[ \t]+')(\[[^']*\])((?:'|\s))", flag_single, text)
-text = re.sub(r'(--gateway-targets[ \t]+")(\[[^"]*\])((?:\\"|"|\s))', flag_double, text)
-
-lines = text.splitlines()
-out, index, blocks = [], 0, 0
-while index < len(lines):
-    line = lines[index]
-    if line.rstrip() == "  route-init-%s:" % target:
-        index += 1
-        while index < len(lines) and (lines[index].startswith("    ") or not lines[index].strip()):
-            index += 1
-        out.append("  # servico route-init-%s removido pelo rollback --only (modo hub)" % target)
-        blocks += 1
-        continue
-    out.append(line)
-    index += 1
-text = "\n".join(out) + "\n"
-if removed[0] < 1:
-    raise SystemExit("GATEWAY_TARGETS editado %d vez(es), esperado 1" % removed[0])
-open(path, "w", encoding="utf-8").write(text)
-PY
-  then
-    fail "remocao do alvo no compose falhou (modo hub)"
-  fi
-  dcs config -q || fail "compose apos --only invalido (modo hub)"
-  info "compose reduzido: alvo $target fora do GATEWAY_TARGETS do hub"
 
   remaining="$(printf '%s\n' $M_TARGETS | grep -vx "$target" | tr '\n' ' ')"
   remaining="${remaining% }"
 
-  python3 - "$MARKER" "$target" <<'PY' || fail "atualizacao do marker falhou"
+  python3 - "$MARKER" "$target" <<'PY' || {
 import json
 import sys
 import time
@@ -772,29 +861,46 @@ with open(path, "w", encoding="utf-8") as fh:
     json.dump(doc, fh, indent=2)
     fh.write("\n")
 PY
+    restore_compose "$tmp_orig" "$COMPOSE_FILE"
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    fail "atualizacao do marker falhou"
+  }
   info "marker reduzido: restantes=[$remaining]"
 
-  dcs up -d --no-deps --force-recreate "$HUB_SERVICE" >/dev/null 2>&1 ||
+  dcs up -d --no-deps --force-recreate "$HUB_SERVICE" >/dev/null 2>&1 || {
+    restore_compose "$tmp_orig" "$COMPOSE_FILE"
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
     fail "restart do hub apos --only falhou (modo hub)"
+  }
   hub_cid="$(dcs ps -q "$HUB_SERVICE" 2>/dev/null | head -1)"
   [ -n "$hub_cid" ] || fail "hub ausente apos --only (modo hub)"
   hub_wait_ready
   info "hub recriado para o conjunto [$remaining]"
 
-  hub_targets_has_vip "$vip"
+  hub_targets_match "$kept_json"
   rc=$?
   [ "$rc" -eq 2 ] && fail "nao foi possivel ler GATEWAY_TARGETS do hub apos --only"
-  [ "$rc" -eq 0 ] && fail "hub ainda carrega o VIP removido ${vip}"
+  [ "$rc" -ne 0 ] && fail "hub live nao bate com a lista reescrita apos --only"
+  info "hub live carrega exatamente a lista sem $target"
 
   state="$(hub_measure_retry 30)" || fail "medicao do netns do hub invalida apos --only"
-  printf '%s\n' "$state" | grep -q "$vip" &&
-    fail "residuo de ${vip} no netns do hub apos --only"
+  vip_still_targeted "$kept_json" "$vip"
+  rc=$?
+  [ "$rc" -eq 2 ] && fail "lista restante ilegivel apos --only"
+  if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "$state" | grep -q "$vip" ||
+      fail "VIP ${vip} ainda tem entradas mas sumiu do netns do hub"
+    info "VIP ${vip} mantido no netns do hub (outra entrada do mesmo VIP)"
+  else
+    printf '%s\n' "$state" | grep -q "$vip" &&
+      fail "residuo de ${vip} no netns do hub apos --only"
+    info "netns do hub sem residuo do VIP ${vip}"
+  fi
   for pair in $VIPS; do
     [ "${pair%%=*}" = "$target" ] && continue
     printf '%s\n' "$state" | grep -q "${pair#*=}" ||
       fail "VIP ${pair#*=} do alvo restante ausente no netns do hub"
   done
-  info "netns do hub sem residuo do VIP ${vip}"
 
   if [ -n "${ROLLBACK_TARGETS_FILE:-}" ]; then
     local line svc2 vip2 port2 path2 accept2 ip2 cid2
@@ -815,6 +921,7 @@ PY
     done <<< "$(remaining_health_lines)"
   fi
 
+  rm -f "$tmp_new" "$tmp_orig" "$kept_json"
   ok "mode=hub only_removed=$target vip=$vip remaining=[$remaining] compose=$(basename "$COMPOSE_FILE")"
 }
 

@@ -301,6 +301,33 @@ O rollback detecta o modo pelo campo `mode` do marker (`hub`; marker antigo sem
 o campo continua `sidecar`), entao o mesmo `gateway/rollback.sh` serve aos dois
 desenhos.
 
+Marker do modo hub (obrigatorio antes de qualquer rollback B):
+
+```json
+{
+  "mode": "hub",
+  "compose": "docker-compose.hub.yml",
+  "backup": "/opt/stacks/anime2/docker-compose.hub.yml.bak-<ts>",
+  "project": "anime2",
+  "network": "anime2_media_net",
+  "hub_service": "hub",
+  "hub_ip": "172.23.0.2",
+  "targets": ["nginx", "translator", "transmission", "anime-tracker"],
+  "vips": {
+    "nginx": "10.99.0.100",
+    "translator": "10.99.0.101",
+    "transmission": "10.99.0.102",
+    "anime-tracker": "10.99.0.103"
+  }
+}
+```
+
+O swap da Task 6 deve gravar esse marker em `<stack>/.gateway-rollout.json`
+(ou no caminho de `ROLLBACK_MARKER`) junto com o backup; sem ele nao ha rollback
+B. Se o marker sumir mas o compose do hub tiver `--gateway-targets` ou
+`NET_ADMIN`, o rollback **falha fechado** com `ROLLBACK_WARN`/`ROLLBACK_FAIL`
+em vez de anunciar `skip=no-marker`.
+
 Procedimento de swap A -> B (somente com autorizacao expressa do operador):
 
 1. dry-run e backup `docker-compose.hub.yml.bak-<ts>` (mais `.env`, se tocado),
@@ -329,9 +356,18 @@ Rollback global em modo hub (`gateway/rollback.sh`, sem `--only`):
 
 - mede a rota `/32` do alvo (tri-state: presente/ausente/medicao falhou);
   ausente = `skip=not-applied` sem mutar nada; medicao falhou aborta;
-- remove a rota do netns do alvo, o `route-init-<alvo>` e a entrada do VIP nas
-  linhas `GATEWAY_TARGETS` do compose (env do servico ou flag
-  `--gateway-targets` no comando), mantendo os demais alvos;
+- remove a rota do netns do alvo, o `route-init-<alvo>` e a **entrada**
+  (`vip` + `dport` do `targets` file; ou `backend_host` quando nao houver
+  `dport`) das linhas `GATEWAY_TARGETS` do compose, mantendo irmaos no mesmo
+  VIP; sem `ROLLBACK_TARGETS_FILE`, um VIP com mais de uma entrada aborta antes
+  de mutar (`VIP compartilhado`);
+- aceita as formas reais do compose: env do servico, `--gateway-targets
+  '<json>'`, `--gateway-targets=<json>`, JSON sem aspas e a lista
+  `"--gateway-targets", '[json]'` (inclusive JSON escapado), via
+  `gateway/compose_targets.py`;
+- monta e valida o compose novo (`docker compose config -q`) **antes** de
+  remover rota/sidecar; se a escrita ou a validacao falhar, o compose volta ao
+  original e nada de rede foi tocado;
 - recria somente o hub (o conjunto de alvos mudou), espera
   `gateway TPROXY ouvindo`, confere que o VIP removido sumiu do hub e da netns
   (e que os VIPs restantes continuam la) e valida health via VIP dos alvos
@@ -347,7 +383,12 @@ Fail-closed vale igual nos dois modos: marker ausente `skip=no-marker`; backup
 ausente/vazio/ilegivel `ROLLBACK_FAIL` sem tocar em nada; alvo desconhecido com
 `ROLLBACK_TARGETS_FILE` falha fechado.
 
+O gate de listener no modo hub aceita apenas a linha do binario Rust
+(`gateway TPROXY ouvindo`). A lane sintetica, que roda `hub-proxy.py` na netns
+do hub, declara o proprio padrao via `ROLLBACK_HUB_READY_PATTERN`.
+
 Prova sintetica: `RUN_HUB_MODE_ROLLBACK=1 bash tests/rollback_anime2.sh` monta a
 lane em modo hub (hub com cap/flag e efeito de rede simulado na lane, dois
-`route-init`) e cobre global, `--only`, idempotencia, alvo desconhecido e backup
-ausente. O binario real do hub e' exercitado em `tests/gateway_tproxy.sh`.
+`route-init`) e cobre global, `--only` por env e por flag em lista, irmaos no
+mesmo VIP, idempotencia, alvo desconhecido e backup ausente. O binario real do
+hub e' exercitado em `tests/gateway_tproxy.sh`.

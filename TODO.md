@@ -1,3 +1,15 @@
+# Frente gw-b ROLLFIX — ressalvas do review da Task 5 (branch `fix/gw-b-rollback-ressalvas`, base `92ea477`)
+
+GW-B-ROLLFIX. [done] Corrigir as 3 ressalvas medias e 3 baixas do review da Task 5 antes da Task 6.
+   - [done] (1) `--only` remove a ENTRADA (vip+dport/backend), nao o VIP: novo `gateway/compose_targets.py` (decisao unica), irmaos no mesmo VIP preservados, "ficaria vazio" so na ultima entrada; prova: bloco 5b2 mede 10 asserts (7 formas + irmaos + ultima).
+   - [done] (2) rewrite aceita env/flag com aspas/`=`/sem aspas/lista YAML/JSON escapado; compose novo montado e validado (`docker compose config -q`) ANTES de remover rota/sidecar, com reversao do original em falha.
+   - [done] (3) marker `mode: hub` documentado no README B-mode (JSON completo) e inferencia fail-closed quando marker falta mas o hub do compose tem flag/NET_ADMIN.
+   - [done] (4) `REQUIRE_BACKUP` morto removido; (5) `hub_wait_ready` so aceita a linha Rust `gateway TPROXY ouvindo` (lane sintetica declara `ROLLBACK_HUB_READY_PATTERN`); (6) teste cobre a forma flag em lista YAML no H5.
+   - [done] Suite medida: hub-mode 2x PASS=134 FAIL=0; sidecar default PASS=80 FAIL=0; F9 per-target 2x PASS=121 FAIL=0 (804/811: primeiro F9 teve 1 flake no bloco sidecar READY grande, nao tocado pelo diff; repeticoes verdes); lane sem residuo e nenhum container anime2-* tocado.
+   - BAN-LIST: worktree e2e, push, merge, Task 6, anime2/producao.
+
+---
+
 # Frente F1 — generalizar hub gateway (branch `feat/gw-f1-generalize`, base `405e9d3`)
 
 GW-F1. [done] Eliminar dport/VIP fixos e configurar alvos por `GATEWAY_TARGETS` JSON `{vip,dport,backend_host,backend_port}`, com default de 1 item preservando o comportamento atual.
