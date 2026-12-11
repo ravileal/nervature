@@ -30,6 +30,7 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         ephemeral: None,
         mdns: None,
         mdns_config: Default::default(),
+        nginx: None,
     }
 }
 

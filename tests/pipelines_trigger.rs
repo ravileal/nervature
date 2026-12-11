@@ -211,6 +211,7 @@ fn app_state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState 
         mdns: None,
         mdns_config: Default::default(),
         pipeline_worker: worker,
+        nginx: None,
     }
 }
 

@@ -71,6 +71,7 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
         mdns: None,
         mdns_config: Default::default(),
         pipeline_worker: None,
+        nginx: None,
     })
 }
 

@@ -38,6 +38,12 @@ pub struct EventsConfig {
     /// means `enabled: false`, so the legacy `--mdns-backend`/`--mdns-name` flags keep owning mDNS.
     #[serde(default)]
     pub mdns: MdnsConfig,
+    /// Managed Nginx plugin (section `nginx`): owner mode, instances and render inputs.
+    ///
+    /// `#[serde(default)]` keeps every file written before this section existed valid — absent
+    /// means `container` mode, i.e. `setup.sh` keeps ownership and the hub never writes.
+    #[serde(default)]
+    pub nginx: NginxConfig,
 }
 
 /// Managed mDNS publisher (section `mdns`): `<name>.<domain>` -> `address` as an A record.
@@ -88,13 +94,20 @@ impl Default for MdnsConfig {
     }
 }
 
-/// `^[a-z0-9._-]+$`, 1..=63 bytes: a single DNS label of the published names.
-pub fn mdns_name_valid(name: &str) -> bool {
+/// `^[a-z0-9._-]+$`, 1..=63 bytes: the canonical DNS-label charset (one owner of the rule).
+///
+/// Shared by the published mDNS names and the logical Nginx instance names.
+pub fn dns_label_valid(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=63).contains(&bytes.len())
         && bytes
             .iter()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
+}
+
+/// `^[a-z0-9._-]+$`, 1..=63 bytes: a single DNS label of the published names.
+pub fn mdns_name_valid(name: &str) -> bool {
+    dns_label_valid(name)
 }
 
 impl MdnsConfig {
@@ -138,6 +151,264 @@ impl MdnsConfig {
             ));
         }
         Ok(())
+    }
+}
+
+/// Who owns the Nginx config of the stack (section `nginx.mode`).
+///
+/// `HostDocker` is the preferred owner: the host nerv renders and rewrites the bind-mounted conf
+/// through the Docker plugin (gated by `--nginx-host-mode`). `Container` is the compatibility mode
+/// where `setup.sh` keeps ownership and the hub only reports drift. `RemoteNerv` delegates
+/// `plan/apply/status` to another nerv in the mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NginxMode {
+    HostDocker,
+    Container,
+    RemoteNerv,
+}
+
+impl Default for NginxMode {
+    fn default() -> Self {
+        // Absent block = current deploy: the setup.sh owns the conf, the hub never writes.
+        Self::Container
+    }
+}
+
+/// Versioned Nginx plugin block (section `nginx`).
+///
+/// The render inputs live in the schema on purpose: in `host-docker` mode the nerv renders with
+/// exactly these values, never with an implicit `.env` of the stack.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NginxConfig {
+    #[serde(default)]
+    pub mode: NginxMode,
+    #[serde(default)]
+    pub instances: Vec<NginxInstanceConfig>,
+    #[serde(default)]
+    pub render: NginxRenderConfig,
+    /// Only meaningful in `remote-nerv` mode; an explicit block is still validated everywhere.
+    #[serde(default)]
+    pub remote: Option<NginxRemoteConfig>,
+}
+
+/// One Nginx container the plugin may inspect/write/recreate, addressed by `name`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NginxInstanceConfig {
+    /// Logical name of the instance, `[a-z0-9._-]` and 1..=63 bytes (same label charset as mDNS).
+    #[serde(default)]
+    pub name: String,
+    /// Compose project that owns the container (Docker label `com.docker.compose.project`).
+    #[serde(default)]
+    pub compose_project: String,
+    /// Compose service of the Nginx container.
+    #[serde(default)]
+    pub service: String,
+    /// Host absolute path of the generated conf that is bind-mounted into the container.
+    #[serde(default)]
+    pub config_path: String,
+    /// Post-recreate HTTP probe (health) of the instance; the compose healthcheck is not trusted.
+    #[serde(default)]
+    pub health_url: String,
+}
+
+/// Render inputs of the `host-docker` mode (template -> player -> lan-domain -> headless).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NginxRenderConfig {
+    /// Absolute host path of the stack directory whose scripts render the conf.
+    #[serde(default)]
+    pub stack: String,
+    #[serde(default)]
+    pub player: String,
+    #[serde(default)]
+    pub lan_domain: String,
+    #[serde(default)]
+    pub vpn_domain: String,
+    #[serde(default)]
+    pub netns: String,
+    #[serde(default)]
+    pub name_prefix: String,
+    #[serde(default)]
+    pub headless: bool,
+}
+
+/// Target of the `remote-nerv` mode: exactly one of a mesh peer name or an explicit base URL.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct NginxRemoteConfig {
+    #[serde(default)]
+    pub peer_name: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+impl NginxConfig {
+    /// Canonical validation of the block, shared by `RepoConfigFile::validate` and the boot-time
+    /// `EventsConfig::validate`. An empty/absent block is inert (`container` mode, nothing owned).
+    ///
+    /// An unknown `mode` never reaches this point: the typed enum fails closed at parse time.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for instance in &self.instances {
+            instance.validate()?;
+            if !names.insert(instance.name.as_str()) {
+                return Err(format!(
+                    "nginx: duplicate instance name {:?} (instances are addressed by name)",
+                    instance.name
+                ));
+            }
+        }
+        if self.mode == NginxMode::HostDocker {
+            if self.instances.is_empty() {
+                return Err(
+                    "nginx: mode `host-docker` requires at least one instance to own".to_string(),
+                );
+            }
+            self.render.validate_host_inputs()?;
+        }
+        match (&self.mode, &self.remote) {
+            (NginxMode::RemoteNerv, None) => Err(
+                "nginx: mode `remote-nerv` requires `remote` with `peer_name` or `base_url`"
+                    .to_string(),
+            ),
+            (_, Some(remote)) => remote.validate(),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl NginxInstanceConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !dns_label_valid(&self.name) {
+            return Err(format!(
+                "nginx: instance has invalid `name` {:?} (use 1..=63 bytes of [a-z0-9._-])",
+                self.name
+            ));
+        }
+        for (field, value) in [
+            ("compose_project", &self.compose_project),
+            ("service", &self.service),
+        ] {
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || trimmed.chars().any(|c| c.is_whitespace() || c == '/')
+            {
+                return Err(format!(
+                    "nginx instance {:?}: `{field}` must be a non-empty compose name (no spaces or slashes, <= 128 chars)",
+                    self.name
+                ));
+            }
+        }
+        if !nginx_config_path_valid(&self.config_path) {
+            return Err(format!(
+                "nginx instance {:?}: `config_path` must be an absolute host path, not the root and without `..` (got {:?})",
+                self.name, self.config_path
+            ));
+        }
+        if !http_url_valid(&self.health_url) {
+            return Err(format!(
+                "nginx instance {:?}: `health_url` must be an absolute http(s) URL (got {:?})",
+                self.name, self.health_url
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl NginxRenderConfig {
+    /// `host-docker` owns the render, so every input must come from the schema.
+    fn validate_host_inputs(&self) -> Result<(), String> {
+        if !nginx_stack_path_valid(&self.stack) {
+            return Err(format!(
+                "nginx: `render.stack` must be an absolute host path when mode is `host-docker` (got {:?})",
+                self.stack
+            ));
+        }
+        for (field, value) in [
+            ("player", &self.player),
+            ("lan_domain", &self.lan_domain),
+            ("vpn_domain", &self.vpn_domain),
+            ("netns", &self.netns),
+            ("name_prefix", &self.name_prefix),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!(
+                    "nginx: `render.{field}` is required when mode is `host-docker`"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NginxRemoteConfig {
+    /// Exactly one target, never both: a silent preference would hide a misconfigured peer.
+    fn validate(&self) -> Result<(), String> {
+        let peer = self
+            .peer_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let url = self
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (peer, url) {
+            (None, None) => Err(
+                "nginx: `remote` requires `peer_name` or `base_url` (both are empty)".to_string(),
+            ),
+            (Some(_), Some(_)) => Err(
+                "nginx: `remote` must set only one of `peer_name` or `base_url` (both are set)"
+                    .to_string(),
+            ),
+            (Some(peer), None) => {
+                if dns_label_valid(peer) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "nginx: invalid remote `peer_name` {peer:?} (use 1..=63 bytes of [a-z0-9._-])"
+                    ))
+                }
+            }
+            (None, Some(url)) => {
+                if http_url_valid(url) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "nginx: invalid remote `base_url` {url:?} (use an absolute http(s) URL)"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// A generated conf path is a HOST absolute path (the daemon resolves the bind source): absolute,
+/// not the root, no NUL and no `..` traversal. The permitted stack root itself is enforced by the
+/// Docker plugin gate, which knows the deployment layout.
+pub fn nginx_config_path_valid(path: &str) -> bool {
+    data_dir_valido(path) && !path.split('/').any(|segment| segment == "..")
+}
+
+/// The stack directory of the render, same safety rules as a conf path.
+pub fn nginx_stack_path_valid(path: &str) -> bool {
+    nginx_config_path_valid(path)
+}
+
+/// Absolute `http(s)://host...` URL without whitespace: the shape every health probe/base URL has.
+pub fn http_url_valid(url: &str) -> bool {
+    let trimmed = url.trim();
+    match trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        Some(rest) => !rest.is_empty() && !rest.chars().any(char::is_whitespace),
+        None => false,
     }
 }
 
@@ -432,6 +703,7 @@ impl EventsConfig {
     /// command is still refused at boot.
     pub fn validate(&self) -> Result<(), String> {
         self.mdns.validate()?;
+        self.nginx.validate()?;
         for (topic_name, topic) in &self.topics {
             for subscriber in &topic.subscribers {
                 if let Some(data_dir) = subscriber.data_dir.as_deref() {
@@ -533,9 +805,10 @@ impl EventsConfig {
     /// At least one declarative section owns the boot reconcile. An empty file keeps the old
     /// behaviour (no provisioning at all).
     ///
-    /// The `mdns` block is deliberately NOT counted: it is owned by the boot publisher, not by
-    /// provisioning. Counting it would let an mdns-only file enter `provision::aplicar` and, with
-    /// `--config-prune`, retire the whole topology from a file that never declared one.
+    /// The `mdns` and `nginx` blocks are deliberately NOT counted: they are owned by their
+    /// plugins, not by provisioning. Counting them would let a plugin-only file enter
+    /// `provision::aplicar` and, with `--config-prune`, retire the whole topology from a file that
+    /// never declared one.
     pub fn has_declarative_section(&self) -> bool {
         !self.topics.is_empty()
             || !self.activities.is_empty()
