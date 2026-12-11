@@ -31,6 +31,10 @@ FLAG = "--gateway-targets"
 # lista, '=' da forma curta, espacos e quebra de linha).
 SKIP = set(" \t\r\n,'\"=-")
 ENV_RE = re.compile(r"(?m)^(\s*GATEWAY_TARGETS:\s*)(['\"])(.*?)\2\s*$")
+# environment como lista: `- GATEWAY_TARGETS=...` (mapa vira lista no compose).
+# Aspas so casam quando fecham o valor (sem backtracking para o texto seguinte).
+LIST_ENV_QUOTED_RE = re.compile(r"(?m)^(\s*-\s*GATEWAY_TARGETS=)(['\"])(.*?)\2\s*$")
+LIST_ENV_PLAIN_RE = re.compile(r"(?m)^(\s*-\s*GATEWAY_TARGETS=)(\[.*\])\s*$")
 
 
 class ComposeError(Exception):
@@ -121,6 +125,19 @@ def rewrite_env(text, vip, dport, ip, kept):
     return ENV_RE.sub(replace, text)
 
 
+def rewrite_list_env(text, vip, dport, ip, kept):
+    def replace_quoted(match):
+        items = remove_entry(match.group(3), vip, dport, ip, "env-lista", kept)
+        return match.group(1) + match.group(2) + json.dumps(items, separators=(",", ":")) + match.group(2)
+
+    def replace_plain(match):
+        items = remove_entry(match.group(2), vip, dport, ip, "env-lista", kept)
+        return match.group(1) + json.dumps(items, separators=(",", ":"))
+
+    text = LIST_ENV_QUOTED_RE.sub(replace_quoted, text)
+    return LIST_ENV_PLAIN_RE.sub(replace_plain, text)
+
+
 def rewrite_flags(text, vip, dport, ip, kept):
     out = []
     cursor = 0
@@ -164,6 +181,7 @@ def main():
     try:
         text = open(args.file, encoding="utf-8").read()
         new_text = rewrite_env(text, args.vip, args.dport, args.ip, kept)
+        new_text = rewrite_list_env(new_text, args.vip, args.dport, args.ip, kept)
         new_text = rewrite_flags(new_text, args.vip, args.dport, args.ip, kept)
         if not kept:
             raise ComposeError("GATEWAY_TARGETS nao encontrado no compose")

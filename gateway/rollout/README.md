@@ -361,8 +361,9 @@ Rollback global em modo hub (`gateway/rollback.sh`, sem `--only`):
   `dport`) das linhas `GATEWAY_TARGETS` do compose, mantendo irmaos no mesmo
   VIP; sem `ROLLBACK_TARGETS_FILE`, um VIP com mais de uma entrada aborta antes
   de mutar (`VIP compartilhado`);
-- aceita as formas reais do compose: env do servico, `--gateway-targets
-  '<json>'`, `--gateway-targets=<json>`, JSON sem aspas e a lista
+- aceita as formas reais do compose: env em mapa e em lista
+  (`- GATEWAY_TARGETS='[json]'`), `--gateway-targets '<json>'`,
+  `--gateway-targets=<json>`, JSON sem aspas e a lista
   `"--gateway-targets", '[json]'` (inclusive JSON escapado), via
   `gateway/compose_targets.py`;
 - monta e valida o compose novo (`docker compose config -q`) **antes** de

@@ -1082,6 +1082,7 @@ forms = {
     "flag-igual": "services:\n  hub:\n    command: --gateway-targets=%s\n" % full,
     "flag-sem-aspas": "services:\n  hub:\n    command: --gateway-targets %s\n" % full,
     "lista-yaml": "services:\n  hub:\n    command:\n      - sh\n      - -c\n      - 'GATEWAY_TARGETS=\"$1\" exec python3 -u /gateway/hub-proxy.py'\n      - sh\n      - \"--gateway-targets\"\n      - '%s'\n" % full,
+    "env-lista": "services:\n  hub:\n    environment:\n      - GATEWAY_TARGETS=%s\n" % full,
     "json-escapado": 'services:\n  hub:\n    command: sh -c "exec nervature --gateway-targets %s"\n' % full.replace('"', '\\"'),
 }
 for name, text in forms.items():
@@ -1350,6 +1351,24 @@ YAML
   [ "$(hc ps -q hub 2>/dev/null | head -1)" = "$HUB_CID_HUBMODE" ] &&
     pass "HUBMODE fail-closed nao recriou o hub" || fail "HUBMODE fail-closed recriou o hub"
   mv "$HUBMODE_BACKUP.keep" "$HUBMODE_BACKUP"
+
+  # --- H2b. Marker ausente com hub em modo gateway: fail-closed, sem skip. ----
+  HUB_COMPOSE_HASH_NOMARK="$(sha256sum "$HUB_COMPOSE" | cut -d' ' -f1)"
+  mv "$HUB_MARKER" "$HUB_MARKER.keep"
+  OUT_RB="$(rollback_hub 2>&1)"; RC=$?
+  mv "$HUB_MARKER.keep" "$HUB_MARKER"
+  [ "$RC" -ne 0 ] && pass "HUBMODE marker ausente EXIT!=0" ||
+    fail "HUBMODE marker ausente foi aceito (rc=$RC)"
+  printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_WARN marker ausente' &&
+    pass "HUBMODE marker ausente emite ROLLBACK_WARN" || fail "HUBMODE marker ausente sem WARN"
+  printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_FAIL marker ausente com hub em modo gateway' &&
+    pass "HUBMODE marker ausente nomeia o modo gateway" || fail "HUBMODE marker ausente sem FAIL nomeado"
+  printf '%s\n' "$OUT_RB" | grep -q 'ROLLBACK_OK' &&
+    fail "HUBMODE marker ausente emitiu ROLLBACK_OK" || pass "HUBMODE marker ausente sem ROLLBACK_OK"
+  [ "$(hc ps -q hub 2>/dev/null | head -1)" = "$HUB_CID_HUBMODE" ] &&
+    [ "$(sha256sum "$HUB_COMPOSE" | cut -d' ' -f1)" = "$HUB_COMPOSE_HASH_NOMARK" ] &&
+    pass "HUBMODE marker ausente nao mutou hub nem compose" ||
+    fail "HUBMODE marker ausente alterou hub/compose"
 
   # --- H3. Rollback global em modo hub. ---------------------------------------
   OUT_RB="$(rollback_hub 2>&1)"; RC=$?

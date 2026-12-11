@@ -5,7 +5,9 @@ GW-B-ROLLFIX. [done] Corrigir as 3 ressalvas medias e 3 baixas do review da Task
    - [done] (2) rewrite aceita env/flag com aspas/`=`/sem aspas/lista YAML/JSON escapado; compose novo montado e validado (`docker compose config -q`) ANTES de remover rota/sidecar, com reversao do original em falha.
    - [done] (3) marker `mode: hub` documentado no README B-mode (JSON completo) e inferencia fail-closed quando marker falta mas o hub do compose tem flag/NET_ADMIN.
    - [done] (4) `REQUIRE_BACKUP` morto removido; (5) `hub_wait_ready` so aceita a linha Rust `gateway TPROXY ouvindo` (lane sintetica declara `ROLLBACK_HUB_READY_PATTERN`); (6) teste cobre a forma flag em lista YAML no H5.
-   - [done] Suite medida: hub-mode 2x PASS=134 FAIL=0; sidecar default PASS=80 FAIL=0; F9 per-target 2x PASS=121 FAIL=0 (804/811: primeiro F9 teve 1 flake no bloco sidecar READY grande, nao tocado pelo diff; repeticoes verdes); lane sem residuo e nenhum container anime2-* tocado.
+   - [done] Suite medida (commit ccd8cb4): hub-mode 2x PASS=134 FAIL=0; sidecar default PASS=80 FAIL=0; F9 per-target 2x PASS=121 FAIL=0 (primeiro F9 teve 1 flake no bloco sidecar READY grande, nao tocado pelo diff; repeticoes verdes); lane sem residuo e nenhum container anime2-* tocado.
+   - [done] Review round 2: falha depois do marker reduzido agora restaura marker E compose (tail unico de falha; `restore_marker`); teste novo H2b do fail-closed de marker ausente em hub-mode (WARN + FAIL nomeado, sem ROLLBACK_OK, hub/compose intocados); env em lista `- GATEWAY_TARGETS='[json]'` reconhecido (regex de aspas sem backtracking); prova: bloco 5b2 com 11 asserts e suites abaixo.
+   - [done] Suite final (commit pendente): hub-mode 2x PASS=140 FAIL=0; sidecar default PASS=81 FAIL=0.
    - BAN-LIST: worktree e2e, push, merge, Task 6, anime2/producao.
 
 ---

@@ -653,11 +653,15 @@ hub_wait_ready() { # espera a linha de listener do hub live; log em arquivo (SIG
     sleep 1
   done
   rm -f "$ready_log"
-  [ "$ready" -eq 1 ] || fail "hub sem listener do gateway apos o rollback (padrao: $padrao)"
+  [ "$ready" -eq 1 ]
 }
 
 restore_compose() { # <orig> <dest>: volta o compose aplicado quando um passo seguinte falha
   cp "$1" "$2" >/dev/null 2>&1 && info "compose revertido ao original apos falha"
+}
+
+restore_marker() { # <orig> <dest>: marker e compose nunca divergem apos falha
+  cp "$1" "$2" >/dev/null 2>&1 && info "marker revertido ao original apos falha"
 }
 
 hub_wait_health() { # health service local + conectividade direta, apos recreate
@@ -690,7 +694,7 @@ hub_measure_retry() { # <tentativas>: imprime estado medido ou falha fechado
 
 hub_rollback_only() { # <alvo> em modo hub
   local target="$1" vip tc rc sidecar_cid cid remaining state fields kept_json tmp_new tmp_orig
-  local entry_dport entry_ip sidecar_cids
+  local entry_dport entry_ip sidecar_cids tmp_marker
   case " $M_TARGETS " in
     *" $target "*)
       ;;
@@ -839,7 +843,11 @@ PY
   remaining="$(printf '%s\n' $M_TARGETS | grep -vx "$target" | tr '\n' ' ')"
   remaining="${remaining% }"
 
-  python3 - "$MARKER" "$target" <<'PY' || {
+  tmp_marker="$(mktemp "${TMPDIR:-/tmp}/gw-rollback-marker.XXXXXX")" ||
+    fail "mktemp do marker original falhou"
+  cp "$MARKER" "$tmp_marker" || fail "copia do marker original falhou"
+
+  python3 - "$MARKER" "$target" <<'PY'
 import json
 import sys
 import time
@@ -861,59 +869,96 @@ with open(path, "w", encoding="utf-8") as fh:
     json.dump(doc, fh, indent=2)
     fh.write("\n")
 PY
+  if [ $? -ne 0 ]; then
     restore_compose "$tmp_orig" "$COMPOSE_FILE"
-    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+    restore_marker "$tmp_marker" "$MARKER"
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json" "$tmp_marker"
     fail "atualizacao do marker falhou"
-  }
+  fi
   info "marker reduzido: restantes=[$remaining]"
 
-  dcs up -d --no-deps --force-recreate "$HUB_SERVICE" >/dev/null 2>&1 || {
-    restore_compose "$tmp_orig" "$COMPOSE_FILE"
-    rm -f "$tmp_new" "$tmp_orig" "$kept_json"
-    fail "restart do hub apos --only falhou (modo hub)"
-  }
-  hub_cid="$(dcs ps -q "$HUB_SERVICE" 2>/dev/null | head -1)"
-  [ -n "$hub_cid" ] || fail "hub ausente apos --only (modo hub)"
-  hub_wait_ready
-  info "hub recriado para o conjunto [$remaining]"
-
-  hub_targets_match "$kept_json"
-  rc=$?
-  [ "$rc" -eq 2 ] && fail "nao foi possivel ler GATEWAY_TARGETS do hub apos --only"
-  [ "$rc" -ne 0 ] && fail "hub live nao bate com a lista reescrita apos --only"
-  info "hub live carrega exatamente a lista sem $target"
-
-  state="$(hub_measure_retry 30)" || fail "medicao do netns do hub invalida apos --only"
-  vip_still_targeted "$kept_json" "$vip"
-  rc=$?
-  [ "$rc" -eq 2 ] && fail "lista restante ilegivel apos --only"
-  if [ "$rc" -eq 0 ]; then
-    printf '%s\n' "$state" | grep -q "$vip" ||
-      fail "VIP ${vip} ainda tem entradas mas sumiu do netns do hub"
-    info "VIP ${vip} mantido no netns do hub (outra entrada do mesmo VIP)"
+  # Tail unico de falha: qualquer erro depois do marker reduzido devolve
+  # compose E marker ao estado original, para os dois nunca divergirem.
+  local falha=""
+  if ! dcs up -d --no-deps --force-recreate "$HUB_SERVICE" >/dev/null 2>&1; then
+    falha="restart do hub apos --only falhou (modo hub)"
+  elif ! hub_cid="$(dcs ps -q "$HUB_SERVICE" 2>/dev/null | head -1)"; then
+    falha="hub ausente apos --only (modo hub)"
+  elif [ -z "$hub_cid" ]; then
+    falha="hub ausente apos --only (modo hub)"
+  elif ! hub_wait_ready; then
+    falha="hub sem listener do gateway apos --only"
   else
-    printf '%s\n' "$state" | grep -q "$vip" &&
-      fail "residuo de ${vip} no netns do hub apos --only"
-    info "netns do hub sem residuo do VIP ${vip}"
+    info "hub recriado para o conjunto [$remaining]"
   fi
-  for pair in $VIPS; do
-    [ "${pair%%=*}" = "$target" ] && continue
-    printf '%s\n' "$state" | grep -q "${pair#*=}" ||
-      fail "VIP ${pair#*=} do alvo restante ausente no netns do hub"
-  done
 
-  if [ -n "${ROLLBACK_TARGETS_FILE:-}" ]; then
+  if [ -z "$falha" ]; then
+    hub_targets_match "$kept_json"
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      falha="nao foi possivel ler GATEWAY_TARGETS do hub apos --only"
+    elif [ "$rc" -ne 0 ]; then
+      falha="hub live nao bate com a lista reescrita apos --only"
+    else
+      info "hub live carrega exatamente a lista sem $target"
+    fi
+  fi
+
+  if [ -z "$falha" ]; then
+    if ! state="$(hub_measure_retry 30)"; then
+      falha="medicao do netns do hub invalida apos --only"
+    else
+      vip_still_targeted "$kept_json" "$vip"
+      rc=$?
+      if [ "$rc" -eq 2 ]; then
+        falha="lista restante ilegivel apos --only"
+      elif [ "$rc" -eq 0 ]; then
+        if printf '%s\n' "$state" | grep -q "$vip"; then
+          info "VIP ${vip} mantido no netns do hub (outra entrada do mesmo VIP)"
+        else
+          falha="VIP ${vip} ainda tem entradas mas sumiu do netns do hub"
+        fi
+      else
+        if printf '%s\n' "$state" | grep -q "$vip"; then
+          falha="residuo de ${vip} no netns do hub apos --only"
+        else
+          info "netns do hub sem residuo do VIP ${vip}"
+        fi
+      fi
+    fi
+  fi
+
+  if [ -z "$falha" ]; then
+    for pair in $VIPS; do
+      [ "${pair%%=*}" = "$target" ] && continue
+      if ! printf '%s\n' "$state" | grep -q "${pair#*=}"; then
+        falha="VIP ${pair#*=} do alvo restante ausente no netns do hub"
+        break
+      fi
+    done
+  fi
+
+  if [ -z "$falha" ] && [ -n "${ROLLBACK_TARGETS_FILE:-}" ]; then
     local line svc2 vip2 port2 path2 accept2 ip2 cid2
     while read -r svc2 vip2 port2 path2 accept2 ip2; do
+      [ -n "$falha" ] && break
       [ -n "$svc2" ] || continue
       cid2="$(dcs ps -q "$svc2" 2>/dev/null | head -1)"
-      [ -n "$cid2" ] || fail "alvo restante $svc2 nao esta rodando"
+      if [ -z "$cid2" ]; then
+        falha="alvo restante $svc2 nao esta rodando"
+        break
+      fi
       probe_route "$cid2" "$vip2"
       rc=$?
-      [ "$rc" -eq 2 ] && fail "nao foi possivel medir a rota ${vip2}/32 em $svc2"
+      if [ "$rc" -eq 2 ]; then
+        falha="nao foi possivel medir a rota ${vip2}/32 em $svc2"
+        break
+      fi
       if [ "$rc" -eq 0 ]; then
-        probe_http_accept "$cid2" "http://${vip2}:${port2}${path2}" "$accept2" >/dev/null 2>&1 ||
-          fail "health do alvo restante $svc2 falhou via ${vip2}"
+        if ! probe_http_accept "$cid2" "http://${vip2}:${port2}${path2}" "$accept2" >/dev/null 2>&1; then
+          falha="health do alvo restante $svc2 falhou via ${vip2}"
+          break
+        fi
         info "alvo restante $svc2 verde via ${vip2}"
       else
         info "alvo restante $svc2 declarado mas nao aplicado (sem rota ${vip2}/32)"
@@ -921,7 +966,14 @@ PY
     done <<< "$(remaining_health_lines)"
   fi
 
-  rm -f "$tmp_new" "$tmp_orig" "$kept_json"
+  if [ -n "$falha" ]; then
+    restore_compose "$tmp_orig" "$COMPOSE_FILE"
+    restore_marker "$tmp_marker" "$MARKER"
+    rm -f "$tmp_new" "$tmp_orig" "$kept_json" "$tmp_marker"
+    fail "$falha"
+  fi
+
+  rm -f "$tmp_new" "$tmp_orig" "$kept_json" "$tmp_marker"
   ok "mode=hub only_removed=$target vip=$vip remaining=[$remaining] compose=$(basename "$COMPOSE_FILE")"
 }
 
