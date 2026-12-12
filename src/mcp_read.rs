@@ -243,6 +243,59 @@ pub fn plan_get(name: &str, arguments: &Value) -> Result<PlannedGet, ReadError> 
                 format!("/mesh/namespaces/{}/head", percent_encode(&namespace)),
             ))
         }
+        // --- config -------------------------------------------------------
+        "config.status" => Ok(planned("config.status", "/config/status".to_string())),
+        "config.sync_runs" => {
+            let mut params: Vec<(&'static str, String)> = Vec::new();
+            if let Some(limit) = opt_int(arguments, "limit", 1)? {
+                params.push(("limit", limit.to_string()));
+            }
+            if let Some(namespace) = opt_string(arguments, "namespace")? {
+                params.push(("namespace", namespace));
+            }
+            if let Some(repo) = opt_string(arguments, "repo")? {
+                params.push(("repo", repo));
+            }
+            Ok(planned(
+                "config.sync_runs",
+                format!("/config/sync-runs{}", query_string(params)),
+            ))
+        }
+        // --- metrics --------------------------------------------------------
+        "metrics.get" => Ok(planned("metrics.get", "/metrics".to_string())),
+        "metrics.prometheus" => Ok(PlannedGet {
+            tool: "metrics.prometheus",
+            path: "/metrics/prometheus".to_string(),
+            response: ResponseKind::Text,
+        }),
+        // --- ephemeral / stream snapshot / proxied / mdns -------------------
+        "ephemeral.list" => Ok(planned("ephemeral.list", "/ephemeral/services".to_string())),
+        // Snapshot of in-memory stream presence only; the SSE stream
+        // itself (`GET /stream`) is never opened by a tool.
+        "stream.stats" => Ok(planned("stream.stats", "/stream/stats".to_string())),
+        "proxied.list" => {
+            let mut params: Vec<(&'static str, String)> = Vec::new();
+            if let Some(source) = opt_string(arguments, "source")? {
+                params.push(("source", source));
+            }
+            if let Some(destination) = opt_string(arguments, "destination")? {
+                params.push(("destination", destination));
+            }
+            if let Some(limite) = opt_int(arguments, "limite", 1)? {
+                params.push(("limite", limite.to_string()));
+            }
+            Ok(planned(
+                "proxied.list",
+                format!("/proxied{}", query_string(params)),
+            ))
+        }
+        "mdns.address" => {
+            let name = req_string(arguments, "name")?;
+            Ok(planned(
+                "mdns.address",
+                format!("/mdns/address{}", query_string(vec![("name", name)])),
+            ))
+        }
         other => Err(ReadError::UnknownTool(other.to_string())),
     }
 }
@@ -328,6 +381,54 @@ pub fn tool_definitions() -> Vec<Value> {
             "name": "mesh.namespaces.head",
             "description": "Current head revision of one mesh namespace via GET /mesh/namespaces/{namespace}/head. Read-only.",
             "inputSchema": schema(json!({"namespace": {"type": "string"}}), &["namespace"])
+        }),
+        json!({
+            "name": "config.status",
+            "description": "Config sync counts and last runs per target via GET /config/status. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "config.sync_runs",
+            "description": "Recent config sync runs via GET /config/sync-runs (optional limit, namespace, repo). Read-only.",
+            "inputSchema": schema(json!({
+                "limit": {"type": "integer", "minimum": 1},
+                "namespace": {"type": "string"},
+                "repo": {"type": "string"}
+            }), &[])
+        }),
+        json!({
+            "name": "metrics.get",
+            "description": "Hub counters as JSON via GET /metrics. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "metrics.prometheus",
+            "description": "Hub counters in Prometheus text exposition via GET /metrics/prometheus; reply is {content: <text>}. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "ephemeral.list",
+            "description": "Ephemeral services status via GET /ephemeral/services. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "stream.stats",
+            "description": "In-memory stream presence snapshot via GET /stream/stats (not the SSE stream). Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "proxied.list",
+            "description": "Intercepted proxied transactions metadata via GET /proxied (optional source, destination, limite). Read-only.",
+            "inputSchema": schema(json!({
+                "source": {"type": "string"},
+                "destination": {"type": "string"},
+                "limite": {"type": "integer", "minimum": 1}
+            }), &[])
+        }),
+        json!({
+            "name": "mdns.address",
+            "description": "mDNS address of one named block via GET /mdns/address?name=. Read-only.",
+            "inputSchema": schema(json!({"name": {"type": "string"}}), &["name"])
         }),
     ]
 }

@@ -307,6 +307,7 @@ async fn tools_list_gated_only_when_env_enabled() {
     let cfg = hub.config(tmp.path().to_path_buf());
     let http = reqwest::Client::new();
 
+    // Read-only = 8 do P1 + 19 do lote leitura (spec/nerv-mcp-read-tools.md).
     let read_only: BTreeSet<String> = [
         "skills.list",
         "skills.get",
@@ -316,6 +317,25 @@ async fn tools_list_gated_only_when_env_enabled() {
         "traces.get",
         "flame.get",
         "health.get",
+        "activities.list",
+        "activities.runs",
+        "deliveries.list",
+        "topics.list",
+        "flow.get",
+        "mesh.peers",
+        "mesh.status",
+        "mesh.identity",
+        "mesh.group",
+        "mesh.subscriptions",
+        "mesh.namespaces.head",
+        "config.status",
+        "config.sync_runs",
+        "metrics.get",
+        "metrics.prometheus",
+        "ephemeral.list",
+        "stream.stats",
+        "proxied.list",
+        "mdns.address",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -355,19 +375,20 @@ async fn tools_list_gated_only_when_env_enabled() {
         (names, tools)
     }
 
-    // ANTES (sem env): exatamente as 8 read-only; nenhuma gated exposta.
+    // ANTES (sem env): exatamente as 27 read-only (8 P1 + 19 lote leitura);
+    // nenhuma gated exposta.
     let _guard_off = EnvGuard::set(None);
     let (names, _tools) = list_names(&cfg, &http).await;
-    assert_eq!(names, read_only, "sem env so as 8 do P1: {names:?}");
+    assert_eq!(names, read_only, "sem env so as read-only: {names:?}");
     assert!(names.is_disjoint(&gated), "gated vazou sem env: {names:?}");
     drop(_guard_off);
 
-    // DURANTE/DEPOIS (env=1): 18 tools, gated com descricao de env+confirm.
+    // DURANTE/DEPOIS (env=1): 37 tools, gated com descricao de env+confirm.
     let _guard_on = EnvGuard::set(Some("1"));
     let (names, tools) = list_names(&cfg, &http).await;
     let mut expected = read_only.clone();
     expected.extend(gated.iter().cloned());
-    assert_eq!(names, expected, "com env 18 tools: {names:?}");
+    assert_eq!(names, expected, "com env 37 tools: {names:?}");
     for t in &tools {
         let name = t["name"].as_str().expect("name");
         if gated.contains(name) {
