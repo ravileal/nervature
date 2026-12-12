@@ -856,3 +856,23 @@ TF. [done] Três findings Important + minor de artifact; sem merge/push/deploy.
 - [done] F2.4: cargo test dirigido + suite Rust uma passada, typecheck/test/build do front, print aggregated-flame.png
 - [done] F2.5: commit seguinte na feat/hub-trace-waterfall-flame (sem push/merge) e relatorio ao manager
 - [done] F2.6 (ajuste R35/operador): layout icicle por bandas de profundidade (raiz 100% no topo, filhos particionando a largura do pai pelo value_ns) com TDD de particao e print novo aggregated-flame.png
+
+---
+
+# Nerv MCP P2 — gated actions (executor-2-nerv-mcp, branch `feat/nerv-mcp-p2`, base `19b6c04fba8d0a519bb10bc3b4790ec85e2508aa`)
+
+Spec: `spec/nerv-mcp-p2.md`. Worktree `~/projects/.worktrees/nervature-mcp-p2` criada do HEAD (arvore principal suja intocada).
+BAN-LIST: `src/bin/nerv_mcp.rs`, `src/mcp_hub.rs`, `Cargo.toml`, push/merge, producao, anime2, `/opt/stacks`, hub 8097.
+Tabela acao->endpoint real descoberta em `api_pipelines.rs`/`api.rs`/`nginx_plugin.rs`/`docker_plugin.rs` e registrada no spec (inclui BLOCKED nomeado: restart docker generico sem endpoint HTTP; deploy sem endpoint distinto).
+
+- [done] Step 1: discovery dos endpoints/comandos reais + tabela no spec; spec e esta secao criados antes de tocar codigo.
+- [done] Step 2: RED — `tests/mcp_gated.rs` com matriz de gate (sem env/sem confirm/com ambos/dry-run) + validacao + plano por acao. Medido antes da implementacao: `CARGO_TARGET_DIR=<worktree>/target cargo test --test mcp_gated` → EXIT=101, `error[E0432]: unresolved import nervature::mcp_gated` (log `/tmp/opencode/mcp-p2-red.log`).
+- [done] Step 3: GREEN — `src/mcp_gated.rs` (`GateTransport` injetavel, padrao recusado, env `NERV_MCP_ENABLE_WRITE_ACTIONS=1` + `confirm=true`, dry-run sem envio) + 1 linha `pub mod mcp_gated;` em `src/lib.rs` (registrado no spec). Medido: `cargo test --test mcp_gated` → `9 passed; 0 failed`, EXIT=0 (antes e depois do rustfmt).
+- [done] Step 4: suite completa 1 passada + fmt dos paths tocados + `git diff --check`; reviewer separado read-only em uma passada, veredito por item com `arquivo:linha`; corrigir lista e re-review.
+  - [x] Suite medicao 1: `cargo test --no-fail-fast` → 1035 passed / 1 failed, EXIT=101; falha unica `pipeline_worker::failed_stage_retries_until_success_and_records_every_attempt` ("timeout waiting for first failed attempt", `tests/pipeline_worker.rs:252`), alvo que nao importa `mcp_gated` (grep = 0). Mesmo teste isolado → 1/0 EXIT=0; alvo `pipeline_worker` inteiro isolado → 20/0 EXIT=0.
+  - [x] Suite medicao 2 (repeticao): `cargo test --no-fail-fast` → **1036 passed / 0 failed**, EXIT=0 (log `/tmp/opencode/mcp-p2-full2.log`). Flake da medicao 1 nao reproduziu; registrado como flake sob carga paralela, nao como regressao deste modulo.
+  - [x] fmt: `rustfmt --edition 2021 src/mcp_gated.rs tests/mcp_gated.rs` EXIT=0; `git diff --check` EXIT=0. Paths tocados: `src/mcp_gated.rs`, `tests/mcp_gated.rs`, `src/lib.rs` (+1 linha), `spec/nerv-mcp-p2.md`, esta secao — nenhum path da ban-list.
+  - [done] Reviewer rodada 1 (subagente separado read-only): **FAIL 7/8** — itens 1,2,4,5,6,7,8 PASS com `arquivo:linha`; item 3 FAIL so de teste (codigo correto por inspecao): matriz nao instanciava slug com espaco/>64, command vazio/`/` isolados nem reject id=0. Correcao so de teste aplicada (5 casos novos no vetor invalido + `src/main.rs:547` na linha do grep de deploy no spec); rerodado `cargo test --test mcp_gated` → `9 passed; 0 failed`, EXIT=0.
+  - [done] Re-review (subagente separado read-only, segunda sessao): **PASS 8/8** — item 3 fechado citando os 5 casos em `tests/mcp_gated.rs:288,292,300,311,316` e o loop `InvalidArgument`+0 envios em `:339-348`; focado rerodado pelo reviewer `9 passed; 0 failed`, EXIT=0; fmt e `git diff --check` EXIT=0; ban-list limpa.
+- [done] Step 5: relatorio ao manager enviado pelo canal (tabela, matriz, arquivos, comandos com EXIT, veredito do reviewer, ponto de integracao no binario) + status do run atualizado; sem commit/push/merge (HEAD segue na base `19b6c04`, mudancas na worktree para decisao do operador).
+- [done] Step 6 (fila nova do manager, id 35): nota de integracao final anexada ao `spec/nerv-mcp-p2.md` (dispatch exato no `call_tool`/`handle_request` do P1, mapeamento `GateError::code()` -> `ToolError`, lista das 10 tools novas e regras anti-bypass do gate; leitura somente do binario P1, nenhum path da ban-list tocado) e commit LOCAL com paths explicitos `feat(mcp): ...`, sem push/merge. SHA e `git show --stat` reportados ao manager na mesma entrega.
