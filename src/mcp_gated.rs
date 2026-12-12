@@ -1,0 +1,447 @@
+//! Gated write actions for the Nervature MCP server (P2).
+//!
+//! Every action in this module is refused by default. An action is sent to
+//! the hub only when BOTH conditions hold:
+//!
+//! 1. the process environment carries `NERV_MCP_ENABLE_WRITE_ACTIONS=1`
+//!     (exactly `"1"`; see [`GatePolicy::from_env_value`]), and
+//! 2. the caller passes `confirm: true` for that specific call.
+//!
+//! `dry_run: true` short-circuits before the gate: it returns the plan
+//! ([`PlannedRequest`]) and never touches the transport, even when both
+//! conditions above hold. Validation always runs first, so an invalid
+//! action is an error in every mode and also sends nothing.
+//!
+//! The hub surface mapped here was discovered in the hub code itself:
+//! pipeline trigger/approve/reject (`src/api_pipelines.rs`), config
+//! apply/plan/rollback/sync (`src/api.rs`), the executor `POST /run`
+//! (`src/api.rs`, `src/destinations/command.rs`) and the nginx plugin apply
+//! (`src/nginx_plugin.rs`, whose recreate goes through
+//! `crate::docker_plugin::DockerControl`). There is no distinct deploy
+//! endpoint in the hub — a deploy is a pipeline — so `pipeline.deploy`
+//! plans to the same trigger route with its own action name. There is also
+//! no HTTP route for a generic docker restart/recreate; that stays blocked
+//! (see `spec/nerv-mcp-p2.md`).
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+use serde_json::{json, Value};
+
+use crate::routes::{comando_valido, slug_valido};
+
+/// Environment variable that enables write actions. Only the exact value
+/// `"1"` enables them.
+pub const WRITE_ACTIONS_ENV: &str = "NERV_MCP_ENABLE_WRITE_ACTIONS";
+
+/// One gated write action, mapped 1:1 to a real hub route.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GatedAction {
+    /// `POST /pipelines/{slug}/run`
+    PipelineTrigger { slug: String, input: Value },
+    /// Same route as the trigger; deploys are pipelines in the hub.
+    PipelineDeploy { slug: String, input: Value },
+    /// `POST /pipeline-runs/{id}/approve`
+    PipelineApprove { run_id: i64 },
+    /// `POST /pipeline-runs/{id}/reject`
+    PipelineReject { run_id: i64 },
+    /// `POST /config/apply`
+    ConfigApply {
+        namespace: String,
+        config: String,
+        prune: bool,
+    },
+    /// `POST /config/plan` (the hub always plans as dry-run)
+    ConfigPlan { namespace: String, config: String },
+    /// `POST /config/rollback`
+    ConfigRollback { namespace: String },
+    /// `POST /config/sync/github` (payload is the hub webhook shape)
+    ConfigSyncGithub { payload: Value },
+    /// `POST /run` — docker ops through the hub executor mechanism: a bare
+    /// command name (never a shell string) run in the disposable container.
+    ExecutorRun {
+        command: String,
+        event: Value,
+        timeout_ms: Option<u64>,
+    },
+    /// `POST /nginx/apply` — the only HTTP surface that reaches a docker
+    /// recreate (inside the nginx plugin, host-docker mode only).
+    NginxApply { peer: Option<String> },
+}
+
+impl GatedAction {
+    /// Stable MCP-facing action name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::PipelineTrigger { .. } => "pipeline.trigger",
+            Self::PipelineDeploy { .. } => "pipeline.deploy",
+            Self::PipelineApprove { .. } => "pipeline.approve",
+            Self::PipelineReject { .. } => "pipeline.reject",
+            Self::ConfigApply { .. } => "config.apply",
+            Self::ConfigPlan { .. } => "config.plan",
+            Self::ConfigRollback { .. } => "config.rollback",
+            Self::ConfigSyncGithub { .. } => "config.sync_github",
+            Self::ExecutorRun { .. } => "executor.run",
+            Self::NginxApply { .. } => "docker.nginx_apply",
+        }
+    }
+}
+
+/// A fully-formed hub request that has not been sent yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedRequest {
+    pub action: &'static str,
+    pub method: &'static str,
+    pub path: String,
+    pub body: Value,
+}
+
+/// Response returned by a [`GateTransport`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransportResponse {
+    pub status: u16,
+    pub body: Value,
+}
+
+/// Boxed future returned by [`GateTransport::send`] (keeps the trait
+/// dyn-compatible without any new dependency).
+pub type GateFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<TransportResponse, String>> + Send + 'a>>;
+
+/// Injectable transport: production uses [`HttpGateTransport`], tests use a
+/// recording fake. The gate logic never builds HTTP itself.
+pub trait GateTransport: Send + Sync {
+    fn send<'a>(&'a self, request: &'a PlannedRequest) -> GateFuture<'a>;
+}
+
+/// Real transport over `reqwest`. The token, when configured, travels only
+/// in the `x-mesh-token` header — never in the URL and never in logs.
+pub struct HttpGateTransport {
+    base_url: String,
+    token: Option<String>,
+    client: reqwest::Client,
+}
+
+impl HttpGateTransport {
+    pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        Self {
+            base_url,
+            token,
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+impl GateTransport for HttpGateTransport {
+    fn send<'a>(&'a self, request: &'a PlannedRequest) -> GateFuture<'a> {
+        Box::pin(async move {
+            let url = format!("{}{}", self.base_url, request.path);
+            let mut builder = self
+                .client
+                .request(reqwest::Method::POST, &url)
+                .json(&request.body);
+            if let Some(token) = &self.token {
+                builder = builder.header("x-mesh-token", token);
+            }
+            let response = builder.send().await.map_err(|e| e.to_string())?;
+            let status = response.status().as_u16();
+            let text = response.text().await.map_err(|e| e.to_string())?;
+            let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+            Ok(TransportResponse { status, body })
+        })
+    }
+}
+
+/// Whether write actions are enabled for this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatePolicy {
+    pub write_actions_enabled: bool,
+}
+
+impl GatePolicy {
+    pub fn new(write_actions_enabled: bool) -> Self {
+        Self {
+            write_actions_enabled,
+        }
+    }
+
+    /// Only the exact value `"1"` enables write actions.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        Self::new(matches!(value, Some("1")))
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_env_value(std::env::var(WRITE_ACTIONS_ENV).ok().as_deref())
+    }
+}
+
+/// One call to [`execute`]: the action plus its two per-call switches.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GatedCall {
+    pub action: GatedAction,
+    pub confirm: bool,
+    pub dry_run: bool,
+}
+
+/// Outcome of a call that was allowed to proceed (or was only planned).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GatedOutcome {
+    /// Dry-run: the plan that would have been sent. Nothing was sent.
+    DryRun(PlannedRequest),
+    /// Sent exactly once; the hub answered 2xx.
+    Executed {
+        status: u16,
+        body: Value,
+        request: PlannedRequest,
+    },
+}
+
+/// Explicit refusal/failure codes. Every variant is loud: nothing in this
+/// module fails silently or sends on a refusal path.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GateError {
+    InvalidArgument(String),
+    WriteActionsDisabled,
+    ConfirmRequired,
+    HubRejected { status: u16, body: Value },
+    Transport(String),
+}
+
+impl GateError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidArgument(_) => "invalid_argument",
+            Self::WriteActionsDisabled => "write_actions_disabled",
+            Self::ConfirmRequired => "confirm_required",
+            Self::HubRejected { .. } => "hub_rejected",
+            Self::Transport(_) => "transport_error",
+        }
+    }
+}
+
+impl fmt::Display for GateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidArgument(msg) => write!(f, "invalid_argument: {msg}"),
+            Self::WriteActionsDisabled => write!(
+                f,
+                "write_actions_disabled: set {WRITE_ACTIONS_ENV}=1 to enable write actions"
+            ),
+            Self::ConfirmRequired => {
+                write!(f, "confirm_required: this action requires confirm=true")
+            }
+            Self::HubRejected { status, body } => {
+                write!(f, "hub_rejected (status {status}): {body}")
+            }
+            Self::Transport(msg) => write!(f, "transport_error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for GateError {}
+
+fn invalid(message: impl Into<String>) -> GateError {
+    GateError::InvalidArgument(message.into())
+}
+
+fn require_slug(slug: &str) -> Result<(), GateError> {
+    // Single canonical slug rule, owned by `routes`.
+    if slug_valido(slug) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "invalid slug {slug:?}: use ^[a-z0-9][a-z0-9-]{{0,63}}$"
+        )))
+    }
+}
+
+fn require_non_empty(field: &str, value: &str) -> Result<(), GateError> {
+    if value.trim().is_empty() {
+        Err(invalid(format!("{field} is required")))
+    } else {
+        Ok(())
+    }
+}
+
+fn pipeline_body(input: &Value) -> Result<Value, GateError> {
+    // The hub trigger accepts an empty body (null input) or a JSON object.
+    match input {
+        Value::Null => Ok(json!({})),
+        Value::Object(_) => Ok(input.clone()),
+        _ => Err(invalid("pipeline input must be a JSON object or null")),
+    }
+}
+
+/// Build (and validate) the hub request for `action` without sending it.
+pub fn plan(action: &GatedAction) -> Result<PlannedRequest, GateError> {
+    let planned = |method, path, body| PlannedRequest {
+        action: action.name(),
+        method,
+        path,
+        body,
+    };
+    match action {
+        GatedAction::PipelineTrigger { slug, input } => {
+            require_slug(slug)?;
+            Ok(planned(
+                "POST",
+                format!("/pipelines/{slug}/run"),
+                pipeline_body(input)?,
+            ))
+        }
+        GatedAction::PipelineDeploy { slug, input } => {
+            require_slug(slug)?;
+            Ok(planned(
+                "POST",
+                format!("/pipelines/{slug}/run"),
+                pipeline_body(input)?,
+            ))
+        }
+        GatedAction::PipelineApprove { run_id } => {
+            if *run_id <= 0 {
+                return Err(invalid("run_id must be positive"));
+            }
+            Ok(planned(
+                "POST",
+                format!("/pipeline-runs/{run_id}/approve"),
+                json!({}),
+            ))
+        }
+        GatedAction::PipelineReject { run_id } => {
+            if *run_id <= 0 {
+                return Err(invalid("run_id must be positive"));
+            }
+            Ok(planned(
+                "POST",
+                format!("/pipeline-runs/{run_id}/reject"),
+                json!({}),
+            ))
+        }
+        GatedAction::ConfigApply {
+            namespace,
+            config,
+            prune,
+        } => {
+            require_non_empty("namespace", namespace)?;
+            require_non_empty("config", config)?;
+            Ok(planned(
+                "POST",
+                "/config/apply".to_string(),
+                json!({
+                    "namespace": namespace,
+                    "config": config,
+                    "dry_run": false,
+                    "prune": prune,
+                }),
+            ))
+        }
+        GatedAction::ConfigPlan { namespace, config } => {
+            require_non_empty("namespace", namespace)?;
+            require_non_empty("config", config)?;
+            Ok(planned(
+                "POST",
+                "/config/plan".to_string(),
+                json!({ "namespace": namespace, "config": config }),
+            ))
+        }
+        GatedAction::ConfigRollback { namespace } => {
+            require_non_empty("namespace", namespace)?;
+            Ok(planned(
+                "POST",
+                "/config/rollback".to_string(),
+                json!({ "namespace": namespace }),
+            ))
+        }
+        GatedAction::ConfigSyncGithub { payload } => {
+            if !payload.is_object() {
+                return Err(invalid("payload must be a JSON object"));
+            }
+            Ok(planned(
+                "POST",
+                "/config/sync/github".to_string(),
+                payload.clone(),
+            ))
+        }
+        GatedAction::ExecutorRun {
+            command,
+            event,
+            timeout_ms,
+        } => {
+            // Single canonical command rule, owned by `routes` and shared
+            // with the hub's POST /run validation.
+            if !comando_valido(command) {
+                return Err(invalid(format!(
+                    "invalid command {command:?}: use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$"
+                )));
+            }
+            if !event.is_object() {
+                return Err(invalid("event must be a JSON object"));
+            }
+            if matches!(timeout_ms, Some(0)) {
+                return Err(invalid("timeout_ms must be positive"));
+            }
+            let mut body = json!({ "command": command, "event": event });
+            if let Some(timeout) = timeout_ms {
+                body["timeout_ms"] = json!(timeout);
+            }
+            Ok(planned("POST", "/run".to_string(), body))
+        }
+        GatedAction::NginxApply { peer } => {
+            let body = match peer {
+                Some(peer) => {
+                    require_non_empty("peer", peer)?;
+                    json!({ "peer": peer })
+                }
+                None => json!({}),
+            };
+            Ok(planned("POST", "/nginx/apply".to_string(), body))
+        }
+    }
+}
+
+/// Execute one gated call. Order is part of the contract:
+///
+/// 1. validate + plan (invalid input never reaches the transport);
+/// 2. dry-run returns the plan (never reaches the transport);
+/// 3. the gate refuses without env or without `confirm` (never reaches
+///    the transport);
+/// 4. otherwise exactly one transport send happens.
+pub async fn execute(
+    policy: &GatePolicy,
+    transport: &dyn GateTransport,
+    call: GatedCall,
+) -> Result<GatedOutcome, GateError> {
+    let planned = plan(&call.action)?;
+
+    if call.dry_run {
+        return Ok(GatedOutcome::DryRun(planned));
+    }
+    if !policy.write_actions_enabled {
+        return Err(GateError::WriteActionsDisabled);
+    }
+    if !call.confirm {
+        return Err(GateError::ConfirmRequired);
+    }
+
+    let response = transport
+        .send(&planned)
+        .await
+        .map_err(GateError::Transport)?;
+    if (200..300).contains(&response.status) {
+        Ok(GatedOutcome::Executed {
+            status: response.status,
+            body: response.body,
+            request: planned,
+        })
+    } else {
+        Err(GateError::HubRejected {
+            status: response.status,
+            body: response.body,
+        })
+    }
+}

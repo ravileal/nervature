@@ -856,3 +856,57 @@ TF. [done] Três findings Important + minor de artifact; sem merge/push/deploy.
 - [done] F2.4: cargo test dirigido + suite Rust uma passada, typecheck/test/build do front, print aggregated-flame.png
 - [done] F2.5: commit seguinte na feat/hub-trace-waterfall-flame (sem push/merge) e relatorio ao manager
 - [done] F2.6 (ajuste R35/operador): layout icicle por bandas de profundidade (raiz 100% no topo, filhos particionando a largura do pai pelo value_ns) com TDD de particao e print novo aggregated-flame.png
+
+## nerv-mcp P1 — servidor MCP stdio read-only (executor-1, branch `feat/nerv-mcp-p1`, base `19b6c04`)
+
+Spec: `spec/nerv-mcp-p1.md`. Sem push/merge sem ok do operador.
+
+- [done] Step 0: discovery dos endpoints reais no HEAD base (`/health`, `GET /pipelines[/{slug}]`, `GET /trace?ancora=`, `GET /trace/flame`, `GET /trace/{id}/spans`; skills sem endpoint no hub -> fallback RO) e tabela tool->endpoint na spec.
+- [done] Step 1: RED medido de `tests/mcp_hub.rs` — `cargo test --test mcp_hub` → EXIT=101, 2 erros de compilação (`could not find mcp_hub in nervature` + `CARGO_BIN_EXE_nerv_mcp not defined`), log `/tmp/opencode/mcp-p1-red.log`. Implementação ainda inexistente.
+- [done] Step 2: GREEN — `cargo test --test mcp_hub` → 12 passed / 0 failed, EXIT=0 (log `/tmp/opencode/mcp-p1-green1.log`); suíte completa `cargo test --no-fail-fast` → 1039 passed / 0 failed em 91 alvos, EXIT=0 (log `/tmp/opencode/mcp-p1-full1.log`); `rustfmt --check` nos 3 arquivos novos EXIT=0 e `git diff --check` EXIT=0 (diffs de fmt pré-existentes do crate fora dos paths novos não tocados).
+- [done] Step 3: reviewer separado read-only — passada 1 APROVADO A1-A12 sem bloqueantes (3 minors: cobertura de slug especial/window inválido, chave extra `"hub"` no erro, comentário/código morto no teste stdio); minors corrigidos pelo executor (focado re-medido 12/0 EXIT=0) e re-review APROVADO com medição própria 12/0 EXIT=0, sem regressão A1-A12. Logs `/tmp/opencode/mcp-p1-reviewer1.log` e `/tmp/opencode/mcp-p1-reviewer2.log`.
+- [done] Step 4: suíte final sobre o código definitivo `cargo test --no-fail-fast` → 1039 passed / 0 failed em 91 alvos, EXIT=0 (log `/tmp/opencode/mcp-p1-full3.log`); uma corrida intermediária teve 1 flake alheio já conhecido (`agent_chat_binary_flags::env_only_retention_reaches_the_spawned_loop`, timeout de 3 s sob carga; isolado 3/3 EXIT=0, arquivo fora do diff). Commit local com paths explícitos neste commit (sem push/merge); relatório ao manager no canal `nerv-mcp`.
+---
+
+# Nerv MCP P2 — gated actions (executor-2-nerv-mcp, branch `feat/nerv-mcp-p2`, base `19b6c04fba8d0a519bb10bc3b4790ec85e2508aa`)
+
+Spec: `spec/nerv-mcp-p2.md`. Worktree `~/projects/.worktrees/nervature-mcp-p2` criada do HEAD (arvore principal suja intocada).
+BAN-LIST: `src/bin/nerv_mcp.rs`, `src/mcp_hub.rs`, `Cargo.toml`, push/merge, producao, anime2, `/opt/stacks`, hub 8097.
+Tabela acao->endpoint real descoberta em `api_pipelines.rs`/`api.rs`/`nginx_plugin.rs`/`docker_plugin.rs` e registrada no spec (inclui BLOCKED nomeado: restart docker generico sem endpoint HTTP; deploy sem endpoint distinto).
+
+- [done] Step 1: discovery dos endpoints/comandos reais + tabela no spec; spec e esta secao criados antes de tocar codigo.
+- [done] Step 2: RED — `tests/mcp_gated.rs` com matriz de gate (sem env/sem confirm/com ambos/dry-run) + validacao + plano por acao. Medido antes da implementacao: `CARGO_TARGET_DIR=<worktree>/target cargo test --test mcp_gated` → EXIT=101, `error[E0432]: unresolved import nervature::mcp_gated` (log `/tmp/opencode/mcp-p2-red.log`).
+- [done] Step 3: GREEN — `src/mcp_gated.rs` (`GateTransport` injetavel, padrao recusado, env `NERV_MCP_ENABLE_WRITE_ACTIONS=1` + `confirm=true`, dry-run sem envio) + 1 linha `pub mod mcp_gated;` em `src/lib.rs` (registrado no spec). Medido: `cargo test --test mcp_gated` → `9 passed; 0 failed`, EXIT=0 (antes e depois do rustfmt).
+- [done] Step 4: suite completa 1 passada + fmt dos paths tocados + `git diff --check`; reviewer separado read-only em uma passada, veredito por item com `arquivo:linha`; corrigir lista e re-review.
+  - [x] Suite medicao 1: `cargo test --no-fail-fast` → 1035 passed / 1 failed, EXIT=101; falha unica `pipeline_worker::failed_stage_retries_until_success_and_records_every_attempt` ("timeout waiting for first failed attempt", `tests/pipeline_worker.rs:252`), alvo que nao importa `mcp_gated` (grep = 0). Mesmo teste isolado → 1/0 EXIT=0; alvo `pipeline_worker` inteiro isolado → 20/0 EXIT=0.
+  - [x] Suite medicao 2 (repeticao): `cargo test --no-fail-fast` → **1036 passed / 0 failed**, EXIT=0 (log `/tmp/opencode/mcp-p2-full2.log`). Flake da medicao 1 nao reproduziu; registrado como flake sob carga paralela, nao como regressao deste modulo.
+  - [x] fmt: `rustfmt --edition 2021 src/mcp_gated.rs tests/mcp_gated.rs` EXIT=0; `git diff --check` EXIT=0. Paths tocados: `src/mcp_gated.rs`, `tests/mcp_gated.rs`, `src/lib.rs` (+1 linha), `spec/nerv-mcp-p2.md`, esta secao — nenhum path da ban-list.
+  - [done] Reviewer rodada 1 (subagente separado read-only): **FAIL 7/8** — itens 1,2,4,5,6,7,8 PASS com `arquivo:linha`; item 3 FAIL so de teste (codigo correto por inspecao): matriz nao instanciava slug com espaco/>64, command vazio/`/` isolados nem reject id=0. Correcao so de teste aplicada (5 casos novos no vetor invalido + `src/main.rs:547` na linha do grep de deploy no spec); rerodado `cargo test --test mcp_gated` → `9 passed; 0 failed`, EXIT=0.
+  - [done] Re-review (subagente separado read-only, segunda sessao): **PASS 8/8** — item 3 fechado citando os 5 casos em `tests/mcp_gated.rs:288,292,300,311,316` e o loop `InvalidArgument`+0 envios em `:339-348`; focado rerodado pelo reviewer `9 passed; 0 failed`, EXIT=0; fmt e `git diff --check` EXIT=0; ban-list limpa.
+- [done] Step 5: relatorio ao manager enviado pelo canal (tabela, matriz, arquivos, comandos com EXIT, veredito do reviewer, ponto de integracao no binario) + status do run atualizado; sem commit/push/merge (HEAD segue na base `19b6c04`, mudancas na worktree para decisao do operador).
+- [done] Step 6 (fila nova do manager, id 35): nota de integracao final anexada ao `spec/nerv-mcp-p2.md` (dispatch exato no `call_tool`/`handle_request` do P1, mapeamento `GateError::code()` -> `ToolError`, lista das 10 tools novas e regras anti-bypass do gate; leitura somente do binario P1, nenhum path da ban-list tocado) e commit LOCAL com paths explicitos `feat(mcp): ...`, sem push/merge. SHA e `git show --stat` reportados ao manager na mesma entrega.
+
+---
+
+# Nerv MCP — skill de contexto do Hub via MCP (executor-2-nerv-mcp2, branch `feat/nerv-mcp-hub-skill`, base `65b7353`)
+
+Spec: `spec/nerv-mcp-hub-skill.md`. Worktree `~/projects/.worktrees/nervature-mcp-hub-skill`.
+Padrao reutilizado: tools `skills.list`/`skills.get` do P1 (fallback filesystem) + modulo puro no corte do P2 (`mcp_gated`); skill `nervature-hub-context` embutida (`source=mcp_embedded`), integracao no binario documentada no spec para a F1. BAN-LIST: `src/mcp_hub.rs`, `src/bin/nerv_mcp.rs`, `src/mcp_gated.rs`, `Cargo.toml`, `~/.config/opencode/skills/`, push/merge em develop ate ok final do operador.
+
+- [done] Step 1: spec + esta secao + testes RED (`tests/mcp_hub_skill.rs`: lista, serve exato com ancoras factuais, traversal, desconhecido, sem segredo, determinismo antes/durante/depois); RED medido antes do GREEN: `cargo test --test mcp_hub_skill` -> EXIT=101, `error[E0432]: unresolved import nervature::mcp_hub_skill` (log `/tmp/opencode/mcp-hub-skill-red.log`).
+- [done] Step 2: GREEN — `skills/nervature-hub-context/SKILL.md` (contexto factual: papeis, `nrv chat announce/send/wait` com cursor, token via variavel, `status.md`, proibicoes) + `src/mcp_hub_skill.rs` + 1 linha `pub mod mcp_hub_skill;` em `src/lib.rs`. Medido: `cargo test --test mcp_hub_skill` -> `4 passed; 0 failed`, EXIT=0 (log `/tmp/opencode/mcp-hub-skill-green.log`).
+- [done] Step 3: suite completa 1 passada `cargo test --no-fail-fast` -> 1040 passed / 0 failed, EXIT=0 (log `/tmp/opencode/mcp-hub-skill-full.log`; soma coerente: 1036 da base P2 + 4 novos); rustfmt `--check` nos paths tocados EXIT=0; `git diff --check` EXIT=0. Paths tocados: `src/mcp_hub_skill.rs`, `tests/mcp_hub_skill.rs`, `skills/nervature-hub-context/SKILL.md`, `spec/nerv-mcp-hub-skill.md`, `src/lib.rs` (+1 linha), esta secao — nenhum path da ban-list, nenhum segredo no diff.
+- [pending] Step 4: reviewer separado read-only (1 passada, veredito por item `arquivo:linha`); corrigir lista e re-review. Pendente de dispatch pelo manager apos este contrato (nao declarado concluido sem o reviewer).
+- [pending] Step 5: contrato ao manager pelo `nrv chat send` (branch/worktree, arquivos, como o MCP serve, comandos com resultados, pendencias) + `status.md` do run; sem push/merge ate ok final do operador.
+
+---
+
+# Nerv MCP — integracao local P1+P2+hub-skill e wiring (executor-1-nerv-mcp2, Frente 1, run nerv-mcp2)
+
+Spec: `spec/nerv-mcp-integration.md`. Branch `feat/nerv-mcp-integration`, worktree `~/projects/.worktrees/nervature-mcp-integration`. Sem push/merge em develop ate ok final do operador.
+
+- [done] Step 1: merges locais — P2 sobre P1 (`a23421b`, conflitos so em `src/lib.rs`/`TODO.md`, resolvidos preservando os dois lados) e hub-skill sobre o integrado (`ef3060e`, conflito so em `src/lib.rs`, tres linhas de modulo).
+- [done] Step 2: RED em `tests/mcp_integration.rs` medido antes do wiring: `cargo test --test mcp_integration` -> EXIT=101, 0 passed / 5 failed (log `/tmp/opencode/mcp-int-red.log`): `unknown_tool` nas gated, `filesystem_fallback` vencendo a embutida no `skills.get`, lista sem a embutida. Correcao pos-RED no harness de teste: lock da env recupera de poison (sem mudar assercoes).
+- [done] Step 3: GREEN do wiring em `src/mcp_hub.rs` (`gated_call` unico via `mcp_gated::execute` + 10 arms sem validacao duplicada, extracao `run_id`/`timeout_ms` no binario, `tools/list` gated so com `NERV_MCP_ENABLE_WRITE_ACTIONS=1`, instrucoes do `initialize` atualizadas, `skills.get` embutido com precedencia e `skills.list` composta com campo aditivo `embedded_skills`) + cabeca do binario e expectativa composta em `tests/mcp_hub.rs`. Focados: `mcp_gated` 9/0, `mcp_hub` 12/0, `mcp_hub_skill` 4/0, `mcp_integration` 5/0 (EXIT=0, log `/tmp/opencode/mcp-int-focused.log`).
+- [done] Step 4: suite completa 1 passada `cargo test --no-fail-fast` -> EXIT=0, 1057 passed / 0 failed em 94 blocos `test result: ok` (log `/tmp/opencode/mcp-int-full.log`); `rustfmt --check` nos paths tocados EXIT=0; `git diff --check` EXIT=0; grep de segredo no diff sem match. Commits locais: merges `a23421b` (P2) e `ef3060e` (hub-skill) + wiring neste commit, paths explicitos, sem push/merge em develop.
+- [pending] Step 5: contrato ao manager pelo canal (branch, commits, conflitos, comandos com resultados, arquivos, pendencias incl. reviewer separado a despachar e reviewer da F2 apos este contrato); sem push/merge em develop.
