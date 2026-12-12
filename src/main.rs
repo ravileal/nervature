@@ -77,7 +77,7 @@ struct Args {
     backup_keep: usize,
 
     /// Socket of the Docker for the deliveries by command
-    #[arg(long, default_value = "/var/run/docker.sock")]
+    #[arg(long, default_value_t = nervature::platform::docker_socket_default())]
     docker_socket: String,
 
     /// Habilita o plugin Nginx no modo `host-docker` (render + escrita do conf + recreate via

@@ -42,5 +42,14 @@ pub trait NetworkAdapter: Send + Sync {
 /// Builds de teste usam o fake (Task 2); metaforas fora de linux/macos tambem.
 #[cfg(all(target_os = "linux", not(test)))]
 pub type PlatformAdapter = crate::platform_linux::LinuxAdapter;
+#[cfg(all(target_os = "macos", not(test)))]
+pub type PlatformAdapter = crate::platform_macos::MacAdapter;
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 pub type PlatformAdapter = crate::platform_fake::FakeAdapter;
+
+/// Default de `--docker-socket` do SO corrente, para o ponto de definicao
+/// da flag no clap (que nao enxerga a constante associada sem o trait em
+/// escopo). Valor explicito da flag sempre vence, em qualquer plataforma.
+pub fn docker_socket_default() -> String {
+    PlatformAdapter::DEFAULT_DOCKER_SOCKET.to_string()
+}
