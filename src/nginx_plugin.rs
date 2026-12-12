@@ -135,8 +135,10 @@ impl NginxRuntime {
 
     /// Reaplica **somente se o bloco mudou** em relação à cópia corrente.
     ///
-    /// `Ok(false)` = nada a fazer (reload idêntico não derruba nginx). `Ok(true)` = aplicou (ou,
-    /// em modo sem dono de escrita, só trocou a cópia em memória). `Err` = render/apply falhou;
+    /// `Ok(false)` = nada a aplicar: bloco idêntico, ou `remote-nerv`, cujo bloco só registra o
+    /// destino das chamadas futuras (o reload não envia config ao hub remoto; o `peer` continua
+    /// viajando na própria chamada `/nginx/*`). `Ok(true)` = reaplicou o conf (ou, em `container`,
+    /// só trocou a cópia em memória, já que o `setup.sh` é o dono). `Err` = render/apply falhou;
     /// a cópia anterior é preservada para `/nginx/status` refletir o que está no disco.
     pub async fn apply_if_changed(&self, config: &NginxConfig) -> Result<bool, String> {
         let current = self.config();
@@ -154,6 +156,11 @@ impl NginxRuntime {
         // Sem dono de escrita (`container`/`remote-nerv`) não há conf a reescrever, mas a cópia
         // nova alimenta `/nginx/status` e `/nginx/plan`.
         self.replace_config(config.clone());
+        if config.mode == NginxMode::RemoteNerv {
+            // O reload não aplica config no hub remoto: só o destino das próximas chamadas muda,
+            // então o report é `unchanged` (nunca `applied`, que prometeria um apply inexistente).
+            return Ok(false);
+        }
         Ok(true)
     }
 

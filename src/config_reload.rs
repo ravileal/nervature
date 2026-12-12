@@ -86,6 +86,7 @@ where
 
     // A plugin-only file (mdns/nginx) declares no topology: provisioning it would be a no-op, so
     // it is reported as unchanged instead of touching the DB.
+    let mut db_apply_failed = false;
     if config.has_declarative_section() {
         // Dry-run first: `validate()` does not catch duplicate activity slugs nor outputs that
         // only fail against the DB, and the real apply would already have created topics.
@@ -106,7 +107,10 @@ where
                 // After the DB is committed: wake the subscriber cache on its next tick.
                 state.sinalizar_recarga();
             }
-            Err(_) => report.failed.push("db".to_string()),
+            Err(_) => {
+                report.failed.push("db".to_string());
+                db_apply_failed = true;
+            }
         }
     } else {
         report.unchanged.push("db".to_string());
@@ -116,23 +120,29 @@ where
     // so a service added by the file would have no gate and a removed one would stay active.
     // Reconcile runs after the apply (the manager upserts the same rows with its runtime state)
     // and a failure is reported on the same `db` section, exactly once.
-    if let Some(ephemeral) = state.ephemeral.as_ref() {
-        match ephemeral
-            .reconcile_replacing(&config.ephemeral_services)
-            .await
-        {
-            Ok(disabled) if disabled > 0 => {
-                // Services left the file: the in-memory/DB state changed even when the file
-                // declared no topology at all, so `db` is an applied section.
-                report.unchanged.retain(|item| item != "db");
-                if !report.applied.iter().any(|item| item == "db") {
-                    report.applied.push("db".to_string());
+    //
+    // A failed apply skips the reconcile: the DB is the source of truth and half-applied, so
+    // touching the runtime would mutate state behind a `failed` section (and the disabled count
+    // would wrongly promote `db` to `applied`).
+    if !db_apply_failed {
+        if let Some(ephemeral) = state.ephemeral.as_ref() {
+            match ephemeral
+                .reconcile_replacing(&config.ephemeral_services)
+                .await
+            {
+                Ok(disabled) if disabled > 0 => {
+                    // Services left the file: the in-memory/DB state changed even when the file
+                    // declared no topology at all, so `db` is an applied section.
+                    report.unchanged.retain(|item| item != "db");
+                    if !report.applied.iter().any(|item| item == "db") {
+                        report.applied.push("db".to_string());
+                    }
                 }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(error = %err, "ephemeral reconcile on config reload failed");
-                mark_failed(&mut report, "db");
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "ephemeral reconcile on config reload failed");
+                    mark_failed(&mut report, "db");
+                }
             }
         }
     }
@@ -159,7 +169,7 @@ where
             .map(|legacy| legacy.manager.state() != crate::mdns::State::Active)
             .unwrap_or(false);
     if previous_mdns != config.mdns || has_manager != config.mdns.enabled || legacy_pending {
-        if apply_mdns(state, &config.mdns) {
+        if apply_mdns(state, &config.mdns, &previous_mdns) {
             report.applied.push("mdns".to_string());
             // The route `/mdns/address` reads the domain from this slot: keep it in sync.
             if let Ok(mut slot) = state.mdns_config.write() {
@@ -235,7 +245,11 @@ fn mark_failed(report: &mut ReloadReport, section: &str) {
 /// Ownership is a single decision: while `enabled`, the managed manager owns the records (the
 /// legacy flags are withdrawn the first time it takes over); when `enabled` turns off, the
 /// managed manager is withdrawn and the legacy publisher captured at boot resumes, if any.
-fn apply_mdns(state: &AppState, cfg: &MdnsConfig) -> bool {
+///
+/// `previous` is the last block that was successfully applied (the runtime copy that feeds
+/// `/mdns/address`). A transient reconcile failure republishes it before falling back to the
+/// legacy publisher: a failed reload must not leave every name offline until the next one.
+fn apply_mdns(state: &AppState, cfg: &MdnsConfig, previous: &MdnsConfig) -> bool {
     let legacy = state.legacy_mdns.read().ok().and_then(|slot| slot.clone());
 
     if !cfg.enabled {
@@ -274,13 +288,32 @@ fn apply_mdns(state: &AppState, cfg: &MdnsConfig) -> bool {
 
     if let Err(err) = manager.reconcile_addresses(cfg) {
         tracing::warn!(error = err.message(), "mdns reconcile on reload failed");
-        if !created {
-            // A failed manager is dropped so the next reload retries with a clean one.
-            if let Ok(mut slot) = state.mdns.write() {
-                let _ = slot.take();
+        // Transient failure: the backend already dropped the partial publishers and the manager
+        // is terminal `Failed`. Reset and republish the last valid block in place, so names stay
+        // resolvable while the section is reported as failed.
+        if previous.enabled {
+            match manager.restore_after_failure(previous) {
+                Ok(()) => {
+                    if created {
+                        if let Ok(mut slot) = state.mdns.write() {
+                            *slot = Some(manager.clone());
+                        }
+                    }
+                    return false;
+                }
+                Err(rollback) => {
+                    tracing::warn!(
+                        error = rollback.message(),
+                        "mdns rollback to the last valid state failed"
+                    );
+                }
             }
         }
-        // The managed publisher never came up: hand mDNS back instead of leaving the host
+        // Not restored: drop the failed manager so the next reload retries with a clean one.
+        if let Ok(mut slot) = state.mdns.write() {
+            let _ = slot.take();
+        }
+        // Worst case, hand mDNS back to the legacy publisher instead of leaving the host
         // with no publisher at all (the section is still reported as failed).
         if let Some(legacy) = &legacy {
             if let Err(rollback) = resume_legacy(legacy) {

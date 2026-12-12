@@ -35,6 +35,7 @@ struct AddressFake {
     srv: Arc<Mutex<Vec<(String, u16)>>>,
     srv_attempts: Arc<Mutex<usize>>,
     srv_fail: Arc<std::sync::atomic::AtomicBool>,
+    fail_publishes: Arc<Mutex<usize>>,
     withdrawals: Arc<Mutex<usize>>,
 }
 
@@ -68,6 +69,11 @@ impl AddressFake {
     fn withdrawals(&self) -> usize {
         *lock(&self.withdrawals)
     }
+
+    /// Next `count` address publishes fail (transient runtime failure, then recovery).
+    fn fail_next_publishes(&self, count: usize) {
+        *lock(&self.fail_publishes) = count;
+    }
 }
 
 impl Backend for AddressFake {
@@ -88,6 +94,21 @@ impl Backend for AddressFake {
     }
 
     fn announce_address(&self, name: &str, domain: &str, address: &str) -> Result<(), MdnsError> {
+        let fail = {
+            let mut remaining = lock(&self.fail_publishes);
+            if *remaining > 0 {
+                *remaining -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if fail {
+            return Err(MdnsError::Runtime {
+                backend: "avahi",
+                message: "transient publish failure".to_string(),
+            });
+        }
         lock(&self.publishes).push((name.to_string(), domain.to_string(), address.to_string()));
         lock(&self.alive).insert(name.to_string(), true);
         Ok(())
@@ -819,6 +840,77 @@ async fn failed_managed_enable_hands_mdns_back_to_the_legacy_publisher() {
     assert!(!state.mdns_config.read().unwrap().enabled);
 
     legacy.withdraw();
+}
+
+#[tokio::test]
+async fn transient_reconcile_failure_restores_the_last_valid_managed_state() {
+    let fake = AddressFake::default();
+    let manager = Arc::new(manager_with(&fake));
+    manager
+        .announce_addresses(&managed(&["plex"], "192.168.1.12"))
+        .expect("boot publishes the first address");
+    assert_eq!(fake.publishes_for("plex"), 1);
+
+    let (pool, _db) = pool_temporario().await;
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let config_path = dir.path().join("events.json");
+    let state = estado(pool, config_path.clone());
+    *state.mdns.write().unwrap() = Some(manager.clone());
+    *state.mdns_config.write().unwrap() = managed(&["plex"], "192.168.1.12");
+
+    // DURANTE: the new address fails once (transient runtime failure).
+    fake.fail_next_publishes(1);
+    write_config(
+        &config_path,
+        &mdns_only(&managed(&["plex"], "192.168.1.13")),
+    );
+    let report = reload(&state).await;
+
+    // DEPOIS: the section is reported failed, but the last valid block is published again
+    // instead of every name staying offline until another reload.
+    assert!(report.failed.contains(&"mdns".to_string()), "{report:?}");
+    assert!(!report.applied.contains(&"mdns".to_string()), "{report:?}");
+    let restored = state
+        .mdns
+        .read()
+        .unwrap()
+        .clone()
+        .expect("restored manager stays in the slot");
+    assert!(
+        Arc::ptr_eq(&restored, &manager),
+        "restoration is in place, not a slot drop"
+    );
+    assert_eq!(
+        restored.state(),
+        State::Active,
+        "a transient failure cannot leave the manager Failed"
+    );
+    assert_eq!(
+        restored.address_of("plex").as_deref(),
+        Some("192.168.1.12"),
+        "the last valid address is published again"
+    );
+    assert_ne!(
+        restored.address_of("plex").as_deref(),
+        Some("192.168.1.13"),
+        "the failed address never becomes the active one"
+    );
+    assert!(
+        fake.publisher_alive("plex"),
+        "the name is back out of the failure window"
+    );
+    assert_eq!(
+        fake.publishes_for("plex"),
+        2,
+        "one boot publish plus the rollback publish"
+    );
+    assert_eq!(
+        state.mdns_config.read().unwrap().address,
+        "192.168.1.12",
+        "a failed reload never overwrites the valid block"
+    );
+
+    restored.withdraw();
 }
 
 #[tokio::test]

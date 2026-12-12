@@ -28,7 +28,7 @@ use nervature::docker_plugin::{ContainerInfo, DockerControl, DockerError, Docker
 use nervature::mesh;
 use nervature::nginx_plugin::{ConfRenderer, NginxRuntime};
 use nervature::routes::{
-    EventsConfig, NginxConfig, NginxInstanceConfig, NginxMode, NginxRenderConfig,
+    EventsConfig, NginxConfig, NginxInstanceConfig, NginxMode, NginxRemoteConfig, NginxRenderConfig,
 };
 
 /// Registers the Docker calls in the order the apply made them.
@@ -549,6 +549,76 @@ async fn apply_if_changed_is_false_when_equal_and_true_once_when_changed() {
         .expect("the same block is not an error");
     assert!(!applied, "the same block must report `false`");
     assert_eq!(docker.call_count().await, 5);
+}
+
+fn remote_config(base_url: &str, peer_name: Option<&str>) -> NginxConfig {
+    NginxConfig {
+        mode: NginxMode::RemoteNerv,
+        remote: Some(NginxRemoteConfig {
+            peer_name: peer_name.map(str::to_string),
+            base_url: Some(base_url.to_string()),
+        }),
+        ..NginxConfig::default()
+    }
+}
+
+/// `remote-nerv` owns no local conf: a changed block only moves the destination of the next
+/// `/nginx/*` call, so the reload swaps the in-memory copy and reports `unchanged` (never
+/// `applied`, never a Docker write). The next call reads exactly the new destination.
+#[tokio::test]
+async fn remote_block_updates_only_the_next_destination_and_reports_unchanged() {
+    let (pool, _dir) = pool_temporario().await;
+    let config = remote_config("http://10.0.0.2:8097", None);
+    let docker = Arc::new(FakeDocker::new());
+    let runtime = runtime(
+        config.clone(),
+        docker.clone(),
+        false,
+        Err("remote never renders"),
+    );
+    let state_dir = tempfile::tempdir().unwrap();
+    let path = state_dir.path().join("events.json");
+    let changed = remote_config("http://10.0.0.3:8097", None);
+    write_config(&path, json!({ "nginx": as_json(&changed) }));
+    let state = base_state(pool, path, runtime.clone());
+
+    let report = reload(&state).await;
+
+    // DEPOIS: unchanged (nothing applied to the remote hub), no restart, no Docker.
+    assert!(
+        report.unchanged.contains(&"nginx".to_string()),
+        "remote destination change is reported unchanged: {report:?}"
+    );
+    assert!(
+        !report.applied.contains(&"nginx".to_string()),
+        "remote never reports applied: {report:?}"
+    );
+    assert!(
+        !report.failed.contains(&"nginx".to_string()),
+        "a destination swap cannot fail: {report:?}"
+    );
+    assert!(
+        !report.requires_restart.contains(&"nginx".to_string()),
+        "the same mode needs no restart: {report:?}"
+    );
+    assert!(
+        docker.calls().await.is_empty(),
+        "remote-nerv never reaches the local Docker: {:?}",
+        docker.calls().await
+    );
+
+    // The next call reads the new destination from the runtime copy.
+    let seen = runtime.config().remote.expect("remote block");
+    assert_eq!(seen.base_url.as_deref(), Some("http://10.0.0.3:8097"));
+    assert_eq!(seen.peer_name, None);
+    assert_eq!(runtime.config().mode, NginxMode::RemoteNerv);
+
+    // A second identical block is still a no-op and never reports applied.
+    let again = runtime
+        .apply_if_changed(&changed)
+        .await
+        .expect("identical remote block is not an error");
+    assert!(!again, "remote changes never report an apply");
 }
 
 /// A written file must not influence the reload after the snapshot was taken: with one read,

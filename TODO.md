@@ -949,3 +949,16 @@ Escopo: `MdnsManager::reconcile_addresses`, integração no `reload()` (criar/re
   Evidência: focal `config_reload_mdns` 6/0; focados `config_reload` 5/0, `config_reload_state` 2/0, `mdns_lifecycle` 5/0, `mdns_address` 5/0, `mdns_address_api` 3/0; suíte completa `cargo test --no-fail-fast` -> EXIT=0, 1070 passed / 0 failed em 97 blocos (`/tmp/opencode/task3-full-final2.log`); `git diff --check` EXIT=0; `rustfmt --check` nos arquivos novos/alterados de lógica EXIT=0 (sem rodar rustfmt global por o repo não ser rustfmt-clean).
 - [done] Step 5: commit local com paths explícitos (`src/mdns.rs`, `src/config_reload.rs`, `src/api.rs`, `src/main.rs`, `tests/config_reload_mdns.rs`, `tests/config_reload.rs`, 29 literais de `AppState` em `tests/*.rs`, `TODO.md`); sem push/merge/deploy.
 - [done] Fix round 1/5 (5 findings do reviewer): `reset_after_failure` no manager (Failed→Disabled só em retry explícito), handback legado tentado mesmo com slot vazio e `legacy_pending` no gate do reload, rollback do legado quando o reconcile do gerenciado falha, teste de PID provando um publisher vivo por nome. RED 2/10 falhas (handback e rollback) + teste de PID já verde (finding 1 era falso positivo: `children.remove` + `terminate_child` já existiam); GREEN focal 10/0, focados 20/0; `git diff --check` e `rustfmt --check` EXIT=0.
+
+# Fix wave — revisão final da frente config reload (branch `feat/config-reload`, worktree `nervature-config-reload`)
+
+CFG-FINAL. [done] Uma onda de fixes dos findings Important/Minor da revisão final, sem merge/push/deploy.
+   - [x] F1 `src/ephemeral.rs`: serviço que volta ao arquivo no reload sai de `Disabled` para `Idle`. RED `--test ephemeral reconcile_replacing_reactivates_a_service_that_returns_to_the_file` 0/1 (Disabled vs Idle); GREEN 1/0 (arquivo 4/0).
+   - [x] F2 `src/mdns.rs` + `src/config_reload.rs`: falha transitória restaura o último estado válido em memória. `restore_after_failure` (Failed→Disabled→announce da config anterior) e rollback no `apply_mdns`. RED 0/1 ("restored manager stays in the slot"); GREEN 1/0 (arquivo 11/0).
+   - [x] F3 `src/config_reload.rs`: apply real falhou → reconcile de ephemeral não roda e `db` fica só em `failed`. RED 0/1 com report `applied:["db","routes"], failed:["db"]`; GREEN 1/0 (arquivo 7/0).
+   - [x] F4 `src/nginx_plugin.rs`: `remote-nerv` atualiza só o destino das chamadas futuras, documentado no código e reportado `unchanged`. RED 0/1 (`applied:["nginx",...]`); GREEN 1/0 (arquivo 10/0).
+   - [x] F6 `tests/config_reload.rs`: os dois 400 provam também a tabela de atividades vazia (não só topics/cache).
+   - [x] F7 `tests/config_reload.rs`: `x-mesh-token:` vazio com token configurado responde 401 e não muta nada.
+   - [x] Focados relacionados (15 binários: config_reload*, nginx_*, mdns_*, repo_config_mdns, nrv_mdns_address, ephemeral_gate_stream, provision) 145/0; suíte completa serial `cargo test --no-fail-fast -- --test-threads=1` EXIT=0, 1101/0 em 99 blocos (duas vezes, árvore final); `git diff --check` e `rustfmt --check` dos 8 arquivos tocados EXIT=0; commit único com paths explícitos. Report em `.superpowers/sdd/2026-12-12-config-reload/final-fix-report.md`.
+   - Deferred (não nesta onda): lock compartilhado entre reload e `/nginx/apply` — registrado no report.
+   - BAN-LIST: push/merge/deploy, subagentes, E2E (gate fica com o gestor).

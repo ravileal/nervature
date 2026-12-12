@@ -877,6 +877,19 @@ impl MdnsManager {
         true
     }
 
+    /// Rollback de um reconcile que falhou: sai do terminal `Failed` (o cleanup já drenou os
+    /// publishers parciais) e republica a última config válida, em vez de deixar todos os nomes
+    /// fora do ar até o próximo reload. Devolve erro quando o estado não é `Failed` ou quando o
+    /// reanúncio também falha.
+    pub fn restore_after_failure(&self, previous: &MdnsConfig) -> Result<(), MdnsError> {
+        if !self.reset_after_failure() {
+            return Err(
+                self.invalid_state_error("restore_after_failure requer estado Failed".to_string())
+            );
+        }
+        self.announce_addresses(previous)
+    }
+
     pub fn withdraw(&self) {
         let had_publishers = {
             let mut book = self

@@ -17,7 +17,9 @@ use tower::ServiceExt;
 use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::db;
+use nervature::ephemeral::EphemeralManager;
 use nervature::mesh;
+use nervature::routes::EphemeralServiceConfig;
 
 fn base_state(
     pool: SqlitePool,
@@ -131,6 +133,29 @@ async fn topic_names(pool: &SqlitePool) -> Vec<String> {
         .collect()
 }
 
+async fn activity_slugs(pool: &SqlitePool) -> Vec<String> {
+    db::activities::list_activities(pool, &Default::default())
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|activity| activity.slug)
+        .collect()
+}
+
+fn ephemeral_service(name: &str, namespace: &str, port: u16) -> EphemeralServiceConfig {
+    EphemeralServiceConfig {
+        name: name.into(),
+        namespace: namespace.into(),
+        containers: vec!["app-1".into()],
+        target_url: "http://127.0.0.1:3000".into(),
+        gate_port: port,
+        idle_after_seconds: 60,
+        wake_timeout_ms: 5000,
+        health_path: Some("/health".into()),
+    }
+}
+
 #[tokio::test]
 async fn reload_without_configured_token_is_401_and_mutates_nothing() {
     let (pool, dir) = pool_temporario().await;
@@ -177,6 +202,10 @@ async fn invalid_manifest_is_400_and_leaves_the_db_untouched() {
     assert_eq!(body["failed"], json!(["config"]));
 
     assert!(topic_names(&pool).await.is_empty());
+    assert!(
+        activity_slugs(&pool).await.is_empty(),
+        "a 400 cannot create an activity either"
+    );
     assert!(!rx.has_changed().unwrap());
 
     // NEGATIVO: a 400 is not a 200 with `failed` — the caller must see the invalid config.
@@ -196,6 +225,10 @@ async fn config_that_passes_validate_but_fails_the_dry_run_is_400_with_no_mutati
 
     // The dry-run found the duplicate before the real apply: no topic, no activity, no reload.
     assert!(topic_names(&pool).await.is_empty());
+    assert!(
+        activity_slugs(&pool).await.is_empty(),
+        "the dry-run rejection leaves the activities table untouched"
+    );
     assert!(!rx.has_changed().unwrap());
 }
 
@@ -229,4 +262,81 @@ async fn valid_manifest_applies_the_db_and_signals_recarga() {
     );
     assert!(rx.has_changed().unwrap());
     assert_eq!(*rx.borrow_and_update(), 1);
+}
+
+/// An empty header value is not a bypass: the guard trims/compares the token, so `x-mesh-token:`
+/// with a configured token stays 401 and mutates nothing.
+#[tokio::test]
+async fn empty_token_header_is_401_when_a_token_is_configured() {
+    let (pool, dir) = pool_temporario().await;
+    let path = dir.path().join("events.json");
+    write_config(&path, CONFIG);
+    let (app, rx) = app(pool.clone(), Some("secret"), path);
+
+    let (status, body) = send(&app, Some("")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(topic_names(&pool).await.is_empty());
+    assert!(activity_slugs(&pool).await.is_empty());
+    assert!(!rx.has_changed().unwrap());
+}
+
+/// The real apply fails *after* the dry-run passed: `db` is failed and only failed. The ephemeral
+/// reconcile must not run (it would disable a removed service and promote `db` to `applied`),
+/// so the runtime keeps the service wakeable until a later reload.
+#[tokio::test]
+async fn failed_db_apply_does_not_reconcile_ephemeral_or_promote_db() {
+    let (pool, dir) = pool_temporario().await;
+    let path = dir.path().join("events.json");
+    // The trigger only fires on writes: the dry-run reads, the real apply inserts a topic.
+    sqlx::query(
+        "CREATE TRIGGER fail_topic_insert BEFORE INSERT ON topics \
+         BEGIN SELECT RAISE(ABORT, 'forced apply failure'); END;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    write_config(&path, CONFIG);
+
+    let manager = EphemeralManager::new(pool.clone(), None);
+    manager
+        .reconcile_replacing(&[ephemeral_service("svc1", "ns1", 9001)])
+        .await
+        .unwrap();
+    assert_eq!(manager.list_status().await[0].state.as_str(), "idle");
+
+    let (recarga, rx) = watch::channel(0u64);
+    let mut state = base_state(pool.clone(), mesh_cfg(Some("secret")), path, recarga);
+    state.ephemeral = Some(Arc::new(manager.clone()));
+    let app = api::router(state);
+
+    let (status, body) = send(&app, Some("secret")).await;
+
+    // DEPOIS: 200 partial failure, `db` reported once and only under `failed`.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["failed"], json!(["db"]), "{body}");
+    assert_eq!(
+        body["applied"],
+        json!(["routes"]),
+        "a failed apply cannot be promoted to applied: {body}"
+    );
+    assert_ne!(body["applied"], json!(["db", "routes"]), "{body}");
+
+    // NEGATIVO: the ephemeral service the file dropped was NOT disabled by the reconcile.
+    let status = manager.list_status().await;
+    assert_eq!(status.len(), 1);
+    assert_eq!(
+        status[0].state.as_str(),
+        "idle",
+        "no reconcile after a failed apply"
+    );
+    assert_eq!(
+        db::ephemeral::get_service(&pool, "svc1")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "idle"
+    );
+    assert!(topic_names(&pool).await.is_empty());
+    assert!(!rx.has_changed().unwrap());
 }

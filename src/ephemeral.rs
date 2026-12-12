@@ -154,8 +154,15 @@ impl EphemeralManager {
         for cfg in configs {
             seen.insert(cfg.name.clone());
             let config_json = serde_json::to_string(cfg)?;
-            let existing = map.get(&cfg.name);
-            let state = existing.map(|r| r.state).unwrap_or(EphemeralState::Idle);
+            let existing = map.get(&cfg.name).map(|runtime| runtime.state);
+            let mut state = existing.unwrap_or(EphemeralState::Idle);
+            // Reload is the complete truth: a service present again must leave the terminal
+            // `disabled` state and be wakeable. The boot guard keeps the row state instead
+            // (an empty list there means "this file does not manage ephemeral").
+            let reactivated = disable_missing && state == EphemeralState::Disabled;
+            if reactivated {
+                state = EphemeralState::Idle;
+            }
             db::ephemeral::upsert_service(
                 &self.inner.pool,
                 &cfg.name,
@@ -166,6 +173,12 @@ impl EphemeralManager {
             .await?;
             if let Some(rt) = map.get_mut(&cfg.name) {
                 rt.cfg = cfg.clone();
+                if reactivated {
+                    rt.state = EphemeralState::Idle;
+                    rt.last_error = None;
+                    rt.last_access_at = None;
+                    rt.last_access_instant = None;
+                }
             } else {
                 map.insert(
                     cfg.name.clone(),
@@ -487,18 +500,25 @@ async fn proxy_handler(State(state): State<GateState>, req: Request<Body>) -> Re
     }
     let running = {
         let map = state.mgr.inner.services.lock().await;
-        map.get(&name).map(|rt| rt.state == EphemeralState::Running).unwrap_or(false)
+        map.get(&name)
+            .map(|rt| rt.state == EphemeralState::Running)
+            .unwrap_or(false)
     };
     if !running {
         let mgr = state.mgr.clone();
         let n = name.clone();
-        tokio::spawn(async move { let _ = mgr.ensure_running(&n).await; });
+        tokio::spawn(async move {
+            let _ = mgr.ensure_running(&n).await;
+        });
         let html = format!(
             "<!doctype html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"2\"><title>Starting {name}</title><style>body{{font-family:system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0;background:#111;color:#eee}}.box{{text-align:center}}.muted{{color:#aaa}}</style></head><body><div class=\"box\"><h2>Starting {name}…</h2><p class=\"muted\">Aguardando o serviço acordar. Esta página atualiza sozinha.</p></div></body></html>"
         );
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            [("content-type", "text/html; charset=utf-8"), ("retry-after", "2")],
+            [
+                ("content-type", "text/html; charset=utf-8"),
+                ("retry-after", "2"),
+            ],
             html,
         )
             .into_response();
