@@ -290,6 +290,44 @@ assert_eq "ingest_disabled: exit do runner" "$(cat "$TMP/ingest_disabled.rc")" "
 assert_grep "ingest_disabled: drop contado" "drop reason=ingest_desabilitado" "$TMP/ingest_disabled.err"
 no_leak ingest_disabled
 
+# ----------------------------- PEER ROUTES / IFACE (Task 2 hardening) ----------
+IPLOG="$TMP/ip-argv.log"
+mkdir -p "$TMP/bin-ip"
+cat > "$TMP/bin-ip/ip" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$STUB_IP_LOG"
+if [ "$1 $2" = "route get" ]; then
+  echo "$3 dev ${STUB_IFACE:-eth0}"
+fi
+exit 0
+SH
+chmod +x "$TMP/bin-ip/ip"
+
+run_peer_case() { # <name> <iface> [stub-iface]
+  local name="$1" iface="$2" stub_iface="${3:-eth0}"
+  : > "$IPLOG"
+  TRACEPARENT="00-$TRACE-$PARENT-01" NERVATURE_TOKEN="$TOKEN" \
+    NERVATURE_HUB_URL="http://127.0.0.1:$PORT" \
+    GATEWAY_PEER_ROUTES="172.23.0.9=172.23.0.2" \
+    GATEWAY_PEER_IFACE="$iface" \
+    FAKE_RUNNER_CODE=0 PATH="$TMP/bin-ip:$TMP/bin:$PATH" STUB_IP_LOG="$IPLOG" \
+    STUB_IFACE="$stub_iface" \
+    "$REAL_PY" "$PY" > "$TMP/$name.out" 2> "$TMP/$name.err"
+  printf '%d' "$?" > "$TMP/$name.rc"
+}
+
+run_peer_case peer_default "" eth5
+assert_eq "peer_default: exit" "$(cat "$TMP/peer_default.rc")" "0"
+assert_grep "peer_default: dev derivado do next-hop (eth5)" \
+  "route replace 172.23.0.9/32 via 172.23.0.2 dev eth5" "$IPLOG"
+assert_grep "peer_default: consultou ip route get" \
+  "route get 172.23.0.2" "$IPLOG"
+
+run_peer_case peer_iface eth9 eth0
+assert_eq "peer_iface: exit" "$(cat "$TMP/peer_iface.rc")" "0"
+assert_grep "peer_iface: override GATEWAY_PEER_IFACE=eth9 vence" \
+  "route replace 172.23.0.9/32 via 172.23.0.2 dev eth9" "$IPLOG"
+
 # -------------------------------------------------------------- DEPOIS ---------
 if [ "$FAILED" -ne 0 ]; then
   printf 'RESULT FAIL %d\n' "$FAILED"

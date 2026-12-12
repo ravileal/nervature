@@ -23,10 +23,24 @@ impl GatewayTarget {
     }
 }
 
-/// Configuracao do gateway: lista de alvos + porta de escuta do TPROXY.
+/// Regra de captura por IP real (east-west): o destino e' o proprio backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureRule {
+    pub ip: String,
+    pub port: u16,
+}
+
+impl CaptureRule {
+    pub fn backend(&self) -> String {
+        format!("{}:{}", self.ip, self.port)
+    }
+}
+
+/// Configuracao do gateway: lista de alvos + captura por IP real + porta TPROXY.
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub targets: Vec<GatewayTarget>,
+    pub capture: Vec<CaptureRule>,
     pub listen_port: u16,
 }
 
@@ -57,8 +71,67 @@ impl GatewayConfig {
 
         Ok(Self {
             targets,
+            capture: Vec::new(),
             listen_port,
         })
+    }
+
+    /// Parse do JSON de `--gateway-capture`: lista `[{ip,port}]` de destinos
+    /// east-west capturados por IP real. Vazio na flag = captura desligada; um
+    /// valor nao vazio e' validado fail-fast (IP IPv4, porta 1..=65535, par
+    /// duplicado).
+    pub fn parse_capture(json: &str) -> Result<Vec<CaptureRule>, String> {
+        let parsed: Value = serde_json::from_str(json)
+            .map_err(|_| "GATEWAY_CAPTURE invalido: JSON malformado".to_string())?;
+        let items = match parsed {
+            Value::Array(items) if !items.is_empty() => items,
+            _ => return Err("GATEWAY_CAPTURE invalido: lista vazia".to_string()),
+        };
+
+        let mut rules = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            rules.push(parse_capture_item(item, index)?);
+        }
+        let mut keys = std::collections::HashSet::with_capacity(rules.len());
+        for rule in &rules {
+            if !keys.insert((rule.ip.clone(), rule.port)) {
+                return Err("GATEWAY_CAPTURE invalido: par ip+port duplicado".to_string());
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Config de boot aceitando targets OU capture como fonte: sem targets o
+    /// `--gateway-targets` fica vazio, mas a captura por IP real ainda sobe o
+    /// listener. `parse` continua exigindo lista de targets nao vazia.
+    pub fn from_flags(
+        targets_json: &str,
+        capture: Vec<CaptureRule>,
+        listen_port: u16,
+    ) -> Result<Self, String> {
+        let mut cfg = if targets_json.trim().is_empty() {
+            Self {
+                targets: Vec::new(),
+                capture: Vec::new(),
+                listen_port,
+            }
+        } else {
+            Self::parse(targets_json, listen_port)?
+        };
+        cfg.capture = capture;
+        Ok(cfg)
+    }
+
+    /// Destinos unicos que precisam de policy route e drop-invalid: VIPs e IPs
+    /// de captura, na ordem de declaracao e sem repetir IP.
+    pub fn destinations(&self) -> Vec<String> {
+        let mut destinos = self.vips();
+        for rule in &self.capture {
+            if !destinos.contains(&rule.ip) {
+                destinos.push(rule.ip.clone());
+            }
+        }
+        destinos
     }
 
     /// VIPs unicos na ordem de declaracao (drop e policy route por VIP).
@@ -111,6 +184,27 @@ fn parse_item(item: &Value, index: usize) -> Result<GatewayTarget, String> {
     })
 }
 
+fn parse_capture_item(item: &Value, index: usize) -> Result<CaptureRule, String> {
+    let object = item
+        .as_object()
+        .ok_or_else(|| format!("GATEWAY_CAPTURE invalido: [{index}] deve ser objeto"))?;
+    let ip = match object.get("ip").and_then(Value::as_str) {
+        Some(value) if value.trim().parse::<Ipv4Addr>().is_ok() => value.trim().to_string(),
+        _ => return Err(format!("GATEWAY_CAPTURE invalido: [{index}].ip invalido")),
+    };
+    let port = match object.get("port").and_then(Value::as_u64) {
+        Some(port) if (1..=65535).contains(&port) => port as u16,
+        _ => return Err(format!("GATEWAY_CAPTURE invalido: [{index}].port fora de 1..65535")),
+    };
+    Ok(CaptureRule { ip, port })
+}
+
+/// O gateway sobe quando ha targets OU captura; sem nenhum dos dois o boot e'
+/// byte-identico ao hub sem a feature.
+pub fn gateway_boot_enabled(targets_json: &str, capture_json: &str) -> bool {
+    !targets_json.trim().is_empty() || !capture_json.trim().is_empty()
+}
+
 /// Esqueleto unico das regras nft (mesmo de `gateway/nftables.conf`): o hub
 /// gera drop/tproxy/DNAT por alvo e substitui os marcadores.
 const NFTABLES_TEMPLATE: &str = r#"# Esqueleto unico das regras nft do hub gateway. O hub gera as linhas
@@ -120,7 +214,7 @@ const NFTABLES_TEMPLATE: &str = r#"# Esqueleto unico das regras nft do hub gatew
 #
 # Loop: o pacote redirecionado reaparece com o mesmo daddr/dport e ct invalid;
 # o drop por VIP vem antes dos accepts, escopado ao VIP, sem tocar outro trafego.
-# Sem fwmark: a policy rule e por entrada + destino (ip rule iif eth0 to VIP).
+# Sem marca de fw: a policy rule e por entrada + destino (ip rule iif eth0 to VIP).
 table ip hub_gateway {
   chain prerouting {
     type filter hook prerouting priority -150; policy accept;
@@ -135,18 +229,26 @@ table ip hub_gateway {
 }
 "#;
 
-/// Instancia o template sobre os alvos: um drop por VIP, um tproxy por
-/// `(vip, dport)` e um DNAT por item (mesmo texto do Python).
+/// Instancia o template sobre os alvos: um drop por IP de destino (VIPs e
+/// capturas, dedupado), um tproxy por `(ip, dport)` e um DNAT por alvo VIP.
+/// Legs capturados por IP real sao identidade: sem DNAT (o relay diala o
+/// original_dst direto), o que tambem evita fwmark.
 pub fn render_nftables(config: &GatewayConfig) -> String {
     let mut prerouting: Vec<String> = config
-        .vips()
+        .destinations()
         .into_iter()
-        .map(|vip| format!("    ip daddr {vip} ct state invalid counter drop"))
+        .map(|ip| format!("    ip daddr {ip} ct state invalid counter drop"))
         .collect();
     prerouting.extend(config.targets.iter().map(|target| {
         format!(
             "    ip daddr {} tcp dport {} counter tproxy to :{} accept",
             target.vip, target.dport, config.listen_port
+        )
+    }));
+    prerouting.extend(config.capture.iter().map(|rule| {
+        format!(
+            "    ip daddr {} tcp dport {} counter tproxy to :{} accept",
+            rule.ip, rule.port, config.listen_port
         )
     }));
     let relay_output: Vec<String> = config
@@ -269,6 +371,71 @@ pub fn resolve(config: &GatewayConfig, orig: Option<(Ipv4Addr, u16)>) -> Option<
     }
 }
 
+/// Captura por IP real: match exato `(ip, port)`, sem fallback.
+pub fn resolve_capture(
+    config: &GatewayConfig,
+    orig: Option<(Ipv4Addr, u16)>,
+) -> Option<CaptureRule> {
+    let (ip, port) = orig?;
+    let ip = ip.to_string();
+    config
+        .capture
+        .iter()
+        .find(|rule| rule.ip == ip && rule.port == port)
+        .cloned()
+}
+
+/// Rota decidida: VIP tem precedencia (guard anti-duplicata); so depois a
+/// captura por IP real.
+#[derive(Clone, Debug)]
+pub enum Resolved {
+    Vip(GatewayTarget),
+    Capture(CaptureRule),
+}
+
+pub fn resolve_route(config: &GatewayConfig, orig: Option<(Ipv4Addr, u16)>) -> Option<Resolved> {
+    if let Some(target) = resolve(config, orig) {
+        return Some(Resolved::Vip(target));
+    }
+    resolve_capture(config, orig).map(Resolved::Capture)
+}
+
+/// IP do hub para as rotas de peer: `HUB_IP` ou a rota default (mesma identidade
+/// do atributo `gateway.hub`).
+pub fn hub_address() -> String {
+    hub_identity().to_string()
+}
+
+/// Rotas de peer (`<ip>=<hub> ...`) derivadas da captura. `GATEWAY_PEER_ROUTES`
+/// continua override manual; sem override e sem captura, vazio (captura off).
+/// Um mesmo IP de captura vira uma unica rota, mesmo com varios dports.
+pub fn peer_routes(rules: &[CaptureRule], hub: &str, env_override: Option<&str>) -> String {
+    // Sem captura habilitada nao ha rota de peer: rotear peers para o hub sem
+    // TPROXY criaria blackhole. O override so vale junto da captura.
+    if rules.is_empty() {
+        return String::new();
+    }
+    if let Some(value) = env_override {
+        if !value.trim().is_empty() {
+            return value.trim().to_string();
+        }
+    }
+    let hub = hub.trim();
+    if hub.is_empty() {
+        return String::new();
+    }
+    let mut ips: Vec<&str> = Vec::new();
+    for rule in rules {
+        if !ips.contains(&rule.ip.as_str()) {
+            ips.push(rule.ip.as_str());
+        }
+    }
+    ips.iter()
+        .map(|ip| format!("{ip}={hub}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Span sintetico de um hop, enfileirado sem bloquear o relay.
 #[derive(Clone, Debug)]
 pub struct SpanEvent {
@@ -280,6 +447,7 @@ pub struct SpanEvent {
     pub original: String,
     pub vip: String,
     pub backend: String,
+    pub capture: bool,
 }
 
 /// Resultado observavel de uma conexao relayada (log + testes).
@@ -447,6 +615,7 @@ where
             original: original.clone(),
             vip: vip.clone(),
             backend: backend_label.clone(),
+            capture: via == "capture",
         };
         if span_tx.try_send(evento).is_err() {
             spanstore::note_span_dropped();
@@ -501,12 +670,17 @@ fn hub_identity() -> &'static str {
 }
 
 fn span_event_to_row(evento: SpanEvent) -> SpanRow {
-    let attributes = serde_json::json!({
+    let mut attributes = serde_json::json!({
         "gateway.hub": hub_identity(),
-        "gateway.vip": evento.vip,
         "original_dst": evento.original,
         "gateway.backend": evento.backend,
     });
+    if evento.capture {
+        // Contrato da captura por IP real: sem `gateway.vip` (nao ha VIP na leg).
+        attributes["gateway.capture"] = serde_json::json!("real_ip");
+    } else {
+        attributes["gateway.vip"] = serde_json::json!(evento.vip);
+    }
     SpanRow {
         trace_id: evento.trace_id,
         span_id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
@@ -550,7 +724,7 @@ fn run_cmd(argv: &[&str]) {
 /// Entrega cada VIP no hub e aplica o TPROXY escopado por destino. Falha de
 /// comando e' warn: o listener ainda sobe (paridade com o sidecar Python).
 fn setup_network(config: &GatewayConfig) {
-    for vip in config.vips() {
+    for vip in config.destinations() {
         let cidr = format!("{vip}/32");
         run_cmd(&[
             "/sbin/ip", "rule", "add", "iif", "eth0", "to", &cidr, "lookup", "100",
@@ -628,6 +802,7 @@ pub async fn serve(
         listen = config.listen_port,
         vips = %config.vips().join(","),
         targets = config.targets.len(),
+        captures = config.capture.len(),
         tproxy = 1,
         "gateway TPROXY ouvindo"
     );
@@ -644,25 +819,38 @@ pub async fn serve(
                 let original = orig
                     .map(|(ip, porta)| format!("{ip}:{porta}"))
                     .unwrap_or_else(|| "unavailable".to_string());
-                let target = match resolve(&config, orig) {
-                    Some(target) => target,
+                let (target, via) = match resolve_route(&config, orig) {
+                    Some(Resolved::Vip(target)) => {
+                        let via = if orig.is_some() { "original_dst" } else { "fallback" };
+                        (target, via)
+                    }
+                    Some(Resolved::Capture(rule)) => (
+                        GatewayTarget {
+                            vip: rule.ip.clone(),
+                            dport: rule.port,
+                            backend_host: rule.ip.clone(),
+                            backend_port: rule.port,
+                        },
+                        "capture",
+                    ),
                     None => {
                         if orig.is_some() {
                             tracing::warn!(
                                 original_dst = %original,
                                 targets = config.targets.len(),
+                                captures = config.capture.len(),
                                 "relay error=unmapped_target"
                             );
                         } else {
                             tracing::warn!(
                                 targets = config.targets.len(),
+                                captures = config.capture.len(),
                                 "relay error=no_original_dst"
                             );
                         }
                         continue;
                     }
                 };
-                let via = if orig.is_some() { "original_dst" } else { "fallback" };
                 let span_tx = span_tx.clone();
                 tokio::spawn(async move {
                     let backend_label = target.backend();
@@ -1082,5 +1270,154 @@ mod tests {
             std::ptr::eq(primeira.as_ptr(), segunda.as_ptr()),
             "hub_identity deve ser cacheada, nao recalculada por span"
         );
+    }
+
+    fn cfg_com_captura() -> GatewayConfig {
+        let mut cfg = GatewayConfig::parse(
+            r#"[{"vip":"10.99.0.100","dport":80,"backend_host":"172.23.0.3","backend_port":80}]"#,
+            18081,
+        )
+        .unwrap();
+        cfg.capture = vec![
+            CaptureRule {
+                ip: "172.23.0.9".to_string(),
+                port: 8481,
+            },
+            CaptureRule {
+                ip: "172.23.0.9".to_string(),
+                port: 9091,
+            },
+        ];
+        cfg
+    }
+
+    #[test]
+    fn capture_parse_rejeita_ip_ou_porta_invalida_e_duplicado() {
+        assert!(GatewayConfig::parse_capture(r#"[{"ip":"999.0.0.1","port":80}]"#).is_err());
+        assert!(GatewayConfig::parse_capture(r#"[{"ip":"172.23.0.2","port":0}]"#).is_err());
+        assert!(GatewayConfig::parse_capture(
+            r#"[{"ip":"172.23.0.2","port":80},{"ip":"172.23.0.2","port":80}]"#
+        )
+        .is_err());
+        assert!(GatewayConfig::parse_capture("not-json")
+            .unwrap_err()
+            .starts_with("GATEWAY_CAPTURE invalido"));
+        let ip_err = GatewayConfig::parse_capture(r#"[{"ip":"999.0.0.1","port":80}]"#).unwrap_err();
+        assert!(ip_err.starts_with("GATEWAY_CAPTURE invalido"), "{ip_err}");
+        let port_err = GatewayConfig::parse_capture(r#"[{"ip":"172.23.0.2","port":0}]"#).unwrap_err();
+        assert!(port_err.starts_with("GATEWAY_CAPTURE invalido"), "{port_err}");
+    }
+
+    #[test]
+    fn capture_render_tproxy_por_ip_real_sem_fwmark() {
+        let nft = render_nftables(&cfg_com_captura());
+        assert!(nft.contains("ip daddr 172.23.0.9 tcp dport 8481 counter tproxy to :18081"));
+        assert!(!nft.contains("mark"));
+        // Captura e' identidade: sem DNAT para o proprio IP capturado.
+        assert!(!nft.contains("dnat to 172.23.0.9:8481"));
+        // Um drop-invalid por IP de destino, mesmo com dois dports.
+        assert_eq!(
+            nft.matches("ip daddr 172.23.0.9 ct state invalid counter drop")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn capture_resolve_e_exato_e_vip_tem_precedencia() {
+        let mut cfg = cfg_com_captura();
+        cfg.capture.push(CaptureRule {
+            ip: "10.99.0.100".to_string(),
+            port: 80,
+        });
+        assert!(matches!(
+            resolve_route(&cfg, Some((Ipv4Addr::new(10, 99, 0, 100), 80))),
+            Some(Resolved::Vip(_))
+        ));
+        assert!(matches!(
+            resolve_route(&cfg, Some((Ipv4Addr::new(172, 23, 0, 9), 8481))),
+            Some(Resolved::Capture(_))
+        ));
+        assert!(resolve_capture(&cfg, Some((Ipv4Addr::new(172, 23, 0, 9), 8482))).is_none());
+    }
+
+    #[test]
+    fn boot_liga_por_targets_ou_captura_e_from_flags_aceita_so_captura() {
+        assert!(gateway_boot_enabled("", r#"[{"ip":"172.23.0.9","port":8481}]"#));
+        assert!(gateway_boot_enabled(
+            r#"[{"vip":"10.99.0.100","dport":80,"backend_host":"172.23.0.3","backend_port":80}]"#,
+            ""
+        ));
+        assert!(!gateway_boot_enabled("", ""));
+        let capture = GatewayConfig::parse_capture(r#"[{"ip":"172.23.0.9","port":8481}]"#).unwrap();
+        let cfg = GatewayConfig::from_flags("", capture, 18081).unwrap();
+        assert!(cfg.targets.is_empty());
+        assert_eq!(cfg.capture.len(), 1);
+        let cfg2 = GatewayConfig::from_flags(
+            r#"[{"vip":"10.99.0.100","dport":80,"backend_host":"172.23.0.3","backend_port":80}]"#,
+            Vec::new(),
+            18081,
+        )
+        .unwrap();
+        assert_eq!(cfg2.targets.len(), 1);
+
+    }
+
+    #[test]
+    fn peer_routes_derivam_da_captura_e_env_e_override() {
+        let rules = vec![
+            CaptureRule { ip: "172.23.0.9".to_string(), port: 8481 },
+            CaptureRule { ip: "172.23.0.9".to_string(), port: 9091 },
+            CaptureRule { ip: "172.23.0.6".to_string(), port: 8080 },
+        ];
+        assert_eq!(
+            peer_routes(&rules, "172.23.0.2", None),
+            "172.23.0.9=172.23.0.2 172.23.0.6=172.23.0.2"
+        );
+        assert_eq!(
+            peer_routes(&rules, "172.23.0.2", Some(" 10.0.0.9=10.0.0.2 ")),
+            "10.0.0.9=10.0.0.2"
+        );
+        assert_eq!(peer_routes(&[], "172.23.0.2", None), "");
+        // Override nao liga captura sozinho: sem regras, sem rotas.
+        assert_eq!(peer_routes(&[], "172.23.0.2", Some("10.0.0.9=10.0.0.2")), "");
+    }
+
+    #[test]
+    fn capture_span_marca_gateway_capture_real_ip() {
+        let evento = SpanEvent {
+            trace_id: "a".repeat(32),
+            parent_id: "b".repeat(16),
+            start_ns: 1,
+            duration_ns: 1,
+            status: "ok".to_string(),
+            original: "172.23.0.9:8481".to_string(),
+            vip: "172.23.0.9".to_string(),
+            backend: "172.23.0.9:8481".to_string(),
+            capture: true,
+        };
+        let row = span_event_to_row(evento);
+        let attrs: serde_json::Value = serde_json::from_str(&row.attributes_json).unwrap();
+        assert_eq!(attrs["gateway.capture"], "real_ip");
+        assert!(
+            attrs.get("gateway.vip").is_none(),
+            "captura nao deve carregar gateway.vip: {attrs}"
+        );
+
+        let evento_vip = SpanEvent {
+            trace_id: "a".repeat(32),
+            parent_id: "b".repeat(16),
+            start_ns: 1,
+            duration_ns: 1,
+            status: "ok".to_string(),
+            original: "10.99.0.100:80".to_string(),
+            vip: "10.99.0.100".to_string(),
+            backend: "172.23.0.3:80".to_string(),
+            capture: false,
+        };
+        let row_vip = span_event_to_row(evento_vip);
+        let attrs_vip: serde_json::Value = serde_json::from_str(&row_vip.attributes_json).unwrap();
+        assert!(attrs_vip.get("gateway.capture").is_none());
+        assert_eq!(attrs_vip["gateway.vip"], "10.99.0.100");
     }
 }

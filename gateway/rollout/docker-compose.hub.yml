@@ -56,6 +56,7 @@ services:
     restart: "no"
     environment:
       ROUTES: "${ROUTES_NGINX:-}"
+      PEER_ROUTES: "${PEER_ROUTES:-}"
       GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
       TARGET_HOST: "${TARGET_IP_NGINX:-172.23.0.3}"
       HUB_IP: "${HUB_IP:-172.23.0.2}"
@@ -77,6 +78,7 @@ services:
     restart: "no"
     environment:
       ROUTES: "${ROUTES_TRANSLATOR:-}"
+      PEER_ROUTES: "${PEER_ROUTES:-}"
       GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
       TARGET_HOST: "${TARGET_IP_TRANSLATOR:-172.23.0.6}"
       HUB_IP: "${HUB_IP:-172.23.0.2}"
@@ -98,6 +100,7 @@ services:
     restart: "no"
     environment:
       ROUTES: "${ROUTES_TRANSMISSION:-}"
+      PEER_ROUTES: "${PEER_ROUTES:-}"
       GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
       TARGET_HOST: "${TARGET_IP_TRANSMISSION:-172.23.0.8}"
       HUB_IP: "${HUB_IP:-172.23.0.2}"
@@ -119,6 +122,7 @@ services:
     restart: "no"
     environment:
       ROUTES: "${ROUTES_ANIME_TRACKER:-}"
+      PEER_ROUTES: "${PEER_ROUTES:-}"
       GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS obrigatorio}"
       TARGET_HOST: "${TARGET_IP_ANIME_TRACKER:-172.23.0.9}"
       HUB_IP: "${HUB_IP:-172.23.0.2}"

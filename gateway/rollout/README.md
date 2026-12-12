@@ -504,3 +504,39 @@ ROLLBACK_HEALTH_PATH=/health \
 ROLLBACK_DIRECT_URL=http://172.23.0.9:8481/health \
 bash gateway/rollback.sh --only nginx
 ```
+
+## Captura east-west por IP real (complete tracing, Task 2)
+
+Alem dos VIPs, o gateway pode capturar legs east-west endereçadas ao **IP real** de
+um peer. `PEER_ROUTES="<ip>=<hub_ip> ..."` no `route-init-<alvo>` injeta uma rota
+`/32` para cada peer via hub, alem da rota propria do alvo; a validacao e' a mesma
+de `ROUTES` e roda **antes** de qualquer `ip` (entrada malformada = `ROUTE reject`,
+rc=1, nenhuma rota parcial). Re-run e' idempotente (`ip route replace`).
+
+Allowlist inicial (decisao do operador, nunca 51413/midia):
+
+| peer | ip | porta | papel |
+|---|---|---|---|
+| hub | 172.23.0.2 | 8095 | API/ingest do hub |
+| nginx | 172.23.0.3 | 80 | ingress HTTP |
+| translator | 172.23.0.6 | 8080 | traducao (app) |
+| transmission | 172.23.0.8 | 9091 | RPC (app) |
+| anime-tracker | 172.23.0.9 | 8481 | API (app) |
+
+Blast radius: enquanto o hub estiver fora, legs capturados (somente as portas da
+allowlist) ficam em blackhole ate o hub voltar ou o flag de captura ser desligado;
+trafego direto e midia/P2P (51413) nao passam pelo hub e nao sao afetados. Toda
+mudanca de allowlist exige a entrada correspondente no inventario
+(`spec/23-complete-tracing-inventory.md`).
+
+Executor: o entrypoint (`docker/hub-executor-ingest.py`) le `GATEWAY_PEER_ROUTES`
+e faz `ip route replace <ip>/32 via <hub>` best-effort; sem `ip` ou sem
+`NET_ADMIN` ele loga `setup warn reason=...` e a task segue (legs degradam, a task
+nunca falha). O spawn do hub adiciona `NET_ADMIN` + `GATEWAY_PEER_ROUTES` somente
+quando `GATEWAY_PEER_ROUTES` esta configurado no processo do hub (vazio = captura
+off; a Task 1 pode alimentar o campo a partir de `--gateway-capture`).
+
+Template: `gateway/rollout/docker-compose.hub.yml` passa `PEER_ROUTES` para os
+quatro `route-init-<alvo>`; o compose de producao deve exportar a lista completa
+dos peers da allowlist. SSE/streaming e transferencia de arquivos continuam fora
+do escopo de captura.

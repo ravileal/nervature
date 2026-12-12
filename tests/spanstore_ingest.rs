@@ -58,6 +58,7 @@ fn state_with_local_executor(pool: SqlitePool) -> AppState {
             network: String::new(),
             timeout_ms: 20_000,
             env: Vec::new(),
+            peer_routes: String::new(),
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 60_000,

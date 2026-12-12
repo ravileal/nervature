@@ -42,6 +42,7 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
             network: String::new(),
             timeout_ms,
             env: Vec::new(),
+            peer_routes: String::new(),
             scripts: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms,

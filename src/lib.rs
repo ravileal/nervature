@@ -17,6 +17,7 @@ pub mod ephemeral;
 pub mod extract;
 pub mod fila;
 pub mod gateway;
+pub mod hub_trace;
 pub mod ingest;
 pub mod mdns;
 pub mod mesh;

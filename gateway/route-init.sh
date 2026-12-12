@@ -60,26 +60,87 @@ if [ -z "$pairs" ]; then
     pairs="${VIP:-10.99.0.100}=$HUB_IP"
 fi
 
-applied=0
-for pair in $pairs; do
+# PEER_ROUTES: mesma gramatica de ROUTES, aplicada ALEM da rota propria do alvo.
+# Usada pelo complete-tracing (Task 2) para entregar legs east-west de IP real ao
+# hub. Toda a lista (propria e peers) e' validada ANTES de qualquer `ip`, para uma
+# entrada malformada nao deixar rota parcial.
+peer_pairs="${PEER_ROUTES:-}"
+
+validate_pairs() { # <lista> <rotulo>; 0 ok, 1 reject (imprime e sai no chamador)
+    for pair in $1; do
+        vip="${pair%%=*}"
+        hub="${pair#*=}"
+        if [ "$vip" = "$pair" ] || [ -z "$vip" ] || [ -z "$hub" ]; then
+            echo "ROUTE reject reason=malformed-${2} pair=${pair}"
+            return 1
+        fi
+        if ! is_ipv4 "$vip" || ! is_ipv4 "$hub"; then
+            echo "ROUTE reject reason=not-ipv4-${2} pair=${pair}"
+            return 1
+        fi
+        # Nunca instala default nem rota de rede: o prefixo e sempre /32 e o
+        # destino nao pode ser endereco universal.
+        if [ "$vip" = "0.0.0.0" ] || [ "$vip" = "255.255.255.255" ]; then
+            echo "ROUTE reject reason=invalid-${2} pair=${pair}"
+            return 1
+        fi
+    done
+    return 0
+}
+
+validate_pairs "$pairs" "route" || exit 1
+validate_pairs "$peer_pairs" "peer" || exit 1
+
+# A interface NAO e' fixa: o alvo pode ter varias redes (o nginx vivo ganhou a
+# ingress como eth0 e a media virou eth1), entao o dev e' derivado do next-hop.
+# `ip route get <hub>` com " via " significa que o hub nao esta on-link -> a rota
+# /32 via ele falharia; nesse caso falhamos fechado ANTES de instalar qualquer ip.
+resolve_iface() { # <hub>; imprime o dev ou retorna 1
+    _line="$(ip route get "$1" 2>/dev/null | head -1)"
+    case "$_line" in
+        *" via "*) return 1 ;;
+    esac
+    printf '%s\n' "$_line" | awk '{
+        for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }
+    }'
+}
+
+resolved=""
+for pair in $pairs $peer_pairs; do
     vip="${pair%%=*}"
     hub="${pair#*=}"
-    if [ "$vip" = "$pair" ] || [ -z "$vip" ] || [ -z "$hub" ]; then
-        echo "ROUTE reject reason=malformed pair=${pair}"
+    iface="$(resolve_iface "$hub")" || iface=""
+    if [ -z "$iface" ]; then
+        echo "ROUTE reject reason=iface-unresolved pair=${pair}"
         exit 1
     fi
-    if ! is_ipv4 "$vip" || ! is_ipv4 "$hub"; then
-        echo "ROUTE reject reason=not-ipv4 pair=${pair}"
-        exit 1
-    fi
-    # Nunca instala default nem rota de rede: o prefixo e sempre /32 e o VIP
-    # nao pode ser endereco universal.
-    if [ "$vip" = "0.0.0.0" ] || [ "$vip" = "255.255.255.255" ]; then
-        echo "ROUTE reject reason=invalid-vip vip=${vip}"
-        exit 1
-    fi
-    ip route replace "${vip}/32" via "$hub" dev eth0
-    echo "ROUTE add ${vip}/32 via ${hub}"
+    resolved="${resolved} ${vip}|${hub}|${iface}"
+done
+
+# O hub pode ainda nao estar com a interface pronta quando o route-init sobe
+# (service_started nao garante rede): tenta por ate ~10s antes de falhar.
+apply_route() { # <ip> <hub> <iface>
+    _i=0
+    while [ "$_i" -lt 50 ]; do
+        if ip route replace "$1/32" via "$2" dev "$3" 2>/dev/null; then
+            return 0
+        fi
+        _i=$((_i + 1))
+        sleep 0.2
+    done
+    return 1
+}
+
+applied=0
+for item in $resolved; do
+    vip="${item%%|*}"
+    rest="${item#*|}"
+    hub="${rest%%|*}"
+    iface="${rest#*|}"
+    # `replace` e' idempotente: re-run do route-init nao falha com "File exists".
+    apply_route "$vip" "$hub" "$iface" ||
+        { echo "ROUTE reject reason=apply-failed pair=${vip}=${hub}"; exit 1; }
+    echo "ROUTE add ${vip}/32 via ${hub} dev ${iface}"
     applied=$((applied + 1))
 done
 

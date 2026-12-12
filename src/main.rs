@@ -160,6 +160,11 @@ struct Args {
     #[arg(long = "gateway-listen-port", default_value_t = 18081)]
     gateway_listen_port: u16,
 
+    /// Captura east-west por IP real: JSON `[{ip,port}]` dos destinos a capturar.
+    /// Vazio = captura desligada; valor nao vazio e' validado no boot.
+    #[arg(long = "gateway-capture", default_value = "")]
+    gateway_capture: String,
+
     /// Habilita OpenTelemetry (ou `NERVATURE_OTEL_POC=1`).
     #[arg(long, default_value_t = false)]
     otel_enabled: bool,
@@ -496,6 +501,20 @@ async fn main() -> Result<()> {
     let (recarga_tx, recarga_rx) = watch::channel(0u64);
     let (encerrar_tx, encerrar_rx) = watch::channel(false);
 
+    // Captura east-west (Task 1): as regras alimentam o gateway e as rotas de peer
+    // que o executor injeta no proprio netns. `GATEWAY_PEER_ROUTES` e override manual.
+    let capture_rules = if args.gateway_capture.trim().is_empty() {
+        Vec::new()
+    } else {
+        gateway::GatewayConfig::parse_capture(&args.gateway_capture)
+            .map_err(|erro| anyhow::anyhow!(erro))?
+    };
+    let peer_routes = gateway::peer_routes(
+        &capture_rules,
+        &gateway::hub_address(),
+        std::env::var("GATEWAY_PEER_ROUTES").ok().as_deref(),
+    );
+
     let executor = match bollard::Docker::connect_with_socket(
         &args.docker_socket,
         120,
@@ -583,6 +602,7 @@ async fn main() -> Result<()> {
             network: args.executor_network.clone(),
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
+            peer_routes: peer_routes.clone(),
             scripts: executor_scripts.clone(),
             stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,
@@ -941,12 +961,17 @@ async fn main() -> Result<()> {
 
     // Opcao B — o TPROXY pode rodar no proprio hub. Sempre atras da flag: sem
     // alvos o boot nao cria task nem listener, entao o hub fica como antes.
-    let gateway_task = if args.gateway_targets.trim().is_empty() {
-        info!("gateway TPROXY desligado (sem --gateway-targets)");
+    let gateway_task = if !gateway::gateway_boot_enabled(&args.gateway_targets, &args.gateway_capture)
+    {
+        info!("gateway TPROXY desligado (sem --gateway-targets/--gateway-capture)");
         None
     } else {
-        let cfg = gateway::GatewayConfig::parse(&args.gateway_targets, args.gateway_listen_port)
-            .map_err(|erro| anyhow::anyhow!(erro))?;
+        let cfg = gateway::GatewayConfig::from_flags(
+            &args.gateway_targets,
+            capture_rules,
+            args.gateway_listen_port,
+        )
+        .map_err(|erro| anyhow::anyhow!(erro))?;
         // Mesmo pool/store do caminho OTel: nada de segundo pool para spans.
         let store = nervature::spanstore::SpanStore::new(pool.clone());
         let shutdown_gateway = encerrar_tx.subscribe();

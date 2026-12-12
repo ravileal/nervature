@@ -94,6 +94,9 @@ pub struct ExecutorConfig {
     /// limitado, não recusado; o default de um run sem `timeout_ms` é o menor entre este teto e
     /// `timeout_ms`.
     pub run_timeout_max_ms: u64,
+    /// Rotas de peer do complete-tracing (`<ip>=<hub_ip> ...`). Vazio = captura
+    /// off: executor sem NET_ADMIN e sem `GATEWAY_PEER_ROUTES`.
+    pub peer_routes: String,
     /// Mutable runtime limits (editable via API/UI); initial values come from CLI.
     pub limits: std::sync::Arc<std::sync::RwLock<ExecutorLimits>>,
 }
