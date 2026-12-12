@@ -927,6 +927,110 @@ pub struct PipelineConfig {
     /// before the block existed keeps the same canonical hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<InputField>,
+    /// Public repo the executor clones before the first stage and uses as the source of the
+    /// stage commands (`<clone>/<scripts_path>` mounted at `/scripts`). Optional and skipped
+    /// when absent so a manifest written before the block existed keeps the same canonical
+    /// hash; absent means the worker falls back to the persisted manifest source (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_source: Option<ExecutorSourceConfig>,
+}
+
+/// Where the generic executor bootstrap clones the stage commands from. Declared by the
+/// domain manifest (never hardcoded in the hub): an HTTPS public repo, an optional pinned
+/// `ref` (absent = the persisted source's `git_ref`) and the scripts directory inside the
+/// clone (default `executor/scripts`, the motor convention, not a domain rule).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorSourceConfig {
+    pub url: String,
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripts_path: Option<String>,
+}
+
+/// Default scripts directory inside an executor clone when the manifest does not declare one.
+pub const EXECUTOR_SCRIPTS_PATH_DEFAULT: &str = "executor/scripts";
+
+impl ExecutorSourceConfig {
+    pub fn scripts_path_or_default(&self) -> &str {
+        self.scripts_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or(EXECUTOR_SCRIPTS_PATH_DEFAULT)
+    }
+
+    /// Fail-closed shape rules, owned here with the rest of the schema: public HTTPS url
+    /// without userinfo/whitespace, a ref that is safe as a single `git clone --branch`
+    /// argv (no leading `-`, no `..`, no whitespace or shell metacharacters) and a
+    /// `scripts_path` that is relative and cannot escape the clone root.
+    pub fn validate(&self, slug: &str) -> Result<(), String> {
+        let url = self.url.trim();
+        if !executor_url_valid(url) {
+            return Err(format!(
+                "pipeline '{slug}': executor_source url invalid (use a non-empty public https:// URL without credentials)"
+            ));
+        }
+        if let Some(git_ref) = self.git_ref.as_deref().map(str::trim) {
+            if !executor_ref_valid(git_ref) {
+                return Err(format!(
+                    "pipeline '{slug}': executor_source ref invalid (use 1..=128 chars of [A-Za-z0-9._/-], no leading '-' and no '..')"
+                ));
+            }
+        }
+        if let Some(path) = self.scripts_path.as_deref().map(str::trim) {
+            if !executor_scripts_path_valid(path) {
+                return Err(format!(
+                    "pipeline '{slug}': executor_source scripts_path invalid (use a relative path inside the clone, without '..')"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Public HTTPS clone URL: `https://<host>/<path>` with a non-empty host and path, no
+/// whitespace, no userinfo (credentials never belong in a manifest).
+pub fn executor_url_valid(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    !authority.is_empty()
+        && !authority.contains('@')
+        && !path.trim_matches('/').is_empty()
+        && !path.contains('\\')
+}
+
+/// A git ref safe as one argv element: `[A-Za-z0-9._/-]`, 1..=128 chars, no leading `-`
+/// (would read as a flag), no `..` (revision range / traversal) and no trailing `/` or `.`.
+pub fn executor_ref_valid(git_ref: &str) -> bool {
+    !git_ref.is_empty()
+        && git_ref.len() <= 128
+        && !git_ref.starts_with('-')
+        && !git_ref.ends_with('/')
+        && !git_ref.ends_with('.')
+        && !git_ref.contains("..")
+        && git_ref
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// A directory path relative to the clone root: non-empty, no leading `/`, no backslash,
+/// and no empty/`.`/`..` component — it can never escape the clone when joined.
+pub fn executor_scripts_path_valid(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// Kind of a declared pipeline input; drives the CLI prompt.
@@ -965,6 +1069,9 @@ impl PipelineConfig {
     /// Canonical validation of the declared `inputs` block. The pipeline shape (slug, stages,
     /// outputs) stays owned by `EventsConfig::validate_pipelines`.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(source) = &self.executor_source {
+            source.validate(&self.slug)?;
+        }
         let mut names: BTreeSet<&str> = BTreeSet::new();
         for input in &self.inputs {
             if !input_name_valid(&input.name) {

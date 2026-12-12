@@ -102,6 +102,14 @@ struct Args {
     #[arg(long, default_value = "")]
     executor_scripts: String,
 
+    /// Cache directory holding executor clones (see `executor_bootstrap`), a path that is
+    /// IDENTICAL inside the hub container and on the host (shared volume wired by the
+    /// deployment): the hub clones there and the daemon bind-mounts the clone's scripts
+    /// directory read-only at /scripts. Empty = no bootstrap; a pipeline declaring an
+    /// executor source then fails by name before any stage.
+    #[arg(long, default_value = "")]
+    executor_bootstrap_dir: String,
+
     /// HOST directory of the compose stack, mounted read-only at /stack for subscribers that
     /// declare `docker: true` (empty = no mount).
     #[arg(long, default_value = "")]
@@ -243,6 +251,19 @@ async fn main() -> Result<()> {
         let from_flag = args.executor_scripts.trim();
         if from_flag.is_empty() {
             std::env::var("HUB_EXECUTOR_SCRIPTS")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        } else {
+            from_flag.to_string()
+        }
+    };
+    // Same flag-wins-over-env convention as the scripts dir above: an old hub image
+    // ignores the unknown env var, an unknown flag would refuse the boot.
+    let executor_bootstrap_dir = {
+        let from_flag = args.executor_bootstrap_dir.trim();
+        if from_flag.is_empty() {
+            std::env::var("HUB_EXECUTOR_BOOTSTRAP_DIR")
                 .unwrap_or_default()
                 .trim()
                 .to_string()
@@ -604,6 +625,7 @@ async fn main() -> Result<()> {
             env: args.executor_env.clone(),
             peer_routes: peer_routes.clone(),
             scripts: executor_scripts.clone(),
+            bootstrap_dir: executor_bootstrap_dir.clone(),
             stack_dir: args.executor_stack_dir.clone(),
             run_timeout_max_ms: args.run_timeout_max_ms,
             limits: std::sync::Arc::new(std::sync::RwLock::new(

@@ -291,6 +291,7 @@ fn divergiu_pipeline(atual: &db::pipelines::Pipeline, cfg: &PipelineConfig) -> b
         // The upsert stores normalized stages; comparing against the raw file would report a
         // change on every boot when a name, env name or output topic carries padding.
         || atual.stages != db::pipelines::normalize_stages(&cfg.stages)
+        || atual.executor_source != cfg.executor_source
         || atual.enabled != 1
 }
 

@@ -1054,3 +1054,14 @@ as validacoes (parse, namespace, stages pipeline-*, secret sem default literal, 
    conta (run 49034208730 cancelado sem iniciar nenhum job, mesmo padrao dos runs
    anteriores); evidencia local na arvore mergeada: nerv_setup_manifest 8/8 e
    nervature-cli 45/45 verdes.
+
+# Frente executor-bootstrap (spec specs/3-impl-nervature.md, run executor-bootstrap-01)
+
+Base: origin/develop@40c27785f58d45b8c69c8e6bcda0f06c2e9b747d, branch feat/executor-bootstrap, worktree ~/projects/.worktrees/nervature-executor-bootstrap-1.
+
+EB-1. [done] Teste RED: fixture git local + teste T1 mount vazio (3 comandos nao resolvem antes) registrado com comando/saida.
+EB-2. [done] Schema `executor_source {url, ref?, scripts_path?}` opcional no PipelineConfig + validacao fail-closed (sem quebrar manifesto sem o campo).
+EB-3. [done] Modulo canonico `executor_bootstrap`: resolve declarado ou fallback da fonte persistida, clona via trait injetavel (argv, timeout, .cloning-* + rename atomico, cache por url+ref), valida scripts e os comandos dos stages, devolve path HOST.
+EB-4. [done] Config `HUB_EXECUTOR_BOOTSTRAP_DIR`/`--executor-bootstrap-dir` (padrao --executor-scripts) + worker chama bootstrap 1x/run antes dos stages com config efetiva; legado intacto sem campo/fallback/diretorio.
+EB-5. [done] Testes T2 fallback, T3 negativos (travessia, sem scripts, declarado sem diretorio), T4 regressao pipeline/nerv_api/schema verdes; df antes/depois; cargo clean.
+EB-6. [done] Commit convencional com caminhos explicitos (testes junto), sem push/merge; relatorio ao manager com SHAs, diff --stat, numeros e ressalvas.

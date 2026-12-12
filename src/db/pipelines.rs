@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 use crate::outputs::OutputSink;
-use crate::routes::{PipelineConfig, StageConfig};
+use crate::routes::{ExecutorSourceConfig, PipelineConfig, StageConfig};
 
 /// Stage defaults from the spec, applied on read so the worker never has to guess.
 pub const DEFAULT_MAX_ATTEMPTS: i64 = 5;
@@ -26,6 +26,7 @@ pub struct Pipeline {
     pub name: String,
     pub description: Option<String>,
     pub stages: Vec<StageConfig>,
+    pub executor_source: Option<ExecutorSourceConfig>,
     pub enabled: i64,
 }
 
@@ -205,6 +206,22 @@ pub async fn stages_for_pipeline(pool: &SqlitePool, pipeline_id: i64) -> Result<
         .unwrap_or_default())
 }
 
+/// Declared `executor_source` stored for a pipeline: the worker's bootstrap input.
+/// `None` when the manifest declares none (the worker then tries the persisted-source
+/// fallback and finally the legacy boot-configured mount).
+pub async fn executor_source_for_pipeline(
+    pool: &SqlitePool,
+    pipeline_id: i64,
+) -> Result<Option<ExecutorSourceConfig>> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT executor_source FROM pipelines WHERE id = ?")
+            .bind(pipeline_id)
+            .fetch_optional(pool)
+            .await
+            .with_context(|| format!("lendo executor_source do pipeline {pipeline_id}"))?;
+    Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
 pub async fn environments_for_pipeline(
     pool: &SqlitePool,
     pipeline_id: i64,
@@ -259,16 +276,18 @@ pub fn normalize_stages(stages: &[StageConfig]) -> Vec<StageConfig> {
         .collect()
 }
 
-type PipelineRow = (i64, String, String, Option<String>, String, i64);
+type PipelineRow = (i64, String, String, Option<String>, String, Option<String>, i64);
 
 fn pipeline_from(row: PipelineRow) -> Pipeline {
-    let (id, slug, name, description, stages, enabled) = row;
+    let (id, slug, name, description, stages, executor_source, enabled) = row;
     Pipeline {
         id,
         slug,
         name,
         description,
         stages: serde_json::from_str(&stages).unwrap_or_default(),
+        executor_source: executor_source
+            .and_then(|text| serde_json::from_str(&text).ok()),
         enabled,
     }
 }
@@ -277,7 +296,7 @@ fn pipeline_from(row: PipelineRow) -> Pipeline {
 /// config order). `id` survives upserts and disables, so later reboots do not shuffle the list.
 pub async fn list_pipelines(pool: &SqlitePool) -> Result<Vec<Pipeline>> {
     let rows: Vec<PipelineRow> = sqlx::query_as(
-        "SELECT id, slug, name, description, stages, enabled FROM pipelines ORDER BY id",
+        "SELECT id, slug, name, description, stages, executor_source, enabled FROM pipelines ORDER BY id",
     )
     .fetch_all(pool)
     .await
@@ -290,7 +309,7 @@ pub async fn list_pipelines(pool: &SqlitePool) -> Result<Vec<Pipeline>> {
 /// still be readable by the API. `None` means no row, not a database error.
 pub async fn get_pipeline(pool: &SqlitePool, slug: &str) -> Result<Option<Pipeline>> {
     let row: Option<PipelineRow> = sqlx::query_as(
-        "SELECT id, slug, name, description, stages, enabled FROM pipelines WHERE slug = ?",
+        "SELECT id, slug, name, description, stages, executor_source, enabled FROM pipelines WHERE slug = ?",
     )
     .bind(slug)
     .fetch_optional(pool)
@@ -318,15 +337,22 @@ pub async fn upsert_pipeline(pool: &SqlitePool, cfg: &PipelineConfig) -> Result<
     let stages =
         serde_json::to_string(&normalize_stages(&cfg.stages)).context("serializando os stages")?;
     let environments = serde_json::to_string(&cfg.environments).context("serializando environments")?;
+    let executor_source = cfg
+        .executor_source
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .context("serializando executor_source")?;
     let now = crate::db::now();
     sqlx::query(
-        "INSERT INTO pipelines (slug, name, description, stages, environments, enabled, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)
+        "INSERT INTO pipelines (slug, name, description, stages, environments, executor_source, enabled, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)
          ON CONFLICT(slug) DO UPDATE SET
              name = excluded.name,
              description = excluded.description,
              stages = excluded.stages,
              environments = excluded.environments,
+             executor_source = excluded.executor_source,
              enabled = 1,
              updated_at = excluded.updated_at",
     )
@@ -335,6 +361,7 @@ pub async fn upsert_pipeline(pool: &SqlitePool, cfg: &PipelineConfig) -> Result<
     .bind(cfg.description.as_deref())
     .bind(&stages)
     .bind(&environments)
+    .bind(&executor_source)
     .bind(&now)
     .execute(pool)
     .await

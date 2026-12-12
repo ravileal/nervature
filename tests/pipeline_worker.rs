@@ -48,6 +48,7 @@ fn ctx(stream: StreamHub) -> Arc<DeliveryContext> {
             env: Vec::new(),
             peer_routes: String::new(),
             scripts: String::new(),
+            bootstrap_dir: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 5_000,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
@@ -1275,6 +1276,7 @@ async fn stage_sees_event_hub_event_id_equal_to_the_run_id() {
             env: Vec::new(),
             peer_routes: String::new(),
             scripts: String::new(),
+            bootstrap_dir: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 5_000,
             limits: std::sync::Arc::new(std::sync::RwLock::new(

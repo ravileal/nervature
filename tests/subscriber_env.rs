@@ -111,6 +111,7 @@ async fn missing_env_name_does_not_fail_delivery() {
         env: vec![global_name.clone()],
         peer_routes: String::new(),
         scripts: String::new(),
+        bootstrap_dir: String::new(),
         stack_dir: String::new(),
         run_timeout_max_ms: 60_000,
         limits: std::sync::Arc::new(std::sync::RwLock::new(
@@ -145,6 +146,7 @@ fn global_env_forwarded_alongside_subscriber_env() {
         env: vec![global_name.clone()],
         peer_routes: String::new(),
         scripts: String::new(),
+        bootstrap_dir: String::new(),
         stack_dir: String::new(),
         run_timeout_max_ms: 60_000,
         limits: std::sync::Arc::new(std::sync::RwLock::new(

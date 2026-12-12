@@ -64,6 +64,7 @@ fn state_with_local_executor(pool: SqlitePool) -> AppState {
             env: Vec::new(),
             peer_routes: String::new(),
             scripts: String::new(),
+            bootstrap_dir: String::new(),
             stack_dir: String::new(),
             run_timeout_max_ms: 60_000,
             limits: Arc::new(std::sync::RwLock::new(ExecutorLimits::default())),

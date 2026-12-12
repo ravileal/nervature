@@ -290,6 +290,7 @@ CREATE TABLE IF NOT EXISTS pipelines (
     name TEXT NOT NULL,
     description TEXT,
     stages TEXT NOT NULL DEFAULT '[]',
+    executor_source TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -519,6 +520,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         "TEXT NOT NULL DEFAULT '{}'",
     )
     .await?;
+    add_column(pool, "pipelines", "executor_source", "TEXT").await?;
     add_column(pool, "mesh_group_state", "preferred_leader_id", "TEXT").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;

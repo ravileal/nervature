@@ -87,6 +87,10 @@ pub struct ExecutorConfig {
     /// HOST directory mounted read-only at `EXECUTOR_SCRIPTS_TARGET`. Empty = no mount: the
     /// container dispatches only what its image carries.
     pub scripts: String,
+    /// Shared hub/host cache directory for executor clones (see `executor_bootstrap`):
+    /// identical path inside the hub container and on the host. Empty = no bootstrap, and
+    /// a pipeline that declares an executor source then fails by name before any stage.
+    pub bootstrap_dir: String,
     /// HOST directory of the compose stack, mounted read-only at `/stack` for subscribers that
     /// declare `docker: true`. Empty = no mount.
     pub stack_dir: String,

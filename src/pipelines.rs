@@ -705,6 +705,55 @@ async fn execute_run(
                 BTreeMap::new()
             }
         };
+        // Executor bootstrap, once per run and before any stage: when the manifest
+        // declares an executor source (or the persisted source derives one), clone it
+        // and mount its scripts directory instead of the boot-configured one. A named
+        // failure closes the run here — a stage never starts against an empty mount.
+        // No source anywhere keeps the legacy boot-configured mount untouched.
+        let scripts_override: Option<String> = if failure.is_none() {
+            let declared = db::pipelines::executor_source_for_pipeline(pool, run.pipeline_id)
+                .await
+                .unwrap_or(None);
+            let persisted = db::nerv_sources::AgentNervSourcesStore::new(pool.clone())
+                .get(&run.pipeline_slug)
+                .await
+                .unwrap_or(None);
+            let commands: Vec<String> = stages
+                .iter()
+                .map(|stage| stage.command.clone())
+                .filter(|command| !command.trim().is_empty())
+                .collect();
+            let bootstrap_dir = ctx.config.bootstrap_dir.clone();
+            let bootstrap_path = (!bootstrap_dir.trim().is_empty())
+                .then(|| std::path::PathBuf::from(&bootstrap_dir));
+            let cloner = crate::executor_bootstrap::GitCloner::default();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::executor_bootstrap::ensure_executor_scripts(
+                    declared.as_ref(),
+                    persisted.as_ref(),
+                    &commands,
+                    bootstrap_path.as_deref(),
+                    &cloner,
+                )
+            })
+            .await;
+            match outcome {
+                Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Scripts(path))) => {
+                    Some(path.to_string_lossy().into_owned())
+                }
+                Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Legacy)) => None,
+                Ok(Err(err)) => {
+                    failure = Some(err);
+                    None
+                }
+                Err(err) => {
+                    failure = Some(format!("executor bootstrap: task failed: {err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Real secret values only in memory: every persisted/published text goes through this.
         let redactions = secret_values(&input_value, &stage_inputs);
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -766,6 +815,7 @@ async fn execute_run(
                     let artifact = last_artifact.clone();
                     let stage_inputs = stage_inputs.clone();
                     let redactions = redactions.clone();
+                    let scripts_override = scripts_override.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -789,7 +839,7 @@ async fn execute_run(
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref()).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None })
                         };
                         (idx, step2, evidence)
@@ -905,6 +955,7 @@ async fn attempt_stage(
     artifact: Option<String>,
     inputs: &BTreeMap<String, String>,
     redactions: &[String],
+    scripts_override: Option<&str>,
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -926,9 +977,15 @@ async fn attempt_stage(
     for attempt in 1..=max_attempts {
         let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs);
         let started = Instant::now();
+        // Per-run effective config: the bootstrap may point `scripts` at the cloned
+        // executor source; `scripts_mount` and the boot config stay untouched.
+        let mut effective_config = ctx.config.clone();
+        if let Some(scripts) = scripts_override {
+            effective_config.scripts = scripts.to_string();
+        }
         let result = command::execute_with_access_redacted(
             &ctx.executor,
-            &ctx.config,
+            &effective_config,
             &stage.command,
             &env,
             timeout,

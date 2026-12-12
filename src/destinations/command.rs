@@ -730,6 +730,7 @@ mod tests {
             env: Vec::new(),
             peer_routes: String::new(),
             scripts: scripts.to_string(),
+            bootstrap_dir: String::new(),
             stack_dir: stack_dir.to_string(),
             run_timeout_max_ms: 60000,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
