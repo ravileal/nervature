@@ -64,7 +64,9 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: routes.map(|text| Arc::new(serde_json::from_str::<EventsConfig>(text).expect("routes"))),
+        routes: Arc::new(std::sync::RwLock::new(
+            routes.map(|text| Arc::new(serde_json::from_str::<EventsConfig>(text).expect("routes"))),
+        )),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
@@ -73,10 +75,13 @@ fn estado(pool: SqlitePool, routes: Option<&str>) -> AppState {
         mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
-        mdns: None,
-        mdns_config: Default::default(),
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
         nginx: None,
+        config_path: std::path::PathBuf::new(),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 

@@ -1047,6 +1047,60 @@ fn nginx_apply_text(value: &serde_json::Value) -> Result<String, CliError> {
     ))
 }
 
+#[derive(Debug)]
+struct ReloadReportView {
+    applied: Vec<String>,
+    unchanged: Vec<String>,
+    failed: Vec<String>,
+    requires_restart: Vec<String>,
+}
+
+/// `POST /config/reload` contract: four string arrays, all present (empty is a valid value).
+fn reload_report(value: &serde_json::Value) -> Result<ReloadReportView, CliError> {
+    fn field(value: &serde_json::Value, key: &str) -> Result<Vec<String>, CliError> {
+        let items = value
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                protocol_error(format!("protocolo inválido: /config/reload sem {key}"))
+            })?;
+        items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    protocol_error(format!(
+                        "protocolo inválido: /config/reload {key} com item não textual"
+                    ))
+                })
+            })
+            .collect()
+    }
+    Ok(ReloadReportView {
+        applied: field(value, "applied")?,
+        unchanged: field(value, "unchanged")?,
+        failed: field(value, "failed")?,
+        requires_restart: field(value, "requires_restart")?,
+    })
+}
+
+/// Relatório em texto: uma linha por grupo, `-` quando o grupo está vazio.
+fn reload_report_text(report: &ReloadReportView) -> String {
+    fn list(items: &[String]) -> String {
+        if items.is_empty() {
+            "-".to_string()
+        } else {
+            items.join(", ")
+        }
+    }
+    format!(
+        "applied: {}\nunchanged: {}\nfailed: {}\nrequires_restart: {}",
+        list(&report.applied),
+        list(&report.unchanged),
+        list(&report.failed),
+        list(&report.requires_restart)
+    )
+}
+
 #[derive(Parser)]
 #[command(name = env!("CARGO_BIN_NAME"), version, about = "CLI fino sobre a API do Nervature")]
 struct Cli {
@@ -1255,6 +1309,9 @@ enum ConfigCommand {
     /// GET /config/status
     #[command(visible_alias = "st")]
     Status,
+    /// POST /config/reload — relê o arquivo `--config` do hub e aplica sem restart
+    #[command(visible_alias = "r")]
+    Reload,
     /// Validação local (sem endpoint no hub)
     #[command(visible_alias = "v")]
     Validate {
@@ -1798,6 +1855,42 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 let value = request_json(&base, "/config/status", None, token.as_deref()).await?;
                 print_json(&value, compact);
                 Ok(())
+            }
+            ConfigCommand::Reload => {
+                let secret = require_token(token.as_deref())?;
+                // The route takes no body; an empty object keeps the request a plain POST.
+                let (status, text) = request_raw(
+                    &base,
+                    "/config/reload",
+                    Some(serde_json::json!({})),
+                    Some(secret),
+                )
+                .await?;
+                if !status.is_success() {
+                    return Err(CliError {
+                        code: 4,
+                        message: http_error_message(status, &text, Some(secret)),
+                    });
+                }
+                let value: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|err| CliError {
+                        code: 1,
+                        message: format!("invalid JSON response: {err}"),
+                    })?;
+                let report = reload_report(&value)?;
+                if compact {
+                    print_json(&value, true);
+                } else {
+                    println!("{}", reload_report_text(&report));
+                }
+                if report.failed.is_empty() {
+                    Ok(())
+                } else {
+                    Err(CliError {
+                        code: 5,
+                        message: format!("reload parcial: falha em {}", report.failed.join(", ")),
+                    })
+                }
             }
         },
         Command::Pipeline { command } => match command {

@@ -8,6 +8,7 @@ pub mod api_pipelines;
 pub mod backup;
 pub mod cache;
 pub mod cleanup;
+pub mod config_reload;
 pub mod dashboard;
 pub mod db;
 pub mod destinations;

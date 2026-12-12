@@ -1183,11 +1183,21 @@ pub struct Resolution {
 
 impl EventsConfig {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_with_document(path).map(|(config, _)| config)
+    }
+
+    /// Reads the file **once** and returns the typed config plus the raw JSON document.
+    ///
+    /// Callers that need to inspect the presence of an optional section (the online reload) use
+    /// this so the decision and the parsed value come from the same snapshot of the file.
+    pub fn load_with_document(path: &Path) -> Result<(Self, Value)> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("lendo table of routes in {}", path.display()))?;
+        let document: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("interpretando table of routes in {}", path.display()))?;
         let config: EventsConfig = serde_json::from_str(&raw)
             .with_context(|| format!("interpretando table of routes in {}", path.display()))?;
-        Ok(config)
+        Ok((config, document))
     }
 
     pub fn resolver(&self, origem: Option<&str>, body: &Value) -> Result<Resolution, ErrorRotas> {

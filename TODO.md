@@ -8,6 +8,16 @@ PA. [done] Tasks 1-3 do plano `docs/superpowers/plans/2026-12-12-platform-adapte
    - [done] Task 5 evidence-only: nenhum consumidor em código resolve os registros A anunciados (zero `avahi-resolve`/`dns-sd -B`/`getaddrinfo` de nomes `.local` em `src/`; `GET /mdns/address` em `src/api.rs:619` devolve o IP do book via `address_of` `src/mdns.rs:707`, sem consultar a rede) e nenhum navega pelo SRV (publicação pura em `src/mdns.rs:305,309`); clientes DNS-SD externos resolvem o alvo SRV pelo responder do SO. Veredito: SRV-only basta para todos os consumidores em código; FFI Bonjour não implementado. Gap pré-existente documentado na spec: o caminho gerenciado (`src/main.rs:333`) fixa `avahi-publish` e falha warn-not-die num hub Mac nativo.
    - [done] Fechamento: suíte completa final `cargo test --no-fail-fast` = 1090 passed / 1 failed / 0 ignored em 95 targets (baseline 1083/1/0: +7 testes novos — 3 fake, 1 gateway-via-fake, 3 macos — e a mesma falha pré-existente `embedded_skill_served_and_listed_with_empty_skills_dir`, sem regressão); `rustfmt --check` limpo nos arquivos novos/regions tocadas; `git diff --check` limpo; `cargo clean` na worktree ao final.
    - BAN-LIST: push/merge, checkout principal, `/opt/stacks`, containers de produção, `cargo` sem prefixo de PATH (shim quebrado de `~/.local/bin/env`), `git add -A`.
+# Frente config reload T5 (branch `feat/config-reload`, base `4352a6e`, worktree `nervature-config-reload`)
+
+CFG-T5. [done] Task 5 do plano `docs/superpowers/plans/2026-12-12-config-reload.md`: swap final de `routes`, reconcile de ephemeral e `nrv config reload`.
+   - [x] Step 1: teste RED em `tests/nrv_config_reload.rs` (allowlist usada por `/nerv/run` sem restart; `ephemeral.reconcile` em memória; CLI com exit 0/5/4/3/1).
+   - [x] Step 2: RED medido — `cargo test --test nrv_config_reload` → 0 passed, 11 failed, EXIT=101.
+   - [x] Step 3: `AppState.routes` trocado no fim do reload (report `applied`/`unchanged`), `EphemeralManager::reconcile` na seção `db` e `nrv config reload` com `NERVATURE_TOKEN`/`--token`.
+   - [x] Step 4: GREEN focal 11/0; focados 83/0 (`nerv_api` 40, `nrv_update` 6, `config_reload*` 26); suíte completa serial EXIT=0, 1094/0 em 99 blocos.
+   - [x] Step 5: `git diff --check` EXIT=0, fmt check 0 e commit com paths explícitos (sem push/merge/deploy).
+   - [x] Fix round 1 (reviewer): `reconcile_replacing` desabilita TODOS os ephemeral quando a lista fica vazia (guarda de boot não se aplica ao reload; ruling do gestor); teste com dois serviços cobre positivo (disabled) e negativo (nenhum idle/running), e o report promove `db` a applied. Exit 4 de erro de rede pinado com porta fechada. RED 12/1 → GREEN 13/0; focados 89/0; suíte serial 1096/0 (primeira execução falhou só no flake pré-existente `agent_chat_binary_flags`, verde isolado e na segunda).
+   - BAN-LIST: push/merge/deploy, migration, token em query/log/stdout, subagents.
 
 # Frente trace hub work span (branch `feat/trace-hub-work-span`, base `c9c4277`)
 
@@ -958,3 +968,41 @@ Spec: `spec/nerv-mcp-complete-integration.md`. Branch `feat/nerv-mcp-complete-in
 - [done] Step 2: contagens integradas medidas pelos testes: gate off 27 (8 P1 + 19 leitura), gate on 53 (27 + 26 gated); expectativa `37` do teste do lote leitura alinhada para 53 em `tests/mcp_read.rs`.
 - [done] Step 3: focados combinados EXIT=0 (`mcp_read` 14, `mcp_gated` 20, `mcp_hub` 13, `mcp_hub_skill` 4, `mcp_integration` 6 = 57 passed, logs `/tmp/opencode/mcp-complete-focused{,2}.log`); suite completa 1x na tip integrada: 1083 passed / 1 failed em 95 blocos, EXIT=101 (`/tmp/opencode/mcp-complete-full.log`) — falha unica no flake recorrente `agent_chat_binary_flags::env_only_retention_reaches_the_spawned_loop`, isolado 1/0 EXIT=0 (`/tmp/opencode/mcp-complete-flake.log`); rustfmt/diff-check limpos, sem segredo. Tip de codigo medida: `d5b1201` (este registro e docs-only).
 - [pending] Step 4: contrato ao manager; reviewer separado da integracao (executor-2) a despachar pelo manager.
+# Config reload online — Task 2: `POST /config/reload` (branch `feat/config-reload`, base `a3b8020`)
+
+Spec: `docs/superpowers/specs/2026-12-12-config-reload-design.md`. Brief: `.superpowers/sdd/2026-12-12-config-reload/task-2-brief.md`.
+Escopo: auth fail-closed, validação (`validate()` + dry-run) antes de mutar, aplicar DB com `prune=false`, sinalizar `recarga`, relatório `ReloadReport`. Sem mDNS/nginx/allowlist (Tasks 3–5). Sem migration.
+
+- [done] Step 1: teste RED em `tests/config_reload.rs` — 5 casos: 401 sem token configurado, 401 token errado/ausente, 400 JSON inválido com DB intacto, 400 config que passa `validate()` mas falha no dry-run (slug de activity duplicado) sem mutação, 200 aplicando `anime.downloaded` e sinalizando `recarga`.
+- [done] Step 2: RED medido antes da implementação — `cargo test --test config_reload -v` -> `0 passed; 5 failed`, EXIT=101 (404 em todas: rota inexistente).
+- [done] Step 3: `src/config_reload.rs` (`ReloadReport { applied, unchanged, failed, requires_restart }`, `reload` sob `reload_lock`, handler `route`, `router()`), rota `/config/reload` com `require_configured_token_layer` em `src/api.rs`, módulo em `src/lib.rs`, `sinalizar_recarga` pub(crate). Ordem: load -> validate -> dry-run -> aplicar(prune=false) -> sinalizar; inválida = `failed:["config"]` -> 400 sem escrita.
+- [done] Step 4: GREEN — focal `config_reload` 5/0, `repo_config_api` 40/0, `nerv_api` 8/0 (EXIT=0); suíte completa `cargo test --no-fail-fast` -> 1064 passed / 0 failed em 96 blocos, EXIT=0; `rustfmt --check` nos dois arquivos novos EXIT=0; `git diff --check` EXIT=0.
+- [done] Step 5: commit local com paths explícitos (`src/config_reload.rs`, `src/api.rs`, `src/lib.rs`, `tests/config_reload.rs`, `TODO.md`); sem push/merge/deploy e sem migration.
+
+---
+
+# Config reload online — Task 3: mDNS reconcile e ligar/desligar em runtime (branch `feat/config-reload`, base `f58170d`)
+
+Spec: `docs/superpowers/specs/2026-12-12-config-reload-design.md`. Brief: `.superpowers/sdd/2026-12-12-config-reload/task-3-brief.md`.
+Escopo: `MdnsManager::reconcile_addresses`, integração no `reload()` (criar/retirar manager conforme `enabled`) e arbitragem das flags legadas (`--mdns-backend`/`--mdns-name`) capturadas no boot. Sem migration, sem push/merge/deploy.
+
+- [done] Step 1: teste RED em `tests/config_reload_mdns.rs` — troca de nome/IP sem recriar manager (`spawn_count` e `Arc::ptr_eq`), remoção de nome, idempotência, `enabled` false→true com legado ativo (gerenciado assume) e true→false (legado reassume); estados Disabled/Failed/None fail-closed.
+- [done] Step 2: RED medido — `cargo test --test config_reload_mdns -v` -> EXIT=101, 12 erros de compilação (E0432 `LegacyMdns`, E0599 `reconcile_addresses`, E0560/E0609 campo `legacy_mdns` ausente); log `/tmp/opencode/task3-red.log`.
+- [done] Step 3: implementar `reconcile_addresses` (diff nome+domínio+endereço, retirada por nome) e o bloco `mdns` do `reload`; `AppState.legacy_mdns` preenchido no boot (kind/nome/porta) e handback.
+- [done] Step 4: medir GREEN — focal + `cargo test --test mdns_lifecycle --test mdns_address_api --test mdns_address -v`, depois suíte completa uma vez; `git diff --check`.
+  Evidência: focal `config_reload_mdns` 6/0; focados `config_reload` 5/0, `config_reload_state` 2/0, `mdns_lifecycle` 5/0, `mdns_address` 5/0, `mdns_address_api` 3/0; suíte completa `cargo test --no-fail-fast` -> EXIT=0, 1070 passed / 0 failed em 97 blocos (`/tmp/opencode/task3-full-final2.log`); `git diff --check` EXIT=0; `rustfmt --check` nos arquivos novos/alterados de lógica EXIT=0 (sem rodar rustfmt global por o repo não ser rustfmt-clean).
+- [done] Step 5: commit local com paths explícitos (`src/mdns.rs`, `src/config_reload.rs`, `src/api.rs`, `src/main.rs`, `tests/config_reload_mdns.rs`, `tests/config_reload.rs`, 29 literais de `AppState` em `tests/*.rs`, `TODO.md`); sem push/merge/deploy.
+- [done] Fix round 1/5 (5 findings do reviewer): `reset_after_failure` no manager (Failed→Disabled só em retry explícito), handback legado tentado mesmo com slot vazio e `legacy_pending` no gate do reload, rollback do legado quando o reconcile do gerenciado falha, teste de PID provando um publisher vivo por nome. RED 2/10 falhas (handback e rollback) + teste de PID já verde (finding 1 era falso positivo: `children.remove` + `terminate_child` já existiam); GREEN focal 10/0, focados 20/0; `git diff --check` e `rustfmt --check` EXIT=0.
+
+# Fix wave — revisão final da frente config reload (branch `feat/config-reload`, worktree `nervature-config-reload`)
+
+CFG-FINAL. [done] Uma onda de fixes dos findings Important/Minor da revisão final, sem merge/push/deploy.
+   - [x] F1 `src/ephemeral.rs`: serviço que volta ao arquivo no reload sai de `Disabled` para `Idle`. RED `--test ephemeral reconcile_replacing_reactivates_a_service_that_returns_to_the_file` 0/1 (Disabled vs Idle); GREEN 1/0 (arquivo 4/0).
+   - [x] F2 `src/mdns.rs` + `src/config_reload.rs`: falha transitória restaura o último estado válido em memória. `restore_after_failure` (Failed→Disabled→announce da config anterior) e rollback no `apply_mdns`. RED 0/1 ("restored manager stays in the slot"); GREEN 1/0 (arquivo 11/0).
+   - [x] F3 `src/config_reload.rs`: apply real falhou → reconcile de ephemeral não roda e `db` fica só em `failed`. RED 0/1 com report `applied:["db","routes"], failed:["db"]`; GREEN 1/0 (arquivo 7/0).
+   - [x] F4 `src/nginx_plugin.rs`: `remote-nerv` atualiza só o destino das chamadas futuras, documentado no código e reportado `unchanged`. RED 0/1 (`applied:["nginx",...]`); GREEN 1/0 (arquivo 10/0).
+   - [x] F6 `tests/config_reload.rs`: os dois 400 provam também a tabela de atividades vazia (não só topics/cache).
+   - [x] F7 `tests/config_reload.rs`: `x-mesh-token:` vazio com token configurado responde 401 e não muta nada.
+   - [x] Focados relacionados (15 binários: config_reload*, nginx_*, mdns_*, repo_config_mdns, nrv_mdns_address, ephemeral_gate_stream, provision) 145/0; suíte completa serial `cargo test --no-fail-fast -- --test-threads=1` EXIT=0, 1101/0 em 99 blocos (duas vezes, árvore final); `git diff --check` e `rustfmt --check` dos 8 arquivos tocados EXIT=0; commit único com paths explícitos. Report em `.superpowers/sdd/2026-12-12-config-reload/final-fix-report.md`.
+   - Deferred (não nesta onda): lock compartilhado entre reload e `/nginx/apply` — registrado no report.
+   - BAN-LIST: push/merge/deploy, subagentes, E2E (gate fica com o gestor).

@@ -1180,7 +1180,7 @@ async fn propose(
     let mut manifest = match req.and_then(|r| r.manifest) {
         Some(m) => m,
         None => {
-            let Some(routes) = state.routes.as_ref() else {
+            let Some(routes) = state.routes.read().ok().and_then(|guard| guard.clone()) else {
                 return bad_request("manifest ausente e nenhuma config de rotas carregada");
             };
             manifest_from_routes(&namespace, routes.as_ref())
@@ -1798,7 +1798,7 @@ async fn trigger_sync(
     let ctx = crate::mesh_sync::SyncContext {
         pool: state.pool.clone(),
         mesh: state.mesh.clone(),
-        routes: state.routes.clone(),
+        routes: state.routes.read().ok().and_then(|guard| guard.clone()),
         gate: state.group_gate.clone(),
     };
     let summary = crate::mesh_sync::run_round(&ctx).await;
@@ -2318,7 +2318,7 @@ async fn accelerate_and_wait_pending_acks(
     let ctx = crate::mesh_sync::SyncContext {
         pool: state.pool.clone(),
         mesh: state.mesh.clone(),
-        routes: state.routes.clone(),
+        routes: state.routes.read().ok().and_then(|guard| guard.clone()),
         gate: Some(gate.clone()),
     };
     for _ in 0..20 {

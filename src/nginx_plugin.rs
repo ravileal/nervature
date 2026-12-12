@@ -11,7 +11,7 @@
 //! query e nunca aparece em log/stdout.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::extract::{Query, Request, State};
@@ -76,8 +76,12 @@ pub struct LastApply {
 }
 
 /// Estado do plugin no processo: config versionada + backend + gate + último apply.
+///
+/// `config` é `RwLock` para o reload online trocar o bloco sem recriar o processo: `/nginx/status`
+/// e `/nginx/plan` leem a cópia corrente, e `apply_if_changed` só reescreve o conf quando o
+/// bloco realmente mudou.
 pub struct NginxRuntime {
-    config: NginxConfig,
+    config: RwLock<NginxConfig>,
     backend: Arc<dyn DockerControl>,
     host_mode: bool,
     renderer: Arc<dyn ConfRenderer>,
@@ -92,7 +96,7 @@ impl NginxRuntime {
         renderer: Arc<dyn ConfRenderer>,
     ) -> Self {
         Self {
-            config,
+            config: RwLock::new(config),
             backend,
             host_mode,
             renderer,
@@ -100,13 +104,94 @@ impl NginxRuntime {
         }
     }
 
-    pub fn config(&self) -> &NginxConfig {
-        &self.config
+    /// Cópia da config corrente (o lock nunca é segurado por quem chama).
+    pub fn config(&self) -> NginxConfig {
+        match self.config.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn replace_config(&self, config: NginxConfig) {
+        match self.config.write() {
+            Ok(mut guard) => *guard = config,
+            Err(poisoned) => *poisoned.into_inner() = config,
+        }
+    }
+
+    /// `true` quando o bloco novo difere em algo que só muda no boot: `mode`, `render.stack`,
+    /// ou uma mudança em `host-docker` sem o gate `--nginx-host-mode` ligado. Bloco idêntico
+    /// nunca exige restart.
+    pub fn requires_restart_for(&self, config: &NginxConfig) -> bool {
+        let current = self.config();
+        if current == *config {
+            return false;
+        }
+        if current.mode != config.mode || current.render.stack != config.render.stack {
+            return true;
+        }
+        config.mode == NginxMode::HostDocker && !self.host_mode
+    }
+
+    /// Reaplica **somente se o bloco mudou** em relação à cópia corrente.
+    ///
+    /// `Ok(false)` = nada a aplicar: bloco idêntico, ou `remote-nerv`, cujo bloco só registra o
+    /// destino das chamadas futuras (o reload não envia config ao hub remoto; o `peer` continua
+    /// viajando na própria chamada `/nginx/*`). `Ok(true)` = reaplicou o conf (ou, em `container`,
+    /// só trocou a cópia em memória, já que o `setup.sh` é o dono). `Err` = render/apply falhou;
+    /// a cópia anterior é preservada para `/nginx/status` refletir o que está no disco.
+    pub async fn apply_if_changed(&self, config: &NginxConfig) -> Result<bool, String> {
+        let current = self.config();
+        if current == *config {
+            return Ok(false);
+        }
+        if self.requires_restart_for(config) {
+            return Err("nginx: the block changed a field that requires a restart".to_string());
+        }
+        if config.mode == NginxMode::HostDocker {
+            self.apply_config(config)
+                .await
+                .map_err(|failure| failure.text())?;
+        }
+        // Sem dono de escrita (`container`/`remote-nerv`) não há conf a reescrever, mas a cópia
+        // nova alimenta `/nginx/status` e `/nginx/plan`.
+        self.replace_config(config.clone());
+        if config.mode == NginxMode::RemoteNerv {
+            // O reload não aplica config no hub remoto: só o destino das próximas chamadas muda,
+            // então o report é `unchanged` (nunca `applied`, que prometeria um apply inexistente).
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// `true` somente quando o gate host-only ligou o backend Docker real.
     pub fn host_mode(&self) -> bool {
         self.host_mode
+    }
+
+    /// Renderiza e aplica todas as instâncias, registrando o último apply bem-sucedido.
+    async fn apply_config(&self, config: &NginxConfig) -> Result<String, ApplyFailure> {
+        let rendered = self.renderer.render(config).map_err(ApplyFailure::render)?;
+        let hash = crate::nginx_render::render_hash(&rendered);
+
+        let mut applied: Vec<String> = Vec::new();
+        for instance in &config.instances {
+            match apply_instance(self.backend.as_ref(), config, instance, &rendered).await {
+                Ok(()) => {
+                    self.record_apply(&instance.name, &hash);
+                    applied.push(instance.name.clone());
+                }
+                Err((status, Json(body))) => {
+                    return Err(ApplyFailure {
+                        status,
+                        message: body.get("error").cloned().unwrap_or(Value::Null),
+                        applied,
+                        failed: Some(instance.name.clone()),
+                    });
+                }
+            }
+        }
+        Ok(hash)
     }
 
     fn record_apply(&self, instance: &str, hash: &str) {
@@ -271,6 +356,33 @@ fn restore_failed(detail: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("nginx: restore_failed: {detail}"),
     )
+}
+
+/// Falha de um passe de apply: o status HTTP, a mensagem, as instâncias já aplicadas e a que
+/// falhou (ausente quando o render nem chegou a rodar).
+struct ApplyFailure {
+    status: StatusCode,
+    message: Value,
+    applied: Vec<String>,
+    failed: Option<String>,
+}
+
+impl ApplyFailure {
+    fn render(err: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: json!(format!("nginx: render unavailable: {err}")),
+            applied: Vec::new(),
+            failed: None,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.message
+            .as_str()
+            .unwrap_or("nginx: apply failed")
+            .to_string()
+    }
 }
 
 /// Aplica uma instância com backup + `nginx -t` + recreate + sonda HTTP + rollback.
@@ -658,8 +770,9 @@ async fn nginx_status(
         );
     };
 
-    let mut instances = Vec::with_capacity(runtime.config().instances.len());
-    for instance in &runtime.config().instances {
+    let config = runtime.config();
+    let mut instances = Vec::with_capacity(config.instances.len());
+    for instance in &config.instances {
         instances.push(json!({
             "name": instance.name,
             "hash": current_hash(&instance.config_path).await,
@@ -670,7 +783,7 @@ async fn nginx_status(
     (
         StatusCode::OK,
         Json(json!({
-            "mode": mode_wire(runtime.config().mode),
+            "mode": mode_wire(config.mode),
             "host_mode": runtime.host_mode(),
             "instances": instances,
             "last_apply": runtime.last_apply(),
@@ -728,7 +841,7 @@ async fn nginx_plan(
         );
     }
 
-    let desired = match runtime.renderer.render(config) {
+    let desired = match runtime.renderer.render(&config) {
         Ok(rendered) => rendered,
         Err(err) => {
             return error(
@@ -807,49 +920,27 @@ async fn nginx_apply(
         );
     }
 
-    let rendered = match runtime.renderer.render(config) {
-        Ok(rendered) => rendered,
-        Err(err) => {
-            return error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("nginx: render unavailable: {err}"),
-            )
-        }
-    };
-    let hash = crate::nginx_render::render_hash(&rendered);
-
-    // Aplicação sequencial: uma falha interrompe as seguintes, mas o erro diz exatamente
-    // quais instâncias já mudaram (`applied`) e qual falhou (`failed`).
-    let mut applied: Vec<String> = Vec::new();
-    for instance in &config.instances {
-        match apply_instance(runtime.backend.as_ref(), config, instance, &rendered).await {
-            Ok(()) => {
-                runtime.record_apply(&instance.name, &hash);
-                applied.push(instance.name.clone());
+    match runtime.apply_config(&config).await {
+        Ok(hash) => (
+            StatusCode::OK,
+            Json(json!({
+                "applied": true,
+                "hash": hash,
+                // `nginx -t` e a sonda HTTP passaram; qualquer falha teria feito rollback.
+                "health": "ok",
+            })),
+        ),
+        Err(failure) => {
+            // Aplicação sequencial: o erro diz quais instâncias já mudaram (`applied`) e qual
+            // falhou (`failed`); falha de render não chegou a tocar nenhuma instância.
+            let mut body = json!({ "error": failure.message });
+            if let Some(failed) = failure.failed {
+                body["applied"] = json!(failure.applied);
+                body["failed"] = json!(failed);
             }
-            Err((status, Json(body))) => {
-                let message = body.get("error").cloned().unwrap_or(Value::Null);
-                return (
-                    status,
-                    Json(json!({
-                        "error": message,
-                        "applied": applied,
-                        "failed": instance.name,
-                    })),
-                );
-            }
+            (failure.status, Json(body))
         }
     }
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "applied": true,
-            "hash": hash,
-            // `nginx -t` e a sonda HTTP passaram; qualquer falha teria feito rollback.
-            "health": "ok",
-        })),
-    )
 }
 
 #[cfg(test)]

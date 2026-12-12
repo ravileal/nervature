@@ -14,9 +14,10 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Mutex};
 use tracing::{error, warn, Instrument};
 
 use crate::cache::SubscriberCache;
@@ -78,7 +79,14 @@ pub struct AppState {
     pub cache: Arc<SubscriberCache>,
     pub recarga: watch::Sender<u64>,
     pub hmac_secret: Option<Arc<String>>,
-    pub routes: Option<Arc<EventsConfig>>,
+    /// Routes config, swappable at runtime by `POST /config/reload`. Readers clone the
+    /// `Arc<EventsConfig>` out of the guard and drop it before awaiting; `None` means the hub
+    /// booted without `--config` (same semantics as before the reload feature).
+    pub routes: Arc<RwLock<Option<Arc<EventsConfig>>>>,
+    /// Path given to `--config`, reloaded by `POST /config/reload`. Empty in tests.
+    pub config_path: PathBuf,
+    /// Serializes reloads: one writer applies DB/mDNS/nginx/routes at a time.
+    pub reload_lock: Arc<Mutex<()>>,
     /// Fila em memória: o `/ingest` avisa por aqui que entrou trabalho, e o dispatcher acorda na
     /// hora em vez de esperar o próximo tick de polling. Ver `src/fila.rs` para o desenho.
     pub fila: crate::fila::FilaAviso,
@@ -105,10 +113,14 @@ pub struct AppState {
     /// Ephemeral service manager (optional).
     pub ephemeral: Option<Arc<crate::ephemeral::EphemeralManager>>,
     /// Managed mDNS publisher (config block `mdns`). `None` when the legacy
-    /// `--mdns-backend`/`--mdns-name` path owns mDNS or when mDNS is off.
-    pub mdns: Option<Arc<crate::mdns::MdnsManager>>,
+    /// `--mdns-backend`/`--mdns-name` path owns mDNS or when mDNS is off. Swap-able at runtime.
+    pub mdns: Arc<RwLock<Option<Arc<crate::mdns::MdnsManager>>>>,
     /// Validated `mdns` block that built `mdns`; supplies `domain` to `/mdns/address`.
-    pub mdns_config: crate::routes::MdnsConfig,
+    pub mdns_config: Arc<RwLock<crate::routes::MdnsConfig>>,
+    /// Legacy `--mdns-backend`/`--mdns-name` publisher captured at boot (resolved kind, name and
+    /// the real listener port). The reload withdraws it when the managed `mdns` block turns on
+    /// and announces it again when the block turns off. `None` when no legacy publisher ran.
+    pub legacy_mdns: Arc<RwLock<Option<crate::mdns::LegacyMdns>>>,
     /// Nginx plugin runtime (versioned config + Docker backend + render seam).
     ///
     /// `None` in tests that do not exercise `/nginx/*`; the binary always fills it.
@@ -116,7 +128,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn sinalizar_recarga(&self) {
+    pub(crate) fn sinalizar_recarga(&self) {
         let atual = *self.recarga.borrow();
         let _ = self.recarga.send(atual.wrapping_add(1));
     }
@@ -161,6 +173,16 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(delete_config_mapping),
         )
         .route("/config/sync/github", post(sync_github_config))
+        // Reload of the `--config` file in place. Same fail-closed auth as `/nginx/*`: a hub
+        // without a configured token answers 401 (never the permissive `/ingest` guard).
+        .merge(
+            crate::config_reload::router().route_layer(
+                axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    require_configured_token_layer,
+                ),
+            ),
+        )
         // Managed mDNS: resolve one name of the config block to its FQDN/A record.
         .route("/mdns/address", get(mdns_address))
         .route("/deliveries", get(list_deliveries))
@@ -634,13 +656,18 @@ async fn mdns_address(
     if name.is_empty() {
         return not_found();
     }
-    let Some(manager) = state.mdns.as_ref() else {
+    let manager = state.mdns.read().ok().and_then(|guard| guard.clone());
+    let Some(manager) = manager else {
         return not_found();
     };
     let Some(address) = manager.address_of(name) else {
         return not_found();
     };
-    let domain = state.mdns_config.domain.trim();
+    let domain = state
+        .mdns_config
+        .read()
+        .map(|config| config.domain.trim().to_string())
+        .unwrap_or_default();
     (
         StatusCode::OK,
         Json(json!({
@@ -1953,10 +1980,12 @@ async fn ingest(
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    // Clone the Arc out of the lock: the guard must not be held across the await.
+    let routes = state.routes.read().ok().and_then(|guard| guard.clone());
     let (status, payload) = match ingest::process(
         &state.pool,
         &state.cache,
-        state.routes.as_deref(),
+        routes.as_deref(),
         params.origem.as_deref(),
         &body,
     )

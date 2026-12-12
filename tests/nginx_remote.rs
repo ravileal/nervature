@@ -143,7 +143,7 @@ fn state_with_peer(pool: SqlitePool, peer_name: &str, base_url: &str) -> AppStat
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
@@ -157,10 +157,13 @@ fn state_with_peer(pool: SqlitePool, peer_name: &str, base_url: &str) -> AppStat
         },
         group_gate: None,
         ephemeral: None,
-        mdns: None,
-        mdns_config: Default::default(),
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         // Sem plugin local: o proxy remoto não depende do runtime local.
         nginx: None,
+        config_path: std::path::PathBuf::new(),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 
