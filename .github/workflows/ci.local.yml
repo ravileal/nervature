@@ -71,3 +71,34 @@ jobs:
         run: pip install packages/python/dist/*.whl
       - name: Unit tests from the installed package
         run: python -m unittest discover -s packages/python/tests -p 'test_*.py'
+
+  macos-arm:
+    name: macOS ARM build and portable tests
+    # macos-14 is Apple Silicon: this is the first real aarch64-apple-darwin
+    # compile gate for the platform adapters. The gateway TPROXY path is
+    # Linux-only by design (see docs/superpowers/specs/2026-12-12-platform-adapters-design.md);
+    # on macOS the adapter degrades to a warned no-op, so only the portable
+    # lib test subset runs here — integration suites needing Docker/netns
+    # stay on the Linux jobs above.
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+      - name: Test (portable lib subset)
+        run: cargo test --lib --quiet
+      - name: Build release binaries
+        run: cargo build --release --quiet
+      - name: Pack binaries with checksum
+        run: |
+          mkdir -p dist-macos-arm64
+          cp target/release/nervature target/release/nrv target/release/nerv_mcp dist-macos-arm64/
+          (cd dist-macos-arm64 && shasum -a 256 nervature nrv nerv_mcp > SHA256SUMS)
+      - name: Upload binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nervature-macos-arm64
+          path: dist-macos-arm64/

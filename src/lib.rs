@@ -37,6 +37,13 @@ pub mod nrv_chat;
 pub mod otel;
 pub mod outputs;
 pub mod pipelines;
+pub mod platform;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
+pub mod platform_fake;
+#[cfg(target_os = "linux")]
+pub mod platform_linux;
+#[cfg(any(target_os = "macos", test))]
+pub mod platform_macos;
 pub mod provision;
 pub mod proxy;
 pub mod proxy_server;

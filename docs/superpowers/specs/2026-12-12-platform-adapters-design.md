@@ -107,3 +107,27 @@ degraded instead of failing.
   the Fake adapter without `NET_ADMIN` or root.
 - Hub boots on Linux with identical logs (`gateway TPROXY ouvindo`)
   before/after the extraction.
+
+## Task 5 evidence (Bonjour A records) — closed as not-needed, 2026-12-12
+
+Checked who consumes the hub's mDNS announcements in code:
+
+- **No in-code consumer resolves the announced A records.** Zero
+  `avahi-resolve`/`dns-sd -B`/`getaddrinfo` of `.local` names under `src/`
+  (only the rollout runbook uses `avahi-resolve` for ops validation).
+  `GET /mdns/address` (`src/api.rs:619`) returns the configured book IP via
+  `address_of` (`src/mdns.rs:707`); it never queries the network.
+- **No in-code consumer browses the SRV announcements either.** Both SRV
+  paths are publish-only (`src/mdns.rs:305` avahi `-s _http._tcp`,
+  `src/mdns.rs:309` `dns-sd -R _http._tcp`). External DNS-SD clients resolve
+  the SRV target through the OS mDNS responder (on macOS the host's own
+  `.local` A record is provided by the system daemon), so **SRV-only
+  suffices for the legacy discovery path**.
+- The managed A names (`src/main.rs:333`, `announce_addresses` at
+  `src/mdns.rs:640`) are consumed by external LAN clients by design. On a
+  native macOS hub that path still hardcodes `avahi-publish`
+  (`AddressBackend`), so it fails warn-not-die there — a pre-existing gap,
+  not an FFI trigger: with no in-code A consumer and no darwin target/SDK
+  in the dev environment to compile or test `DNSServiceAddRecord` FFI, the
+  FFI stays unimplemented. Revisit only if a native-Mac managed-mdns
+  topology becomes supported.

@@ -276,9 +276,6 @@ pub fn render_nftables(config: &GatewayConfig) -> String {
 use crate::spanstore::{self, SpanRow, SpanStore};
 use std::io;
 use std::net::Ipv4Addr;
-use std::os::raw::{c_int, c_void};
-use std::os::unix::io::AsRawFd;
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -291,29 +288,6 @@ pub const MAX_HEAD_BYTES: usize = 65_536;
 pub const SPAN_QUEUE_CAPACITY: usize = 2048;
 /// Lote maximo por INSERT do worker de spans.
 const SPAN_BATCH: usize = 64;
-/// `SOL_IP`/`SO_ORIGINAL_DST`/`IP_TRANSPARENT` no Linux. O repo pina em teste
-/// que `Cargo.toml` nao ganha `libc` (mdns_lifecycle), entao as duas syscalls
-/// sao declaradas direto no ABI do sistema — sem dependencia nova.
-const SOL_IP: c_int = 0;
-const SO_ORIGINAL_DST: c_int = 80;
-const IP_TRANSPARENT: c_int = 19;
-
-extern "C" {
-    fn setsockopt(
-        fd: c_int,
-        level: c_int,
-        optname: c_int,
-        optval: *const c_void,
-        optlen: u32,
-    ) -> c_int;
-    fn getsockopt(
-        fd: c_int,
-        level: c_int,
-        optname: c_int,
-        optval: *mut c_void,
-        optlen: *mut u32,
-    ) -> c_int;
-}
 const SERVICE_NAME: &str = "nervature-hub-gateway";
 const SPAN_NAME: &str = "gateway.hop";
 
@@ -713,91 +687,26 @@ async fn span_worker(mut rx: mpsc::Receiver<SpanEvent>, store: SpanStore) {
     }
 }
 
-fn run_cmd(argv: &[&str]) {
-    match Command::new(argv[0]).args(&argv[1..]).status() {
-        Ok(status) if status.success() => {}
-        Ok(_) => tracing::warn!(cmd = argv[0], error = "CalledProcessError", "setup warn"),
-        Err(error) => tracing::warn!(cmd = argv[0], error = %error.kind(), "setup warn"),
-    }
-}
-
-/// Entrega cada VIP no hub e aplica o TPROXY escopado por destino. Falha de
-/// comando e' warn: o listener ainda sobe (paridade com o sidecar Python).
-fn setup_network(config: &GatewayConfig) {
-    for vip in config.destinations() {
-        let cidr = format!("{vip}/32");
-        run_cmd(&[
-            "/sbin/ip", "rule", "add", "iif", "eth0", "to", &cidr, "lookup", "100",
-        ]);
-        run_cmd(&[
-            "/sbin/ip", "route", "add", "local", &cidr, "dev", "lo", "table", "100",
-        ]);
-    }
-    let path = "/tmp/hub-gateway-nftables.conf";
-    match std::fs::write(path, render_nftables(config)) {
-        Ok(()) => run_cmd(&["/usr/sbin/nft", "-f", path]),
-        Err(error) => tracing::warn!(cmd = "/usr/sbin/nft", error = %error.kind(), "setup warn"),
-    }
-}
-
-fn bind_transparent(port: u16) -> anyhow::Result<std::net::TcpListener> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV4,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
-    socket.set_reuse_address(true)?;
-    let ligado: c_int = 1;
-    // SAFETY: fd valido do socket recem-criado; ponteiro/len de um c_int local.
-    let rc = unsafe {
-        setsockopt(
-            socket.as_raw_fd(),
-            SOL_IP,
-            IP_TRANSPARENT,
-            &ligado as *const c_int as *const c_void,
-            std::mem::size_of::<c_int>() as u32,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let endereco = std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-    socket.bind(&endereco.into())?;
-    socket.listen(128)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket.into())
-}
-
-fn original_dst_of<S: AsRawFd>(stream: &S) -> Option<(Ipv4Addr, u16)> {
-    let mut raw = [0u8; 16];
-    let mut len = raw.len() as u32;
-    // SAFETY: buffer fixo de 16 bytes e len coerente com ele.
-    let rc = unsafe {
-        getsockopt(
-            stream.as_raw_fd(),
-            SOL_IP,
-            SO_ORIGINAL_DST,
-            raw.as_mut_ptr() as *mut c_void,
-            &mut len,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    parse_original_dst(&raw[..len as usize])
-}
-
 /// Sobe o gateway: rede (warn-not-die), listener transparente, relay por
 /// conexao e worker unico de spans. Sai no sinal de shutdown do hub.
-pub async fn serve(
+/// O mecanismo de SO vive no `adapter` (`platform::NetworkAdapter`); o relay
+/// e o worker de spans sao agnosticos de plataforma.
+pub async fn serve<A: crate::platform::NetworkAdapter>(
+    adapter: A,
     config: GatewayConfig,
     store: SpanStore,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    setup_network(&config);
+    if let Err(error) = adapter.setup_tproxy(&config) {
+        tracing::warn!(error = %error, "setup warn");
+    }
     let (span_tx, span_rx) = mpsc::channel(SPAN_QUEUE_CAPACITY);
     let worker = tokio::spawn(span_worker(span_rx, store));
-    let listener = tokio::net::TcpListener::from_std(bind_transparent(config.listen_port)?)?;
+    let listener = tokio::net::TcpListener::from_std(
+        adapter
+            .tproxy_listener(config.listen_port)
+            .map_err(|error| anyhow::anyhow!(error))?,
+    )?;
     tracing::info!(
         listen = config.listen_port,
         vips = %config.vips().join(","),
@@ -815,7 +724,7 @@ pub async fn serve(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
-                let orig = original_dst_of(&stream);
+                let orig = adapter.original_dst(&stream);
                 let original = orig
                     .map(|(ip, porta)| format!("{ip}:{porta}"))
                     .unwrap_or_else(|| "unavailable".to_string());
@@ -1419,5 +1328,35 @@ mod tests {
         let attrs_vip: serde_json::Value = serde_json::from_str(&row_vip.attributes_json).unwrap();
         assert!(attrs_vip.get("gateway.capture").is_none());
         assert_eq!(attrs_vip["gateway.vip"], "10.99.0.100");
+    }
+
+    #[tokio::test]
+    async fn fake_adapter_alimenta_resolve_route_sem_privilegio() {
+        use crate::platform::NetworkAdapter;
+        use crate::platform_fake::FakeAdapter;
+
+        // Listener loopback do fake + par de conexoes real, sem TPROXY/root:
+        // o destino original vem da configuracao do fake, e o resolve e' o
+        // mesmo codigo do caminho Linux.
+        let bootstrap = FakeAdapter::new();
+        let listener_std = bootstrap.tproxy_listener(0).unwrap();
+        let addr = listener_std.local_addr().unwrap();
+        let _cliente = tokio::net::TcpStream::connect(addr).await.unwrap();
+        listener_std.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener_std).unwrap();
+        let (aceita, _) = listener.accept().await.unwrap();
+
+        let cfg = two_target_config();
+        let fake = FakeAdapter::with_original_dst(Some((Ipv4Addr::new(10, 99, 0, 100), 8481)));
+        let rota = resolve_route(&cfg, fake.original_dst(&aceita));
+        assert!(
+            matches!(&rota, Some(Resolved::Vip(alvo)) if alvo.backend() == "172.23.0.9:8481"),
+            "destino do fake deve resolver para o alvo VIP: {rota:?}"
+        );
+
+        // Negativa: sem destino configurado e com dois alvos, nada resolve
+        // (mesma falha fechada do caminho sem SO_ORIGINAL_DST no Linux).
+        let sem_dst = FakeAdapter::new();
+        assert!(resolve_route(&cfg, sem_dst.original_dst(&aceita)).is_none());
     }
 }
