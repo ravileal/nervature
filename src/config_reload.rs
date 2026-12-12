@@ -109,7 +109,17 @@ pub async fn reload(state: &AppState) -> ReloadReport {
         .read()
         .map(|slot| slot.is_some())
         .unwrap_or(false);
-    if previous_mdns != config.mdns || has_manager != config.mdns.enabled {
+    // A failed handback leaves the legacy publisher down while the file already says off:
+    // the next reload must retry it even when the block value did not change.
+    let legacy_pending = !config.mdns.enabled
+        && state
+            .legacy_mdns
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .map(|legacy| legacy.manager.state() != crate::mdns::State::Active)
+            .unwrap_or(false);
+    if previous_mdns != config.mdns || has_manager != config.mdns.enabled || legacy_pending {
         if apply_mdns(state, &config.mdns) {
             report.applied.push("mdns".to_string());
             // The route `/mdns/address` reads the domain from this slot: keep it in sync.
@@ -136,14 +146,17 @@ pub async fn reload(state: &AppState) -> ReloadReport {
 /// legacy flags are withdrawn the first time it takes over); when `enabled` turns off, the
 /// managed manager is withdrawn and the legacy publisher captured at boot resumes, if any.
 fn apply_mdns(state: &AppState, cfg: &MdnsConfig) -> bool {
+    let legacy = state.legacy_mdns.read().ok().and_then(|slot| slot.clone());
+
     if !cfg.enabled {
         let managed = state.mdns.write().ok().and_then(|mut slot| slot.take());
-        let Some(managed) = managed else {
-            return true;
-        };
-        managed.withdraw();
-        if let Some(legacy) = state.legacy_mdns.read().ok().and_then(|slot| slot.clone()) {
-            if let Err(err) = legacy.manager.announce(&legacy.name, legacy.port) {
+        if let Some(managed) = managed {
+            managed.withdraw();
+        }
+        // Runs even when the slot was already empty: a failed handback left the legacy
+        // publisher down, and this retry is what makes the next reload recover it.
+        if let Some(legacy) = &legacy {
+            if let Err(err) = resume_legacy(legacy) {
                 tracing::warn!(
                     backend = legacy.kind.as_str(),
                     name = %legacy.name,
@@ -160,7 +173,7 @@ fn apply_mdns(state: &AppState, cfg: &MdnsConfig) -> bool {
     let (manager, created) = match current {
         Some(manager) => (manager, false),
         None => {
-            if let Some(legacy) = state.legacy_mdns.read().ok().and_then(|slot| slot.clone()) {
+            if let Some(legacy) = &legacy {
                 legacy.manager.withdraw();
             }
             let manager =
@@ -177,6 +190,18 @@ fn apply_mdns(state: &AppState, cfg: &MdnsConfig) -> bool {
                 let _ = slot.take();
             }
         }
+        // The managed publisher never came up: hand mDNS back instead of leaving the host
+        // with no publisher at all (the section is still reported as failed).
+        if let Some(legacy) = &legacy {
+            if let Err(rollback) = resume_legacy(legacy) {
+                tracing::warn!(
+                    backend = legacy.kind.as_str(),
+                    name = %legacy.name,
+                    error = rollback.message(),
+                    "mdns legacy rollback failed"
+                );
+            }
+        }
         return false;
     }
 
@@ -186,6 +211,16 @@ fn apply_mdns(state: &AppState, cfg: &MdnsConfig) -> bool {
         }
     }
     true
+}
+
+/// Reanuncia o publisher legado. No-op quando ele já está `Active`; um `Failed` de tentativa
+/// anterior é resetado antes (o cleanup já aconteceu) para o retry ser possível.
+fn resume_legacy(legacy: &crate::mdns::LegacyMdns) -> Result<(), crate::mdns::MdnsError> {
+    if legacy.manager.state() == crate::mdns::State::Active {
+        return Ok(());
+    }
+    legacy.manager.reset_after_failure();
+    legacy.manager.announce(&legacy.name, legacy.port)
 }
 
 /// Handler of `POST /config/reload` (empty body).

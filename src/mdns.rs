@@ -865,6 +865,18 @@ impl MdnsManager {
         });
     }
 
+    /// Falha de runtime é terminal para o watchdog, mas um handback explícito do reload pode
+    /// tentar de novo: o cleanup já drenou os publishers, então `Failed → Disabled` é seguro.
+    /// Devolve `true` quando resetou (o chamador deve então reanunciar).
+    pub fn reset_after_failure(&self) -> bool {
+        if self.state() != State::Failed {
+            return false;
+        }
+        self.set_state(State::Disabled);
+        self.record("reset:failed");
+        true
+    }
+
     pub fn withdraw(&self) {
         let had_publishers = {
             let mut book = self

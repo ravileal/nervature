@@ -33,6 +33,8 @@ struct AddressFake {
     retired: Arc<Mutex<Vec<String>>>,
     alive: Arc<Mutex<BTreeMap<String, bool>>>,
     srv: Arc<Mutex<Vec<(String, u16)>>>,
+    srv_attempts: Arc<Mutex<usize>>,
+    srv_fail: Arc<std::sync::atomic::AtomicBool>,
     withdrawals: Arc<Mutex<usize>>,
 }
 
@@ -54,6 +56,15 @@ impl AddressFake {
         lock(&self.srv).clone()
     }
 
+    fn srv_attempts(&self) -> usize {
+        *lock(&self.srv_attempts)
+    }
+
+    fn fail_srv(&self, fail: bool) {
+        self.srv_fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn withdrawals(&self) -> usize {
         *lock(&self.withdrawals)
     }
@@ -65,6 +76,13 @@ impl Backend for AddressFake {
     }
 
     fn announce(&self, name: &str, port: u16) -> Result<(), MdnsError> {
+        *lock(&self.srv_attempts) += 1;
+        if self.srv_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(MdnsError::Runtime {
+                backend: "avahi",
+                message: "srv spawn failed".to_string(),
+            });
+        }
         lock(&self.srv).push((name.to_string(), port));
         Ok(())
     }
@@ -217,6 +235,9 @@ async fn reconcile_repoints_one_name_without_touching_the_others_or_restarting()
     assert_eq!(manager.state(), State::Active);
 
     // DURANTE: mudar o IP do bloco repointa cada nome vivo uma única vez.
+    // Ruling do gestor: `spawn_count` é acumulado (cresce a cada republicação); o invariante
+    // é um publisher vivo por nome, provado com PIDs reais em
+    // `repointing_a_name_kills_the_old_publisher_before_the_new_one`.
     manager
         .reconcile_addresses(&managed(&["plex", "media"], "192.168.1.13"))
         .expect("reconcile com novo IP");
@@ -276,7 +297,7 @@ fn stub_avahi(dir: &Path) -> (PathBuf, PathBuf) {
     let script = bin.join("avahi-publish");
     std::fs::write(
         &script,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MDNS_STUB_LOG\"\nexec sleep 600\n",
+        "#!/bin/sh\nprintf '%s %s\\n' \"$$\" \"$*\" >> \"$MDNS_STUB_LOG\"\nexec sleep 600\n",
     )
     .expect("stub script");
     let mut perms = std::fs::metadata(&script).expect("stat stub").permissions();
@@ -306,6 +327,26 @@ fn wait_for_log_lines(path: &Path, count: usize) -> String {
         std::thread::sleep(Duration::from_millis(20));
     }
     std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// PIDs do stub que ainda estão vivos e cuja linha publica `fqdn`.
+fn live_pids_for(path: &Path, fqdn: &str) -> Vec<u32> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (pid, args) = line.split_once(' ')?;
+            if !args.contains(fqdn) {
+                return None;
+            }
+            let pid: u32 = pid.parse().ok()?;
+            Path::new(&format!("/proc/{pid}")).exists().then_some(pid)
+        })
+        .collect()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 #[tokio::test]
@@ -569,4 +610,248 @@ async fn managed_reload_sends_the_new_domain_to_the_address_route_state() {
 
     manager.withdraw();
     std::env::remove_var("MDNS_STUB_LOG");
+}
+
+/// Diretório de PATH sem `avahi-publish`: `Command::spawn` falha (ENOENT).
+fn broken_stub(dir: &Path) -> PathBuf {
+    let bin = dir.join("broken-bin");
+    std::fs::create_dir_all(&bin).expect("broken bin dir");
+    bin
+}
+
+/// Restaura o PATH do processo mesmo se o teste falhar (os testes compartilham o env).
+struct PathGuard(Option<String>);
+
+impl Drop for PathGuard {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn repointing_a_name_kills_the_old_publisher_before_the_new_one() {
+    let _env = env_lock();
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let (bin, log) = stub_avahi(dir.path());
+    install_stub(&bin, &log);
+    let (pool, _db) = pool_temporario().await;
+    let config_path = dir.path().join("events.json");
+    let state = estado(pool, config_path.clone());
+    let fqdn = "plex.ravipc-cachy.local";
+
+    write_config(
+        &config_path,
+        &mdns_only(&managed(&["plex"], "192.168.1.12")),
+    );
+    let report = reload(&state).await;
+    assert!(report.applied.contains(&"mdns".to_string()), "{report:?}");
+    wait_for_log_lines(&log, 1);
+    let before = live_pids_for(&log, fqdn);
+    assert_eq!(
+        before.len(),
+        1,
+        "um publisher vivo após o boot: {:?}",
+        before
+    );
+
+    // DURANTE: troca de IP.
+    write_config(
+        &config_path,
+        &mdns_only(&managed(&["plex"], "192.168.1.13")),
+    );
+    let report = reload(&state).await;
+    assert!(report.applied.contains(&"mdns".to_string()), "{report:?}");
+    wait_for_log_lines(&log, 2);
+
+    // DEPOIS: o PID antigo morreu antes do novo entrar; nunca dois vivos para o mesmo nome.
+    let after = live_pids_for(&log, fqdn);
+    assert_eq!(
+        after.len(),
+        1,
+        "um publisher vivo por nome, nunca dois simultâneos: {after:?}"
+    );
+    assert_ne!(after[0], before[0], "o repoint criou um publisher novo");
+    assert!(
+        !pid_alive(before[0]),
+        "publisher antigo ({}) sobreviveu à troca de IP",
+        before[0]
+    );
+
+    state
+        .mdns
+        .read()
+        .unwrap()
+        .as_ref()
+        .expect("manager")
+        .withdraw();
+    std::env::remove_var("MDNS_STUB_LOG");
+}
+
+#[tokio::test]
+async fn failed_legacy_handback_is_retried_by_the_next_reload() {
+    let (pool, _db) = pool_temporario().await;
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let config_path = dir.path().join("events.json");
+
+    let legacy_fake = AddressFake::default();
+    let legacy = Arc::new(manager_with(&legacy_fake));
+    legacy
+        .announce("legacy-name", 8123)
+        .expect("legado no boot");
+    legacy.withdraw();
+    assert_eq!(legacy.state(), State::Disabled);
+
+    let managed_fake = AddressFake::default();
+    let managed_manager = Arc::new(manager_with(&managed_fake));
+    managed_manager
+        .announce_addresses(&managed(&["plex"], "192.168.1.12"))
+        .expect("gerenciado ativo");
+
+    let state = estado(pool, config_path.clone());
+    *state.mdns.write().unwrap() = Some(managed_manager.clone());
+    *state.mdns_config.write().unwrap() = managed(&["plex"], "192.168.1.12");
+    *state.legacy_mdns.write().unwrap() = Some(LegacyMdns {
+        manager: legacy.clone(),
+        kind: BackendKind::Avahi,
+        name: "legacy-name".to_string(),
+        port: 8123,
+    });
+
+    // DURANTE: o handback falha; o gerenciado já saiu e o legado não voltou.
+    legacy_fake.fail_srv(true);
+    write_config(&config_path, &json!({ "mdns": { "enabled": false } }));
+    let report = reload(&state).await;
+    assert!(report.failed.contains(&"mdns".to_string()), "{report:?}");
+    assert!(!report.applied.contains(&"mdns".to_string()), "{report:?}");
+    assert!(state.mdns.read().unwrap().is_none());
+    assert_eq!(
+        legacy.state(),
+        State::Failed,
+        "falha no announce deixa o legado Failed (cleanup já rodou)"
+    );
+    assert_eq!(legacy_fake.srv().len(), 1, "nenhum anúncio novo no falho");
+    assert_eq!(legacy_fake.srv_attempts(), 2, "tentou o handback uma vez");
+    assert!(
+        state.mdns_config.read().unwrap().enabled,
+        "falha não pode marcar o bloco como aplicado"
+    );
+
+    // DURANTE/DEPOIS: o próximo reload com o mesmo arquivo desligado tenta de novo.
+    legacy_fake.fail_srv(false);
+    let report = reload(&state).await;
+    assert!(report.applied.contains(&"mdns".to_string()), "{report:?}");
+    assert_eq!(
+        legacy.state(),
+        State::Active,
+        "handback pendente foi retomado"
+    );
+    assert_eq!(legacy_fake.srv_attempts(), 3);
+    assert_eq!(
+        legacy_fake.srv(),
+        vec![
+            ("legacy-name".to_string(), 8123),
+            ("legacy-name".to_string(), 8123),
+        ],
+        "o retry republica com o nome/porta do boot"
+    );
+
+    legacy.withdraw();
+}
+
+#[tokio::test]
+async fn failed_managed_enable_hands_mdns_back_to_the_legacy_publisher() {
+    let _env = env_lock();
+    let _path = PathGuard(std::env::var("PATH").ok());
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let broken = broken_stub(dir.path());
+    // Só o diretório vazio: `avahi-publish` não resolve nem cai no /usr/bin do host.
+    std::env::set_var("PATH", &broken);
+
+    let legacy_fake = AddressFake::default();
+    let legacy = Arc::new(manager_with(&legacy_fake));
+    legacy.announce("legacy-name", 8123).expect("legado ativo");
+
+    let (pool, _db) = pool_temporario().await;
+    let config_path = dir.path().join("events.json");
+    let state = estado(pool, config_path.clone());
+    *state.legacy_mdns.write().unwrap() = Some(LegacyMdns {
+        manager: legacy.clone(),
+        kind: BackendKind::Avahi,
+        name: "legacy-name".to_string(),
+        port: 8123,
+    });
+
+    // DURANTE: o gerenciado não consegue publicar (avahi-publish não executável).
+    write_config(
+        &config_path,
+        &mdns_only(&managed(&["plex"], "192.168.1.12")),
+    );
+    let report = reload(&state).await;
+
+    // DEPOIS: seção falha, nenhum manager fica no slot e o legado reassume (rollback).
+    assert!(report.failed.contains(&"mdns".to_string()), "{report:?}");
+    assert!(!report.applied.contains(&"mdns".to_string()), "{report:?}");
+    assert!(
+        state.mdns.read().unwrap().is_none(),
+        "manager falho descartado"
+    );
+    assert_eq!(
+        legacy.state(),
+        State::Active,
+        "rollback devolve o publisher"
+    );
+    assert_eq!(
+        legacy_fake.withdrawals(),
+        1,
+        "retirado uma vez para o takeover"
+    );
+    assert_eq!(
+        legacy_fake.srv(),
+        vec![
+            ("legacy-name".to_string(), 8123),
+            ("legacy-name".to_string(), 8123),
+        ],
+        "rollback reanuncia com o nome/porta do boot"
+    );
+    assert!(!state.mdns_config.read().unwrap().enabled);
+
+    legacy.withdraw();
+}
+
+#[tokio::test]
+async fn reset_after_failure_is_the_explicit_retry_of_the_legacy_state_machine() {
+    let fake = AddressFake::default();
+    let manager = manager_with(&fake);
+
+    // ANTES: fora de Failed o reset é no-op (não mexe no estado Disabled/Active).
+    assert!(!manager.reset_after_failure());
+    assert_eq!(manager.state(), State::Disabled);
+
+    fake.fail_srv(true);
+    manager
+        .announce("legacy-name", 8123)
+        .expect_err("spawn falha");
+    assert_eq!(manager.state(), State::Failed);
+    assert!(manager
+        .events()
+        .iter()
+        .any(|event| event == "cleanup:term:1s:kill:wait"));
+
+    // DURANTE: reset explícito sai do terminal.
+    assert!(manager.reset_after_failure());
+    assert_eq!(manager.state(), State::Disabled);
+    assert!(!manager.reset_after_failure(), "reseta só uma vez");
+
+    // DEPOIS: o retry anuncia de novo e volta a Active.
+    fake.fail_srv(false);
+    manager.announce("legacy-name", 8123).expect("retry");
+    assert_eq!(manager.state(), State::Active);
+    assert_eq!(
+        fake.srv(),
+        vec![("legacy-name".to_string(), 8123)],
+        "o retry publica o nome/porta originais"
+    );
 }
