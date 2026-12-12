@@ -84,6 +84,15 @@ pub enum GatedAction {
         topic: Option<String>,
         limite: Option<i64>,
     },
+    /// `POST /ingest` — publish one event payload through hub routing
+    /// (any non-null JSON; topic resolution is the hub's job).
+    EventsPublish {
+        payload: Value,
+        origem: Option<String>,
+    },
+    /// `POST /group/events/{topic}` — publish to the topic owners inside
+    /// the mesh group (raw body forwarded by the hub).
+    GroupEventsPublish { topic: String, payload: Value },
 }
 
 impl GatedAction {
@@ -105,6 +114,8 @@ impl GatedAction {
             Self::ActivityResume { .. } => "activities.resume",
             Self::DeliveryRetry { .. } => "deliveries.retry",
             Self::DeliveryRetryFailed { .. } => "deliveries.retry_failed",
+            Self::EventsPublish { .. } => "events.publish",
+            Self::GroupEventsPublish { .. } => "group.events.publish",
         }
     }
 }
@@ -513,6 +524,30 @@ pub fn plan(action: &GatedAction) -> Result<PlannedRequest, GateError> {
                 path.push_str(&format!("&topic={}", query_encode(t)));
             }
             Ok(planned("POST", path, json!({})))
+        }
+        GatedAction::EventsPublish { payload, origem } => {
+            if payload.is_null() {
+                return Err(invalid("payload is required and must not be null"));
+            }
+            let path = match origem {
+                Some(o) => {
+                    require_non_empty("origem", o)?;
+                    format!("/ingest?origem={}", query_encode(o))
+                }
+                None => "/ingest".to_string(),
+            };
+            Ok(planned("POST", path, payload.clone()))
+        }
+        GatedAction::GroupEventsPublish { topic, payload } => {
+            require_segment("topic", topic)?;
+            if payload.is_null() {
+                return Err(invalid("payload is required and must not be null"));
+            }
+            Ok(planned(
+                "POST",
+                format!("/group/events/{topic}"),
+                payload.clone(),
+            ))
         }
     }
 }

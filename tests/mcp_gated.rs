@@ -537,3 +537,130 @@ async fn activities_pause_gate_off_recusa_e_env_confirm_executa_uma_vez() {
     assert_eq!(recorded[0].path, "/activities/sync-media/pause");
     assert_eq!(recorded[0].body, json!({}));
 }
+
+// ---------------------------------------------------------------------------
+// Lote escrita — familia eventos (spec/nerv-mcp-write-tools.md)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plano_eventos_bate_com_o_hub() {
+    let cases: Vec<(GatedAction, &str, &str, &str, Value)> = vec![
+        (
+            GatedAction::EventsPublish {
+                payload: json!({ "id": 1 }),
+                origem: Some("wiki".to_string()),
+            },
+            "events.publish",
+            "POST",
+            "/ingest?origem=wiki",
+            json!({ "id": 1 }),
+        ),
+        (
+            GatedAction::EventsPublish {
+                payload: json!({ "id": 2 }),
+                origem: None,
+            },
+            "events.publish",
+            "POST",
+            "/ingest",
+            json!({ "id": 2 }),
+        ),
+        (
+            GatedAction::GroupEventsPublish {
+                topic: "anime.torrent".to_string(),
+                payload: json!({ "hash": "abc" }),
+            },
+            "group.events.publish",
+            "POST",
+            "/group/events/anime.torrent",
+            json!({ "hash": "abc" }),
+        ),
+    ];
+
+    for (action, name, method, path, body) in cases {
+        let planned = plan(&action).unwrap_or_else(|e| panic!("{name} deveria planejar: {e}"));
+        assert_eq!(planned.action, name, "nome da acao");
+        assert_eq!(planned.method, method, "metodo de {name}");
+        assert_eq!(planned.path, path, "path de {name}");
+        assert_eq!(planned.body, body, "body de {name}");
+    }
+}
+
+#[tokio::test]
+async fn validacao_eventos_rejeita_sem_envio() {
+    let invalid: Vec<GatedAction> = vec![
+        GatedAction::EventsPublish {
+            payload: Value::Null,
+            origem: None,
+        },
+        GatedAction::EventsPublish {
+            payload: json!({}),
+            origem: Some("  ".to_string()),
+        },
+        GatedAction::GroupEventsPublish {
+            topic: String::new(),
+            payload: json!({}),
+        },
+        GatedAction::GroupEventsPublish {
+            topic: "a/b".to_string(),
+            payload: json!({}),
+        },
+        GatedAction::GroupEventsPublish {
+            topic: "anime.torrent".to_string(),
+            payload: Value::Null,
+        },
+    ];
+
+    for action in invalid {
+        let fake = FakeTransport::ok();
+        let result = execute(&policy(true), &fake, call(action.clone(), true, false)).await;
+        match result {
+            Err(GateError::InvalidArgument(_)) => {}
+            other => panic!("{action:?}: esperava InvalidArgument, veio {other:?}"),
+        }
+        assert_eq!(
+            fake.recorded().len(),
+            0,
+            "{action:?} nao pode gerar requisicao"
+        );
+    }
+}
+
+#[tokio::test]
+async fn events_publish_dry_run_e_gate_off_nao_enviam() {
+    let publish = || GatedAction::EventsPublish {
+        payload: json!({ "id": 1 }),
+        origem: None,
+    };
+
+    let fake = FakeTransport::ok();
+    let result = execute(&policy(false), &fake, call(publish(), true, false)).await;
+    match result {
+        Err(GateError::WriteActionsDisabled) => {}
+        other => panic!("esperava WriteActionsDisabled, veio {other:?}"),
+    }
+    assert_eq!(fake.recorded().len(), 0);
+
+    let fake = FakeTransport::ok();
+    let result = execute(&policy(true), &fake, call(publish(), true, true)).await;
+    match result {
+        Ok(GatedOutcome::DryRun(planned)) => {
+            assert_eq!(planned.action, "events.publish");
+            assert_eq!(planned.path, "/ingest");
+        }
+        other => panic!("esperava DryRun, veio {other:?}"),
+    }
+    assert_eq!(fake.recorded().len(), 0);
+
+    // env+confirm: exatamente 1 envio ao /ingest.
+    let fake = FakeTransport::ok();
+    let result = execute(&policy(true), &fake, call(publish(), true, false)).await;
+    match result {
+        Ok(GatedOutcome::Executed { .. }) => {}
+        other => panic!("esperava Executed, veio {other:?}"),
+    }
+    let recorded = fake.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, "/ingest");
+    assert_eq!(recorded[0].body, json!({ "id": 1 }));
+}

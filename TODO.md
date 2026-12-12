@@ -919,7 +919,7 @@ Spec: `spec/nerv-mcp-write-tools.md`. Branch `feat/nerv-mcp-write-tools`, worktr
 
 - [done] Step 0: auditoria handler por handler das 17 candidatas — 16 com rota real (incl. PUT `/mesh/release`); `mesh.rollout` BLOQUEADO sem rota de escrita (GET-only), documentado no spec. Baseline: 18 tools gate on / 8 gate off.
 - [done] Step 1 (familia activities+deliveries): RED EXIT=101 (variants ausentes, log `/tmp/opencode/mcp-write-red1.log`) -> GREEN `cargo test --test mcp_gated` 12 passed / 0 failed EXIT=0 (log `/tmp/opencode/mcp-write-green1.log`): actions `activities.run/pause/resume`, `deliveries.retry`, `deliveries.retry_failed` (path com `confirmar=1` + limite/filtros) com matriz gate off/sem confirm/env+confirm pinada.
-- [in progress] Step 2 (familia eventos): `events.publish` + `group.events.publish` (plan+testes+commit).
-- [pending] Step 3 (familia mesh): sync, group promote/wake/sleep/heartbeat, namespaces propose/resolve, release PUT + transporte honrando o metodo do plano (plan+testes+commit).
+- [done] Step 2 (familia eventos): RED EXIT=101 (log `/tmp/opencode/mcp-write-red2.log`) -> GREEN 15 passed EXIT=0 (`/tmp/opencode/mcp-write-green2.log`): `events.publish` (`/ingest` + `?origem=`) e `group.events.publish` com payload nao-nulo exigido no plano.
+- [in progress] Step 3 (familia mesh): sync, group promote/wake/sleep/heartbeat, namespaces propose/resolve, release PUT + transporte honrando o metodo do plano (plan+testes+commit).
 - [pending] Step 4 (familia group pipeline): `group.pipeline.trigger` (plan+testes+commit).
 - [pending] Step 5 (wiring): arms em `call_tool` + entradas em `tools_list` (gate on 34 tools), testes de integracao (matriz no binario, zero HTTP nas recusas), suite completa 1x, fmt/diff-check, contrato ao manager.
