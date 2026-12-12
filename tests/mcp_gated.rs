@@ -896,3 +896,69 @@ async fn mesh_release_put_executado_uma_vez_e_gate_off_recusa() {
     assert_eq!(recorded[0].method, "PUT");
     assert_eq!(recorded[0].path, "/mesh/release");
 }
+
+// ---------------------------------------------------------------------------
+// Lote escrita — familia group pipeline (spec/nerv-mcp-write-tools.md)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plano_group_pipeline_bate_com_o_hub() {
+    let cases: Vec<(GatedAction, &str, &str, &str, Value)> = vec![
+        (
+            GatedAction::GroupPipelineTrigger {
+                slug: "setup-apply".to_string(),
+                input: json!({ "ref": "main" }),
+            },
+            "group.pipeline.trigger",
+            "POST",
+            "/group/pipelines/setup-apply/run",
+            json!({ "ref": "main" }),
+        ),
+        (
+            GatedAction::GroupPipelineTrigger {
+                slug: "deploy-app".to_string(),
+                input: Value::Null,
+            },
+            "group.pipeline.trigger",
+            "POST",
+            "/group/pipelines/deploy-app/run",
+            json!({}),
+        ),
+    ];
+
+    for (action, name, method, path, body) in cases {
+        let planned = plan(&action).unwrap_or_else(|e| panic!("{name} deveria planejar: {e}"));
+        assert_eq!(planned.action, name, "nome da acao");
+        assert_eq!(planned.method, method, "metodo de {name}");
+        assert_eq!(planned.path, path, "path de {name}");
+        assert_eq!(planned.body, body, "body de {name}");
+    }
+}
+
+#[tokio::test]
+async fn validacao_group_pipeline_rejeita_sem_envio() {
+    let invalid: Vec<GatedAction> = vec![
+        GatedAction::GroupPipelineTrigger {
+            slug: "BAD SLUG".to_string(),
+            input: json!({}),
+        },
+        GatedAction::GroupPipelineTrigger {
+            slug: "ok-slug".to_string(),
+            input: json!([1, 2]),
+        },
+    ];
+
+    for action in invalid {
+        let fake = FakeTransport::ok();
+        let result = execute(&policy(true), &fake, call(action.clone(), true, false)).await;
+        match result {
+            Err(GateError::InvalidArgument(_)) => {}
+            other => panic!("{action:?}: esperava InvalidArgument, veio {other:?}"),
+        }
+        assert_eq!(
+            fake.recorded().len(),
+            0,
+            "{action:?} nao pode gerar requisicao"
+        );
+    }
+}

@@ -132,6 +132,10 @@ pub enum GatedAction {
         notes: String,
         url: String,
     },
+    /// `POST /group/pipelines/{slug}/run` — trigger a pipeline through the
+    /// mesh group (body forwarded raw to `/pipelines/{slug}/run`, so the
+    /// same input rule as `PipelineTrigger` applies).
+    GroupPipelineTrigger { slug: String, input: Value },
 }
 
 impl GatedAction {
@@ -163,6 +167,7 @@ impl GatedAction {
             Self::MeshNamespacesPropose { .. } => "mesh.namespaces_propose",
             Self::MeshNamespacesResolve { .. } => "mesh.namespaces_resolve",
             Self::MeshRelease { .. } => "mesh.release",
+            Self::GroupPipelineTrigger { .. } => "group.pipeline.trigger",
         }
     }
 }
@@ -731,6 +736,14 @@ pub fn plan(action: &GatedAction) -> Result<PlannedRequest, GateError> {
                     "notes": notes,
                     "url": url,
                 }),
+            ))
+        }
+        GatedAction::GroupPipelineTrigger { slug, input } => {
+            require_slug(slug)?;
+            Ok(planned(
+                "POST",
+                format!("/group/pipelines/{slug}/run"),
+                pipeline_body(input)?,
             ))
         }
     }
