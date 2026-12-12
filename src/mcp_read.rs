@@ -227,6 +227,22 @@ pub fn plan_get(name: &str, arguments: &Value) -> Result<PlannedGet, ReadError> 
                 format!("/flow{}", query_string(params)),
             ))
         }
+        // --- mesh ---------------------------------------------------------
+        "mesh.peers" => Ok(planned("mesh.peers", "/mesh/peers".to_string())),
+        "mesh.status" => Ok(planned("mesh.status", "/mesh/status".to_string())),
+        "mesh.identity" => Ok(planned("mesh.identity", "/mesh/identity".to_string())),
+        "mesh.group" => Ok(planned("mesh.group", "/mesh/group".to_string())),
+        "mesh.subscriptions" => Ok(planned(
+            "mesh.subscriptions",
+            "/mesh/subscriptions".to_string(),
+        )),
+        "mesh.namespaces.head" => {
+            let namespace = req_string(arguments, "namespace")?;
+            Ok(planned(
+                "mesh.namespaces.head",
+                format!("/mesh/namespaces/{}/head", percent_encode(&namespace)),
+            ))
+        }
         other => Err(ReadError::UnknownTool(other.to_string())),
     }
 }
@@ -282,6 +298,36 @@ pub fn tool_definitions() -> Vec<Value> {
                 "per_topic": {"type": "integer", "minimum": 1},
                 "topic": {"type": "string"}
             }), &[])
+        }),
+        json!({
+            "name": "mesh.peers",
+            "description": "List mesh peers via GET /mesh/peers. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "mesh.status",
+            "description": "Mesh node status via GET /mesh/status. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "mesh.identity",
+            "description": "Public mesh node identity via GET /mesh/identity. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "mesh.group",
+            "description": "Mesh group discovery view via GET /mesh/group. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "mesh.subscriptions",
+            "description": "List mesh namespace subscriptions via GET /mesh/subscriptions. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "mesh.namespaces.head",
+            "description": "Current head revision of one mesh namespace via GET /mesh/namespaces/{namespace}/head. Read-only.",
+            "inputSchema": schema(json!({"namespace": {"type": "string"}}), &["namespace"])
         }),
     ]
 }

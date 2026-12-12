@@ -157,3 +157,46 @@ fn definitions_cover_family_one_with_schemas() {
     sorted.dedup();
     assert_eq!(sorted.len(), total, "duplicate tool definitions");
 }
+
+#[test]
+fn mesh_family_builds_paths() {
+    for (tool, path) in [
+        ("mesh.peers", "/mesh/peers"),
+        ("mesh.status", "/mesh/status"),
+        ("mesh.identity", "/mesh/identity"),
+        ("mesh.group", "/mesh/group"),
+        ("mesh.subscriptions", "/mesh/subscriptions"),
+    ] {
+        let planned = plan_get(tool, &json!({})).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert_eq!(planned.path, path, "{tool}");
+        assert_eq!(planned.response, ResponseKind::Json, "{tool}");
+        assert!(
+            names().contains(&tool.to_string()),
+            "definition missing {tool}"
+        );
+    }
+    let head = plan_get("mesh.namespaces.head", &json!({"namespace": "media"})).unwrap();
+    assert_eq!(head.path, "/mesh/namespaces/media/head");
+    let encoded = plan_get("mesh.namespaces.head", &json!({"namespace": "a b"})).unwrap();
+    assert_eq!(encoded.path, "/mesh/namespaces/a%20b/head");
+}
+
+#[test]
+fn mesh_family_rejections() {
+    // namespaces.head requires a non-empty namespace segment
+    for args in [json!({}), json!({"namespace": ""}), json!({"namespace": 7})] {
+        assert!(
+            matches!(
+                plan_get("mesh.namespaces.head", &args),
+                Err(ReadError::InvalidArguments(_))
+            ),
+            "args {args} must be InvalidArguments"
+        );
+    }
+    // mesh.peer is deliberately absent: the hub has no single-peer GET
+    // (PATCH only) — pinning UnknownTool so adding it needs a conscious change.
+    assert!(matches!(
+        plan_get("mesh.peer", &json!({"node_id": "n1"})),
+        Err(ReadError::UnknownTool(_))
+    ));
+}

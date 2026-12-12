@@ -922,7 +922,7 @@ Baseline base: 18 tools definidas (8 read + 10 gated); gate off expoe 8. Meta me
 
 - [done] Step 0: auditoria das rotas GET candidatas + tabela no spec + esta secao, antes de tocar codigo.
 - [done] Step 1 (familia activities/deliveries/topics/flow): RED medido `cargo test --test mcp_read` EXIT=101 `E0432 unresolved import nervature::mcp_read` (log `/tmp/opencode/mcp-read-red1.log`); GREEN nucleo `src/mcp_read.rs` (`plan_get`/`tool_definitions`/`ResponseKind`) + wiring minimo (`tools.extend`, fallback em `call_tool`, `hub_get_text`, `percent_encode` pub(crate), +1 linha em `src/lib.rs`): `cargo test --test mcp_read` -> 6 passed/0 failed EXIT=0 (log `/tmp/opencode/mcp-read-green1.log`).
-- [pending] Step 2 (familia mesh): testes das 6 tools mesh + GREEN; commit local com paths explicitos.
+- [done] Step 2 (familia mesh): RED `6 passed; 2 failed` EXIT=101 nos testes mesh (log `/tmp/opencode/mcp-read-red2.log`); GREEN com as 6 tools (`mesh.peers/status/identity/group/subscriptions/namespaces.head`) + `mesh.peer` pinado como UnknownTool (sem GET no hub): suite focada verde no passo seguinte.
 - [pending] Step 3 (familias config/metrics/ephemeral/stream/proxied/mdns): testes (incl. `metrics.prometheus` texto e `stream.stats` snapshot) + GREEN; commit local com paths explicitos.
 - [pending] Step 4: focados `mcp_read`+regressao (hub/integration/hub_skill/gated) com EXIT e contagens gate off/on antes/depois; suite completa 1 passada com EXIT; rustfmt + `git diff --check`; reviewer separado (executor-1) 1 passada pos-contrato.
 - [pending] Step 5: contrato ao manager com numeros (SHA base, rotas/descartes, tools por familia, testes, arquivos, pendencias); sem push/merge ate ok final do operador.
