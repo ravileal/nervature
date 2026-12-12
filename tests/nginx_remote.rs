@@ -159,6 +159,7 @@ fn state_with_peer(pool: SqlitePool, peer_name: &str, base_url: &str) -> AppStat
         ephemeral: None,
         mdns: Arc::new(std::sync::RwLock::new(None)),
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         // Sem plugin local: o proxy remoto não depende do runtime local.
         nginx: None,
         config_path: std::path::PathBuf::new(),

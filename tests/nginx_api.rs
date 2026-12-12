@@ -240,6 +240,7 @@ fn state_with(pool: SqlitePool, token: Option<&str>, nginx: Option<Arc<NginxRunt
         ephemeral: None,
         mdns: Arc::new(std::sync::RwLock::new(None)),
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         nginx,
         config_path: std::path::PathBuf::new(),
         reload_lock: Arc::new(tokio::sync::Mutex::new(())),

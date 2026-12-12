@@ -923,3 +923,17 @@ Escopo: auth fail-closed, validação (`validate()` + dry-run) antes de mutar, a
 - [done] Step 3: `src/config_reload.rs` (`ReloadReport { applied, unchanged, failed, requires_restart }`, `reload` sob `reload_lock`, handler `route`, `router()`), rota `/config/reload` com `require_configured_token_layer` em `src/api.rs`, módulo em `src/lib.rs`, `sinalizar_recarga` pub(crate). Ordem: load -> validate -> dry-run -> aplicar(prune=false) -> sinalizar; inválida = `failed:["config"]` -> 400 sem escrita.
 - [done] Step 4: GREEN — focal `config_reload` 5/0, `repo_config_api` 40/0, `nerv_api` 8/0 (EXIT=0); suíte completa `cargo test --no-fail-fast` -> 1064 passed / 0 failed em 96 blocos, EXIT=0; `rustfmt --check` nos dois arquivos novos EXIT=0; `git diff --check` EXIT=0.
 - [done] Step 5: commit local com paths explícitos (`src/config_reload.rs`, `src/api.rs`, `src/lib.rs`, `tests/config_reload.rs`, `TODO.md`); sem push/merge/deploy e sem migration.
+
+---
+
+# Config reload online — Task 3: mDNS reconcile e ligar/desligar em runtime (branch `feat/config-reload`, base `f58170d`)
+
+Spec: `docs/superpowers/specs/2026-12-12-config-reload-design.md`. Brief: `.superpowers/sdd/2026-12-12-config-reload/task-3-brief.md`.
+Escopo: `MdnsManager::reconcile_addresses`, integração no `reload()` (criar/retirar manager conforme `enabled`) e arbitragem das flags legadas (`--mdns-backend`/`--mdns-name`) capturadas no boot. Sem migration, sem push/merge/deploy.
+
+- [done] Step 1: teste RED em `tests/config_reload_mdns.rs` — troca de nome/IP sem recriar manager (`spawn_count` e `Arc::ptr_eq`), remoção de nome, idempotência, `enabled` false→true com legado ativo (gerenciado assume) e true→false (legado reassume); estados Disabled/Failed/None fail-closed.
+- [done] Step 2: RED medido — `cargo test --test config_reload_mdns -v` -> EXIT=101, 12 erros de compilação (E0432 `LegacyMdns`, E0599 `reconcile_addresses`, E0560/E0609 campo `legacy_mdns` ausente); log `/tmp/opencode/task3-red.log`.
+- [done] Step 3: implementar `reconcile_addresses` (diff nome+domínio+endereço, retirada por nome) e o bloco `mdns` do `reload`; `AppState.legacy_mdns` preenchido no boot (kind/nome/porta) e handback.
+- [done] Step 4: medir GREEN — focal + `cargo test --test mdns_lifecycle --test mdns_address_api --test mdns_address -v`, depois suíte completa uma vez; `git diff --check`.
+  Evidência: focal `config_reload_mdns` 6/0; focados `config_reload` 5/0, `config_reload_state` 2/0, `mdns_lifecycle` 5/0, `mdns_address` 5/0, `mdns_address_api` 3/0; suíte completa `cargo test --no-fail-fast` -> EXIT=0, 1070 passed / 0 failed em 97 blocos (`/tmp/opencode/task3-full-final2.log`); `git diff --check` EXIT=0; `rustfmt --check` nos arquivos novos/alterados de lógica EXIT=0 (sem rodar rustfmt global por o repo não ser rustfmt-clean).
+- [done] Step 5: commit local com paths explícitos (`src/mdns.rs`, `src/config_reload.rs`, `src/api.rs`, `src/main.rs`, `tests/config_reload_mdns.rs`, `tests/config_reload.rs`, 29 literais de `AppState` em `tests/*.rs`, `TODO.md`); sem push/merge/deploy.

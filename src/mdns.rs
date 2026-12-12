@@ -140,6 +140,10 @@ pub trait Backend: Send + Sync {
             "backend sem suporte a registros A".to_string(),
         ))
     }
+    /// Encerra só o publisher de `name` (nome removido do bloco no reload).
+    ///
+    /// O default é no-op: backend sem registros A nunca é chamado por esse caminho.
+    fn withdraw_address(&self, _name: &str) {}
     /// Saúde do publisher para o watchdog. Backend que não inspeciona filho assume vivo.
     fn publisher_alive(&self, _name: &str) -> bool {
         true
@@ -171,6 +175,8 @@ impl Backend for NoneBackend {
     ) -> Result<(), MdnsError> {
         Ok(())
     }
+
+    fn withdraw_address(&self, _name: &str) {}
 
     fn withdraw(&self) {}
 
@@ -225,6 +231,10 @@ impl Backend for FakeBackend {
             });
         }
         Ok(())
+    }
+
+    fn withdraw_address(&self, name: &str) {
+        self.record(&format!("withdraw_address:{name}"));
     }
 
     fn withdraw(&self) {
@@ -456,6 +466,17 @@ impl Backend for AddressBackend {
         Ok(())
     }
 
+    /// Um nome saiu do bloco: encerra e esquece só ele; os demais publishers ficam.
+    fn withdraw_address(&self, name: &str) {
+        let mut children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut previous) = children.remove(name.trim()) {
+            terminate_child(&mut previous, true);
+        }
+    }
+
     fn publisher_alive(&self, name: &str) -> bool {
         let mut children = self
             .children
@@ -645,30 +666,90 @@ impl MdnsManager {
             ));
         }
         self.ensure_disabled("announce_addresses")?;
+        self.apply_addresses(cfg, "announce_addresses")
+    }
+
+    /// Reaplica o bloco em runtime, sem derrubar publishers inalterados.
+    ///
+    /// Compara nome+domínio+endereço por nome: republica só o que divergiu, retira os
+    /// nomes que saíram do bloco e preserva os demais. Idempotente — reconciliar a mesma
+    /// config não chama o backend nem incrementa `spawn_count`, e o watchdog de um manager
+    /// já ativo não é recriado.
+    pub fn reconcile_addresses(&self, cfg: &MdnsConfig) -> Result<(), MdnsError> {
+        cfg.validate().map_err(MdnsError::Config)?;
+        if !cfg.enabled {
+            return Err(self.invalid_state_error(
+                "reconcile_addresses requer bloco mdns habilitado".to_string(),
+            ));
+        }
+        // Failed só sai por um manager novo (o reload descarta e recria): reconciliar sobre
+        // publishers parcialmente limpos seria estado indefinido.
+        if self.state() == State::Failed {
+            return Err(self.invalid_state_error(
+                "reconcile_addresses não recupera estado Failed".to_string(),
+            ));
+        }
+        self.apply_addresses(cfg, "reconcile_addresses")
+    }
+
+    /// Ponto único de publicação: boot (`announce_addresses`) e reload (`reconcile_addresses`).
+    fn apply_addresses(&self, cfg: &MdnsConfig, operation: &str) -> Result<(), MdnsError> {
         let kind = self.inner.backend.kind();
         if kind == BackendKind::None {
-            self.record("announce_addresses:none");
+            self.record(&format!("{operation}:none"));
             return Ok(());
         }
 
         let domain = cfg.domain.trim().to_string();
         let address = cfg.address.trim().to_string();
-        {
+        let desired: BTreeMap<String, (String, String)> = cfg
+            .names
+            .iter()
+            .map(|raw_name| {
+                let name = raw_name.trim().to_string();
+                (name, (domain.clone(), address.clone()))
+            })
+            .collect();
+
+        let was_running = {
             let mut book = self
                 .inner
                 .address
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was_running = book.running;
+
+            // Nomes que saíram do bloco: encerra só eles.
+            let removed: Vec<String> = book
+                .entries
+                .keys()
+                .filter(|name| !desired.contains_key(*name))
+                .cloned()
+                .collect();
+            for name in removed {
+                self.inner.backend.withdraw_address(&name);
+                book.entries.remove(&name);
+                self.record(&format!("withdraw_address:{name}"));
+            }
+
+            // Ordem da config (não a do BTreeMap): o boot publica na ordem declarada.
             for raw_name in &cfg.names {
-                let name = raw_name.trim().to_string();
-                match self
-                    .inner
-                    .backend
-                    .announce_address(&name, &domain, &address)
-                {
+                let name = raw_name.trim();
+                let (domain, address) = desired
+                    .get(name)
+                    .expect("desired é construído a partir de cfg.names");
+                let unchanged = matches!(
+                    book.entries.get(name),
+                    Some((current_domain, current_address))
+                        if current_domain == domain && current_address == address
+                );
+                if unchanged {
+                    continue;
+                }
+                match self.inner.backend.announce_address(name, domain, address) {
                     Ok(()) => {
                         book.entries
-                            .insert(name.clone(), (domain.clone(), address.clone()));
+                            .insert(name.to_string(), (domain.clone(), address.clone()));
                         self.record(&format!("announce_address:{name}:{domain}:{address}"));
                         if matches!(kind, BackendKind::Avahi | BackendKind::Bonjour) {
                             self.inner.spawns.fetch_add(1, Ordering::SeqCst);
@@ -676,6 +757,7 @@ impl MdnsManager {
                     }
                     Err(err) => {
                         book.entries.clear();
+                        book.running = false;
                         drop(book);
                         tracing::warn!(
                             backend = kind.as_str(),
@@ -684,7 +766,7 @@ impl MdnsManager {
                             "mdns runtime failure"
                         );
                         self.record(&format!("warn:{}:{}", kind.as_str(), err.message()));
-                        // Falha no boot é aviso para o hub (nunca abort); o backend
+                        // Falha de runtime é aviso para o hub (nunca abort); o backend
                         // limpa o parcial e o estado vira Failed.
                         self.inner.backend.cleanup();
                         self.record("cleanup:term:1s:kill:wait");
@@ -698,8 +780,11 @@ impl MdnsManager {
             // Active e encerra os publishers. Soltar o lock em Disabled deixava a janela em que
             // `withdraw` saía cedo e os filhos continuavam vivos.
             self.set_state(State::Active);
+            was_running
+        };
+        if !was_running {
+            self.spawn_address_watchdog(cfg.refresh_secs);
         }
-        self.spawn_address_watchdog(cfg.refresh_secs);
         Ok(())
     }
 
@@ -803,6 +888,19 @@ impl MdnsManager {
             self.set_state(State::Disabled);
         }
     }
+}
+
+/// Dono legado (`--mdns-backend`/`--mdns-name`) capturado no boot.
+///
+/// O reload retira esse publisher quando o bloco gerenciado liga e o reanuncia (mesmo
+/// nome/porta) quando o bloco desliga. `None` no `AppState` quando nenhum publisher legado
+/// foi iniciado (bloco dono no boot ou backend `none`).
+#[derive(Clone)]
+pub struct LegacyMdns {
+    pub manager: Arc<MdnsManager>,
+    pub kind: BackendKind,
+    pub name: String,
+    pub port: u16,
 }
 
 /// Constrói o manager; com a feature de teste, permite injetar falha no fake.

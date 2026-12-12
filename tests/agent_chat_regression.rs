@@ -35,6 +35,7 @@ fn app(pool: SqlitePool) -> Router {
         ephemeral: None,
         mdns: Arc::new(std::sync::RwLock::new(None)),
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
         nginx: None,
         config_path: std::path::PathBuf::new(),

@@ -117,6 +117,10 @@ pub struct AppState {
     pub mdns: Arc<RwLock<Option<Arc<crate::mdns::MdnsManager>>>>,
     /// Validated `mdns` block that built `mdns`; supplies `domain` to `/mdns/address`.
     pub mdns_config: Arc<RwLock<crate::routes::MdnsConfig>>,
+    /// Legacy `--mdns-backend`/`--mdns-name` publisher captured at boot (resolved kind, name and
+    /// the real listener port). The reload withdraws it when the managed `mdns` block turns on
+    /// and announces it again when the block turns off. `None` when no legacy publisher ran.
+    pub legacy_mdns: Arc<RwLock<Option<crate::mdns::LegacyMdns>>>,
     /// Nginx plugin runtime (versioned config + Docker backend + render seam).
     ///
     /// `None` in tests that do not exercise `/nginx/*`; the binary always fills it.

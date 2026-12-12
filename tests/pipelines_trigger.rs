@@ -215,6 +215,7 @@ fn app_state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState 
         ephemeral: None,
         mdns: Arc::new(std::sync::RwLock::new(None)),
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: worker,
         nginx: None,
         config_path: std::path::PathBuf::new(),

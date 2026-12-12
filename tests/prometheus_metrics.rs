@@ -35,6 +35,7 @@ fn app_state(pool: SqlitePool) -> AppState {
         ephemeral: None,
         mdns: std::sync::Arc::new(std::sync::RwLock::new(None)),
         mdns_config: std::sync::Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: std::sync::Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
         nginx: None,
         config_path: std::path::PathBuf::new(),

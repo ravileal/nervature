@@ -22,8 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::AppState;
+use crate::mdns::{AddressBackend, MdnsManager};
 use crate::provision;
-use crate::routes::EventsConfig;
+use crate::routes::{EventsConfig, MdnsConfig};
 
 /// Sections that only change on boot (`argv`/binary) and therefore can never be reloaded here.
 const RESTART_SECTIONS: [&str; 3] = ["mesh", "token", "dashboard"];
@@ -97,11 +98,94 @@ pub async fn reload(state: &AppState) -> ReloadReport {
         report.unchanged.push("db".to_string());
     }
 
+    // --- mdns: create/withdraw the managed manager and reconcile the A records in place.
+    let previous_mdns = state
+        .mdns_config
+        .read()
+        .map(|config| config.clone())
+        .unwrap_or_default();
+    let has_manager = state
+        .mdns
+        .read()
+        .map(|slot| slot.is_some())
+        .unwrap_or(false);
+    if previous_mdns != config.mdns || has_manager != config.mdns.enabled {
+        if apply_mdns(state, &config.mdns) {
+            report.applied.push("mdns".to_string());
+            // The route `/mdns/address` reads the domain from this slot: keep it in sync.
+            if let Ok(mut slot) = state.mdns_config.write() {
+                *slot = config.mdns.clone();
+            }
+        } else {
+            report.failed.push("mdns".to_string());
+        }
+    } else {
+        report.unchanged.push("mdns".to_string());
+    }
+
     report.requires_restart = RESTART_SECTIONS
         .iter()
         .map(|section| section.to_string())
         .collect();
     report
+}
+
+/// Applies the `mdns` block. Returns `false` when the section failed (already logged).
+///
+/// Ownership is a single decision: while `enabled`, the managed manager owns the records (the
+/// legacy flags are withdrawn the first time it takes over); when `enabled` turns off, the
+/// managed manager is withdrawn and the legacy publisher captured at boot resumes, if any.
+fn apply_mdns(state: &AppState, cfg: &MdnsConfig) -> bool {
+    if !cfg.enabled {
+        let managed = state.mdns.write().ok().and_then(|mut slot| slot.take());
+        let Some(managed) = managed else {
+            return true;
+        };
+        managed.withdraw();
+        if let Some(legacy) = state.legacy_mdns.read().ok().and_then(|slot| slot.clone()) {
+            if let Err(err) = legacy.manager.announce(&legacy.name, legacy.port) {
+                tracing::warn!(
+                    backend = legacy.kind.as_str(),
+                    name = %legacy.name,
+                    error = err.message(),
+                    "mdns legacy handback failed"
+                );
+                return false;
+            }
+        }
+        return true;
+    }
+
+    let current = state.mdns.read().ok().and_then(|slot| slot.clone());
+    let (manager, created) = match current {
+        Some(manager) => (manager, false),
+        None => {
+            if let Some(legacy) = state.legacy_mdns.read().ok().and_then(|slot| slot.clone()) {
+                legacy.manager.withdraw();
+            }
+            let manager =
+                std::sync::Arc::new(MdnsManager::with_backend(Box::new(AddressBackend::new())));
+            (manager, true)
+        }
+    };
+
+    if let Err(err) = manager.reconcile_addresses(cfg) {
+        tracing::warn!(error = err.message(), "mdns reconcile on reload failed");
+        if !created {
+            // A failed manager is dropped so the next reload retries with a clean one.
+            if let Ok(mut slot) = state.mdns.write() {
+                let _ = slot.take();
+            }
+        }
+        return false;
+    }
+
+    if created {
+        if let Ok(mut slot) = state.mdns.write() {
+            *slot = Some(manager);
+        }
+    }
+    true
 }
 
 /// Handler of `POST /config/reload` (empty body).

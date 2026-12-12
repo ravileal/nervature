@@ -44,6 +44,7 @@ fn base_state(
         ephemeral: None,
         mdns: Arc::new(std::sync::RwLock::new(None)),
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         nginx: None,
     }
 }
@@ -214,7 +215,8 @@ async fn valid_manifest_applies_the_db_and_signals_recarga() {
     // DURANTE/DEPOIS: 200 with the section report, the topic exists and `recarga` moved.
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["applied"], json!(["db"]), "{body}");
-    assert_eq!(body["unchanged"], json!([]), "{body}");
+    // `mdns` is an inert block here (absent in CONFIG): reported unchanged, never applied.
+    assert_eq!(body["unchanged"], json!(["mdns"]), "{body}");
     assert_eq!(body["failed"], json!([]), "{body}");
     assert_eq!(
         body["requires_restart"],

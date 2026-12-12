@@ -12,7 +12,7 @@ use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
 use nervature::fila;
-use nervature::mdns::{self, AddressBackend, BackendKind, MdnsManager};
+use nervature::mdns::{self, AddressBackend, BackendKind, LegacyMdns, MdnsManager};
 use nervature::routes::EventsConfig;
 use nervature::{
     agent_chat_config, backup, cleanup, db, dispatcher, gateway, pipelines, provision, proxy,
@@ -769,6 +769,11 @@ async fn main() -> Result<()> {
             Arc::new(nervature::nginx_plugin::RenderEngine),
         ))
     };
+    // Handles que o reload usa para criar/retirar o manager e para devolver o mDNS às flags
+    // legadas. O dono legado só é preenchido depois do bind (a porta anunciada é a real).
+    let mdns_slot = Arc::new(RwLock::new(managed_mdns.then(|| mdns.clone())));
+    let legacy_mdns = Arc::new(RwLock::new(None));
+
     let estado = AppState {
         pool: pool.clone(),
         cache,
@@ -786,8 +791,9 @@ async fn main() -> Result<()> {
         pipeline_worker: Some(pipeline_worker_api),
         group_gate: group_gate.clone(),
         ephemeral: ephemeral_mgr,
-        mdns: Arc::new(RwLock::new(managed_mdns.then(|| mdns.clone()))),
+        mdns: mdns_slot.clone(),
         mdns_config: Arc::new(RwLock::new(mdns_config.clone())),
+        legacy_mdns: legacy_mdns.clone(),
         nginx: Some(nginx_runtime),
     };
 
@@ -895,6 +901,17 @@ async fn main() -> Result<()> {
         info!(backend = %args.mdns_backend, name = %mdns_name, "mdns configurado");
         if mdns.announce(&mdns_name, announced_port).is_ok() {
             info!(backend = %args.mdns_backend, port = announced_port, "mdns anunciado");
+            // Guarda o dono legado para o reload devolver o mDNS quando o bloco desligar.
+            if mdns_kind != BackendKind::None {
+                if let Ok(mut slot) = legacy_mdns.write() {
+                    *slot = Some(LegacyMdns {
+                        manager: mdns.clone(),
+                        kind: mdns_kind,
+                        name: mdns_name.clone(),
+                        port: announced_port,
+                    });
+                }
+            }
         }
     }
     // Falha de runtime já tem warn estruturado em src/mdns.rs; o serve segue.
@@ -996,6 +1013,13 @@ async fn main() -> Result<()> {
 
     // Uma única retirada explícita; Drop depois é no-op (estado Disabled).
     mdns.withdraw();
+    // O reload pode ter criado um manager novo em runtime: retira também o dono atual do slot
+    // (se for o mesmo do boot, o segundo withdraw é no-op).
+    if let Ok(slot) = mdns_slot.read() {
+        if let Some(managed) = slot.as_ref() {
+            managed.withdraw();
+        }
+    }
 
     info!("servidor http encerrado; aguardando deliveries in voo (until 15s)");
     let _ = encerrar_tx.send(true);
