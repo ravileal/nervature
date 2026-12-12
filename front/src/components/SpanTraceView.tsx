@@ -9,18 +9,17 @@ import { fmtDur } from '../format';
 import {
   aggRows,
   capSpans,
-  flameTree,
   isValidTraceId,
   waterfallRows,
 } from '../traceSpans';
-import type { FlameNode, SpanView } from '../traceSpans';
+import type { SpanView } from '../traceSpans';
 
 /** Render cap: past this the note says so instead of melting the page. */
 const ROW_CAP = 200;
 
 const WINDOWS = ['15m', '1h', '6h', '24h'] as const;
 
-type Tab = 'waterfall' | 'flame' | 'agg';
+type Tab = 'waterfall' | 'agg';
 
 type AggState =
   | { kind: 'idle' }
@@ -105,17 +104,11 @@ function SpanRow({ span, leftPct, widthPct, zero, indent, selected, onSelect }: 
   );
 }
 
-function flameRows(nodes: FlameNode[], depth: number, out: { node: FlameNode; depth: number }[]): void {
-  for (const node of nodes) {
-    out.push({ node, depth });
-    flameRows(node.children, depth + 1, out);
-  }
-}
-
 /**
  * Spans by W3C trace id: the raw OTel view over `GET /trace/{id}/spans` (plus
- * the `/wide` summary), as a waterfall (bars over time) or a flame tree
- * (nested by parent). Nothing is fetched until an id is submitted.
+ * the `/wide` summary), as a waterfall (bars over time). The aggregated
+ * flame tab aggregates many traces instead. Nothing is fetched until an id
+ * is submitted.
  */
 export default function SpanTraceView() {
   const [input, setInput] = useState('');
@@ -254,7 +247,7 @@ export default function SpanTraceView() {
         {state.doc.otel_enabled === false ? ' (o hub está sem tracing: otel desligado)' : ''}
       </div>
     );
-  } else if (tab === 'waterfall') {
+  } else {
     body = (
       <div className="hub-span-list" data-testid="waterfall">
         {waterfallRows(capped.shown).map((row) => (
@@ -266,25 +259,6 @@ export default function SpanTraceView() {
             zero={row.zero}
             indent={row.depth}
             selected={selectedId === row.span.span_id}
-            onSelect={(s) => setSelectedId(s.span_id)}
-          />
-        ))}
-      </div>
-    );
-  } else {
-    const flat: { node: FlameNode; depth: number }[] = [];
-    flameRows(flameTree(capped.shown), 0, flat);
-    body = (
-      <div className="hub-span-list" data-testid="flame">
-        {flat.map(({ node, depth }) => (
-          <SpanRow
-            key={node.span.span_id}
-            span={node.span}
-            leftPct={node.offsetPct}
-            widthPct={node.widthPct}
-            zero={node.span.duration_ns <= 0}
-            indent={depth}
-            selected={selectedId === node.span.span_id}
             onSelect={(s) => setSelectedId(s.span_id)}
           />
         ))}
@@ -317,14 +291,6 @@ export default function SpanTraceView() {
             onClick={() => chooseTab('waterfall')}
           >
             Waterfall
-          </button>
-          <button
-            type="button"
-            aria-pressed={tab === 'flame'}
-            className={tab === 'flame' ? 'hub-span-tab hub-span-tab-on' : 'hub-span-tab'}
-            onClick={() => chooseTab('flame')}
-          >
-            Flame
           </button>
           <button
             type="button"

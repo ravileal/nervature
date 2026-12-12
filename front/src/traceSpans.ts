@@ -121,46 +121,6 @@ export function waterfallRows(spans: SpanView[]): WaterfallRow[] {
     }));
 }
 
-export interface FlameNode {
-  span: SpanView;
-  offsetPct: number;
-  widthPct: number;
-  children: FlameNode[];
-}
-
-/**
- * The flame tree: children nested under `parent_span_id`, roots first by
- * start. A span whose parent is absent becomes a root, so a partial trace
- * still renders instead of dropping rows.
- */
-export function flameTree(spans: SpanView[]): FlameNode[] {
-  const { start, total } = traceWindow(spans);
-  const byId = new Map<string, FlameNode>();
-  for (const span of spans) {
-    byId.set(span.span_id, {
-      span,
-      offsetPct: ((span.start_ns - start) / total) * 100,
-      widthPct: (span.duration_ns / total) * 100,
-      children: [],
-    });
-  }
-  const roots: FlameNode[] = [];
-  for (const node of byId.values()) {
-    const parentId = node.span.parent_span_id;
-    const parent = parentId ? byId.get(parentId) : undefined;
-    if (parent && parent !== node) parent.children.push(node);
-    else roots.push(node);
-  }
-  const byStart = (a: FlameNode, b: FlameNode): number =>
-    a.span.start_ns - b.span.start_ns || b.span.duration_ns - a.span.duration_ns;
-  const sortDeep = (nodes: FlameNode[]): void => {
-    nodes.sort(byStart);
-    nodes.forEach((node) => sortDeep(node.children));
-  };
-  sortDeep(roots);
-  return roots;
-}
-
 /** One node of the aggregated flame tree (`GET /trace/flame`). */
 export interface FlameAggNode {
   name: string;

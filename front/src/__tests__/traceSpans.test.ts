@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   capSpans,
-  flameTree,
   isValidTraceId,
   normalizeSpan,
   waterfallRows,
@@ -57,30 +56,6 @@ describe('waterfallRows', () => {
 
   it('handles empty input', () => {
     expect(waterfallRows([])).toEqual([]);
-  });
-});
-
-describe('flameTree', () => {
-  const spans = [
-    span({ span_id: 'root', start_ns: 0, duration_ns: 400, name: 'root' }),
-    span({ span_id: 'a', parent_span_id: 'root', start_ns: 100, duration_ns: 100, name: 'a' }),
-    span({ span_id: 'b', parent_span_id: 'root', start_ns: 200, duration_ns: 200, name: 'b' }),
-    span({ span_id: 'a1', parent_span_id: 'a', start_ns: 110, duration_ns: 40, name: 'a1' }),
-    span({ span_id: 'orphan', parent_span_id: 'missing', start_ns: 0, duration_ns: 400, name: 'orphan' }),
-  ];
-
-  it('nests children under their parent and promotes orphans to roots', () => {
-    const roots = flameTree(spans);
-    expect(roots.map((n) => n.span.span_id)).toEqual(['root', 'orphan']);
-    expect(roots[0].children.map((c) => c.span.span_id)).toEqual(['a', 'b']);
-    expect(roots[0].children[0].children.map((c) => c.span.span_id)).toEqual(['a1']);
-  });
-
-  it('widths are fractions of the whole window', () => {
-    const roots = flameTree(spans);
-    expect(roots[0].widthPct).toBe(100);
-    expect(roots[0].children[0]).toMatchObject({ offsetPct: 25, widthPct: 25 });
-    expect(roots[0].children[1]).toMatchObject({ offsetPct: 50, widthPct: 50 });
   });
 });
 
