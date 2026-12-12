@@ -104,10 +104,20 @@ fn menu_items(state: &AppState) -> Vec<TrayMenuItem> {
         }
     }
 
-    match available_scripts(dir) {
-        Ok(names) => config
-            .tray
-            .items
+    filter_items(dir, &config.tray.items, available_scripts(dir))
+}
+
+/// Maps the declared items to the menu, keeping declaration order and dropping every item whose
+/// script is not in `scripts`. A read error fails closed: the menu is empty rather than the
+/// unfiltered declaration. This function is the single decision point for that rule, and the
+/// error is injectable so the EACCES branch is measured even when the test runs as root.
+fn filter_items(
+    dir: &Path,
+    declared: &[crate::routes::TrayItem],
+    scripts: std::io::Result<BTreeSet<String>>,
+) -> Vec<TrayMenuItem> {
+    match scripts {
+        Ok(names) => declared
             .iter()
             .filter(|item| names.contains(&item.command))
             .map(|item| TrayMenuItem {
@@ -168,4 +178,56 @@ fn available_scripts(dir: &Path) -> std::io::Result<BTreeSet<String>> {
         }
     }
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::TrayItem;
+
+    fn declared() -> Vec<TrayItem> {
+        vec![
+            TrayItem {
+                command: "hello".to_string(),
+                label: "Ping".to_string(),
+                timeout_ms: Some(1500),
+            },
+            TrayItem {
+                command: "ghost".to_string(),
+                label: "Fantasma".to_string(),
+                timeout_ms: None,
+            },
+        ]
+    }
+
+    /// The EACCES branch cannot be produced from an integration test when the process runs as
+    /// root (root bypasses permission bits). This seam injects the exact `read_dir` error so the
+    /// fail-closed mapping is measured deterministically on every host, root included.
+    #[test]
+    fn a_directory_read_error_serves_an_empty_menu() {
+        let items = filter_items(
+            Path::new("/executor/scripts"),
+            &declared(),
+            Err(std::io::Error::from(ErrorKind::PermissionDenied)),
+        );
+        assert!(
+            items.is_empty(),
+            "EACCES must fail closed instead of serving the declared items: {items:?}"
+        );
+    }
+
+    #[test]
+    fn only_scripts_present_on_disk_are_served_in_declaration_order() {
+        let available: BTreeSet<String> = ["hello".to_string()].into_iter().collect();
+        let items = filter_items(Path::new("/executor/scripts"), &declared(), Ok(available));
+        assert_eq!(
+            items,
+            vec![TrayMenuItem {
+                command: "hello".to_string(),
+                label: "Ping".to_string(),
+                timeout_ms: Some(1500),
+            }],
+            "the missing script must be omitted and the label/timeout preserved"
+        );
+    }
 }

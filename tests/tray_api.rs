@@ -392,19 +392,24 @@ async fn unreadable_scripts_dir_fails_closed() {
     std::fs::write(scripts.path().join("hello.sh"), "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(scripts.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    // Running as root bypasses the permission check; the EACCES branch cannot be exercised.
-    if std::fs::read_dir(scripts.path()).is_ok() {
+    // Root bypasses permission bits, so chmod 000 still reads. In that case inject a
+    // deterministic stat error instead of returning green without exercising a failure:
+    // a self-referencing symlink gives ELOOP and follows the same fail-closed branch.
+    let executor_scripts = if std::fs::read_dir(scripts.path()).is_ok() {
         std::fs::set_permissions(scripts.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        eprintln!("skipping unreadable_scripts_dir_fails_closed: running as root");
-        return;
-    }
+        let looped = scripts.path().join("self-loop");
+        std::os::unix::fs::symlink("self-loop", &looped).unwrap();
+        looped
+    } else {
+        scripts.path().to_path_buf()
+    };
 
     let routes = tray_config(&[("hello", "Ping", None)]);
     let (app, _state) = app_with(
         pool,
         Some("s3cr3t"),
         Some(routes),
-        scripts.path().to_path_buf(),
+        executor_scripts,
         PathBuf::new(),
     );
     let (status, body) = get_menu(&app, Some("s3cr3t")).await;

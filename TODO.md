@@ -1017,3 +1017,9 @@ TRAY-T2. [done] Rota `GET /tray/menu` read-only com guard fail-closed, snapshot 
    - [x] Step 5 (done): commit com paths explícitos; sem migration, push, merge ou deploy.
    - BAN-LIST: push/merge/deploy, migration, token em URL/log/stdout, subagents.
    - [x] Fix round 1/5 (done): `metadata` distingue só `NotFound` de erro de consulta (regressão ENOTDIR), teste de paridade com `runner.py`, bit executável no Linux para arquivo sem extensão, cobertura EACCES/symlink. RED 8/2 → GREEN 10/0; focados 59/0; suíte completa 1150/1 (falha pré-existente `mcp_integration`); `git diff --check` EXIT=0.
+
+# Wave final de review — hub (2026-12-12)
+
+- [x] F3 (done) — `src/tray_api.rs`: `filter_items(dir, declared, io::Result<BTreeSet<String>>)` como seam único do fail-closed; teste unitário injeta `PermissionDenied` (não-vácuo como root) e cobre filtro/ordem. `tests/tray_api.rs`: o caso sem permissão deixa de retornar verde silencioso — como root injeta ELOOP determinístico (symlink auto-referente) e mede o mesmo fail-closed.
+- [x] Suíte completa serial no hub (`cargo test --no-fail-fast -- --test-threads=1`): 1152 passed / 1 failed / 0 ignored em 102 blocos; a única falha é a `mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir`, pré-existente e fora do escopo. `tray_api` lib 2/2 e integração 10/10 dentro da suíte.
+- [ ] Commit único com paths explícitos (`src/tray_api.rs`, `tests/tray_api.rs`, `TODO.md`).
