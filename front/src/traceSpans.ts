@@ -161,6 +161,64 @@ export function flameTree(spans: SpanView[]): FlameNode[] {
   return roots;
 }
 
+/** One node of the aggregated flame tree (`GET /trace/flame`). */
+export interface FlameAggNode {
+  name: string;
+  value_ns: number;
+  count: number;
+  children: FlameAggNode[];
+}
+
+function normalizeAgg(raw: unknown): FlameAggNode | null {
+  const obj = asRecord(raw);
+  if (!obj || typeof obj.name !== 'string') return null;
+  const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  return {
+    name: obj.name,
+    value_ns: num(obj.value_ns),
+    count: num(obj.count),
+    children: Array.isArray(obj.children)
+      ? obj.children
+          .map((child) => normalizeAgg(child))
+          .filter((child): child is FlameAggNode => child != null)
+      : [],
+  };
+}
+
+/** The backend tree, or an empty zero root when the payload is not a tree. */
+export function normalizeFlame(raw: unknown): FlameAggNode {
+  return normalizeAgg(raw) ?? { name: 'all', value_ns: 0, count: 0, children: [] };
+}
+
+export interface AggRow {
+  node: FlameAggNode;
+  depth: number;
+  leftPct: number;
+  widthPct: number;
+  path: string[];
+}
+
+/**
+ * DFS rows for the aggregated flame: each node sits at the accumulated offset
+ * of its left siblings, widths measured over the root total. A zero root
+ * yields just its own zero-width row, so the empty state renders honestly.
+ */
+export function aggRows(root: FlameAggNode): AggRow[] {
+  const total = root.value_ns;
+  const rows: AggRow[] = [];
+  const walk = (node: FlameAggNode, depth: number, leftPct: number, path: string[]): void => {
+    const widthPct = total > 0 ? (node.value_ns / total) * 100 : 0;
+    rows.push({ node, depth, leftPct, widthPct, path: [...path, node.name] });
+    let offset = leftPct;
+    for (const child of node.children) {
+      walk(child, depth + 1, offset, [...path, node.name]);
+      offset += total > 0 ? (child.value_ns / total) * 100 : 0;
+    }
+  };
+  walk(root, 0, 0, []);
+  return rows;
+}
+
 /** Caps what gets rendered; the hidden count feeds the visible note. */
 export function capSpans<T>(items: T[], cap: number): { shown: T[]; hidden: number } {
   return {

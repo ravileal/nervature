@@ -207,10 +207,10 @@ export function fetchTrace(key: string): Promise<Trace> {
 // TraceApiError carrying the status, so the view can say so plainly.
 // ---------------------------------------------------------------------------------------------
 
-import { normalizeSpansDoc } from './traceSpans';
-import type { TraceSpansDoc } from './traceSpans';
+import { normalizeFlame, normalizeSpansDoc } from './traceSpans';
+import type { FlameAggNode, TraceSpansDoc } from './traceSpans';
 
-export type { TraceSpansDoc };
+export type { FlameAggNode, TraceSpansDoc };
 
 /** `GET /trace/{trace_id}/wide` (summary fields the view actually shows). */
 export interface TraceWide {
@@ -249,6 +249,13 @@ export function fetchTraceSpans(traceId: string): Promise<TraceSpansDoc> {
 
 export function fetchTraceWide(traceId: string): Promise<TraceWide> {
   return getTraceJson<TraceWide>(`trace/${encodeURIComponent(traceId)}/wide`);
+}
+
+/** Aggregated flame tree over a window (`GET /trace/flame?window=1h`). */
+export function fetchFlameAgg(windowLabel: string): Promise<FlameAggNode> {
+  return getTraceJson<unknown>(`trace/flame?window=${encodeURIComponent(windowLabel)}`).then(
+    normalizeFlame,
+  );
 }
 
 /** `e.message` for anything thrown, without leaking `undefined`. */

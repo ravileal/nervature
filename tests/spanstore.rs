@@ -777,3 +777,88 @@ async fn retention_deletes_old_rows_and_cap_evicts_oldest() {
         None => std::env::remove_var("NERVATURE_SPAN_DB_MAX_BYTES"),
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// F2 — flame agregada: agrupamento puro service + name + rota (precedencia
+// http.route > route > original_dst), somas de duracao/contagem e vazio.
+// ---------------------------------------------------------------------------------------------
+
+fn flame_row(trace: &str, span_id: &str, name: &str, service: &str, duration_ns: i64, attrs: &str) -> SpanRow {
+    SpanRow {
+        trace_id: trace.to_string(),
+        span_id: span_id.to_string(),
+        parent_span_id: None,
+        name: name.to_string(),
+        start_ns: 0,
+        duration_ns,
+        status: "ok".to_string(),
+        attributes_json: attrs.to_string(),
+        service: service.to_string(),
+        created_at: "2026-12-12T00:00:00Z".to_string(),
+    }
+}
+
+#[test]
+fn flame_route_precedencia_http_route_sobre_original_dst() {
+    use nervature::spanstore::route_of;
+    assert_eq!(
+        route_of(r#"{"http.route":"/run","original_dst":"172.23.0.2:8095"}"#),
+        "/run"
+    );
+    assert_eq!(
+        route_of(r#"{"route":"/activities","original_dst":"172.23.0.2:8095"}"#),
+        "/activities"
+    );
+    assert_eq!(
+        route_of(r#"{"original_dst":"172.23.0.9:8481"}"#),
+        "172.23.0.9:8481"
+    );
+    assert_eq!(route_of(r#"{}"#), "(sem rota)");
+    assert_eq!(route_of("nao-json"), "(sem rota)");
+}
+
+#[test]
+fn flame_agrega_service_name_e_rota_somando_duracao_e_contagem() {
+    use nervature::spanstore::aggregate_flame;
+    let rows = vec![
+        flame_row("t1", "s1", "hub.ingest", "nervature-hub", 100, r#"{"http.route":"/run"}"#),
+        flame_row("t2", "s2", "hub.ingest", "nervature-hub", 50, r#"{"http.route":"/run"}"#),
+        flame_row("t1", "s3", "hub.ingest", "nervature-hub", 30, r#"{"original_dst":"172.23.0.2:8095"}"#),
+        flame_row("t1", "s4", "gateway.hop", "nervature-hub-gateway", 200, r#"{"original_dst":"172.23.0.9:8481"}"#),
+    ];
+    let tree = aggregate_flame(&rows);
+    assert_eq!(tree.name, "all");
+    assert_eq!(tree.value_ns, 380);
+    assert_eq!(tree.count, 4);
+    // Filhos ordenados por valor desc: gateway (200) antes do hub (180).
+    assert_eq!(tree.children.len(), 2);
+    assert_eq!(tree.children[0].name, "nervature-hub-gateway");
+    assert_eq!(tree.children[0].value_ns, 200);
+    assert_eq!(tree.children[0].count, 1);
+    let hub = &tree.children[1];
+    assert_eq!(hub.name, "nervature-hub");
+    assert_eq!(hub.value_ns, 180);
+    assert_eq!(hub.count, 3);
+    let by_name = &hub.children[0];
+    assert_eq!(by_name.name, "hub.ingest");
+    assert_eq!(by_name.value_ns, 180);
+    assert_eq!(by_name.count, 3);
+    // Rotas do mesmo nome ordenadas por valor: /run (150, count 2) antes do dst (30, count 1).
+    assert_eq!(by_name.children.len(), 2);
+    assert_eq!(by_name.children[0].name, "/run");
+    assert_eq!(by_name.children[0].value_ns, 150);
+    assert_eq!(by_name.children[0].count, 2);
+    assert_eq!(by_name.children[1].name, "172.23.0.2:8095");
+    assert_eq!(by_name.children[1].value_ns, 30);
+    assert_eq!(by_name.children[1].count, 1);
+}
+
+#[test]
+fn flame_vazia_devolve_raiz_zero_sem_filhos() {
+    use nervature::spanstore::aggregate_flame;
+    let tree = aggregate_flame(&[]);
+    assert_eq!(tree.name, "all");
+    assert_eq!(tree.value_ns, 0);
+    assert_eq!(tree.count, 0);
+    assert!(tree.children.is_empty());
+}

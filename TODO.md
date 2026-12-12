@@ -823,3 +823,11 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - [done] F1.3: montar no App apos o TraceView; typecheck + vitest + build verdes
 - [done] F1.4: screenshots (waterfall, flame, vazio, invalido/erro) em /tmp/opencode/trace-front/
 - [done] F1.5: commit local com paths explicitos (sem push/merge) e relatorio ao manager
+
+## F2 — flame agregada (backend + terceira aba)
+
+- [in progress] F2.1 (backend TDD): testes RED de agregacao (grupo service+name+rota, precedencia http.route > original_dst, somas, vazio) + HTTP auth/janela
+- [done] F2.2: `aggregate_flame` + `route_of` no spanstore, queries limitadas (cap de spans), endpoint `GET /trace/flame?window=|limit=` com a mesma auth dos traces
+- [pending] F2.3 (front): tipo/fetch na api.ts, aba "Flame agregada" com seletor de janela, renderer proporcional em divs, estados loading/vazio/erro/401; testes dirigidos de layout
+- [done] F2.4: cargo test dirigido + suite Rust uma passada, typecheck/test/build do front, print aggregated-flame.png
+- [done] F2.5: commit seguinte na feat/hub-trace-waterfall-flame (sem push/merge) e relatorio ao manager

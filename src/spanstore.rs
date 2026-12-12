@@ -364,6 +364,58 @@ impl SpanStore {
         Ok(derive_wide(trace_id, &self.by_trace_id(trace_id).await?))
     }
 
+    /// Linhas da flame agregada numa janela: `created_at >= since` (RFC3339,
+    /// mesmo formato de `db::now`), com teto de varredura no SQL.
+    pub async fn flame_rows_since(&self, since: &str, cap: usize) -> Result<Vec<SpanRow>> {
+        self.ensure_schema().await?;
+        let cap = i64::try_from(cap).unwrap_or(i64::MAX);
+        sqlx::query_as::<_, SpanRow>(
+            "SELECT trace_id, span_id, parent_span_id, name, start_ns, duration_ns, \
+             status, attributes_json, service, created_at \
+             FROM spans WHERE created_at >= ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(since)
+        .bind(cap)
+        .fetch_all(&self.pool)
+        .await
+        .context("leitura de spans da flame")
+    }
+
+    /// Linhas dos `traces` traces mais recentes (por `MAX(created_at)`), com
+    /// teto de varredura no SQL. O IN vai montado com os ids lidos (valores
+    /// vindos do próprio banco, nunca digitados pelo cliente).
+    pub async fn flame_rows_recent_traces(&self, traces: usize, cap: usize) -> Result<Vec<SpanRow>> {
+        self.ensure_schema().await?;
+        let traces = i64::try_from(traces).unwrap_or(i64::MAX);
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT trace_id FROM spans GROUP BY trace_id \
+             ORDER BY MAX(created_at) DESC LIMIT ?",
+        )
+        .bind(traces)
+        .fetch_all(&self.pool)
+        .await
+        .context("leitura de traces recentes da flame")?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT trace_id, span_id, parent_span_id, name, start_ns, duration_ns, \
+             status, attributes_json, service, created_at \
+             FROM spans WHERE trace_id IN ({placeholders}) LIMIT ?"
+        );
+        let mut query = sqlx::query_as::<_, SpanRow>(&sql);
+        for id in &ids {
+            query = query.bind(id);
+        }
+        let cap = i64::try_from(cap).unwrap_or(i64::MAX);
+        query
+            .bind(cap)
+            .fetch_all(&self.pool)
+            .await
+            .context("leitura de spans da flame")
+    }
+
     /// Bytes vivos estimados das colunas de `spans` (ruling round 3). Métrica
     /// monotônica: diminui a cada DELETE, ao contrário de `page_count`.
     pub async fn estimated_live_bytes(&self) -> Result<i64> {
@@ -479,6 +531,100 @@ pub struct WideEvent {
     pub phases_ms: Map<String, Value>,
     pub attributes: Map<String, Value>,
     pub spans: String,
+}
+
+/// Nó da flame agregada (`GET /trace/flame`): `value_ns` é a soma de
+/// `duration_ns` da subárvore e `count`, o número de spans agregados nela.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct FlameNode {
+    pub name: String,
+    pub value_ns: i64,
+    pub count: i64,
+    pub children: Vec<FlameNode>,
+}
+
+/// Rota de um span para a agregação: `http.route`, depois `route`, depois o
+/// `original_dst` da captura; span sem nenhum dos três cai em `(sem rota)`.
+pub fn route_of(attributes_json: &str) -> String {
+    let Ok(Value::Object(attrs)) = serde_json::from_str::<Value>(attributes_json) else {
+        return "(sem rota)".to_string();
+    };
+    for key in ["http.route", "route", "original_dst"] {
+        if let Some(Value::String(value)) = attrs.get(key) {
+            if !value.is_empty() {
+                return value.clone();
+            }
+        }
+    }
+    "(sem rota)".to_string()
+}
+
+/// Árvore `all -> service -> name -> rota` somando duração e contagem; cada
+/// nível ordenado por valor decrescente. Sem linhas: raiz zero sem filhos.
+pub fn aggregate_flame(rows: &[SpanRow]) -> FlameNode {
+    use std::collections::HashMap;
+    // service -> name -> rota -> (soma_ns, contagem)
+    let mut grouped: HashMap<String, HashMap<String, HashMap<String, (i64, i64)>>> = HashMap::new();
+    let mut total_ns: i64 = 0;
+    for row in rows {
+        total_ns = total_ns.saturating_add(row.duration_ns);
+        let entry = grouped
+            .entry(row.service.clone())
+            .or_default()
+            .entry(row.name.clone())
+            .or_default()
+            .entry(route_of(&row.attributes_json))
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(row.duration_ns);
+        entry.1 += 1;
+    }
+    fn sort_level(nodes: &mut [FlameNode]) {
+        nodes.sort_by(|a, b| b.value_ns.cmp(&a.value_ns).then_with(|| a.name.cmp(&b.name)));
+    }
+    let mut services: Vec<FlameNode> = grouped
+        .into_iter()
+        .map(|(service, by_name)| {
+            let mut names: Vec<FlameNode> = by_name
+                .into_iter()
+                .map(|(name, by_route)| {
+                    let mut routes: Vec<FlameNode> = by_route
+                        .into_iter()
+                        .map(|(route, (value_ns, count))| FlameNode {
+                            name: route,
+                            value_ns,
+                            count,
+                            children: Vec::new(),
+                        })
+                        .collect();
+                    sort_level(&mut routes);
+                    let value_ns: i64 = routes.iter().map(|n| n.value_ns).sum();
+                    let count: i64 = routes.iter().map(|n| n.count).sum();
+                    FlameNode {
+                        name,
+                        value_ns,
+                        count,
+                        children: routes,
+                    }
+                })
+                .collect();
+            sort_level(&mut names);
+            let value_ns: i64 = names.iter().map(|n| n.value_ns).sum();
+            let count: i64 = names.iter().map(|n| n.count).sum();
+            FlameNode {
+                name: service,
+                value_ns,
+                count,
+                children: names,
+            }
+        })
+        .collect();
+    sort_level(&mut services);
+    FlameNode {
+        name: "all".to_string(),
+        value_ns: total_ns,
+        count: i64::try_from(rows.len()).unwrap_or(i64::MAX),
+        children: services,
+    }
 }
 
 fn format_instant(start_ns: i64) -> String {

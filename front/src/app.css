@@ -431,6 +431,7 @@ body {
 }
 
 .hub-span-go,
+.hub-span-window,
 .hub-span-tab {
   background: transparent;
   color: var(--ui-text-3);

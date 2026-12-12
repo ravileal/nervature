@@ -169,6 +169,7 @@ pub fn router(state: AppState) -> Router {
         .route("/proxied", get(list_proxied))
         .route("/trace", get(get_trace))
         // Spans técnicos da request e wide event derivado da mesma tabela `spans`.
+        .route("/trace/flame", get(get_trace_flame))
         .route("/trace/{trace_id}/spans", get(get_trace_spans))
         .route("/trace/{trace_id}/wide", get(get_trace_wide))
         // Ruling aceito: o limite de corpo do axum responde 413 antes do handler,
@@ -2355,6 +2356,83 @@ async fn get_trace_wide(
         Ok(wide) => json_status(StatusCode::OK, &wide),
         Err(_) => {
             error!("falha ao derivar wide event");
+            json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error":"spanstore_unavailable"}),
+            )
+        }
+    }
+}
+
+/// Teto de varredura da flame agregada: spans lidos do banco por request.
+const FLAME_SCAN_CAP: usize = 5000;
+/// Teto de traces recentes no modo `?limit=` da flame agregada.
+const FLAME_TRACE_CAP: usize = 100;
+
+#[derive(Debug, Deserialize)]
+struct FlameQuery {
+    window: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Janela textual (`30s`, `15m`, `1h`, `7d`) em segundos; teto de 30 dias.
+fn parse_window_secs(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let (digits, multiplier) = match value.chars().last()? {
+        's' => (&value[..value.len() - 1], 1_i64),
+        'm' => (&value[..value.len() - 1], 60),
+        'h' => (&value[..value.len() - 1], 60 * 60),
+        'd' => (&value[..value.len() - 1], 60 * 60 * 24),
+        _ => return None,
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    let secs = n.checked_mul(multiplier)?;
+    (1..=30 * 60 * 60 * 24).contains(&secs).then_some(secs)
+}
+
+/// `GET /trace/flame` — árvore agregada (service → name → rota) sobre o
+/// spanstore, pronta para a flame do front: `?window=1h` (padrão) ou
+/// `?limit=N` traces recentes. Janela vazia devolve a raiz `all` com valor 0.
+/// Mesma auth dos demais endpoints de trace; nenhum token vai para log.
+async fn get_trace_flame(
+    State(state): State<AppState>,
+    Query(query): Query<FlameQuery>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let store = SpanStore::new(state.pool.clone());
+    let rows = if let Some(limit) = query.limit {
+        let traces = limit.clamp(1, FLAME_TRACE_CAP);
+        store.flame_rows_recent_traces(traces, FLAME_SCAN_CAP).await
+    } else {
+        let secs = match query.window.as_deref() {
+            Some(window) => match parse_window_secs(window) {
+                Some(secs) => secs,
+                None => {
+                    return json_status(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error":"invalid_window"}),
+                    )
+                }
+            },
+            None => 60 * 60,
+        };
+        let since = db::formatar(Utc::now() - chrono::Duration::seconds(secs));
+        store.flame_rows_since(&since, FLAME_SCAN_CAP).await
+    };
+    match rows {
+        Ok(rows) => json_status(
+            StatusCode::OK,
+            &serde_json::to_value(crate::spanstore::aggregate_flame(&rows))
+                .unwrap_or(Value::Null),
+        ),
+        Err(_) => {
+            error!("falha ao agregar spans da flame");
             json_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error":"spanstore_unavailable"}),

@@ -121,3 +121,51 @@ describe('normalizeSpan', () => {
     expect(normalizeSpan(null)).toBeNull();
   });
 });
+
+import { aggRows, normalizeFlame } from '../traceSpans';
+import type { FlameAggNode } from '../traceSpans';
+
+const agg = (name: string, value_ns: number, count: number, children: FlameAggNode[] = []): FlameAggNode => ({
+  name,
+  value_ns,
+  count,
+  children,
+});
+
+describe('aggRows', () => {
+  const root = agg('all', 1000, 5, [
+    agg('svc-a', 700, 3, [
+      agg('hop', 700, 3, [agg('/run', 400, 2), agg('172.23.0.9:8481', 300, 1)]),
+    ]),
+    agg('svc-b', 300, 2, [agg('task', 300, 2, [agg('(sem rota)', 300, 2)])]),
+  ]);
+
+  it('lays children side by side with widths over the root total', () => {
+    const rows = aggRows(root);
+    expect(rows.map((r) => r.node.name)).toEqual(['all', 'svc-a', 'hop', '/run', '172.23.0.9:8481', 'svc-b', 'task', '(sem rota)']);
+    expect(rows[0]).toMatchObject({ depth: 0, leftPct: 0, widthPct: 100 });
+    expect(rows[1]).toMatchObject({ depth: 1, leftPct: 0, widthPct: 70 });
+    expect(rows[3]).toMatchObject({ depth: 3, leftPct: 0, widthPct: 40 });
+    expect(rows[4]).toMatchObject({ depth: 3, leftPct: 40, widthPct: 30 });
+    expect(rows[5]).toMatchObject({ depth: 1, leftPct: 70, widthPct: 30 });
+  });
+
+  it('empty root yields just the zero row', () => {
+    const rows = aggRows(agg('all', 0, 0));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].node).toMatchObject({ name: 'all', count: 0 });
+    expect(rows[0].widthPct).toBe(0);
+  });
+});
+
+describe('normalizeFlame', () => {
+  it('accepts the backend tree and defaults junk to an empty root', () => {
+    const tree = normalizeFlame({
+      name: 'all', value_ns: 10, count: 1,
+      children: [{ name: 'svc', value_ns: 10, count: 1, children: [] }],
+    });
+    expect(tree.children[0].name).toBe('svc');
+    expect(normalizeFlame(null)).toEqual({ name: 'all', value_ns: 0, count: 0, children: [] });
+    expect(normalizeFlame({ name: 'x' }).children).toEqual([]);
+  });
+});
