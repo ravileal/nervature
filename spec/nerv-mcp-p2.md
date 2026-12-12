@@ -120,3 +120,22 @@ Mapeamento de erro: todo `GateError` vira `ToolError` MCP com `code = GateError:
 3. `tools/list`: descricao de cada tool gated diz que e escrita gated e exige env + `confirm=true`; atualizar a instrucao do `initialize` ("Writes are not exposed", `src/mcp_hub.rs:443` na leitura) quando o P2 entrar.
 4. A validacao do P2 roda antes do gate e de qualquer rede: argumento invalido volta `invalid_argument` com zero requisicoes — nao duplicar essa validacao no binario; deixar o `plan()` decidir.
 5. O token sai de `cfg.hub_token` (env `NERV_MCP_HUB_TOKEN` do P1) e vai so no header `x-mesh-token` dentro de `HttpGateTransport`; nao montar URL com token nem logar o valor.
+
+## Levantamento de conflito P1 x P2 (read-only, pos-commits dos dois lados)
+
+Estado medido: P2 = `8d6ec6e` em `feat/nerv-mcp-p2` (5 arquivos); P1 = `c797620` em `feat/nerv-mcp-p1` (6 arquivos: `TODO.md`, `spec/nerv-mcp-p1.md`, `src/bin/nerv_mcp.rs`, `src/lib.rs`, `src/mcp_hub.rs`, `tests/mcp_hub.rs`); base comum `19b6c04`. Simulaçao read-only com `git merge-tree --write-tree --name-only --merge-base 19b6c04 c797620 8d6ec6e` → EXIT=1, conflitos somente em `TODO.md` e `src/lib.rs` (nenhuma ref movida, nenhuma worktree tocada).
+
+| Path | P1 (`c797620`) | P2 (`8d6ec6e`) | Conflito? |
+|---|---|---|---|
+| `src/lib.rs` | `+pub mod mcp_hub;` apos `pub mod ingest;` (base `:21`) | `+pub mod mcp_gated;` apos o MESMO `pub mod ingest;` (base `:21`) | **SIM — mesma ancora, linhas diferentes** |
+| `TODO.md` | secao propria appendada no EOF apos a linha F2.6 (base `:858`, hunk `@@ -856,3 +856,13 @@`) | secao propria appendada no MESMO EOF apos a MESMA linha F2.6 (hunk `@@ -856,3 +856,23 @@`) | **SIM — append no mesmo ponto do EOF** |
+| `spec/nerv-mcp-p1.md` / `src/bin/nerv_mcp.rs` / `src/mcp_hub.rs` / `tests/mcp_hub.rs` | novos do P1 | ausentes | nao (so P1) |
+| `spec/nerv-mcp-p2.md` / `src/mcp_gated.rs` / `tests/mcp_gated.rs` | ausentes | novos do P2 | nao (so P2) |
+
+### Ordem de resolucao proposta para a integracao futura
+
+1. Entrar **P1 primeiro** (`feat/nerv-mcp-p1` sobre a base): entra limpo, sem tocar paths do P2.
+2. Trazer o **P2 em seguida** (`8d6ec6e`): os 3 arquivos novos do P2 entram limpos; resolver so os 2 conflitos:
+   - `src/lib.rs`: manter as DUAS linhas apos `pub mod ingest;` (`pub mod mcp_gated;` e `pub mod mcp_hub;`, ordem alfabetica dessa forma).
+   - `TODO.md`: manter as DUAS secoes — a do P1 (que entrou primeiro) seguida da secao P2 reaplicada logo abaixo; descartar apenas o separador duplicado no ponto do conflito.
+3. So depois dos dois lados assentados, o dono do binario (executor-1) liga o dispatch gated descrito na nota acima — a integracao de codigo do P2 no `nerv_mcp.rs`/`mcp_hub.rs` e passo separado, nao parte desta resolucao de conflito.
