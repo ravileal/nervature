@@ -8,20 +8,25 @@
 //! Existence filter (builder ruling): only when the directory captured from `--executor-scripts`
 //! exists in this process's filesystem is the declared list filtered against the scripts that
 //! actually exist. A container hub cannot see the host directory, so it serves the declared items
-//! and lets `POST /run` fail with its own clear error. If the directory exists but cannot be read,
-//! the menu fails closed (empty) and the error is logged without any secret.
+//! and lets `POST /run` fail with its own clear error. Only `NotFound` is "absent": any other
+//! metadata/read error fails closed (empty menu) and is logged without any secret, as does a path
+//! that exists but is not a directory.
 
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::api::AppState;
 
 /// Extensions the executor resolves to an interpreter, in the same order as `runner.py`.
-const INTERPRETER_EXTENSIONS: [&str; 6] = [".sh", ".bash", ".py", ".js", ".cjs", ".mjs"];
+///
+/// `runner.py` owns the rule; the hub keeps its copy only because the executor is Python and the
+/// hub is Rust. `tests/tray_api.rs` parses the executor file and fails if the two lists diverge.
+pub const INTERPRETER_EXTENSIONS: [&str; 6] = [".sh", ".bash", ".py", ".js", ".cjs", ".mjs"];
 
 /// One entry of the menu, exactly what the client renders and forwards to `POST /run`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -72,9 +77,31 @@ fn menu_items(state: &AppState) -> Vec<TrayMenuItem> {
     };
 
     let dir = state.executor_scripts.as_path();
-    if dir.as_os_str().is_empty() || !dir.is_dir() {
-        // No local view of the executor directory (container hub): serve what the config declares.
+    if dir.as_os_str().is_empty() {
+        // No `--executor-scripts` at boot: no local view, serve what the config declares.
         return declared();
+    }
+    // Only `NotFound` means "this process cannot see the directory" (container hub). Any other
+    // metadata error means the check itself failed: fail closed instead of serving an unfiltered
+    // menu as if the directory were absent.
+    match std::fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                "tray: executor scripts path is not a directory; serving an empty menu"
+            );
+            return Vec::new();
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return declared(),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                dir = %dir.display(),
+                "tray: cannot stat the executor scripts directory; serving an empty menu"
+            );
+            return Vec::new();
+        }
     }
 
     match available_scripts(dir) {
@@ -101,7 +128,13 @@ fn menu_items(state: &AppState) -> Vec<TrayMenuItem> {
 }
 
 /// Names dispatchable by the executor from `dir`, following `runner.py`'s allowlist shape:
-/// a known interpreter extension contributes the stem, anything else contributes its file name.
+/// a known interpreter extension contributes the stem; on Linux anything else contributes its
+/// file name only when the executable bit is set. Other targets accept the name by existence —
+/// the executor remains the authority that refuses a non-executable file at run time.
+///
+/// Symlinks are followed while they resolve; a broken link is not a file and drops out. The menu
+/// does not canonicalize targets: a symlink that resolves outside the directory may be listed and
+/// the executor will refuse it, which keeps the route declarative and read-only.
 fn available_scripts(dir: &Path) -> std::io::Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for entry in std::fs::read_dir(dir)? {
@@ -122,6 +155,14 @@ fn available_scripts(dir: &Path) -> std::io::Result<BTreeSet<String>> {
                 }
             }
             _ => {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let executable = std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0;
+                    if !executable {
+                        continue;
+                    }
+                }
                 names.insert(file_name);
             }
         }

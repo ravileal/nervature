@@ -306,3 +306,207 @@ async fn config_reload_swaps_the_menu_without_restart() {
         ])
     );
 }
+
+/// A query error (`NotADirectory`) is not the same as an absent directory: it must fail closed.
+///
+/// Regression for the `is_dir()` bug: `false` collapsed every error into "absent" and served the
+/// declared items unfiltered.
+#[tokio::test]
+async fn scripts_path_query_error_is_not_treated_as_absent() {
+    let (pool, _dir) = pool_temporario().await;
+    let holder = tempfile::tempdir().unwrap();
+    let blocker = holder.path().join("blocker");
+    std::fs::write(&blocker, "not a directory").unwrap();
+    // `blocker/child` exists as a path but its parent is a regular file: metadata fails with
+    // ENOTDIR, which is NOT `ErrorKind::NotFound`.
+    let broken = blocker.join("child");
+    assert!(std::fs::metadata(&broken).is_err());
+
+    let routes = tray_config(&[("hello", "Ping", None)]);
+    let (app, _state) = app_with(pool, Some("s3cr3t"), Some(routes), broken, PathBuf::new());
+
+    let (status, body) = get_menu(&app, Some("s3cr3t")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Fail closed: the declared item must NOT be served when the existence check itself failed.
+    assert_eq!(body, json!([]));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn extensionless_scripts_need_the_executable_bit_on_linux() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (pool, _dir) = pool_temporario().await;
+    let scripts = tempfile::tempdir().unwrap();
+    let tool = scripts.path().join("tool");
+    let notes = scripts.path().join("notes");
+    std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(&notes, "just text\n").unwrap();
+    std::fs::write(scripts.path().join("alpha.py"), "print('ok')\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let routes = tray_config(&[
+        ("tool", "Ferramenta", None),
+        ("notes", "Notas", None),
+        ("alpha", "Alpha", None),
+    ]);
+    let (app, _state) = app_with(
+        pool,
+        Some("s3cr3t"),
+        Some(routes),
+        scripts.path().to_path_buf(),
+        PathBuf::new(),
+    );
+
+    let (status, body) = get_menu(&app, Some("s3cr3t")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Positive: executable extensionless file and a known-extension file are both listed.
+    assert_eq!(
+        body,
+        json!([
+            {"command": "tool", "label": "Ferramenta", "timeout_ms": null},
+            {"command": "alpha", "label": "Alpha", "timeout_ms": null}
+        ])
+    );
+    // Negative: a non-executable extensionless file is not dispatchable, so it is omitted.
+    let commands: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.get("command").and_then(Value::as_str))
+        .collect();
+    assert!(
+        !commands.contains(&"notes"),
+        "notes must be omitted: {body}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_scripts_dir_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (pool, _dir) = pool_temporario().await;
+    let scripts = tempfile::tempdir().unwrap();
+    std::fs::write(scripts.path().join("hello.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(scripts.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Running as root bypasses the permission check; the EACCES branch cannot be exercised.
+    if std::fs::read_dir(scripts.path()).is_ok() {
+        std::fs::set_permissions(scripts.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping unreadable_scripts_dir_fails_closed: running as root");
+        return;
+    }
+
+    let routes = tray_config(&[("hello", "Ping", None)]);
+    let (app, _state) = app_with(
+        pool,
+        Some("s3cr3t"),
+        Some(routes),
+        scripts.path().to_path_buf(),
+        PathBuf::new(),
+    );
+    let (status, body) = get_menu(&app, Some("s3cr3t")).await;
+
+    // Restore before asserting so the tempdir can always be removed.
+    std::fs::set_permissions(scripts.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!([]), "EACCES must serve an empty menu: {body}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_scripts_are_listed_only_while_they_resolve() {
+    let (pool, _dir) = pool_temporario().await;
+    let scripts = tempfile::tempdir().unwrap();
+    std::fs::write(scripts.path().join("real.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::os::unix::fs::symlink("real.sh", scripts.path().join("alias.sh")).unwrap();
+    std::os::unix::fs::symlink("missing.sh", scripts.path().join("dead.sh")).unwrap();
+
+    let routes = tray_config(&[
+        ("real", "Real", None),
+        ("alias", "Alias", None),
+        ("dead", "Dead", None),
+    ]);
+    let (app, _state) = app_with(
+        pool,
+        Some("s3cr3t"),
+        Some(routes),
+        scripts.path().to_path_buf(),
+        PathBuf::new(),
+    );
+
+    let (status, body) = get_menu(&app, Some("s3cr3t")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A resolving symlink is listed (the executor follows it too); a broken one is omitted.
+    assert_eq!(
+        body,
+        json!([
+            {"command": "real", "label": "Real", "timeout_ms": null},
+            {"command": "alias", "label": "Alias", "timeout_ms": null}
+        ])
+    );
+}
+
+/// Parity guard: `runner.py` owns the interpreter list; the hub copy must never drift.
+///
+/// The executor file is located through `RUNNER_PY`, or by walking up from the crate looking for
+/// `media-stack/executor/runner.py` (the sibling checkout used during development).
+#[test]
+fn interpreter_extensions_match_runner_py() {
+    fn find_runner_py() -> PathBuf {
+        if let Ok(path) = std::env::var("RUNNER_PY") {
+            return PathBuf::from(path);
+        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for ancestor in manifest.ancestors() {
+            for rel in ["media-stack/executor/runner.py", "executor/runner.py"] {
+                let candidate = ancestor.join(rel);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        panic!("runner.py not found; set RUNNER_PY to the executor file");
+    }
+
+    fn parse_extensions(path: &Path) -> Vec<String> {
+        let body = std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("reading {}: {err}", path.display()));
+        let mut extensions = Vec::new();
+        let mut in_block = false;
+        for line in body.lines() {
+            let line = line.trim();
+            if !in_block {
+                if line.starts_with("INTERPRETERS = (") {
+                    in_block = true;
+                }
+                continue;
+            }
+            if line.starts_with(')') {
+                break;
+            }
+            let Some(rest) = line.strip_prefix("(\".") else {
+                continue;
+            };
+            let extension = rest.split('"').next().unwrap_or_default();
+            extensions.push(format!(".{extension}"));
+        }
+        assert!(
+            !extensions.is_empty(),
+            "could not parse INTERPRETERS from {}",
+            path.display()
+        );
+        extensions
+    }
+
+    let runner = find_runner_py();
+    let expected = parse_extensions(&runner);
+    assert_eq!(
+        nervature::tray_api::INTERPRETER_EXTENSIONS.to_vec(),
+        expected,
+        "hub extension list diverged from {}",
+        runner.display()
+    );
+}
