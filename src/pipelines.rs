@@ -14,7 +14,7 @@ use sqlx::SqlitePool;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -36,11 +36,58 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
 /// Conservative default: each in-flight run can hold a SQLite connection and a container.
 pub const MAX_RUNS_PADRAO: usize = 2;
 
+/// Volatile secret values of a pipeline run.
+///
+/// Secrets never reach SQLite or logs: the hub keeps `{run_id -> {NAME: value}}` in this map,
+/// injects them into the stage environment and drops the entry once consumed. A restart before
+/// the stage therefore loses the secret on purpose (`secret_unavailable`).
+#[derive(Debug, Default)]
+pub struct SecretStore {
+    runs: Mutex<HashMap<i64, BTreeMap<String, String>>>,
+}
+
+impl SecretStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers the secrets of a run. An empty map writes nothing.
+    pub fn put(&self, run_id: i64, secrets: BTreeMap<String, String>) {
+        if secrets.is_empty() {
+            return;
+        }
+        self.runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(run_id, secrets);
+    }
+
+    /// Removes and returns every secret of the run (a stage consumes them once).
+    pub fn take(&self, run_id: i64) -> Option<BTreeMap<String, String>> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&run_id)
+    }
+
+    /// Reads one secret without consuming the map; used by diagnostics and tests.
+    pub fn get(&self, run_id: i64, name: &str) -> Option<String> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&run_id)
+            .and_then(|secrets| secrets.get(name))
+            .cloned()
+    }
+}
+
 /// The worker handle. Dropping it asks the background loop to stop; `shutdown()` also waits.
 pub struct PipelineWorker {
     pool: SqlitePool,
     fila: FilaAviso,
     ctx: Arc<DeliveryContext>,
+    /// Real secret values of queued runs, keyed by run id. Never persisted.
+    secrets: Arc<SecretStore>,
     max_runs: usize,
     shutdown: watch::Sender<bool>,
     /// Behind a mutex so the shared `Arc<PipelineWorker>` held by the API and the scheduler can
@@ -117,6 +164,7 @@ impl PipelineWorker {
             pool,
             fila,
             ctx,
+            secrets: Arc::new(SecretStore::new()),
             max_runs,
             shutdown,
             task: Arc::new(Mutex::new(Some(task))),
@@ -144,6 +192,16 @@ impl PipelineWorker {
     /// The shared executor context, the same instance the background loop uses.
     pub fn context(&self) -> &Arc<DeliveryContext> {
         &self.ctx
+    }
+
+    /// Reads one volatile secret by run id; the value never touches SQLite or logs.
+    pub fn secret(&self, run_id: i64, name: &str) -> Option<String> {
+        self.secrets.get(run_id, name)
+    }
+
+    /// The volatile secret store shared with the run loop (stages consume it once).
+    pub fn secrets(&self) -> Arc<SecretStore> {
+        self.secrets.clone()
     }
 
     /// Stops the loop, then drains every in-flight run. The shared pool/executor are untouched.
@@ -187,6 +245,20 @@ impl PipelineWorker {
     /// `activity:<slug>:<input.scheduled_for>` (the activity slot idempotency), and any other
     /// trigger — including `manual` — gets a fresh `manual:<uuid>` / `<trigger>:<uuid>` key.
     pub async fn request(&self, pipeline_slug: &str, trigger: &str, input: Value) -> Result<i64> {
+        self.request_with_secrets(pipeline_slug, trigger, input, BTreeMap::new())
+            .await
+    }
+
+    /// Same as `request`, plus the volatile secret values of a run. The caller passes the already
+    /// masked input (secrets replaced by `"***"`); the real values stay only in `SecretStore`,
+    /// keyed by the run id, and are registered before the worker is woken.
+    pub async fn request_with_secrets(
+        &self,
+        pipeline_slug: &str,
+        trigger: &str,
+        input: Value,
+        secrets: BTreeMap<String, String>,
+    ) -> Result<i64> {
         let pipeline_id: Option<i64> =
             sqlx::query_scalar("SELECT id FROM pipelines WHERE slug = ? AND enabled = 1")
                 .bind(pipeline_slug)
@@ -210,6 +282,8 @@ impl PipelineWorker {
             input_text.as_deref(),
         )
         .await?;
+        // Register before `notify`: a claimed run must already see its secrets.
+        self.secrets.put(run.id, secrets);
         self.notify();
         Ok(run.id)
     }

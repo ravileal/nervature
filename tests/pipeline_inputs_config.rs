@@ -106,11 +106,12 @@ fn name_must_be_an_upper_env_identifier() {
     let error = validation_error(&inputs);
     assert!(error.contains("name"), "65 chars: {error}");
 
-    // Positive boundary: 64 chars, uppercase/digits/underscore.
+    // Positive boundary: 64 chars, uppercase/digits/underscore, accepted by validation too.
     let max_name = format!("{}_1", "A".repeat(62));
     let inputs = serde_json::json!([{"name": max_name, "label": "Target"}]).to_string();
     let pipeline = parsed_pipeline(&inputs);
     assert_eq!(pipeline.inputs[0].name.len(), 64);
+    validate_ok(&inputs);
 }
 
 #[test]
@@ -126,11 +127,48 @@ fn empty_or_overlong_label_is_rejected() {
     let error = validation_error(&inputs);
     assert!(error.contains("label"), "121 chars: {error}");
 
-    // Positive boundary: 120 chars is accepted.
+    // Positive boundary: 120 chars is accepted by validation too.
     let max_label = "x".repeat(120);
     let inputs = serde_json::json!([{"name": "TARGET", "label": max_label}]).to_string();
     let pipeline = parsed_pipeline(&inputs);
     assert_eq!(pipeline.inputs[0].label.len(), 120);
+    validate_ok(&inputs);
+}
+
+#[test]
+fn config_without_inputs_serializes_without_the_block() {
+    let json = r#"{"version":1,"namespace":"a","pipelines":[{"slug":"pipe","name":"Pipe","stages":[{"name":"only","command":"true"}]}]}"#;
+    let cfg = repo_config::parse(json).expect("legacy manifest parses");
+
+    let pipeline = serde_json::to_value(&cfg.pipelines[0]).expect("pipeline serializes");
+    assert!(
+        pipeline.get("inputs").is_none(),
+        "empty `inputs` must be skipped on the wire: {pipeline}"
+    );
+
+    let whole = serde_json::to_value(&cfg).expect("config serializes");
+    assert!(
+        whole["pipelines"][0].get("inputs").is_none(),
+        "manifest keeps its legacy shape: {whole}"
+    );
+}
+
+#[test]
+fn repo_config_validate_rejects_invalid_inputs_block() {
+    // Regression for the T1 review finding: `/nerv/run` and `/nerv/update` go through
+    // `repo_config::validate`, not `EventsConfig::validate`, so the declared block must be
+    // validated here before `apply_text`.
+    let manifest = manifest_with(
+        r#"[{"name":"TOKEN","label":"Token","kind":"secret","default":"hunter2"}]"#,
+    );
+    let cfg = repo_config::parse(&manifest).expect("manifest parses");
+    let err = repo_config::validate(&cfg, "a").expect_err("invalid inputs must be refused");
+    assert!(err.to_string().contains("secret"), "{err}");
+    assert!(err.to_string().contains("default"), "{err}");
+
+    let valid = manifest_with(r#"[{"name":"TARGET","label":"Target"}]"#);
+    let cfg = repo_config::parse(&valid).expect("manifest parses");
+    repo_config::validate(&cfg, "a").expect("valid inputs pass repo validation");
 }
 
 #[test]

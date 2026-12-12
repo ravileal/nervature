@@ -104,6 +104,12 @@ pub fn validate(cfg: &RepoConfigFile, expected_namespace: &str) -> Result<()> {
     events.nginx.validate().map_err(anyhow::Error::msg)?;
     // `NervSourcesConfig::validate` owns the allowlist rules (HTTPS-only, owner/repo, no dups).
     events.nerv_sources.validate().map_err(anyhow::Error::msg)?;
+    // `PipelineConfig::validate` owns the declared-input rules. `EventsConfig::validate` calls it
+    // too, but this function is the entry point of `/nerv/run` and `/nerv/update`, so the block
+    // must be refused here, before `apply_text` writes anything.
+    for pipeline in &cfg.pipelines {
+        pipeline.validate().map_err(anyhow::Error::msg)?;
+    }
     // Validate pipeline/topic references the same way provision expects.
     validate_references(&events)?;
     Ok(())

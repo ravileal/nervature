@@ -1256,3 +1256,252 @@ async fn nerv_update_invalid_stored_source_is_500_and_changes_nothing() {
     assert_eq!(record["hash"], "a".repeat(64));
     assert!(pipeline_slugs(&app).await.is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Task 2 — declared inputs are revalidated in `/nerv/run` and secrets never reach SQLite.
+// ---------------------------------------------------------------------------------------------
+
+const MANIFEST_INPUTS: &str = r#"{
+  "version": 1,
+  "namespace": "anime2",
+  "pipelines": [{
+    "slug": "anime-tracker",
+    "name": "Anime tracker",
+    "stages": [{"name": "capture", "command": "pipeline-capture"}],
+    "inputs": [
+      {"name": "TARGET", "label": "Target", "kind": "text", "required": true},
+      {"name": "MODE", "label": "Mode", "kind": "select", "required": true, "options": ["a", "b"]},
+      {"name": "FORCE", "label": "Force", "kind": "confirm"},
+      {"name": "TOKEN", "label": "Token", "kind": "secret", "required": true}
+    ]
+  }]
+}"#;
+
+const MANIFEST_SECRET_DEFAULT: &str = r#"{
+  "version": 1,
+  "namespace": "anime2",
+  "pipelines": [{
+    "slug": "anime-tracker",
+    "name": "Anime tracker",
+    "stages": [{"name": "capture", "command": "pipeline-capture"}],
+    "inputs": [{"name": "TOKEN", "label": "Token", "kind": "secret", "default": "hunter2"}]
+  }]
+}"#;
+
+async fn run_input(pool: &SqlitePool, run_id: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT input FROM pipeline_runs WHERE id = ?")
+        .bind(run_id)
+        .fetch_one(pool)
+        .await
+        .expect("run input")
+}
+
+fn declared_inputs() -> Value {
+    json!({"inputs": {
+        "TARGET": "anime2",
+        "MODE": "a",
+        "FORCE": "true",
+        "TOKEN": "hunter2"
+    }})
+}
+
+async fn post_declared_run(app: &Router, input: Value) -> (StatusCode, Value) {
+    send(
+        app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST_INPUTS,
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": SLUG,
+            "input": input
+        })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn nerv_run_unknown_input_is_400_before_apply() {
+    let pool = pool_test("nerv-unknown-input").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let mut input = declared_inputs();
+    input["inputs"]["NOPE"] = json!("x");
+    let (status, body) = post_declared_run(&app, input).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("unknown_input"));
+
+    // Negative: rejected before apply, so no pipeline, run or source pin was written.
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+    let (status, _) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn nerv_run_invalid_input_type_or_option_is_400_before_apply() {
+    let pool = pool_test("nerv-invalid-input").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let cases = [
+        ("TARGET", json!(7)),
+        ("MODE", json!(1)),
+        ("MODE", json!("c")),
+        ("FORCE", json!("maybe")),
+        ("TOKEN", json!(false)),
+    ];
+    for (field, value) in cases {
+        let mut input = declared_inputs();
+        input["inputs"][field] = value.clone();
+        let (status, body) = post_declared_run(&app, input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}: {body}");
+        assert_eq!(body["error"], json!("invalid_input"), "{field}: {body}");
+    }
+
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn nerv_run_missing_required_input_is_400_before_apply() {
+    let pool = pool_test("nerv-missing-input").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    // Absent key and empty secret both count as missing required values.
+    let mut without = declared_inputs();
+    without["inputs"].as_object_mut().expect("object").remove("TOKEN");
+    for input in [without, json!({"inputs": {"TARGET": "anime2", "MODE": "a", "TOKEN": ""}})] {
+        let (status, body) = post_declared_run(&app, input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["error"], json!("missing_input"), "body: {body}");
+    }
+
+    // No `inputs` object at all cannot satisfy the declared required fields.
+    let (status, body) = post_declared_run(&app, json!({"url": "episode-1"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("missing_input"));
+
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+}
+
+#[tokio::test]
+async fn nerv_run_masks_secret_in_sqlite_and_keeps_the_value_in_memory() {
+    let pool = pool_test("nerv-secret-mask").await;
+    let worker = inert_worker(&pool);
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(worker.clone()),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = post_declared_run(&app, declared_inputs()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let run_id = body["run_id"].as_i64().expect("run id");
+
+    let text = run_input(&pool, run_id).await.expect("stored input");
+    let stored: Value = serde_json::from_str(&text).expect("input json");
+    assert_eq!(stored["inputs"]["TOKEN"], json!("***"));
+    assert_eq!(stored["inputs"]["TARGET"], json!("anime2"));
+    assert!(!text.contains("hunter2"), "secret leaked to SQLite: {text}");
+
+    // The real value lives only in the worker's volatile map, keyed by run id.
+    assert_eq!(worker.secret(run_id, "TOKEN").as_deref(), Some("hunter2"));
+    assert!(worker.secret(run_id, "TARGET").is_none());
+}
+
+#[tokio::test]
+async fn nerv_run_without_declared_inputs_keeps_arbitrary_input() {
+    let pool = pool_test("nerv-arbitrary-input").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let input = json!({"inputs": {"UNKNOWN": "still allowed"}, "matrix": {"os": ["linux"]}});
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": SLUG,
+            "input": input
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+
+    let run_id = body["run_id"].as_i64().expect("run id");
+    let text = run_input(&pool, run_id).await.expect("stored input");
+    let stored: Value = serde_json::from_str(&text).expect("input json");
+    assert_eq!(stored, input, "arbitrary input is stored untouched");
+}
+
+#[tokio::test]
+async fn nerv_run_rejects_invalid_declared_inputs_block_before_apply() {
+    let pool = pool_test("nerv-invalid-inputs-block").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST_SECRET_DEFAULT,
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": SLUG
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("invalid_manifest"));
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("secret"), "detail: {detail}");
+    assert!(detail.contains("default"), "detail: {detail}");
+
+    // Negative: nothing applied, run created or pin persisted.
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
+    let (status, _) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

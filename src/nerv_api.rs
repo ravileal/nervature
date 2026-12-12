@@ -14,10 +14,12 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use std::collections::BTreeMap;
+
 use crate::api::AppState;
 use crate::db::nerv_sources::{AgentNervSourcesStore, NervSource};
 use crate::repo_config;
-use crate::routes::parse_nerv_source;
+use crate::routes::{parse_nerv_source, InputKind, PipelineConfig};
 
 /// `/nerv/*` routes; `api.rs` attaches the fail-closed token layer.
 pub fn router() -> Router<AppState> {
@@ -255,6 +257,138 @@ fn error(status: StatusCode, code: &str, detail: impl Into<String>) -> Response 
         .into_response()
 }
 
+/// Revalidates the run values against the declared `inputs` of the requested pipeline.
+///
+/// Only the `inputs` object is checked; the rest of `input` stays arbitrary (`environment`,
+/// `matrix`, `trigger_key`, ...). Secrets are replaced by `"***"` in place and their real values
+/// are returned to be kept in the worker's volatile `SecretStore`.
+///
+/// Rejections carry the error code the API returns; messages name the field, never its value.
+fn prepare_run_inputs(
+    pipeline: &PipelineConfig,
+    input: &mut Value,
+) -> Result<BTreeMap<String, String>, (&'static str, String)> {
+    if pipeline.inputs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let Value::Object(top) = input else {
+        return Err((
+            "invalid_input",
+            format!(
+                "pipeline {:?}: `input` must be an object with an `inputs` object",
+                pipeline.slug
+            ),
+        ));
+    };
+    let provided = match top.get("inputs") {
+        None => None,
+        Some(Value::Object(map)) => Some(map),
+        Some(_) => {
+            return Err((
+                "invalid_input",
+                format!("pipeline {:?}: `input.inputs` must be an object", pipeline.slug),
+            ))
+        }
+    };
+
+    if let Some(map) = provided {
+        for key in map.keys() {
+            if !pipeline.inputs.iter().any(|field| &field.name == key) {
+                return Err((
+                    "unknown_input",
+                    format!(
+                        "pipeline {:?}: input {key:?} is not declared by the manifest",
+                        pipeline.slug
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut secrets = BTreeMap::new();
+    for field in &pipeline.inputs {
+        let Some(value) = provided.and_then(|map| map.get(&field.name)) else {
+            if field.required {
+                return Err((
+                    "missing_input",
+                    format!("pipeline {:?}: input {:?} is required", pipeline.slug, field.name),
+                ));
+            }
+            continue;
+        };
+        match field.kind {
+            InputKind::Text | InputKind::Secret => {
+                if !value.is_string() {
+                    return Err((
+                        "invalid_input",
+                        format!(
+                            "pipeline {:?}: input {:?} must be a string",
+                            pipeline.slug, field.name
+                        ),
+                    ));
+                }
+                if field.required && value.as_str().is_some_and(str::is_empty) {
+                    return Err((
+                        "missing_input",
+                        format!(
+                            "pipeline {:?}: input {:?} is required",
+                            pipeline.slug, field.name
+                        ),
+                    ));
+                }
+            }
+            InputKind::Select => {
+                let Some(text) = value.as_str() else {
+                    return Err((
+                        "invalid_input",
+                        format!(
+                            "pipeline {:?}: input {:?} must be one of the declared options",
+                            pipeline.slug, field.name
+                        ),
+                    ));
+                };
+                if !field.options.iter().any(|option| option == text) {
+                    return Err((
+                        "invalid_input",
+                        format!(
+                            "pipeline {:?}: input {:?} is not one of the declared options",
+                            pipeline.slug, field.name
+                        ),
+                    ));
+                }
+            }
+            InputKind::Confirm => {
+                let accepted = value.is_boolean()
+                    || matches!(value.as_str(), Some("true") | Some("false"));
+                if !accepted {
+                    return Err((
+                        "invalid_input",
+                        format!(
+                            "pipeline {:?}: input {:?} must be a boolean (or \"true\"/\"false\")",
+                            pipeline.slug, field.name
+                        ),
+                    ));
+                }
+            }
+        }
+        if field.kind == InputKind::Secret {
+            if let Some(text) = value.as_str() {
+                secrets.insert(field.name.clone(), text.to_string());
+            }
+        }
+    }
+
+    // Mask in place: the persisted `pipeline_runs.input` only ever sees `"***"`.
+    if let Some(map) = top.get_mut("inputs").and_then(Value::as_object_mut) {
+        for field in pipeline.inputs.iter().filter(|field| field.kind == InputKind::Secret) {
+            if map.contains_key(&field.name) {
+                map.insert(field.name.clone(), Value::String("***".to_string()));
+            }
+        }
+    }
+    Ok(secrets)
+}
+
 /// `POST /nerv/run` — validate, apply the manifest, optionally start a pipeline, persist the source.
 ///
 /// Each rejection happens before the step that mutates state: no SQLite write on a bad manifest,
@@ -266,11 +400,17 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
         Err(err) => return error(StatusCode::BAD_REQUEST, "invalid_request", err.to_string()),
     };
 
-    // 2. The manifest must parse as `RepoConfigFile`.
+    // 2. The manifest must parse as `RepoConfigFile`...
     let cfg = match repo_config::parse(&req.config) {
         Ok(cfg) => cfg,
         Err(err) => return error(StatusCode::BAD_REQUEST, "invalid_manifest", err.to_string()),
     };
+    // ...and pass the same structural validation `apply_text` would run. `/nerv/run` and
+    // `/nerv/update` do not go through `EventsConfig::validate`, so the declared `inputs` block
+    // (including a `secret` with a literal default) must be refused here, before any write.
+    if let Err(err) = repo_config::validate(&cfg, &cfg.namespace) {
+        return error(StatusCode::BAD_REQUEST, "invalid_manifest", err.to_string());
+    }
 
     // 3. Source: canonical shape + allowlist from the ACTIVE hub config (never the body).
     let spec = match req.source.as_deref() {
@@ -324,7 +464,21 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
         }
     }
 
-    // 6. Apply the config; a failure is a 400 and writes no source.
+    // 6. Revalidate the run values against the declared `inputs` BEFORE applying anything.
+    let mut input = req.input.clone().unwrap_or_else(|| json!({}));
+    let secrets = match pipeline.and_then(|slug| {
+        cfg.pipelines
+            .iter()
+            .find(|declared| declared.slug == slug)
+    }) {
+        Some(declared) => match prepare_run_inputs(declared, &mut input) {
+            Ok(secrets) => secrets,
+            Err((code, detail)) => return error(StatusCode::BAD_REQUEST, code, detail),
+        },
+        None => BTreeMap::new(),
+    };
+
+    // 7. Apply the config; a failure is a 400 and writes no source.
     if let Err(err) =
         repo_config::apply_text(&state.pool, &req.namespace, &req.config, false, false).await
     {
@@ -332,7 +486,7 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
     }
     let hash = crate::mesh::sha256_hex(req.config.as_bytes());
 
-    // 7. Start the pipeline when requested (after the config landed, so the worker sees it).
+    // 8. Start the pipeline when requested (after the config landed, so the worker sees it).
     // A 503 (`pipeline_worker_unavailable`) or a `run_failed` 500 here happens *after* the apply:
     // the manifest stays applied and no source pin is written. There is no rollback on purpose;
     // the operator retries `nrv pipeline run`.
@@ -344,8 +498,10 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
                 "pipeline worker is not running",
             );
         };
-        let input = req.input.clone().unwrap_or_else(|| json!({}));
-        match worker.request(slug, "manual", input).await {
+        match worker
+            .request_with_secrets(slug, "manual", input, secrets)
+            .await
+        {
             Ok(id) => Some(id),
             Err(err) => {
                 return error(
@@ -359,7 +515,7 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
         None
     };
 
-    // 8. Persist the source pin (name + canonical URL + SHA-256 of the manifest).
+    // 9. Persist the source pin (name + canonical URL + SHA-256 of the manifest).
     if let (Some(name), Some(spec)) = (
         req.name
             .as_deref()
@@ -386,7 +542,7 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
         }
     }
 
-    // 9. 202 when a run started, 200 when only the manifest was applied.
+    // 10. 202 when a run started, 200 when only the manifest was applied.
     match run_id {
         Some(run_id) => (
             StatusCode::ACCEPTED,
@@ -440,6 +596,7 @@ mod tests {
 
     const MANIFEST_A: &str = r#"{"version":1,"namespace":"anime2","pipelines":[{"slug":"a","name":"A","stages":[{"name":"s","command":"pipeline-capture"}]}]}"#;
     const MANIFEST_B: &str = r#"{"version":1,"namespace":"anime2","pipelines":[{"slug":"b","name":"B","stages":[{"name":"s","command":"pipeline-capture"}]}]}"#;
+    const MANIFEST_INVALID_INPUTS: &str = r#"{"version":1,"namespace":"anime2","pipelines":[{"slug":"a","name":"A","stages":[{"name":"s","command":"pipeline-capture"}],"inputs":[{"name":"TOKEN","label":"Token","kind":"secret","default":"hunter2"}]}]}"#;
 
     async fn setup() -> (
         tempfile::TempDir,
@@ -526,6 +683,24 @@ mod tests {
         assert_eq!(after.hash, fetched);
         assert_ne!(after.updated_at, record.updated_at, "updated_at moves");
         assert_eq!(after.git_ref, record.git_ref, "pin metadata preserved");
+    }
+
+    #[tokio::test]
+    async fn invalid_declared_inputs_with_force_changes_nothing() {
+        let (_dir, pool, store, record) = setup().await;
+        let err = apply_update(&pool, &record, MANIFEST_INVALID_INPUTS, true)
+            .await
+            .expect_err("invalid inputs must be refused");
+        let message = match err {
+            UpdateError::InvalidManifest(message) => message,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        assert!(message.contains("secret"), "{message}");
+        assert!(message.contains("default"), "{message}");
+        assert!(pipeline_slugs(&pool).await.is_empty(), "nothing applied");
+        let after = store.get("anime2").await.expect("get").expect("row");
+        assert_eq!(after.hash, record.hash, "pin untouched");
+        assert_eq!(after.updated_at, record.updated_at);
     }
 
     #[tokio::test]
