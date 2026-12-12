@@ -56,11 +56,23 @@ impl ReloadReport {
 /// Serialized by `state.reload_lock`, held across the DB `.await`s: two reloads never interleave
 /// and the dry-run+real apply pair is atomic from the caller's point of view.
 pub async fn reload(state: &AppState) -> ReloadReport {
+    reload_with(state, EventsConfig::load_with_document).await
+}
+
+/// Same as [`reload`] with the file loader injected: the loader returns exactly one snapshot
+/// (parsed config + raw document) and every section decision uses that snapshot.
+#[doc(hidden)]
+pub async fn reload_with<F>(state: &AppState, load: F) -> ReloadReport
+where
+    F: FnOnce(&Path) -> anyhow::Result<(EventsConfig, Value)>,
+{
     let _reload = state.reload_lock.lock().await;
     let mut report = ReloadReport::default();
 
-    let config = match EventsConfig::load(&state.config_path) {
-        Ok(config) => config,
+    // One read for the whole reload: the parsed sections and the `nginx` presence come from the
+    // same bytes, so a concurrent write cannot make the decision disagree with the loaded block.
+    let (config, document) = match load(&state.config_path) {
+        Ok(snapshot) => snapshot,
         Err(_) => {
             report.failed.push("config".to_string());
             return report;
@@ -140,8 +152,9 @@ pub async fn reload(state: &AppState) -> ReloadReport {
         .collect();
     // --- nginx: reaplica **somente quando o bloco mudou** em relação à cópia do runtime. O bloco
     // mora no runtime, não no `state.routes`; um reload de mDNS não pode derrubar o container.
+    // A presença vem do mesmo snapshot carregado acima (sem segunda leitura do arquivo).
     if let Some(runtime) = state.nginx.as_ref() {
-        if !nginx_block_present(&state.config_path) || runtime.requires_restart_for(&config.nginx) {
+        if document.get("nginx").is_none() || runtime.requires_restart_for(&config.nginx) {
             // Bloco removido, `mode`/`render.stack`/`host_mode`: o runtime do boot não pode
             // assumir outro dono sem restart.
             report.requires_restart.push("nginx".to_string());
@@ -157,17 +170,6 @@ pub async fn reload(state: &AppState) -> ReloadReport {
         }
     }
     report
-}
-
-/// `true` quando o arquivo de reload declara a seção `nginx`.
-///
-/// `EventsConfig` preenche campos ausentes com `Default` (o bloco ausente vira `container`),
-/// então só o JSON cru distingue "sem bloco" de "bloco vazio explícito".
-fn nginx_block_present(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .is_some_and(|value| value.get("nginx").is_some())
 }
 
 /// Applies the `mdns` block. Returns `false` when the section failed (already logged).

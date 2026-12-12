@@ -22,12 +22,14 @@ use tokio::sync::watch;
 
 use nervature::api::AppState;
 use nervature::cache::SubscriberCache;
-use nervature::config_reload::reload;
+use nervature::config_reload::{reload, reload_with};
 use nervature::db;
 use nervature::docker_plugin::{ContainerInfo, DockerControl, DockerError, DockerFuture};
 use nervature::mesh;
 use nervature::nginx_plugin::{ConfRenderer, NginxRuntime};
-use nervature::routes::{NginxConfig, NginxInstanceConfig, NginxMode, NginxRenderConfig};
+use nervature::routes::{
+    EventsConfig, NginxConfig, NginxInstanceConfig, NginxMode, NginxRenderConfig,
+};
 
 /// Registers the Docker calls in the order the apply made them.
 struct FakeDocker {
@@ -547,4 +549,54 @@ async fn apply_if_changed_is_false_when_equal_and_true_once_when_changed() {
         .expect("the same block is not an error");
     assert!(!applied, "the same block must report `false`");
     assert_eq!(docker.call_count().await, 5);
+}
+
+/// A written file must not influence the reload after the snapshot was taken: with one read,
+/// the parsed config and the `nginx` presence both come from the same bytes.
+///
+/// The seam swaps the file to a `container` block (which would be `requires_restart`) after the
+/// loader returned the host-docker snapshot. If the decision re-read the file, the report would
+/// flip; it must stay bound to the snapshot.
+#[tokio::test]
+async fn concurrent_write_after_the_snapshot_does_not_change_the_decision() {
+    let (pool, _dir) = pool_temporario().await;
+    let conf_dir = tempfile::tempdir().unwrap();
+    let conf = conf_dir.path().join("nginx.conf");
+    let health = spawn_health(StatusCode::OK).await;
+    let config = host_config(&conf, &health);
+    let docker = Arc::new(FakeDocker::new());
+    let runtime = runtime(config.clone(), docker.clone(), true, Ok("rendered\n"));
+    let state_dir = tempfile::tempdir().unwrap();
+    let path = state_dir.path().join("events.json");
+    let mut snapshot_block = config.clone();
+    snapshot_block.instances[0].name = "anime2b".into();
+    write_config(&path, json!({ "nginx": as_json(&snapshot_block) }));
+    let state = base_state(pool, path.clone(), runtime.clone());
+
+    let report = reload_with(&state, |file| {
+        // Deterministic seam: snapshot first, then swap the file before the nginx decision.
+        let snapshot = EventsConfig::load_with_document(file).expect("snapshot read");
+        let replacement = json!({ "nginx": { "mode": "container" } });
+        std::fs::write(file, replacement.to_string()).expect("swap file");
+        Ok(snapshot)
+    })
+    .await;
+
+    // The snapshot (host-docker, renamed instance) was applied.
+    assert!(
+        report.applied.contains(&"nginx".to_string()),
+        "the loaded snapshot must drive the decision: {report:?}"
+    );
+    assert_eq!(runtime.config().instances[0].name, "anime2b");
+    assert_eq!(runtime.config().mode, NginxMode::HostDocker);
+    assert_eq!(docker.call_count().await, 5);
+
+    // NEGATIVO: the swapped `container` block was never consulted.
+    assert!(
+        !report.requires_restart.contains(&"nginx".to_string()),
+        "the decision must bind to the loaded snapshot, not the swapped file: {report:?}"
+    );
+    // Prove the swap actually happened: the file on disk is now the container block.
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(on_disk["nginx"]["mode"], "container");
 }
