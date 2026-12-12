@@ -19,6 +19,7 @@ pub mod fila;
 pub mod gateway;
 pub mod hub_trace;
 pub mod ingest;
+pub mod mcp_hub;
 pub mod mdns;
 pub mod mesh;
 pub mod mesh_group;

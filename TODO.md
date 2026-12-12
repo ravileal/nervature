@@ -856,3 +856,13 @@ TF. [done] Três findings Important + minor de artifact; sem merge/push/deploy.
 - [done] F2.4: cargo test dirigido + suite Rust uma passada, typecheck/test/build do front, print aggregated-flame.png
 - [done] F2.5: commit seguinte na feat/hub-trace-waterfall-flame (sem push/merge) e relatorio ao manager
 - [done] F2.6 (ajuste R35/operador): layout icicle por bandas de profundidade (raiz 100% no topo, filhos particionando a largura do pai pelo value_ns) com TDD de particao e print novo aggregated-flame.png
+
+## nerv-mcp P1 — servidor MCP stdio read-only (executor-1, branch `feat/nerv-mcp-p1`, base `19b6c04`)
+
+Spec: `spec/nerv-mcp-p1.md`. Sem push/merge sem ok do operador.
+
+- [done] Step 0: discovery dos endpoints reais no HEAD base (`/health`, `GET /pipelines[/{slug}]`, `GET /trace?ancora=`, `GET /trace/flame`, `GET /trace/{id}/spans`; skills sem endpoint no hub -> fallback RO) e tabela tool->endpoint na spec.
+- [done] Step 1: RED medido de `tests/mcp_hub.rs` — `cargo test --test mcp_hub` → EXIT=101, 2 erros de compilação (`could not find mcp_hub in nervature` + `CARGO_BIN_EXE_nerv_mcp not defined`), log `/tmp/opencode/mcp-p1-red.log`. Implementação ainda inexistente.
+- [done] Step 2: GREEN — `cargo test --test mcp_hub` → 12 passed / 0 failed, EXIT=0 (log `/tmp/opencode/mcp-p1-green1.log`); suíte completa `cargo test --no-fail-fast` → 1039 passed / 0 failed em 91 alvos, EXIT=0 (log `/tmp/opencode/mcp-p1-full1.log`); `rustfmt --check` nos 3 arquivos novos EXIT=0 e `git diff --check` EXIT=0 (diffs de fmt pré-existentes do crate fora dos paths novos não tocados).
+- [done] Step 3: reviewer separado read-only — passada 1 APROVADO A1-A12 sem bloqueantes (3 minors: cobertura de slug especial/window inválido, chave extra `"hub"` no erro, comentário/código morto no teste stdio); minors corrigidos pelo executor (focado re-medido 12/0 EXIT=0) e re-review APROVADO com medição própria 12/0 EXIT=0, sem regressão A1-A12. Logs `/tmp/opencode/mcp-p1-reviewer1.log` e `/tmp/opencode/mcp-p1-reviewer2.log`.
+- [done] Step 4: suíte final sobre o código definitivo `cargo test --no-fail-fast` → 1039 passed / 0 failed em 91 alvos, EXIT=0 (log `/tmp/opencode/mcp-p1-full3.log`); uma corrida intermediária teve 1 flake alheio já conhecido (`agent_chat_binary_flags::env_only_retention_reaches_the_spawned_loop`, timeout de 3 s sob carga; isolado 3/3 EXIT=0, arquivo fora do diff). Commit local com paths explícitos neste commit (sem push/merge); relatório ao manager no canal `nerv-mcp`.
