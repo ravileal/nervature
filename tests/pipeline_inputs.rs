@@ -41,6 +41,7 @@ fn ctx_local() -> Arc<DeliveryContext> {
             image: String::new(),
             network: String::new(),
             timeout_ms: 5_000,
+            peer_routes: String::new(),
             env: Vec::new(),
             scripts: String::new(),
             stack_dir: String::new(),
