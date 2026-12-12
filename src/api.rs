@@ -85,6 +85,10 @@ pub struct AppState {
     pub routes: Arc<RwLock<Option<Arc<EventsConfig>>>>,
     /// Path given to `--config`, reloaded by `POST /config/reload`. Empty in tests.
     pub config_path: PathBuf,
+    /// Directory given to `--executor-scripts` (host path, captured at boot). `GET /tray/menu`
+    /// filters declared items against it only when it exists in this process's filesystem; empty
+    /// or absent means "no local view" and the declared items are served as-is.
+    pub executor_scripts: PathBuf,
     /// Serializes reloads: one writer applies DB/mDNS/nginx/routes at a time.
     pub reload_lock: Arc<Mutex<()>>,
     /// Fila em memória: o `/ingest` avisa por aqui que entrou trabalho, e o dispatcher acorda na
@@ -182,6 +186,14 @@ pub fn router(state: AppState) -> Router {
                     require_configured_token_layer,
                 ),
             ),
+        )
+        // Tray launcher menu: read-only, same fail-closed guard as `/nginx/*` (a hub without a
+        // configured token answers 401 and never renders the menu).
+        .merge(
+            crate::tray_api::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                require_configured_token_layer,
+            )),
         )
         // Managed mDNS: resolve one name of the config block to its FQDN/A record.
         .route("/mdns/address", get(mdns_address))

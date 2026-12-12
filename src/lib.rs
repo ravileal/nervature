@@ -59,3 +59,4 @@ pub mod signature;
 pub mod spanstore;
 pub mod stream;
 pub mod trace;
+pub mod tray_api;

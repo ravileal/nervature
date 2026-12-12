@@ -1006,3 +1006,13 @@ CFG-FINAL. [done] Uma onda de fixes dos findings Important/Minor da revisão fin
    - [x] Focados relacionados (15 binários: config_reload*, nginx_*, mdns_*, repo_config_mdns, nrv_mdns_address, ephemeral_gate_stream, provision) 145/0; suíte completa serial `cargo test --no-fail-fast -- --test-threads=1` EXIT=0, 1101/0 em 99 blocos (duas vezes, árvore final); `git diff --check` e `rustfmt --check` dos 8 arquivos tocados EXIT=0; commit único com paths explícitos. Report em `.superpowers/sdd/2026-12-12-config-reload/final-fix-report.md`.
    - Deferred (não nesta onda): lock compartilhado entre reload e `/nginx/apply` — registrado no report.
    - BAN-LIST: push/merge/deploy, subagentes, E2E (gate fica com o gestor).
+
+# Frente tray launcher — Task 2 (branch `feat/tray-menu`, base `eccf5ef`)
+
+TRAY-T2. [done] Rota `GET /tray/menu` read-only com guard fail-closed, snapshot de `AppState.routes` e filtro local por `--executor-scripts`.
+   - [x] Step 1 (done): `tests/tray_api.rs` cobre 401 sem token/header inválido, 200 com itens, item sem script omitido, diretório ausente devolvendo os itens declarados, bloco desabilitado/ausente vazio e troca por `config_reload::reload` sem restart.
+   - [x] Step 2 (done): RED medido — `cargo test --test tray_api -v` → `test result: FAILED. 0 passed; 5 failed`, os 5 com status 404 (rota ainda não registrada).
+   - [x] Step 3 (done): `src/tray_api.rs` (`TrayMenuItem`, `menu`, filtro com as extensões de `runner.py`), merge do router em `src/api.rs` com `require_configured_token_layer`, `pub mod tray_api` em `src/lib.rs` e `AppState.executor_scripts: PathBuf` preenchido no boot por `--executor-scripts`/`HUB_EXECUTOR_SCRIPTS`.
+   - [x] Step 4 (done): GREEN focal `tray_api` 5/0; focados `tray_api + tray_config + config_reload + config_reload_state + nginx_api + nrv_config_reload` 54/0; suíte completa `cargo test --no-fail-fast` 1145 passed / 1 failed (a falha é a pré-existente `mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir`); `git diff --check` EXIT=0; rustfmt limpo nos arquivos novos.
+   - [x] Step 5 (done): commit com paths explícitos; sem migration, push, merge ou deploy.
+   - BAN-LIST: push/merge/deploy, migration, token em URL/log/stdout, subagents.

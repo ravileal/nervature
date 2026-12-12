@@ -42,6 +42,7 @@ fn base_state(pool: SqlitePool) -> AppState {
         legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         nginx: None,
         config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
         reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
