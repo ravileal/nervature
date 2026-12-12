@@ -37,6 +37,9 @@ pub mod nrv_chat;
 pub mod otel;
 pub mod outputs;
 pub mod pipelines;
+pub mod platform;
+#[cfg(target_os = "linux")]
+pub mod platform_linux;
 pub mod provision;
 pub mod proxy;
 pub mod proxy_server;

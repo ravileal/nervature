@@ -961,26 +961,33 @@ async fn main() -> Result<()> {
 
     // Opcao B — o TPROXY pode rodar no proprio hub. Sempre atras da flag: sem
     // alvos o boot nao cria task nem listener, entao o hub fica como antes.
-    let gateway_task = if !gateway::gateway_boot_enabled(&args.gateway_targets, &args.gateway_capture)
-    {
-        info!("gateway TPROXY desligado (sem --gateway-targets/--gateway-capture)");
-        None
-    } else {
-        let cfg = gateway::GatewayConfig::from_flags(
-            &args.gateway_targets,
-            capture_rules,
-            args.gateway_listen_port,
-        )
-        .map_err(|erro| anyhow::anyhow!(erro))?;
-        // Mesmo pool/store do caminho OTel: nada de segundo pool para spans.
-        let store = nervature::spanstore::SpanStore::new(pool.clone());
-        let shutdown_gateway = encerrar_tx.subscribe();
-        Some(tokio::spawn(async move {
-            if let Err(e) = gateway::serve(cfg, store, shutdown_gateway).await {
-                tracing::error!("gateway TPROXY encerrado com erro: {e}");
-            }
-        }))
-    };
+    let gateway_task =
+        if !gateway::gateway_boot_enabled(&args.gateway_targets, &args.gateway_capture) {
+            info!("gateway TPROXY desligado (sem --gateway-targets/--gateway-capture)");
+            None
+        } else {
+            let cfg = gateway::GatewayConfig::from_flags(
+                &args.gateway_targets,
+                capture_rules,
+                args.gateway_listen_port,
+            )
+            .map_err(|erro| anyhow::anyhow!(erro))?;
+            // Mesmo pool/store do caminho OTel: nada de segundo pool para spans.
+            let store = nervature::spanstore::SpanStore::new(pool.clone());
+            let shutdown_gateway = encerrar_tx.subscribe();
+            Some(tokio::spawn(async move {
+                if let Err(e) = gateway::serve(
+                    nervature::platform::PlatformAdapter::default(),
+                    cfg,
+                    store,
+                    shutdown_gateway,
+                )
+                .await
+                {
+                    tracing::error!("gateway TPROXY encerrado com erro: {e}");
+                }
+            }))
+        };
 
     let encerrar_http = encerrar_tx.clone();
     let shutdown = async move {

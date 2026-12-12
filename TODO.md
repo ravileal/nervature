@@ -1,3 +1,14 @@
+# Frente platform-adapters — NetworkAdapter trait (branch `feat/platform-adapters`, base `f5020ca`)
+
+PA. [in progress] Tasks 1-3 do plano `docs/superpowers/plans/2026-12-12-platform-adapters.md` + evidence-check da Task 5, só nesta worktree (`/home/ravi/projects/.worktrees/nervature-platform-adapters`), sem push/merge, sem `/opt/stacks`/produção, sem git no checkout principal. Linux inalterado: mesmos logs, spans e contagens.
+   - [done] Baseline (árvore limpa `f5020ca`, `cargo test --no-fail-fast --quiet`): 1083 passed / 1 failed / 0 ignored em 95 targets; a única falha é pré-existente e alheia ao gateway — `tests/mcp_integration.rs:471 embedded_skill_served_and_listed_with_empty_skills_dir` ("conteudo sem ancora"). O flake `nrv_chat_wait` não disparou nesta rodada (target verde). Subconjuntos: `--lib` 199/0, `gateway::` 20/0, `--test gateway_flags` 6/0.
+   - [done] Task 1: trait `NetworkAdapter` + `LinuxAdapter` com o corpo movido verbatim de `gateway.rs`; prova: `cargo test --lib gateway::` 20/0, `--test gateway_flags` 6/0, `--lib` 199/0 — idênticos ao baseline. Decisões: `serve` genérico sobre o adapter (quem chama monta `PlatformAdapter::default()`; por isso `src/main.rs` entra neste commit além da lista do plano); `setup_tproxy(&GatewayConfig)` porque o render nft precisa do `listen_port` que a assinatura literal da spec não carrega; `parse_original_dst` fica em `gateway.rs` (helper puro pinado pelo teste existente sem alteração, o `LinuxAdapter` o importa). `rustfmt --check` limpo nos arquivos novos e nas regiões tocadas (`gateway.rs` tem 6 hunks pré-existentes fora das regiões tocadas, intocados); `git diff --check` limpo.
+   - [pending] Task 2: `FakeAdapter` (registra setup, listener loopback simples, original_dst configurável); testes de gateway sem root/`NET_ADMIN`; prova: `cargo test --lib gateway::` verde.
+   - [pending] Task 3: `MacAdapter` (setup warn-once no-op Ok, listener puro, original_dst sempre None) + default de `--docker-socket` via adapter; prova: `--help` no Linux mantém `/var/run/docker.sock`, suíte verde, honestidade sobre o que compilou do macOS.
+   - [pending] Task 5 evidence-only: quem consome registros A do mDNS; veredito com evidência `arquivo:linha`, sem FFI se SRV-only bastar.
+   - [pending] Fechamento: `rustfmt --check` nos tocados, `git diff --check`, `cargo clean` na worktree ao final.
+   - BAN-LIST: push/merge, checkout principal, `/opt/stacks`, containers de produção, `cargo` sem prefixo de PATH (shim quebrado de `~/.local/bin/env`), `git add -A`.
+
 # Frente trace hub work span (branch `feat/trace-hub-work-span`, base `c9c4277`)
 
 GW-TRACE-HUB-WORK. [done] Opção (a) do operador: span do hub também nos POSTs de trabalho.
