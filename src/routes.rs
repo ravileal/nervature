@@ -860,6 +860,99 @@ pub struct PipelineConfig {
     /// Named environment variable sets. A run can select one via input.environment.
     #[serde(default)]
     pub environments: BTreeMap<String, BTreeMap<String, String>>,
+    /// Fields the run prompt asks for. Optional and skipped when empty so a manifest written
+    /// before the block existed keeps the same canonical hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<InputField>,
+}
+
+/// Kind of a declared pipeline input; drives the CLI prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InputKind {
+    /// Free text.
+    #[default]
+    Text,
+    /// One of `options`.
+    Select,
+    /// Boolean yes/no answered as "true"/"false".
+    Confirm,
+    /// Sensitive value, prompted without echo and never persisted by the hub.
+    Secret,
+}
+
+/// One declared input of a pipeline. `name` becomes `EVENT_HUB_INPUT_<NAME>` in the stage env.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct InputField {
+    pub name: String,
+    pub label: String,
+    #[serde(default)]
+    pub kind: InputKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub help: Option<String>,
+}
+
+impl PipelineConfig {
+    /// Canonical validation of the declared `inputs` block. The pipeline shape (slug, stages,
+    /// outputs) stays owned by `EventsConfig::validate_pipelines`.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut names: BTreeSet<&str> = BTreeSet::new();
+        for input in &self.inputs {
+            if !input_name_valid(&input.name) {
+                return Err(format!(
+                    "pipeline '{}': input '{}': name invalid (use 1..=64 chars matching ^[A-Z0-9_]+$)",
+                    self.slug, input.name
+                ));
+            }
+            if !names.insert(input.name.as_str()) {
+                return Err(format!(
+                    "pipeline '{}': input '{}' declared twice",
+                    self.slug, input.name
+                ));
+            }
+            let label = input.label.trim();
+            if label.is_empty() || label.chars().count() > 120 {
+                return Err(format!(
+                    "pipeline '{}': input '{}': label invalid (use 1..=120 non-blank chars)",
+                    self.slug, input.name
+                ));
+            }
+            match input.kind {
+                InputKind::Select => {
+                    if input.options.is_empty() {
+                        return Err(format!(
+                            "pipeline '{}': input '{}': kind 'select' requires a non-empty `options` list",
+                            self.slug, input.name
+                        ));
+                    }
+                    if let Some(default) = input.default.as_deref() {
+                        if !input.options.iter().any(|option| option == default) {
+                            return Err(format!(
+                                "pipeline '{}': input '{}': default '{default}' is not in `options`",
+                                self.slug, input.name
+                            ));
+                        }
+                    }
+                }
+                InputKind::Secret => {
+                    if input.default.is_some() {
+                        return Err(format!(
+                            "pipeline '{}': input '{}': kind 'secret' cannot declare a default",
+                            self.slug, input.name
+                        ));
+                    }
+                }
+                InputKind::Text | InputKind::Confirm => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One stage of a pipeline. `command` follows the same regex as `POST /run`; `outputs` reuse the
@@ -1054,6 +1147,16 @@ pub fn comando_valido(name: &str) -> bool {
 pub fn data_dir_valido(s: &str) -> bool {
     let trimmed = s.trim();
     !trimmed.is_empty() && trimmed.starts_with('/') && trimmed != "/" && !s.contains('\0')
+}
+
+/// `^[A-Z0-9_]{1,64}$`: the env-style name of a declared pipeline input. Uppercase keeps the
+/// injected `EVENT_HUB_INPUT_<NAME>` variable unambiguous.
+pub fn input_name_valid(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
 }
 
 /// `^[a-z0-9][a-z0-9-]{0,63}$`: the stable identity format of activities, reused by pipelines.
@@ -1335,6 +1438,9 @@ impl EventsConfig {
                     pipeline.slug
                 ));
             }
+            // The declared prompts are part of the config contract: refuse a malformed block
+            // before provisioning or a run ever reaches it.
+            pipeline.validate()?;
             if pipeline.stages.is_empty() {
                 return Err(format!(
                     "pipeline '{}': at least one stage is required",
@@ -1545,6 +1651,7 @@ mod tests {
                 data_dir: Some("relative/path".to_string()),
             }],
             environments: BTreeMap::new(),
+            inputs: Vec::new(),
         });
         let error = c.validate().expect_err("deveria recusar");
         assert!(error.contains("data_dir"), "mensagem: {error}");
