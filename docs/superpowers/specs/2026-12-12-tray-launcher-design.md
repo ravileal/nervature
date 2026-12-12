@@ -44,9 +44,13 @@ O operador quer um app pequeno na bandeja do sistema (Windows, Linux e macOS) qu
 - **Cliente:** `QSystemTrayIcon` em PySide6; config `base_url` + `token` (env `NERVATURE_TOKEN` preferencial; arquivo por plataforma em `~/.config/nrv-tray/config.json`, `%APPDATA%/nrv-tray/config.json`, `~/Library/Application Support/nrv-tray/config.json`, modo 0600 onde aplicável); autostart via `.desktop` no Linux, `HKCU\Run` ou pasta Startup no Windows, `launchctl`/Login Item no macOS.
 - **Testes:** schema/validação, rota 401 e lista filtrada, cliente com hub fake (clique → POST /run → notificação), RED/GREEN por frente, suíte completa.
 
+## Decisões do gestor (builder check, 2026-12-12)
+
+- **Filtro de existência:** o hub lê o diretório `--executor-scripts` quando ele existir no filesystem do processo (caso do host, onde o binário roda em systemd no mesmo host) e omite itens cujo `command` não exista. Quando o diretório não existe no filesystem do hub (hub em container), a rota devolve os itens declarados e o `POST /run` falha com erro claro — sem inventar montagem. Se a checagem em si falhar, devolver menu vazio e logar o erro sem expor segredo. Custo: em container o filtro não atua.
+- **Autostart:** o app expõe `--install-autostart` e `--uninstall-autostart` e **não** se registra sozinho na primeira execução. Custo: um passo manual do operador em cada máquina.
+
 ## Deixado ao builder
 
 - Nome exato da rota (`/tray/menu` preferido) e do campo (`tray` preferido).
-- Se o filtro por existência do script no disco acontece no hub ou só no cliente (preferência: no hub, fail-closed).
 - Formato da notificação no Windows/macOS; preferência: mesmo texto nos três.
 - Como o app descobre mudanças no menu (reconsultar a cada abertura do menu — preferido — ou polling).
