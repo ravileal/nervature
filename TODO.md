@@ -789,7 +789,7 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 Plano: `docs/superpowers/plans/2026-12-11-nrv-interactive-input.md`; spec: `docs/superpowers/specs/2026-12-11-nrv-interactive-input-design.md`. Baseline da suíte: 915/0.
 
 - [done] T1 — schema `PipelineConfig.inputs`/`InputField`/`InputKind`, validação e defaults serde. Prova: commit `a54aedd`; RED com 11 erros de compilação antes (campo/tipo ausentes), GREEN `pipeline_inputs_config` 10/10 e `nginx_config` 20/20, suíte completa 925/0 em 85 alvos (baseline 915/0 em 84).
-- [pending] T2 — hub revalida `inputs` e mascara segredos.
+- [done] T2 — hub revalida `inputs` e mascara segredos. Prova: commit `4b706ab`; RED `nerv_api` 33/5 + `pipeline_inputs_config` 11/1; GREEN focado 38/0 e 12/0; suíte completa 934/0 em 85 alvos (baseline 925/0). Inclui `repo_config::validate` chamando `PipelineConfig::validate`, bordas 64/120 validadas e serialização sem `inputs` pinada.
 - [pending] T3 — injeção `EVENT_HUB_INPUT_*` no stage.
 - [pending] T4 — CLI `dialoguer`/`Prompter`.
 - [pending] T5 — teste de vazamento e gate final.
