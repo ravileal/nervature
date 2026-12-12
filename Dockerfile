@@ -27,6 +27,8 @@ RUN apt-get update \
 COPY --from=build /app/target/release/nervature /usr/local/bin/nervature
 # Alias historico: permite `docker exec <hub> event-hub ...` dentro do container.
 COPY --from=build /app/target/release/event-hub /usr/local/bin/event-hub
+# Servidor MCP (stdio): agentes conectam via `docker exec -i <hub> nerv-mcp`.
+COPY --from=build /app/target/release/nerv-mcp /usr/local/bin/nerv-mcp
 
 RUN mkdir -p /data
 
