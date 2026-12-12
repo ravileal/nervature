@@ -28,7 +28,7 @@ O `nrv pipeline run` já lê `./nerv.json`/`--from`, aplica o manifesto e dispar
 - `environments` já é `BTreeMap<String, BTreeMap<String,String>>` e `input.environment` seleciona o conjunto (`src/pipelines.rs:489-499`).
 - CLI: `Command::Pipeline/PipelineCommand::Run` em `src/bin/nervature-cli.rs`; `request_json` `:119-156`; stdin só em `chat --ack` `:1255-1256`; `nerv_run_body` e `fetch_manifest` no próprio bin.
 - `Cargo.toml` não tem `dialoguer`/`inquire`/`rpassword`; `Cargo.lock` sem essas crates.
-- Rust edition 2024 (já usado nos binários); `std::io::IsTerminal` disponível na toolchain.
+- Rust edition 2021 (`Cargo.toml:4`); `std::io::IsTerminal` disponível na toolchain desde 1.70.
 
 ## Abordagens
 
@@ -41,9 +41,9 @@ O `nrv pipeline run` já lê `./nerv.json`/`--from`, aplica o manifesto e dispar
 
 - **Schema:** `PipelineConfig.inputs: Vec<InputField>` com `#[serde(default)]`; `InputField { name, label, kind, required, default, options, help }`. `kind` ∈ `text|select|confirm|secret`. `name` usa regex de env `[A-Z0-9_]+` (caixa alta), 1..64; `label` 1..120; `options` obrigatório e não vazio para `select`; `default` deve pertencer a `options` quando `select`; `secret` nunca tem `default` literal.
 - **Prompt:** `Prompter` trait com `text/select/confirm/secret`; impl real usa `dialoguer` (`Input`, `Select`, `Confirm`, `Password`); impl fake devolve respostas sequenciais para teste determinístico. `TTY` detectado por `std::io::IsTerminal`; sem TTY e sem valores suficientes → erro 3.
-- **Precedência:** `--input nome=valor` > `--values arquivo.json` > prompt (se TTY) > `default` do manifesto > erro 3 para obrigatório.
+- **Precedência:** `--input nome=valor` > `--values arquivo.json` > `NERVATURE_INPUT_<NAME>` > prompt (se TTY) > `default` do manifesto > erro 3 para obrigatório.
 - **Corpo da run:** os valores não secretos viram `{"inputs": {NOME: valor, ...}}` no JSON enviado ao hub, junto com `{namespace, config, pipeline}`; o hub repassa para `pipeline_runs.input` e injeta `EVENT_HUB_INPUT_<NOME>` no env do stage, mantendo `EVENT_HUB_EVENT` intacto. Decisão do controller: não criar campo novo no request — reaproveitar `input` de `NervRunRequest`, com o objeto `inputs` dentro dele.
-- **Segredo:** decisão aprovada pelo operador = **memória volátil por `run_id`**. O valor real nunca entra em `pipeline_runs.input`: o hub guarda `{run_id -> {NOME: valor}}` em mapa temporário no `PipelineWorker`, injeta `EVENT_HUB_INPUT_<NOME>` no env do stage e remove após uso; em `pipeline_runs.input` o nome aparece com `"***"`. Se o hub reiniciar antes do stage, a run falha com `secret_unavailable` — sem segredo persistido. A CLI nunca imprime o valor; sem TTY, segredo obrigatório vem de `NERVATURE_INPUT_<NAME>`, e `--input` para campo secret é rejeitado com erro 3.
+- **Segredo:** decisão aprovada pelo operador = **memória volátil por `run_id`**. O valor real nunca entra em `pipeline_runs.input`: o hub guarda `{run_id -> {NOME: valor}}` em mapa temporário no `PipelineWorker`, injeta `EVENT_HUB_INPUT_<NOME>` no env do stage e remove após uso; em `pipeline_runs.input` o nome aparece com `"***"`. Se o hub reiniciar antes do stage, a run falha com `secret_unavailable` — sem segredo persistido. A CLI nunca imprime o valor; sem TTY, segredo obrigatório vem de `NERVATURE_INPUT_<NAME>`, e `--input`/`--values` para campo secret são rejeitados com erro 3 (ratificado: segredo só por env/prompt; custo: nenhum canal em lote para secret).
 - **Validação:** tipo, `required`, `options` e padrão são checados na CLI antes do POST; o hub revalida contra o **config do próprio `/nerv/run`**, sem coluna nova no DB, e rejeita campo desconhecido com 400 `unknown_input`. POSTs diretos em `/pipelines/{slug}/run` continuam com input arbitrário, mas exigem token fail-closed; não ganham revalidação de `inputs` nesta frente.
 - **Compatibilidade:** pipeline sem `inputs` segue com o corpo atual; `--input` em pipeline sem declaração é erro 3, não silêncio.
 - **Testes:** unit do schema/validação, fake `Prompter` com RED/GREEN, teste de `--input`/`--values`, teste de vazamento de secret, contrato da CLI e integração com hub fake.
