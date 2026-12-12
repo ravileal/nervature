@@ -1,3 +1,13 @@
+# Frente trace hub work span (branch `feat/trace-hub-work-span`, base `c9c4277`)
+
+GW-TRACE-HUB-WORK. [done] Opção (a) do operador: span do hub também nos POSTs de trabalho.
+   - [done] RED: novo teste HTTP falhando com 0 span no `/run` (`/tmp/opencode/t3-red-http.log`).
+   - [done] `hub_span_layer` em `src/api.rs`: POST com `traceparent` vira `hub.ingest` (method, rota e status reais); GETs nunca geram span; fail-open.
+   - [done] Aplicado em `POST /run` e no router de `/activities` (create/run/pause/resume); `/health` e listagens de GET ficam fora.
+   - [done] Fila 2048 e drop contado mantidos; a fila agora carrega o `SpanStore` junto da linha para isolar bancos em testes paralelos.
+   - [done] GREEN: `tests/hub_ingest_span.rs` 2/0 (T2 intacto + T3) e `cargo test --no-fail-fast` 920/0.
+   - BAN-LIST: push/merge, produção, Fase B/C do estágio 2.
+
 # Frente trace hub ingest span (branch `feat/trace-hub-ingest-span`, base `323ca21`)
 
 GW-TRACE-HUB. [done] Opção (ii): span próprio do hub na leg app→hub do `POST /ingest` (T2).

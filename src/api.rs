@@ -34,6 +34,44 @@ use crate::spanstore::{
     MAX_ATTRIBUTE_VALUE_BYTES,
 };
 
+/// T3: span da leg app->hub nos POSTs de trabalho (`/run` e `/activities*`).
+///
+/// Mesmo contrato do span do `/ingest`: `traceparent` W3C válido vira um
+/// `hub.ingest` com `original_dst=172.23.0.2:8095`, método, rota e status reais.
+/// GETs (inclusive `/health`) não geram span: a checagem de método está aqui, não
+/// na rota. Fail-open: a resposta nunca depende do span.
+pub(crate) async fn hub_span_layer(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let traceparent = request
+        .headers()
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let route = request.uri().path().to_string();
+    let response = next.run(request).await;
+    // Grupo com proxy para o líder: o líder emite o span; evita span duplicado.
+    let proxied = state
+        .group_gate
+        .as_ref()
+        .is_some_and(|gate| gate.config().enabled() && !gate.allows_execution());
+    if !proxied {
+        hub_trace::record(
+            SpanStore::new(state.pool.clone()),
+            traceparent.as_deref(),
+            "POST",
+            &route,
+            response.status().as_u16(),
+        );
+    }
+    response
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
@@ -101,7 +139,13 @@ pub fn router(state: AppState) -> Router {
         .route("/ingest", post(ingest))
         // Execução síncrona: um command no container descartável, resposta com stdout/exit code.
         // Não é delivery: nada vai para `deliveries`/`attempts`.
-        .route("/run", post(run_command))
+        .route(
+            "/run",
+            post(run_command).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                hub_span_layer,
+            )),
+        )
         // Apply a versioned repo-owned config file into a namespace (dry-run supported).
         .route("/config/apply", post(apply_repo_config))
         .route("/config/plan", post(plan_repo_config))
@@ -160,7 +204,9 @@ pub fn router(state: AppState) -> Router {
         )
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
-        .merge(crate::api_activities::router())
+        .merge(crate::api_activities::router().route_layer(
+            axum::middleware::from_fn_with_state(state.clone(), hub_span_layer),
+        ))
         .merge(crate::api_pipelines::router())
         // Write trigger isolado: auth fail-closed (`x-mesh-token` configurado) so nesta rota.
         // O layer roda antes dos extractors, entao corpo vazio/invalido sem token = 401, nunca
