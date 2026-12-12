@@ -16,6 +16,7 @@ use tokio::process::Command;
 use super::{DeliveryContext, Executor, ExecutorConfig, Outcome};
 use crate::cache::CachedSubscriber;
 use crate::models::Event;
+use crate::pipelines::redact_secrets;
 use crate::stream::STDOUT_LIMIT;
 
 /// Tamanho maximo of stdout+stderr persistido in `attempts.output`.
@@ -80,6 +81,35 @@ pub async fn execute_with_access(
     docker_access: bool,
     data_dir: Option<&str>,
 ) -> ExecRun {
+    execute_with_access_redacted(
+        executor,
+        config,
+        command,
+        env,
+        timeout,
+        capture,
+        docker_access,
+        data_dir,
+        &[],
+    )
+    .await
+}
+
+/// Same as [`execute_with_access`], redacting `redactions` from the captured log **before** the
+/// history limit cuts it. Redacting after `truncate` would persist a prefix of a secret that
+/// crosses the boundary.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_access_redacted(
+    executor: &Executor,
+    config: &ExecutorConfig,
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    capture: Capture,
+    docker_access: bool,
+    data_dir: Option<&str>,
+    redactions: &[String],
+) -> ExecRun {
     match executor {
         Executor::Docker(docker) => {
             let env_owned = data_dir
@@ -97,6 +127,7 @@ pub async fn execute_with_access(
                 capture,
                 docker_access,
                 data_dir,
+                redactions,
             )
             .await
         }
@@ -110,6 +141,7 @@ pub async fn execute_with_access(
                 env_owned.as_deref().unwrap_or(env),
                 timeout,
                 capture,
+                redactions,
             )
             .await
         }
@@ -359,6 +391,7 @@ async fn docker_run(
     capture: Capture,
     docker_access: bool,
     data_dir: Option<&str>,
+    redactions: &[String],
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -428,6 +461,9 @@ async fn docker_run(
     } else {
         String::new()
     };
+    // Redact before the history limit slices the text: a secret crossing the boundary would
+    // otherwise be persisted as a prefix.
+    let logs = redact_secrets(&logs, redactions);
     let stdout = if capture.stdout {
         docker_logs(docker, &id, true, false).await
     } else {
@@ -509,6 +545,7 @@ async fn local_run(
     env: &[(String, String)],
     timeout: Duration,
     capture: Capture,
+    redactions: &[String],
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -548,6 +585,7 @@ async fn local_run(
             }
 
             let code = output.status.code();
+            let text = redact_secrets(&text, redactions);
             let mut detail = truncate(&text);
             if code != Some(0) && detail.trim().is_empty() {
                 detail = match code {

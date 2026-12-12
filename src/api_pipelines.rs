@@ -21,6 +21,7 @@ use tracing::error;
 
 use crate::api::{self, AppState};
 use crate::db;
+use crate::pipelines::public_input;
 
 /// All pipeline read/approval routes. The write trigger lives in [`run_router`] so `api.rs` can
 /// attach the fail-closed token layer to that route alone.
@@ -138,7 +139,8 @@ fn run_json(run: &db::pipelines::Run) -> Value {
         "trigger": run.trigger,
         "trigger_key": run.trigger_key,
         "status": run.status,
-        "input": stored_json(run.input.as_deref()),
+        // The persisted body carries `__nrv_inputs` for the worker; the read API never exposes it.
+        "input": public_input(&stored_json(run.input.as_deref())),
         "error": run.error,
         "created_at": run.created_at,
         "started_at": run.started_at,
@@ -324,6 +326,12 @@ fn expand_matrix(input: &Value) -> Option<Vec<Value>> {
 
 /// `POST /pipelines/{slug}/run` → 202 `{"run_id": N}`; 404 for an absent or disabled pipeline.
 /// When `input.matrix` is an object of key -> array, enqueues one run per cartesian combination.
+///
+/// Boundary: this route is not `/nerv/run`, so it does not revalidate `input.inputs` against the
+/// manifest. Only `/nerv/run`, after validating the manifest, may write the reserved
+/// `__nrv_inputs` key that authorizes `EVENT_HUB_INPUT_*`; the direct route strips it, so a caller
+/// that forges the metadata still gets its input in `EVENT_HUB_EVENT` only. The route requires the
+/// fail-closed `x-mesh-token`, but the token alone must not grant the injection contract.
 async fn run(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -354,6 +362,10 @@ async fn run(
         Ok(input) => input,
         Err(response) => return response,
     };
+    // Only `/nerv/run`, after revalidating the manifest, may record the declaration metadata that
+    // authorizes `EVENT_HUB_INPUT_*`. Rejecting the whole body would break arbitrary input on this
+    // route, so the reserved key is stripped here and the input stays in `EVENT_HUB_EVENT`.
+    let input = public_input(&input);
 
     let Some(worker) = state.pipeline_worker.as_deref() else {
         return api::json_status(

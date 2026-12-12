@@ -14,7 +14,7 @@ use sqlx::SqlitePool;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -36,11 +36,103 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
 /// Conservative default: each in-flight run can hold a SQLite connection and a container.
 pub const MAX_RUNS_PADRAO: usize = 2;
 
+/// Prefix of the environment variable that carries one declared pipeline input.
+pub const INPUT_ENV_PREFIX: &str = "EVENT_HUB_INPUT_";
+
+/// Sentinel persisted in `pipeline_runs.input` in place of a secret value.
+pub const SECRET_MASK: &str = "***";
+
+/// Internal key of the run input that records the names the manifest declared and which of them
+/// are secrets. `/nerv/run` writes it after validation; the worker reads it to inject only the
+/// declared intersection, to find the masked secrets, and to keep a text value that is literally
+/// `"***"` from being mistaken for a secret. The key never reaches `EVENT_HUB_EVENT`.
+pub const INPUT_META_KEY: &str = "__nrv_inputs";
+
+/// How long a claimed run waits for its volatile secrets to be registered. `/nerv/run` writes the
+/// map right after `create_run`, but the loop poll can claim the run in that window; the wait
+/// closes the gap without keeping a secret that a restart already dropped. A registration that
+/// arrives after the run closed is dropped by [`PipelineWorker::register_secrets`].
+const SECRET_WAIT: Duration = Duration::from_millis(500);
+
+/// Volatile secret values of a pipeline run.
+///
+/// Secrets never reach SQLite or logs: the hub keeps `{run_id -> {NAME: value}}` in this map and
+/// hands a copy to every stage of the run, so a run with several stages does not consume the value
+/// on the first stage. The entry is removed when the run finishes. A restart before the stage
+/// therefore loses the secret on purpose (`secret_unavailable`).
+#[derive(Default)]
+pub struct SecretStore {
+    runs: Mutex<HashMap<i64, BTreeMap<String, String>>>,
+}
+
+impl std::fmt::Debug for SecretStore {
+    /// Redacted on purpose: run ids and field names are diagnostics, values never are.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let runs = self.runs.lock().unwrap_or_else(|err| err.into_inner());
+        let mut map = f.debug_map();
+        for (run_id, secrets) in runs.iter() {
+            let names: Vec<&str> = secrets.keys().map(String::as_str).collect();
+            map.entry(run_id, &names);
+        }
+        map.finish()
+    }
+}
+
+impl SecretStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers the secrets of a run. An empty map writes nothing. The first registration wins:
+    /// a replay of a run that is still `queued` carries the same masked input, so replacing the
+    /// value would pair that mask with a secret the caller never had a run to see.
+    pub fn put(&self, run_id: i64, secrets: BTreeMap<String, String>) {
+        if secrets.is_empty() {
+            return;
+        }
+        self.runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .entry(run_id)
+            .or_insert(secrets);
+    }
+
+    /// Copies every secret of the run. Non-destructive: every stage of the run reads the same map
+    /// and only `remove` (when the run finishes) drops it.
+    pub fn resolve(&self, run_id: i64) -> Option<BTreeMap<String, String>> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&run_id)
+            .cloned()
+    }
+
+    /// Drops the secrets of a run once it is no longer executing.
+    pub fn remove(&self, run_id: i64) {
+        self.runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&run_id);
+    }
+
+    /// Reads one secret without consuming the map; used by diagnostics and tests.
+    pub fn get(&self, run_id: i64, name: &str) -> Option<String> {
+        self.runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&run_id)
+            .and_then(|secrets| secrets.get(name))
+            .cloned()
+    }
+}
+
 /// The worker handle. Dropping it asks the background loop to stop; `shutdown()` also waits.
 pub struct PipelineWorker {
     pool: SqlitePool,
     fila: FilaAviso,
     ctx: Arc<DeliveryContext>,
+    /// Real secret values of queued runs, keyed by run id. Never persisted.
+    secrets: Arc<SecretStore>,
     max_runs: usize,
     shutdown: watch::Sender<bool>,
     /// Behind a mutex so the shared `Arc<PipelineWorker>` held by the API and the scheduler can
@@ -102,11 +194,13 @@ impl PipelineWorker {
         let loop_fila = fila.clone();
         let cache = Arc::new(SubscriberCache::new());
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let secrets = Arc::new(SecretStore::new());
         let task = tokio::spawn(run_loop(
             loop_pool,
             loop_ctx,
             loop_fila,
             cache.clone(),
+            secrets.clone(),
             max_runs,
             shutdown_rx,
             tasks.clone(),
@@ -117,6 +211,7 @@ impl PipelineWorker {
             pool,
             fila,
             ctx,
+            secrets,
             max_runs,
             shutdown,
             task: Arc::new(Mutex::new(Some(task))),
@@ -144,6 +239,17 @@ impl PipelineWorker {
     /// The shared executor context, the same instance the background loop uses.
     pub fn context(&self) -> &Arc<DeliveryContext> {
         &self.ctx
+    }
+
+    /// Reads one volatile secret by run id; the value never touches SQLite or logs.
+    pub fn secret(&self, run_id: i64, name: &str) -> Option<String> {
+        self.secrets.get(run_id, name)
+    }
+
+    /// The volatile secret store shared with the run loop. Every stage reads the same snapshot;
+    /// the entry is dropped when the run finishes, never by a stage.
+    pub fn secrets(&self) -> Arc<SecretStore> {
+        self.secrets.clone()
     }
 
     /// Stops the loop, then drains every in-flight run. The shared pool/executor are untouched.
@@ -187,6 +293,20 @@ impl PipelineWorker {
     /// `activity:<slug>:<input.scheduled_for>` (the activity slot idempotency), and any other
     /// trigger — including `manual` — gets a fresh `manual:<uuid>` / `<trigger>:<uuid>` key.
     pub async fn request(&self, pipeline_slug: &str, trigger: &str, input: Value) -> Result<i64> {
+        self.request_with_secrets(pipeline_slug, trigger, input, BTreeMap::new())
+            .await
+    }
+
+    /// Same as `request`, plus the volatile secret values of a run. The caller passes the already
+    /// masked input (secrets replaced by `"***"`); the real values stay only in `SecretStore`,
+    /// keyed by the run id, and are registered before the worker is woken.
+    pub async fn request_with_secrets(
+        &self,
+        pipeline_slug: &str,
+        trigger: &str,
+        input: Value,
+        secrets: BTreeMap<String, String>,
+    ) -> Result<i64> {
         let pipeline_id: Option<i64> =
             sqlx::query_scalar("SELECT id FROM pipelines WHERE slug = ? AND enabled = 1")
                 .bind(pipeline_slug)
@@ -210,8 +330,57 @@ impl PipelineWorker {
             input_text.as_deref(),
         )
         .await?;
+        // Only a run the loop will still execute receives the secrets. A replay of a run that
+        // already finished must not leave a value behind with no one to drop it.
+        if run.status == "queued" {
+            // Register before `notify`: a claimed run must already see its secrets.
+            self.register_secrets(run.id, secrets).await?;
+        }
         self.notify();
         Ok(run.id)
+    }
+
+    /// Registers the volatile secrets of a run that can still consume them.
+    ///
+    /// A run that already left the live states has no task left to `remove` the value, so a late
+    /// registration (`/nerv/run` stalled past the worker's wait) is dropped instead of leaving an
+    /// orphan in the store. The status is read again after the `put` because the worker can claim
+    /// and close the run in that window; if it went terminal, the value is removed here.
+    pub async fn register_secrets(
+        &self,
+        run_id: i64,
+        secrets: BTreeMap<String, String>,
+    ) -> Result<()> {
+        if secrets.is_empty() {
+            return Ok(());
+        }
+        if !self.run_accepts_secrets(run_id).await? {
+            warn!(
+                run_id,
+                "pipeline worker: secret registration for a finished run rejected"
+            );
+            return Ok(());
+        }
+        self.secrets.put(run_id, secrets);
+        if !self.run_accepts_secrets(run_id).await? {
+            self.secrets.remove(run_id);
+        }
+        Ok(())
+    }
+
+    /// A run accepts a registration while it is queued, waiting for approval or already running
+    /// (the claim can beat the `put`). Terminal runs never do.
+    async fn run_accepts_secrets(&self, run_id: i64) -> Result<bool> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await
+                .with_context(|| format!("lendo o status do run {run_id}"))?;
+        Ok(matches!(
+            status.as_deref(),
+            Some("queued") | Some("running") | Some("waiting")
+        ))
     }
 }
 
@@ -255,6 +424,7 @@ async fn run_loop(
     ctx: Arc<DeliveryContext>,
     fila: FilaAviso,
     cache: Arc<SubscriberCache>,
+    secrets: Arc<SecretStore>,
     max_runs: usize,
     mut shutdown: watch::Receiver<bool>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -306,6 +476,7 @@ async fn run_loop(
                 let run_ctx = ctx.clone();
                 let run_fila = fila.clone();
                 let run_cache = cache.clone();
+                let run_secrets = secrets.clone();
                 let run_tasks = tasks.clone();
                 let handle = tokio::spawn(async move {
                     // Claimed work counts against the group gate's idle
@@ -319,9 +490,19 @@ async fn run_loop(
                     supervise_run(
                         &run_pool,
                         run_id,
-                        execute_run(&run_pool, &run_ctx, &run_fila, &run_cache, run),
+                        execute_run(
+                            &run_pool,
+                            &run_ctx,
+                            &run_fila,
+                            &run_cache,
+                            &run_secrets,
+                            run,
+                        ),
                     )
                     .await;
+                    // Success, failure and panic all leave the run terminal here: the volatile
+                    // secret has no reason to outlive it.
+                    run_secrets.remove(run_id);
                     drop(permit); // frees the slot for the next queued run
                 });
                 run_tasks
@@ -467,14 +648,20 @@ async fn execute_run(
     ctx: &Arc<DeliveryContext>,
     fila: &FilaAviso,
     cache: &Arc<SubscriberCache>,
+    secrets: &SecretStore,
     run: db::pipelines::Run,
 ) -> Result<()> {
+    let requested_input = run
+        .input
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .map(|input| public_input(&input))
+        .unwrap_or(Value::Null);
     let requested = json!({
         "run_id": run.id,
         "pipeline": run.pipeline_slug,
         "trigger": run.trigger,
-        "input": run.input.as_deref().and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or(Value::Null),
+        "input": requested_input,
     });
     emit_run_event(
         pool,
@@ -508,13 +695,26 @@ async fn execute_run(
             .as_deref()
             .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or(Value::Null);
+        // Resolve once, before opening any step: a missing secret closes the run with
+        // `secret_unavailable` and no stage starts. The wait absorbs the `create_run -> put`
+        // window without keeping a value a restart already dropped.
+        let stage_inputs = match resolve_run_inputs(secrets, run.id, &input_value).await {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                failure = Some(err.to_string());
+                BTreeMap::new()
+            }
+        };
+        // Real secret values only in memory: every persisted/published text goes through this.
+        let redactions = secret_values(&input_value, &stage_inputs);
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum SState { Pending, Running, Succeeded, Failed, Skipped, CondSkipped }
         let mut state: Vec<SState> = vec![SState::Pending; stages.len()];
         let name_to_idx: BTreeMap<String, usize> = stages.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
         let mut join: JoinSet<(usize, db::pipelines::Step, Evidence)> = JoinSet::new();
         let mut last_artifact: Option<String> = None;
-        let mut blocked = false;
+        // A resolution failure starts blocked: the loop records nothing and breaks immediately.
+        let mut blocked = failure.is_some();
 
         loop {
             // schedule ready stages
@@ -564,6 +764,8 @@ async fn execute_run(
                     let env_overrides = env_overrides.clone();
                     let selected_env_name = selected_env_name.clone();
                     let artifact = last_artifact.clone();
+                    let stage_inputs = stage_inputs.clone();
+                    let redactions = redactions.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -587,7 +789,7 @@ async fn execute_run(
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None })
                         };
                         (idx, step2, evidence)
@@ -701,6 +903,8 @@ async fn attempt_stage(
     env_overrides: &std::collections::BTreeMap<String, String>,
     environment_name: Option<&str>,
     artifact: Option<String>,
+    inputs: &BTreeMap<String, String>,
+    redactions: &[String],
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -720,9 +924,9 @@ async fn attempt_stage(
     let mut evidence = Evidence::default();
 
     for attempt in 1..=max_attempts {
-        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref());
+        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs);
         let started = Instant::now();
-        let result = command::execute_with_access(
+        let result = command::execute_with_access_redacted(
             &ctx.executor,
             &ctx.config,
             &stage.command,
@@ -731,31 +935,33 @@ async fn attempt_stage(
             capture,
             stage.docker,
             stage.data_dir.as_deref(),
+            redactions,
         )
         .await;
         let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
 
         let error = if let Some(transport) = result.error.as_deref() {
-            Some(transport.to_string())
+            Some(redact_secrets(transport, redactions))
         } else if result.timed_out || result.code != Some(0) {
-            Some(result.detail.clone())
+            Some(redact_secrets(&result.detail, redactions))
         } else {
             None
         };
         // A stdout that parses as one JSON object with a `kind` field is an artifact:
-        // handed to later stages as EVENT_HUB_ARTIFACT (capture outputs, build results).
+        // handed to later stages as EVENT_HUB_ARTIFACT (capture outputs, build results). It crosses
+        // a stage boundary, so the same secrets redacted from the log are redacted here.
         let artifact = if error.is_none() {
             let text = result.stdout.trim();
             serde_json::from_str::<Value>(text)
                 .ok()
                 .filter(|v| v.get("kind").is_some())
-                .map(|_| text.to_string())
+                .map(|_| redact_secrets(text, redactions))
         } else {
             None
         };
         evidence = Evidence {
             code: result.code.map(i64::from),
-            output: result.detail.clone(),
+            output: redact_secrets(&result.detail, redactions),
             error: error.clone(),
             artifact,
         };
@@ -781,7 +987,7 @@ async fn attempt_stage(
                     idx,
                     &stage.name,
                     &stage.outputs,
-                    &result.stdout,
+                    &redact_secrets(&result.stdout, redactions),
                 )
                 .await
                 {
@@ -797,8 +1003,154 @@ async fn attempt_stage(
     Ok(evidence)
 }
 
+/// The names `/nerv/run` recorded in the persisted input: `(declared, secret)`.
+///
+/// An input without the metadata (a direct `POST /pipelines/{slug}/run`, or a legacy row) declares
+/// nothing, so the worker injects no `EVENT_HUB_INPUT_*` for it. Names are filtered by the same
+/// env-name rule as the declaration itself.
+fn input_declarations(input: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let read = |key: &str| -> BTreeSet<String> {
+        input
+            .get(INPUT_META_KEY)
+            .and_then(|meta| meta.get(key))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| crate::routes::input_name_valid(name))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (read("declared"), read("secret"))
+}
+
+/// Extracts the declared input values from the run input.
+///
+/// Only names that the manifest declared (recorded in [`INPUT_META_KEY`]) are kept: a direct
+/// `POST /pipelines/{slug}/run` cannot invent an environment variable. Only string and boolean
+/// values with an env-valid name are accepted (`confirm` answers arrive as booleans).
+fn declared_inputs(input: &Value) -> BTreeMap<String, String> {
+    let Some(map) = input.get("inputs").and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    let (declared, _) = input_declarations(input);
+    if declared.is_empty() {
+        return BTreeMap::new();
+    }
+    map.iter()
+        .filter(|(name, _)| declared.contains(name.as_str()))
+        .filter_map(|(name, value)| {
+            let text = match value {
+                Value::String(text) => text.clone(),
+                Value::Bool(flag) => flag.to_string(),
+                _ => return None,
+            };
+            Some((name.clone(), text))
+        })
+        .collect()
+}
+
+/// The run input without the internal declaration metadata. Single owner of the filter: stages use
+/// it for `EVENT_HUB_EVENT` and the read API uses it before rendering a run.
+pub fn public_input(input: &Value) -> Value {
+    match input {
+        Value::Object(map) => {
+            let mut map = map.clone();
+            map.remove(INPUT_META_KEY);
+            Value::Object(map)
+        }
+        other => other.clone(),
+    }
+}
+
+/// The real secret values of a resolved run, longest first so a value that contains another one is
+/// redacted whole.
+fn secret_values(input: &Value, values: &BTreeMap<String, String>) -> Vec<String> {
+    let (_, secret) = input_declarations(input);
+    let mut out: Vec<String> = secret
+        .iter()
+        .filter_map(|name| values.get(name))
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .collect();
+    out.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    out
+}
+
+/// Replaces every occurrence of a volatile secret with [`SECRET_MASK`]. Used before any value is
+/// persisted (attempts, steps, run error) or published (event/stream payload), so a stage that
+/// prints its own environment never writes the secret to SQLite or to the event log.
+pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut ordered: Vec<String> = Vec::new();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        ordered.push(secret.clone());
+        // A stage that prints JSON writes the escaped form (`a\"b`, `\n`), not the raw value.
+        if let Ok(quoted) = serde_json::to_string(secret) {
+            if let Some(escaped) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                if !escaped.is_empty() && escaped != secret {
+                    ordered.push(escaped.to_string());
+                }
+            }
+        }
+    }
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    ordered.dedup();
+    let mut out = text.to_string();
+    for secret in &ordered {
+        out = out.replace(secret, SECRET_MASK);
+    }
+    out
+}
+
+/// Resolves the masked input of a run into the values handed to every stage.
+///
+/// A secret is persisted as `"***"`; the real value comes from the volatile `SecretStore` of the
+/// run. The store is read (not consumed), so all stages see the same value. When a masked name is
+/// not in the store (restart before the stage, or a run that never registered one), the run fails
+/// with `secret_unavailable`; the short wait covers the `create_run -> put` window of `/nerv/run`.
+async fn resolve_run_inputs(
+    secrets: &SecretStore,
+    run_id: i64,
+    input: &Value,
+) -> Result<BTreeMap<String, String>> {
+    let mut inputs = declared_inputs(input);
+    let (_, secret) = input_declarations(input);
+    // Only the fields the manifest declared as secret are resolved. A text input whose literal
+    // value is `"***"` is ordinary text, not a mask.
+    let masked: Vec<String> = secret
+        .iter()
+        .filter(|name| inputs.contains_key(name.as_str()))
+        .cloned()
+        .collect();
+    if masked.is_empty() {
+        return Ok(inputs);
+    }
+
+    let deadline = Instant::now() + SECRET_WAIT;
+    loop {
+        if let Some(volatile) = secrets.resolve(run_id) {
+            for name in &masked {
+                let Some(real) = volatile.get(name) else {
+                    bail!("secret_unavailable: input {name:?} was not registered for this run");
+                };
+                inputs.insert(name.clone(), real.clone());
+            }
+            return Ok(inputs);
+        }
+        if Instant::now() >= deadline {
+            // The value never reached this process (hub restart between create and stage).
+            bail!("secret_unavailable: volatile secrets of run {run_id} are no longer available");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// The contract every stage sees. Named variables come from the hub process environment: M2a
 /// accepts names only; values remain global (documented limitation of the design).
+#[allow(clippy::too_many_arguments)]
 fn stage_env(
     run: &db::pipelines::Run,
     stage: &StageConfig,
@@ -807,7 +1159,14 @@ fn stage_env(
     env_overrides: &std::collections::BTreeMap<String, String>,
     environment_name: Option<&str>,
     artifact: Option<&str>,
+    inputs: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
+    let event = run
+        .input
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .map(|input| public_input(&input).to_string())
+        .unwrap_or_else(|| "{}".to_string());
     let mut env = vec![
         ("EVENT_HUB_PIPELINE".to_string(), run.pipeline_slug.clone()),
         ("EVENT_HUB_RUN_ID".to_string(), run.id.to_string()),
@@ -817,10 +1176,7 @@ fn stage_env(
         ("EVENT_HUB_STAGE".to_string(), stage.name.clone()),
         ("EVENT_HUB_STAGE_INDEX".to_string(), idx.to_string()),
         ("EVENT_HUB_ATTEMPT".to_string(), attempt.to_string()),
-        (
-            "EVENT_HUB_EVENT".to_string(),
-            run.input.clone().unwrap_or_else(|| "{}".to_string()),
-        ),
+        ("EVENT_HUB_EVENT".to_string(), event),
     ];
     if let Some(artifact) = artifact {
         env.push(("EVENT_HUB_ARTIFACT".to_string(), artifact.to_string()));
@@ -841,6 +1197,11 @@ fn stage_env(
                 "pipeline stage env missing in the hub process"
             ),
         }
+    }
+    // Declared inputs go last: the value of THIS run wins over any static override with the
+    // same `EVENT_HUB_INPUT_*` name.
+    for (name, value) in inputs {
+        env.push((format!("{INPUT_ENV_PREFIX}{name}"), value.clone()));
     }
     env
 }
@@ -948,5 +1309,316 @@ async fn emit_run_event(
     match service::ingest_event(pool, cache, None, topic, &body, None, Some(key), "").await {
         Ok(_) => info!(key, topic, "pipeline: observability event published"),
         Err(err) => warn!(topic, error = ?err, "pipeline: observability event not published"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_run(input: Value) -> db::pipelines::Run {
+        db::pipelines::Run {
+            id: 41,
+            pipeline_id: 1,
+            pipeline_slug: "anime-tracker".to_string(),
+            trigger: "manual".to_string(),
+            trigger_key: "manual:test".to_string(),
+            status: "running".to_string(),
+            input: Some(input.to_string()),
+            error: None,
+            created_at: "2026-12-11T00:00:00Z".to_string(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    fn sample_stage() -> StageConfig {
+        serde_json::from_value(json!({"name": "capture", "command": "/bin/true"}))
+            .expect("stage parses")
+    }
+
+    fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn stage_env_without_inputs_keeps_the_event_payload() {
+        let run = sample_run(json!({"url": "episode-1"}));
+        let env = stage_env(
+            &run,
+            &sample_stage(),
+            0,
+            1,
+            &BTreeMap::new(),
+            None,
+            None,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            env_value(&env, "EVENT_HUB_EVENT"),
+            Some(r#"{"url":"episode-1"}"#)
+        );
+        assert!(
+            env.iter().all(|(key, _)| !key.starts_with(INPUT_ENV_PREFIX)),
+            "a pipeline without inputs injects no EVENT_HUB_INPUT_*: {env:?}"
+        );
+    }
+
+    #[test]
+    fn stage_env_injects_every_declared_input() {
+        let run = sample_run(json!({"inputs": {"TARGET": "anime2", "TOKEN": "***"}}));
+        let inputs = BTreeMap::from([
+            ("TARGET".to_string(), "anime2".to_string()),
+            ("TOKEN".to_string(), "hunter2".to_string()),
+        ]);
+        let env = stage_env(
+            &run,
+            &sample_stage(),
+            0,
+            1,
+            &BTreeMap::new(),
+            None,
+            None,
+            &inputs,
+        );
+        assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TARGET"), Some("anime2"));
+        assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TOKEN"), Some("hunter2"));
+        // The event payload is untouched: inputs are an addition, not a replacement.
+        assert_eq!(
+            env_value(&env, "EVENT_HUB_EVENT"),
+            Some(r#"{"inputs":{"TARGET":"anime2","TOKEN":"***"}}"#)
+        );
+    }
+
+    #[test]
+    fn declared_inputs_only_accept_env_names_with_string_or_bool_values() {
+        let inputs = declared_inputs(&json!({
+            "inputs": {
+                "TARGET": "anime2",
+                "FORCE": true,
+                "lower": "ignored",
+                "WITH-DASH": "ignored",
+                "NUMBER": 7
+            },
+            "__nrv_inputs": {
+                "declared": ["TARGET", "FORCE", "lower", "WITH-DASH", "NUMBER"],
+                "secret": []
+            }
+        }));
+        assert_eq!(
+            inputs,
+            BTreeMap::from([
+                ("FORCE".to_string(), "true".to_string()),
+                ("TARGET".to_string(), "anime2".to_string()),
+            ])
+        );
+        assert!(declared_inputs(&json!({"url": "episode-1"})).is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_run_inputs_replaces_the_mask_with_the_volatile_secret() {
+        let store = SecretStore::new();
+        store.put(
+            41,
+            BTreeMap::from([("TOKEN".to_string(), "hunter2".to_string())]),
+        );
+        let resolved = resolve_run_inputs(
+            &store,
+            41,
+            &json!({
+                "inputs": {"TARGET": "anime2", "TOKEN": "***"},
+                "__nrv_inputs": {"declared": ["TARGET", "TOKEN"], "secret": ["TOKEN"]}
+            }),
+        )
+        .await
+        .expect("resolve");
+        assert_eq!(resolved.get("TARGET").map(String::as_str), Some("anime2"));
+        assert_eq!(resolved.get("TOKEN").map(String::as_str), Some("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn resolve_run_inputs_fails_closed_after_a_restart() {
+        let store = SecretStore::new();
+        let err = resolve_run_inputs(
+            &store,
+            41,
+            &json!({
+                "inputs": {"TOKEN": "***"},
+                "__nrv_inputs": {"declared": ["TOKEN"], "secret": ["TOKEN"]}
+            }),
+        )
+        .await
+        .expect_err("missing secret");
+        assert!(
+            err.to_string().contains("secret_unavailable"),
+            "clear failure code: {err}"
+        );
+        assert!(
+            !err.to_string().contains("***"),
+            "the error must not echo the masked body: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_run_inputs_names_the_missing_secret() {
+        let store = SecretStore::new();
+        store.put(
+            41,
+            BTreeMap::from([("OTHER".to_string(), "unrelated".to_string())]),
+        );
+        let err = resolve_run_inputs(
+            &store,
+            41,
+            &json!({
+                "inputs": {"TOKEN": "***"},
+                "__nrv_inputs": {"declared": ["TOKEN"], "secret": ["TOKEN"]}
+            }),
+        )
+        .await
+        .expect_err("missing secret");
+        let text = err.to_string();
+        assert!(text.contains("secret_unavailable"), "clear code: {text}");
+        assert!(text.contains("TOKEN"), "names the field: {text}");
+        assert!(!text.contains("***"), "does not echo the mask: {text}");
+    }
+
+    #[tokio::test]
+    async fn resolve_run_inputs_does_not_wait_when_no_value_is_masked() {
+        let store = SecretStore::new();
+        let started = Instant::now();
+        let resolved = resolve_run_inputs(
+            &store,
+            7,
+            &json!({
+                "inputs": {"TARGET": "anime2"},
+                "__nrv_inputs": {"declared": ["TARGET"], "secret": []}
+            }),
+        )
+        .await
+        .expect("resolve");
+        assert!(started.elapsed() < SECRET_WAIT, "no wait without a secret");
+        assert_eq!(resolved.get("TARGET").map(String::as_str), Some("anime2"));
+    }
+
+    #[test]
+    fn secret_store_first_registration_wins() {
+        let store = SecretStore::new();
+        store.put(
+            9,
+            BTreeMap::from([("TOKEN".to_string(), "first".to_string())]),
+        );
+        store.put(
+            9,
+            BTreeMap::from([("TOKEN".to_string(), "second".to_string())]),
+        );
+        assert_eq!(
+            store.get(9, "TOKEN").as_deref(),
+            Some("first"),
+            "a replay must not replace the value paired with the persisted mask"
+        );
+    }
+
+    #[test]
+    fn secret_store_snapshot_is_not_destructive() {
+        let store = SecretStore::new();
+        store.put(
+            5,
+            BTreeMap::from([("TOKEN".to_string(), "hunter2".to_string())]),
+        );
+        for _ in 0..2 {
+            let snapshot = store.resolve(5).expect("secret still readable");
+            assert_eq!(snapshot.get("TOKEN").map(String::as_str), Some("hunter2"));
+        }
+        assert_eq!(store.get(5, "TOKEN").as_deref(), Some("hunter2"));
+        store.remove(5);
+        assert!(store.resolve(5).is_none());
+        assert!(store.get(5, "TOKEN").is_none());
+    }
+
+    #[test]
+    fn declared_inputs_intersects_with_the_names_the_manifest_declared() {
+        let inputs = declared_inputs(&json!({
+            "inputs": {"TARGET": "anime2", "EXTRA": "not-declared"},
+            "__nrv_inputs": {"declared": ["TARGET"], "secret": []}
+        }));
+        assert_eq!(
+            inputs,
+            BTreeMap::from([("TARGET".to_string(), "anime2".to_string())]),
+            "only the declared names become EVENT_HUB_INPUT_*"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_replaces_every_occurrence_and_ignores_empty_values() {
+        let redacted = redact_secrets(
+            "token=hunter2; again hunter2; nested hunter",
+            &["hunter".to_string(), "hunter2".to_string(), String::new()],
+        );
+        assert_eq!(
+            redacted,
+            format!("token={m}; again {m}; nested {m}", m = SECRET_MASK)
+        );
+        assert!(!redacted.contains("hunter"), "secret survived: {redacted}");
+        assert_eq!(redact_secrets("clean", &[]), "clean");
+    }
+
+    #[test]
+    fn redact_secrets_covers_the_json_escaped_form() {
+        let secret = "a\"b\nc".to_string();
+        let text = r#"{"leak":"a\"b\nc"}"#;
+        let redacted = redact_secrets(text, &[secret]);
+        assert_eq!(redacted, r#"{"leak":"***"}"#, "escaped leak: {redacted}");
+    }
+
+    #[test]
+    fn stage_env_hides_the_declaration_metadata_from_the_event_payload() {
+        let run = sample_run(json!({
+            "inputs": {"TARGET": "anime2"},
+            "__nrv_inputs": {"declared": ["TARGET"], "secret": []}
+        }));
+        let env = stage_env(
+            &run,
+            &sample_stage(),
+            0,
+            1,
+            &BTreeMap::new(),
+            None,
+            None,
+            &BTreeMap::from([("TARGET".to_string(), "anime2".to_string())]),
+        );
+        assert_eq!(
+            env_value(&env, "EVENT_HUB_EVENT"),
+            Some(r#"{"inputs":{"TARGET":"anime2"}}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_text_input_literal_mask_is_not_a_secret() {
+        let resolved = resolve_run_inputs(
+            &SecretStore::new(),
+            41,
+            &json!({
+                "inputs": {"NOTE": "***"},
+                "__nrv_inputs": {"declared": ["NOTE"], "secret": []}
+            }),
+        )
+        .await
+        .expect("a literal mask in a text field is just text");
+        assert_eq!(resolved.get("NOTE").map(String::as_str), Some("***"));
+    }
+
+    #[test]
+    fn secret_store_debug_hides_the_values() {
+        let store = SecretStore::new();
+        store.put(
+            5,
+            BTreeMap::from([("TOKEN".to_string(), "hunter2".to_string())]),
+        );
+        let rendered = format!("{store:?}");
+        assert!(!rendered.contains("hunter2"), "value leaked: {rendered}");
+        assert!(rendered.contains("TOKEN"), "names stay visible: {rendered}");
     }
 }

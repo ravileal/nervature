@@ -803,6 +803,22 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - NP-T6. [done] Manifesto `media-stack/nerv.setup.json` (uma pipeline `setup-apply`, stage `sync-stack` docker, sem `setup.sh`) + teste de parse/asserções (`tests/nerv_setup_manifest` 6/0) + gate final. Prova: commit `a0d63b9`; gate em HEAD `1f57a38` com 915 passed / 0 failed / 0 ignored em 84 alvos, EXIT 0 (baseline `ff3776e`: 821/0 em 78 alvos). `setup-apply` validado só por parse, nunca executado.
 - NP-fix. [done] Dono único de `constant_time_eq` (`refactor(hub)`) e URL raw GitHub autorizada pela regra lógica `github.com/<owner>/<repo>` (`fix(hub)`); commits registrados no gate final.
 
+# Prompt interativo do `nrv pipeline run` (lane `nervature-interactive-input`, branch `feat/nrv-interactive-input`, base `323ca21`)
+
+Plano: `docs/superpowers/plans/2026-12-11-nrv-interactive-input.md`; spec: `docs/superpowers/specs/2026-12-11-nrv-interactive-input-design.md`. Baseline da suíte: 915/0.
+
+- [done] T1 — schema `PipelineConfig.inputs`/`InputField`/`InputKind`, validação e defaults serde. Prova: commit `a54aedd`; RED com 11 erros de compilação antes (campo/tipo ausentes), GREEN `pipeline_inputs_config` 10/10 e `nginx_config` 20/20, suíte completa 925/0 em 85 alvos (baseline 915/0 em 84).
+- [done] T2 — hub revalida `inputs` e mascara segredos. Prova: commit `4b706ab`; RED `nerv_api` 33/5 + `pipeline_inputs_config` 11/1; GREEN focado 38/0 e 12/0; suíte completa 934/0 em 85 alvos (baseline 925/0). Inclui `repo_config::validate` chamando `PipelineConfig::validate`, bordas 64/120 validadas e serialização sem `inputs` pinada.
+- [done] T3 — injeção `EVENT_HUB_INPUT_*` no stage. Prova: commit `5c2d124`; RED `pipeline_inputs` 1/3 (falhas em env por stage, restart e replay; o caso sem `inputs` já passava) e RED unitário com 12 erros de compilação; GREEN focado `pipelines::tests` 11/0, `pipeline_inputs` 4/0, `pipelines_trigger` 8/0, `nerv_api` 38/0, `pipeline_inputs_config` 12/0; suíte completa 947/0 em 86 alvos, EXIT 0 (T2 reportava 934/0 em 85; delta agregado +13, +1 alvo). Segredo não destrutivo entre stages, `secret_unavailable` fail-closed sem abrir step, limpeza ao fim do run e replay sem registrar segredo; `Debug` do store redigido.
+  - [done] T3 fix 1 (review, commit `43f2874`): cobertura DURANTE pinada em `running` com stage bloqueado em arquivo `release` (segredo ainda no store, SQLite já mascarado, só o primeiro step aberto) e AFTER via `wait_for!` no store vazio (remove roda depois de `finish_run`/`emit_run_event`). RED por mutação com `resolve` destrutivo: `pipeline_inputs` 0/1 falhando em "secret consumed/exposed outside the running stage"; GREEN restaurado 4/0. Doc de `PipelineWorker::secrets` corrigido para snapshot não destrutivo. Sem mudança de produção.
+- [done] T4 — CLI `dialoguer`/`Prompter`. Prova: commit `8028aba`; RED `nrv_pipeline_inputs` 2/13 e compile-fail dos testes unitários; GREEN bin 42/0, `nrv_pipeline_inputs` 16/0, `nrv_pipeline_run` 12/0; suíte completa 983/0 em 87 alvos, EXIT 0. `--input`/`--values` para segredo recusados antes do POST; precedência CLI > values > env > prompt > default.
+- [done] T5 — teste de vazamento e gate final. Prova medida:
+  - [x] Step 1 (done): RED — `pipelines::tests` 11/2 (interseção `EXTRA` vazando e literal `***` falhando como segredo); `pipeline_inputs` 4/3 (segredo no SQLite, payload de evento com segredo, `FOO=bar` de POST direto injetado); `nerv_api` 36/2 (sem metadados e `"   "` aceito como obrigatório); bin 43/1 (opcional TTY respondendo `""`); compile-fail do teste de `prompt_label`.
+  - [x] Step 2 (done): `src/nerv_api.rs` usa `SECRET_MASK`/`INPUT_META_KEY`, grava `declared`/`secret` e trata whitespace como vazio; `src/pipelines.rs` injeta só a interseção declarada, resolve máscara só por nome `secret`, remove uma cópia da sentinela, redige stdout/stderr/erro e payload publicado com `redact_secrets`, e tira `__nrv_inputs` do `EVENT_HUB_EVENT`; CLI omite opcional vazio e mostra `help`; fronteira do POST direto documentada em `src/api_pipelines.rs`.
+  - [x] Step 3 (done): GREEN focado `pipelines::tests` 16/0, `pipeline_inputs` 7/0, `nerv_api` 38/0, `pipeline_inputs_config` 12/0, bin 45/0, `nrv_pipeline_inputs` 18/0, `pipelines_trigger` 8/0, `pipeline_worker` 20/0. Suíte completa com `CARGO_TARGET_DIR=/home/ravi/targets/nervature-interactive-input -- --test-threads=1`: 999 passed / 0 failed em 87 alvos, EXIT 0 (baseline T4: 983/0 em 87). Em paralelo a suíte teve 1 flake alheio e recorrente sob carga (`agent_chat_binary_flags::env_only_retention_reaches_the_spawned_loop`, timeout de 3 s do binário real); passou 3/3 isolado e 999/0 na execução serial. `git diff --check` EXIT 0; rustfmt sem diff nos paths novos (só os diffs pré-existentes de `src/pipelines.rs`, 14 < baseline 15).
+  - [in progress] Step 4: commit de código/testes `6276a3b` e docs `844e8d5` com paths explícitos; relatório em `.superpowers/sdd/2026-12-11-nrv-interactive-input/task-5-report.md`; reviewer separado pendente (gestor); sem merge/push/deploy.
+  - [done] Step 4 fix 1 (review): `__nrv_inputs` filtrado das rotas de leitura via `public_input` (dono único); redação antes do truncamento em `execute_with_access_redacted`; DURANTE medido no teste de vazamento; opcional whitespace-only omitido. RED `nerv_api` 0/1, `pipeline_inputs` 0/1 e bin 0/1; GREEN focado 39/0, 8/0, 45/0 e suíte serial **1001/0 em 87 alvos**, `git diff --check` 0. Deferred no ledger: artifact cru, produtores sem metadata, ofuscação do stage, run legado e metadata forjada.
+
 ## Limitações conhecidas do run nrv-pipeline
 
 - Namespace não é pinado no registro de `nerv_sources`: `nrv update --force` aplica no namespace declarado pelo manifesto baixado, então uma troca de manifesto pode aplicar em outro namespace sob o mesmo nome.
@@ -815,3 +831,12 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - [done] R27.2: build `hub-executor:trace-0d2d9fe` + validar entrypoint e `iproute2`
 - [done] R27.3: prova em netns de duas redes (media em eth1) de `_inject_peer_routes` e da derivacao do `route get`
 - [done] R27.4: plano de prova E2E curto (evento, legs e leitura do wide) + rollback via `.env`
+
+## Fix wave final (revisão do branch `feat/nrv-interactive-input`)
+
+TF. [done] Três findings Important + minor de artifact; sem merge/push/deploy.
+   - [done] Fix 1: POST direto remove `__nrv_inputs` na fronteira (`api_pipelines::run`); teste E2E prova que metadata forjada não injeta `EVENT_HUB_INPUT_*`.
+   - [done] Fix 2: `SecretStore::put` insert-if-absent (replay `queued` não troca o segredo); teste de replay com segredo diferente.
+   - [done] Fix 3: registro guardado por status (`PipelineWorker::register_secrets`), `put` tardio em run terminal é rejeitado/removido; teste do caminho atrasado.
+   - [done] Minor: `EVENT_HUB_ARTIFACT` redigido antes do handoff; teste stage seguinte não vê o segredo.
+   - [done] RED → GREEN focado; suíte completa serial 1007/0 em 87 alvos, EXIT 0; `git diff --check` 0; commit único e report apendado.
