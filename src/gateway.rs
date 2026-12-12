@@ -1329,4 +1329,34 @@ mod tests {
         assert!(attrs_vip.get("gateway.capture").is_none());
         assert_eq!(attrs_vip["gateway.vip"], "10.99.0.100");
     }
+
+    #[tokio::test]
+    async fn fake_adapter_alimenta_resolve_route_sem_privilegio() {
+        use crate::platform::NetworkAdapter;
+        use crate::platform_fake::FakeAdapter;
+
+        // Listener loopback do fake + par de conexoes real, sem TPROXY/root:
+        // o destino original vem da configuracao do fake, e o resolve e' o
+        // mesmo codigo do caminho Linux.
+        let bootstrap = FakeAdapter::new();
+        let listener_std = bootstrap.tproxy_listener(0).unwrap();
+        let addr = listener_std.local_addr().unwrap();
+        let _cliente = tokio::net::TcpStream::connect(addr).await.unwrap();
+        listener_std.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener_std).unwrap();
+        let (aceita, _) = listener.accept().await.unwrap();
+
+        let cfg = two_target_config();
+        let fake = FakeAdapter::with_original_dst(Some((Ipv4Addr::new(10, 99, 0, 100), 8481)));
+        let rota = resolve_route(&cfg, fake.original_dst(&aceita));
+        assert!(
+            matches!(&rota, Some(Resolved::Vip(alvo)) if alvo.backend() == "172.23.0.9:8481"),
+            "destino do fake deve resolver para o alvo VIP: {rota:?}"
+        );
+
+        // Negativa: sem destino configurado e com dois alvos, nada resolve
+        // (mesma falha fechada do caminho sem SO_ORIGINAL_DST no Linux).
+        let sem_dst = FakeAdapter::new();
+        assert!(resolve_route(&cfg, sem_dst.original_dst(&aceita)).is_none());
+    }
 }

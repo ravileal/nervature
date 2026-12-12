@@ -40,5 +40,7 @@ pub trait NetworkAdapter: Send + Sync {
 
 /// Implementacao do hub neste SO, resolvida em compilacao.
 /// Builds de teste usam o fake (Task 2); metaforas fora de linux/macos tambem.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(test)))]
 pub type PlatformAdapter = crate::platform_linux::LinuxAdapter;
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
+pub type PlatformAdapter = crate::platform_fake::FakeAdapter;
