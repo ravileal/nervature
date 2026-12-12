@@ -15,9 +15,9 @@ use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Mutex};
 use tracing::{error, warn, Instrument};
 
 use crate::cache::SubscriberCache;

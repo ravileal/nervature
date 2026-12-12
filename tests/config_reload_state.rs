@@ -51,7 +51,7 @@ fn estado(pool: SqlitePool) -> AppState {
         mdns: Arc::new(RwLock::new(None)),
         mdns_config: Arc::new(RwLock::new(MdnsConfig::default())),
         config_path: std::path::PathBuf::new(),
-        reload_lock: Arc::new(std::sync::Mutex::new(())),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
         pipeline_worker: None,
         nginx: None,
     }
@@ -79,7 +79,7 @@ async fn routes_and_mdns_config_swap_without_rebuilding_state() {
     };
 
     // DURANTE: swap in place, the way `/config/reload` will (Tasks 2-6).
-    let _reload = state.reload_lock.lock().unwrap();
+    let _reload = state.reload_lock.lock().await;
     *state.routes.write().unwrap() = Some(Arc::new(novo_config.clone()));
     *state.mdns_config.write().unwrap() = novo_mdns.clone();
 
@@ -108,4 +108,34 @@ async fn routes_and_mdns_config_swap_without_rebuilding_state() {
 
     drop(_reload);
     assert!(observer.reload_lock.try_lock().is_ok());
+}
+
+/// Task 2's `/config/reload` handler must hold `reload_lock` across DB/mDNS/nginx `.await`s, so
+/// the guard has to be `Send`. `tokio::spawn` rejects a non-`Send` future at compile time; the
+/// try_lock assertions then prove the lock actually serializes the two reloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_lock_serializes_reloads_across_awaits() {
+    use std::time::Duration;
+
+    let (pool, _dir) = pool_temporario().await;
+    let state = estado(pool);
+    let holder = state.clone();
+    let waiter = state.clone();
+
+    let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+    let holder_task = tokio::spawn(async move {
+        let _guard = holder.reload_lock.lock().await;
+        let _ = acquired_tx.send(());
+        // Holding the guard across an await is the exact shape Task 2 needs.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        *holder.routes.write().unwrap() = None;
+    });
+
+    acquired_rx.await.expect("holder acquired the lock");
+    // NEGATIVO: while the holder awaits, a second reload cannot enter.
+    assert!(waiter.reload_lock.try_lock().is_err());
+
+    holder_task.await.expect("holder task finishes");
+    // DEPOIS: the lock is released and a later reload can enter.
+    assert!(waiter.reload_lock.try_lock().is_ok());
 }

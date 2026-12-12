@@ -46,7 +46,7 @@ fn state(pool: SqlitePool) -> AppState {
         pipeline_worker: None,
         nginx: None,
         config_path: std::path::PathBuf::new(),
-        reload_lock: Arc::new(std::sync::Mutex::new(())),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 

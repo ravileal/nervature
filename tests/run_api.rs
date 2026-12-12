@@ -73,7 +73,7 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
         pipeline_worker: None,
         nginx: None,
         config_path: std::path::PathBuf::new(),
-        reload_lock: Arc::new(std::sync::Mutex::new(())),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
 

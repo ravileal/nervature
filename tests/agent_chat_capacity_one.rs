@@ -44,7 +44,7 @@ fn base_state(pool: sqlx::SqlitePool) -> AppState {
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
         nginx: None,
         config_path: std::path::PathBuf::new(),
-        reload_lock: Arc::new(std::sync::Mutex::new(())),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 
