@@ -790,7 +790,7 @@ Plano: `docs/superpowers/plans/2026-12-11-nrv-interactive-input.md`; spec: `docs
 
 - [done] T1 — schema `PipelineConfig.inputs`/`InputField`/`InputKind`, validação e defaults serde. Prova: commit `a54aedd`; RED com 11 erros de compilação antes (campo/tipo ausentes), GREEN `pipeline_inputs_config` 10/10 e `nginx_config` 20/20, suíte completa 925/0 em 85 alvos (baseline 915/0 em 84).
 - [done] T2 — hub revalida `inputs` e mascara segredos. Prova: commit `4b706ab`; RED `nerv_api` 33/5 + `pipeline_inputs_config` 11/1; GREEN focado 38/0 e 12/0; suíte completa 934/0 em 85 alvos (baseline 925/0). Inclui `repo_config::validate` chamando `PipelineConfig::validate`, bordas 64/120 validadas e serialização sem `inputs` pinada.
-- [pending] T3 — injeção `EVENT_HUB_INPUT_*` no stage.
+- [done] T3 — injeção `EVENT_HUB_INPUT_*` no stage. Prova: commit `5c2d124`; RED `pipeline_inputs` 1/3 (falhas em env por stage, restart e replay; o caso sem `inputs` já passava) e RED unitário com 12 erros de compilação; GREEN focado `pipelines::tests` 11/0, `pipeline_inputs` 4/0, `pipelines_trigger` 8/0, `nerv_api` 38/0, `pipeline_inputs_config` 12/0; suíte completa 947/0 em 86 alvos, EXIT 0 (T2 reportava 934/0 em 85; delta agregado +13, +1 alvo). Segredo não destrutivo entre stages, `secret_unavailable` fail-closed sem abrir step, limpeza ao fim do run e replay sem registrar segredo; `Debug` do store redigido.
 - [pending] T4 — CLI `dialoguer`/`Prompter`.
 - [pending] T5 — teste de vazamento e gate final.
 
