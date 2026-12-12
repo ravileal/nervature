@@ -910,3 +910,19 @@ Spec: `spec/nerv-mcp-integration.md`. Branch `feat/nerv-mcp-integration`, worktr
 - [done] Step 3: GREEN do wiring em `src/mcp_hub.rs` (`gated_call` unico via `mcp_gated::execute` + 10 arms sem validacao duplicada, extracao `run_id`/`timeout_ms` no binario, `tools/list` gated so com `NERV_MCP_ENABLE_WRITE_ACTIONS=1`, instrucoes do `initialize` atualizadas, `skills.get` embutido com precedencia e `skills.list` composta com campo aditivo `embedded_skills`) + cabeca do binario e expectativa composta em `tests/mcp_hub.rs`. Focados: `mcp_gated` 9/0, `mcp_hub` 12/0, `mcp_hub_skill` 4/0, `mcp_integration` 5/0 (EXIT=0, log `/tmp/opencode/mcp-int-focused.log`).
 - [done] Step 4: suite completa 1 passada `cargo test --no-fail-fast` -> EXIT=0, 1057 passed / 0 failed em 94 blocos `test result: ok` (log `/tmp/opencode/mcp-int-full.log`); `rustfmt --check` nos paths tocados EXIT=0; `git diff --check` EXIT=0; grep de segredo no diff sem match. Commits locais: merges `a23421b` (P2) e `ef3060e` (hub-skill) + wiring neste commit, paths explicitos, sem push/merge em develop.
 - [pending] Step 5: contrato ao manager pelo canal (branch, commits, conflitos, comandos com resultados, arquivos, pendencias incl. reviewer separado a despachar e reviewer da F2 apos este contrato); sem push/merge em develop.
+
+---
+
+# Nerv MCP — lote leitura: tools GET restantes (executor-2-nerv-mcp2, branch `feat/nerv-mcp-read-tools`, base `f89c0ca`)
+
+Spec: `spec/nerv-mcp-read-tools.md`. Worktree `~/projects/.worktrees/nervature-mcp-read-tools`, base develop tip `f89c0ca9814b05e6ee565f050f4377b921eaaa59` (inclui o fix do operador).
+Auditoria handler por handler: 19 GETs reais entram (activities.list/runs, deliveries.list, topics.list, flow.get, mesh.peers/status/identity/group/subscriptions/namespaces.head, config.status/sync_runs, metrics.get/prometheus, ephemeral.list, stream.stats, proxied.list, mdns.address); descartados com motivo no spec: events.get (sem GET), topics.subscribers (POST only), mesh.peer (PATCH only), status.get (/status sonda destinos ao vivo), /stream SSE e /agent-chat WS fora por desenho.
+BAN-LIST: `src/mcp_gated.rs`, `src/mcp_hub_skill.rs`, `skills/`, `Cargo.toml`, handlers do hub, push/merge em develop ate ok final do operador apos relatorio consolidado.
+Baseline base: 18 tools definidas (8 read + 10 gated); gate off expoe 8. Meta medida: 37 definidas; gate off 27 / gate on 37.
+
+- [done] Step 0: auditoria das rotas GET candidatas + tabela no spec + esta secao, antes de tocar codigo.
+- [done] Step 1 (familia activities/deliveries/topics/flow): RED medido `cargo test --test mcp_read` EXIT=101 `E0432 unresolved import nervature::mcp_read` (log `/tmp/opencode/mcp-read-red1.log`); GREEN nucleo `src/mcp_read.rs` (`plan_get`/`tool_definitions`/`ResponseKind`) + wiring minimo (`tools.extend`, fallback em `call_tool`, `hub_get_text`, `percent_encode` pub(crate), +1 linha em `src/lib.rs`): `cargo test --test mcp_read` -> 6 passed/0 failed EXIT=0 (log `/tmp/opencode/mcp-read-green1.log`).
+- [pending] Step 2 (familia mesh): testes das 6 tools mesh + GREEN; commit local com paths explicitos.
+- [pending] Step 3 (familias config/metrics/ephemeral/stream/proxied/mdns): testes (incl. `metrics.prometheus` texto e `stream.stats` snapshot) + GREEN; commit local com paths explicitos.
+- [pending] Step 4: focados `mcp_read`+regressao (hub/integration/hub_skill/gated) com EXIT e contagens gate off/on antes/depois; suite completa 1 passada com EXIT; rustfmt + `git diff --check`; reviewer separado (executor-1) 1 passada pos-contrato.
+- [pending] Step 5: contrato ao manager com numeros (SHA base, rotas/descartes, tools por familia, testes, arquivos, pendencias); sem push/merge ate ok final do operador.

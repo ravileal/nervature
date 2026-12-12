@@ -17,6 +17,7 @@ use crate::mcp_gated::{
     HttpGateTransport, WRITE_ACTIONS_ENV,
 };
 use crate::mcp_hub_skill::{list_hub_skills, serve_hub_skill, HUB_CONTEXT_SKILL_NAME};
+use crate::mcp_read::{plan_get, tool_definitions, ReadError as ReadPlanError, ResponseKind};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "nerv-mcp";
@@ -98,7 +99,7 @@ fn invalid(message: impl Into<String>) -> ToolError {
 }
 
 /// Percent-encode de um segmento/valores de query (unreserved de RFC 3986 passam).
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
         match b {
@@ -202,6 +203,52 @@ async fn hub_get(cfg: &McpConfig, http: &reqwest::Client, path: &str) -> Result<
             .get("error")
             .and_then(Value::as_str)
             .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("hub returned HTTP {}", status.as_u16()));
+        let mut err = ToolError::new(code, detail);
+        err.hub_status = Some(status.as_u16());
+        Err(err)
+    }
+}
+
+/// GET de resposta texto puro (ex.: `GET /metrics/prometheus`), espelhando
+/// os codes de erro do `hub_get` JSON: sucesso vira `{"content": <texto>}`.
+async fn hub_get_text(
+    cfg: &McpConfig,
+    http: &reqwest::Client,
+    path: &str,
+) -> Result<Value, ToolError> {
+    let url = format!(
+        "{}/{}",
+        cfg.hub_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    );
+    let mut req = http.get(&url);
+    if let Some(token) = &cfg.hub_token {
+        req = req.header("x-mesh-token", token.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ToolError::new("hub_unavailable", format!("hub request failed: {e}")))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| {
+        ToolError::new(
+            "hub_invalid_response",
+            format!("failed to read hub response: {e}"),
+        )
+    })?;
+    if status.is_success() {
+        Ok(json!({"content": text}))
+    } else {
+        let code = match status.as_u16() {
+            404 => "not_found",
+            400 => "hub_bad_request",
+            401 | 403 => "hub_unauthorized",
+            _ => "hub_error",
+        };
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|b| b.get("error").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_else(|| format!("hub returned HTTP {}", status.as_u16()));
         let mut err = ToolError::new(code, detail);
         err.hub_status = Some(status.as_u16());
@@ -357,6 +404,9 @@ fn tools_list_with_write_actions(write_actions_enabled: bool) -> Value {
             "inputSchema": schema(json!({}), &[])
         }),
     ];
+    // Lote leitura (`spec/nerv-mcp-read-tools.md`): tools GET restantes do
+    // hub, definidas em `mcp_read`; leitura nao e gated, entram nos dois modos.
+    tools.extend(tool_definitions());
     if write_actions_enabled {
         tools.extend([
             json!({
@@ -687,10 +737,19 @@ pub async fn call_tool(
             )
             .await
         }
-        other => Err(ToolError::new(
-            "unknown_tool",
-            format!("unknown tool: {other}"),
-        )),
+        other => match plan_get(other, arguments) {
+            // Lote leitura: plano puro do `mcp_read`, executado pelo
+            // `hub_get`/`hub_get_text` existente (validacao antes de HTTP).
+            Ok(planned) => match planned.response {
+                ResponseKind::Json => hub_get(cfg, http, &planned.path).await,
+                ResponseKind::Text => hub_get_text(cfg, http, &planned.path).await,
+            },
+            Err(ReadPlanError::UnknownTool(_)) => Err(ToolError::new(
+                "unknown_tool",
+                format!("unknown tool: {other}"),
+            )),
+            Err(e) => Err(ToolError::new(e.code(), e.to_string())),
+        },
     }
 }
 
