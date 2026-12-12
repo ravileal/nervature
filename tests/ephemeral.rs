@@ -34,6 +34,7 @@ fn validate_rejects_bad_ephemeral_config() {
         mdns: Default::default(),
         nginx: Default::default(),
         nerv_sources: Default::default(),
+        tray: Default::default(),
     };
     assert!(cfg.validate().is_err());
 

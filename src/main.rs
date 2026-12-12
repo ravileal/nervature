@@ -781,6 +781,7 @@ async fn main() -> Result<()> {
         hmac_secret: args.hmac_secret.map(Arc::new),
         routes: Arc::new(RwLock::new(routes)),
         config_path: PathBuf::from(&args.routes),
+        executor_scripts: PathBuf::from(&executor_scripts),
         reload_lock: Arc::new(Mutex::new(())),
         fila,
         http: nervature::dashboard::probe_client()?,

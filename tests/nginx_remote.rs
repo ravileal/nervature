@@ -163,6 +163,7 @@ fn state_with_peer(pool: SqlitePool, peer_name: &str, base_url: &str) -> AppStat
         // Sem plugin local: o proxy remoto não depende do runtime local.
         nginx: None,
         config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
         reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }

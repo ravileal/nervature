@@ -219,6 +219,7 @@ fn app_state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState 
         pipeline_worker: worker,
         nginx: None,
         config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
         reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }

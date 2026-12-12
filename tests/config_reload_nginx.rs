@@ -201,6 +201,7 @@ fn base_state(pool: SqlitePool, config_path: PathBuf, nginx: Arc<NginxRuntime>) 
         hmac_secret: None,
         routes: Arc::new(std::sync::RwLock::new(None)),
         config_path,
+        executor_scripts: std::path::PathBuf::new(),
         reload_lock: Arc::new(tokio::sync::Mutex::new(())),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),

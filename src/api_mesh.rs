@@ -307,6 +307,7 @@ fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
         mdns: Default::default(),
         nginx: Default::default(),
         nerv_sources: Default::default(),
+        tray: Default::default(),
     }
 }
 

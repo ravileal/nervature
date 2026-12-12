@@ -50,6 +50,12 @@ pub struct EventsConfig {
     /// means "no external source is trusted", i.e. only a local `nerv.json` can be applied.
     #[serde(default)]
     pub nerv_sources: NervSourcesConfig,
+    /// Tray launcher menu (section `tray`): the labels the desktop client renders.
+    ///
+    /// `#[serde(default)]` keeps every file written before this section existed valid — absent
+    /// means a disabled, empty menu.
+    #[serde(default)]
+    pub tray: TrayConfig,
 }
 
 impl Default for EventsConfig {
@@ -70,7 +76,64 @@ impl Default for EventsConfig {
             },
             nginx: NginxConfig::default(),
             nerv_sources: NervSourcesConfig::default(),
+            tray: TrayConfig::default(),
         }
+    }
+}
+
+/// Tray launcher menu (section `tray`): the hub owns the labels and the client only renders them.
+///
+/// An empty or absent block is inert (`enabled: false` / no items). `items` is validated even when
+/// `enabled` is false: a disabled block still declares what would be served once enabled, so a
+/// broken declaration fails at boot instead of at the first enable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrayConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub items: Vec<TrayItem>,
+}
+
+/// One entry of the tray menu: a script already registered in the executor, plus its label.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrayItem {
+    /// Script name, same rule as `POST /run` and pipeline stages (`comando_valido`).
+    pub command: String,
+    /// Human label shown in the tray menu, 1..=120 chars after trimming.
+    pub label: String,
+    /// Forwarded to `POST /run`; absent lets the executor apply its own default.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl TrayConfig {
+    /// Canonical validation of the block, shared by the boot-time `EventsConfig::validate`.
+    ///
+    /// Duplicates are refused because the menu would show two identical entries pointing at the
+    /// same script; the command rule is reused from `comando_valido` (single source of truth).
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for item in &self.items {
+            if !comando_valido(&item.command) {
+                return Err(format!(
+                    "tray: command {:?} invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
+                    item.command
+                ));
+            }
+            if !seen.insert(item.command.as_str()) {
+                return Err(format!("tray: duplicate command {:?}", item.command));
+            }
+            let len = item.label.trim().chars().count();
+            if !(1..=120).contains(&len) {
+                return Err(format!(
+                    "tray: command {:?}: label must be 1..120 chars",
+                    item.command
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1251,6 +1314,7 @@ impl EventsConfig {
         self.mdns.validate()?;
         self.nginx.validate()?;
         self.nerv_sources.validate()?;
+        self.tray.validate()?;
         for (topic_name, topic) in &self.topics {
             for subscriber in &topic.subscribers {
                 if let Some(data_dir) = subscriber.data_dir.as_deref() {
