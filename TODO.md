@@ -840,3 +840,19 @@ TF. [done] Três findings Important + minor de artifact; sem merge/push/deploy.
    - [done] Fix 3: registro guardado por status (`PipelineWorker::register_secrets`), `put` tardio em run terminal é rejeitado/removido; teste do caminho atrasado.
    - [done] Minor: `EVENT_HUB_ARTIFACT` redigido antes do handoff; teste stage seguinte não vê o segredo.
    - [done] RED → GREEN focado; suíte completa serial 1007/0 em 87 alvos, EXIT 0; `git diff --check` 0; commit único e report apendado.
+## F1 — tela de spans: waterfall + flame por trace_id (executor-2)
+
+- [done] F1.1: logica pura de layout (validacao, waterfall, arvore flame, cap) com testes RED/GREEN
+- [done] F1.2: api.ts (fetch spans/wide com token) + componente SpanTraceView (abas, estados, clique detalhe) + CSS
+- [done] F1.3: montar no App apos o TraceView; typecheck + vitest + build verdes
+- [done] F1.4: screenshots (waterfall, flame, vazio, invalido/erro) em /tmp/opencode/trace-front/
+- [done] F1.5: commit local com paths explicitos (sem push/merge) e relatorio ao manager
+
+## F2 — flame agregada (backend + terceira aba)
+
+- [in progress] F2.1 (backend TDD): testes RED de agregacao (grupo service+name+rota, precedencia http.route > original_dst, somas, vazio) + HTTP auth/janela
+- [done] F2.2: `aggregate_flame` + `route_of` no spanstore, queries limitadas (cap de spans), endpoint `GET /trace/flame?window=|limit=` com a mesma auth dos traces
+- [pending] F2.3 (front): tipo/fetch na api.ts, aba "Flame agregada" com seletor de janela, renderer proporcional em divs, estados loading/vazio/erro/401; testes dirigidos de layout
+- [done] F2.4: cargo test dirigido + suite Rust uma passada, typecheck/test/build do front, print aggregated-flame.png
+- [done] F2.5: commit seguinte na feat/hub-trace-waterfall-flame (sem push/merge) e relatorio ao manager
+- [done] F2.6 (ajuste R35/operador): layout icicle por bandas de profundidade (raiz 100% no topo, filhos particionando a largura do pai pelo value_ns) com TDD de particao e print novo aggregated-flame.png

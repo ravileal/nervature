@@ -200,6 +200,64 @@ export function fetchTrace(key: string): Promise<Trace> {
   return getJson<Trace>(traceUrl(key));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Spans por trace_id W3C (`GET /trace/{id}/spans` + `/wide`). Both endpoints are
+// behind the mesh token on the hub, so unlike the reads above these send
+// `x-mesh-token` (when one is configured) on GETs too; a 401 surfaces as a
+// TraceApiError carrying the status, so the view can say so plainly.
+// ---------------------------------------------------------------------------------------------
+
+import { normalizeFlame, normalizeSpansDoc } from './traceSpans';
+import type { FlameAggNode, TraceSpansDoc } from './traceSpans';
+
+export type { FlameAggNode, TraceSpansDoc };
+
+/** `GET /trace/{trace_id}/wide` (summary fields the view actually shows). */
+export interface TraceWide {
+  trace_id: string;
+  started_at: string;
+  duration_ms: number;
+  status: string;
+  error: string | null;
+  span_count: number;
+  phases_ms: Record<string, unknown>;
+  attributes: Record<string, unknown>;
+}
+
+export class TraceApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'TraceApiError';
+    this.status = status;
+  }
+}
+
+async function getTraceJson<T>(url: string): Promise<T> {
+  const headers: Record<string, string> = {};
+  const token = meshToken();
+  if (token) headers['x-mesh-token'] = token;
+  const response = await fetch(url, { cache: 'no-store', headers });
+  if (!response.ok) throw new TraceApiError(response.status, `HTTP ${response.status}`);
+  return (await response.json()) as T;
+}
+
+export function fetchTraceSpans(traceId: string): Promise<TraceSpansDoc> {
+  return getTraceJson<unknown>(`trace/${encodeURIComponent(traceId)}/spans`).then(normalizeSpansDoc);
+}
+
+export function fetchTraceWide(traceId: string): Promise<TraceWide> {
+  return getTraceJson<TraceWide>(`trace/${encodeURIComponent(traceId)}/wide`);
+}
+
+/** Aggregated flame tree over a window (`GET /trace/flame?window=1h`). */
+export function fetchFlameAgg(windowLabel: string): Promise<FlameAggNode> {
+  return getTraceJson<unknown>(`trace/flame?window=${encodeURIComponent(windowLabel)}`).then(
+    normalizeFlame,
+  );
+}
+
 /** `e.message` for anything thrown, without leaking `undefined`. */
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
