@@ -420,7 +420,7 @@ fn tool_text(resp: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn tools_list_gate_off_27_gate_on_37_with_new_reads() {
+async fn tools_list_gate_off_27_gate_on_53_with_new_reads() {
     let hub = spawn_fake_hub();
     let cfg = McpConfig::new(hub.url.clone(), None, std::env::temp_dir());
     let http = reqwest::Client::new();
@@ -462,7 +462,8 @@ async fn tools_list_gate_off_27_gate_on_37_with_new_reads() {
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
-    assert_eq!(names.len(), 37, "gate on list: {names:?}");
+    // Integrado (leitura + escrita): 27 leitura + 26 gated = 53.
+    assert_eq!(names.len(), 53, "gate on list: {names:?}");
     assert!(names.contains("pipeline.trigger"));
     assert!(names.contains("activities.list"));
 }

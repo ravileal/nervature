@@ -936,3 +936,14 @@ Spec: `spec/nerv-mcp-write-tools.md`. Branch `feat/nerv-mcp-write-tools`, worktr
 - [done] Step 3 (familia mesh): RED EXIT=101 (log `/tmp/opencode/mcp-write-red3.log`) -> GREEN 18 passed EXIT=0 (`/tmp/opencode/mcp-write-green3.log`): `mesh.sync`, `mesh.group_promote`, `mesh.group.wake/sleep/heartbeat`, `mesh.namespaces_propose/resolve`, `mesh.release` (PUT; `HttpGateTransport` passou a honrar `PlannedRequest.method`).
 - [done] Step 4 (familia group pipeline): RED EXIT=101 (`/tmp/opencode/mcp-write-red4.log`) -> GREEN 20 passed (`/tmp/opencode/mcp-write-green4.log`): `group.pipeline.trigger` com slug canonico e regra de input do trigger.
 - [done] Step 5 (wiring): arms das 16 actions em `call_tool` + entradas em `tools_list` (gate off 8 / gate on 34 = 8 leitura + 26 gated); integracao focada `mcp_gated` 20/0, `mcp_hub` 13/0, `mcp_integration` 6/0 EXIT=0 (log `/tmp/opencode/mcp-write-green5.log`); suite completa 1x EXIT=101 com 1069 passed / 1 failed — falha unica no flake recorrente documentado `agent_chat_binary_flags::env_only_retention_reaches_the_spawned_loop` (timeout 3s sob carga, alvo fora do diff), isolado 1/1 e alvo inteiro 5/5 EXIT=0 (`/tmp/opencode/mcp-write-flake{1,2}.log`); rustfmt/diff-check limpos. Reviewer separado do lote leitura a despachar pelo manager apos o contrato.
+
+---
+
+# Nerv MCP — integracao completa leitura+escrita (executor-1-nerv-mcp2, Frente integracao, run nerv-mcp2)
+
+Spec: `spec/nerv-mcp-complete-integration.md`. Branch `feat/nerv-mcp-complete-integration` sobre `f89c0ca`. Sem push/merge em develop ate ok final do operador.
+
+- [done] Step 1: merges locais — leitura (`34e4779`, limpo sobre a base) e escrita (`106e888`) preservando os dois lados; conflitos em `TODO.md` (duas secoes), `src/mcp_hub.rs` (arms gated da escrita + fallback `plan_get` da leitura) e `tests/mcp_integration.rs` (conjuntos 27 leitura + 26 gated).
+- [done] Step 2: contagens integradas medidas pelos testes: gate off 27 (8 P1 + 19 leitura), gate on 53 (27 + 26 gated); expectativa `37` do teste do lote leitura alinhada para 53 em `tests/mcp_read.rs`.
+- [done] Step 3: focados combinados EXIT=0 (`mcp_read` 14, `mcp_gated` 20, `mcp_hub` 13, `mcp_hub_skill` 4, `mcp_integration` 6 = 57 passed); suite completa 1x na tip integrada registrada no contrato.
+- [pending] Step 4: contrato ao manager; reviewer separado da integracao (executor-2) a despachar pelo manager.
