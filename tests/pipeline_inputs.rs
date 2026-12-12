@@ -86,8 +86,8 @@ async fn seed_input_pipeline(pool: &SqlitePool, command: &str) {
                     {"name": "TOKEN", "label": "Token", "kind": "secret", "required": true}
                 ],
                 "stages": [
-                    {"name": "capture", "command": command},
-                    {"name": "deploy", "command": command}
+                    {"name": "capture", "command": command, "timeout_ms": 30000},
+                    {"name": "deploy", "command": command, "timeout_ms": 30000}
                 ]
             }]
         }),
@@ -135,6 +135,21 @@ async fn step_count(pool: &SqlitePool, run_id: i64) -> i64 {
         .expect("step count")
 }
 
+async fn run_count(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_runs")
+        .fetch_one(pool)
+        .await
+        .expect("run count")
+}
+
+async fn step_states(pool: &SqlitePool, run_id: i64) -> Vec<(String, String)> {
+    sqlx::query_as("SELECT name, status FROM pipeline_steps WHERE run_id = ? ORDER BY idx")
+        .bind(run_id)
+        .fetch_all(pool)
+        .await
+        .expect("step states")
+}
+
 fn secrets(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
         .iter()
@@ -156,7 +171,8 @@ macro_rules! wait_for {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Injection: every stage sees the declared inputs, the secret included.
+// Injection: DURING (stage blocked, run `running`) the secret is present in the store, masked in
+// SQLite and visible only to the stage; AFTER the run it is dropped.
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -164,17 +180,29 @@ async fn declared_inputs_reach_every_stage_and_secret_never_reaches_sqlite() {
     let pool = pool_test("every-stage").await;
     let dir = tempfile::tempdir().expect("tempdir");
     let trace = dir.path().join("input.txt");
+    let started = dir.path().join("started");
+    let release = dir.path().join("release");
+    // The first stage blocks on `release`: the test measures the intermediate `running` state
+    // (stage opened, secret injected, run not finished) before letting it proceed. The same
+    // script runs the second stage without blocking because `release` already exists.
     let command = script(
         dir.path(),
         "trace-input.sh",
         &format!(
             "printf '%s|%s|%s|%s\\n' \"$EVENT_HUB_STAGE\" \"$EVENT_HUB_INPUT_TARGET\" \
-             \"$EVENT_HUB_INPUT_TOKEN\" \"$EVENT_HUB_INPUT_MODE\" >> '{}'",
-            trace.display()
+             \"$EVENT_HUB_INPUT_TOKEN\" \"$EVENT_HUB_INPUT_MODE\" >> '{trace}'\n\
+             touch '{started}'\n\
+             while [ ! -f '{release}' ]; do sleep 0.05; done",
+            trace = trace.display(),
+            started = started.display(),
+            release = release.display(),
         ),
     );
     seed_input_pipeline(&pool, &command).await;
     let worker = PipelineWorker::spawn(pool.clone(), ctx_local(), FilaAviso::nova(), 2);
+
+    // BEFORE: nothing queued.
+    assert_eq!(run_count(&pool).await, 0);
 
     let run_id = worker
         .request_with_secrets(
@@ -187,6 +215,45 @@ async fn declared_inputs_reach_every_stage_and_secret_never_reaches_sqlite() {
         .expect("enqueue run");
 
     wait_for!(
+        "the first stage to block in the running state",
+        started.exists() && run_status(&pool, run_id).await.0 == "running"
+    );
+
+    // DURING: the run is in flight and the stage already saw the injected value.
+    let (status, error) = run_status(&pool, run_id).await;
+    assert_eq!(status, "running", "intermediate state: {error:?}");
+    let seen_during = std::fs::read_to_string(&trace).expect("trace file");
+    assert_eq!(
+        seen_during.lines().collect::<Vec<_>>(),
+        vec!["capture|anime2|hunter2|b"],
+        "the blocked stage injected the declared inputs: {seen_during}"
+    );
+    // The secret is volatile and not consumed by the first stage: it must still be there while
+    // the run is `running` (this is the non-destructive contract).
+    assert_eq!(
+        worker.secret(run_id, "TOKEN").as_deref(),
+        Some("hunter2"),
+        "secret consumed/exposed outside the running stage"
+    );
+    let steps_during = step_states(&pool, run_id).await;
+    assert_eq!(
+        steps_during,
+        vec![("capture".to_string(), "running".to_string())],
+        "only the blocked stage is open"
+    );
+    // Negative: SQLite already holds the mask, never the real value, while the run is in flight.
+    let stored = run_input(&pool, run_id).await;
+    assert!(
+        stored.contains("\"TOKEN\":\"***\""),
+        "masked input: {stored}"
+    );
+    assert!(
+        !stored.contains("hunter2"),
+        "secret leaked to SQLite during the run: {stored}"
+    );
+
+    std::fs::write(&release, b"go").expect("release the stage");
+    wait_for!(
         "the run to succeed",
         run_status(&pool, run_id).await.0 == "succeeded"
     );
@@ -197,21 +264,11 @@ async fn declared_inputs_reach_every_stage_and_secret_never_reaches_sqlite() {
         "every stage sees the declared inputs and the real secret:\n{seen}"
     );
 
-    // The real value never reaches SQLite: only the mask is persisted.
-    let stored = run_input(&pool, run_id).await;
-    assert!(
-        stored.contains("\"TOKEN\":\"***\""),
-        "masked input: {stored}"
-    );
-    assert!(
-        !stored.contains("hunter2"),
-        "secret leaked to SQLite: {stored}"
-    );
-
-    // AFTER: the volatile entry is cleared once the run is done.
-    assert!(
-        worker.secret(run_id, "TOKEN").is_none(),
-        "secret kept after the run finished"
+    // AFTER: `remove` runs after `finish_run`/`emit_run_event`, so wait for it instead of racing
+    // the terminal status.
+    wait_for!(
+        "the volatile secret to be dropped",
+        worker.secret(run_id, "TOKEN").is_none()
     );
     worker.shutdown().await;
 }

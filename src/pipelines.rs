@@ -236,7 +236,8 @@ impl PipelineWorker {
         self.secrets.get(run_id, name)
     }
 
-    /// The volatile secret store shared with the run loop (stages consume it once).
+    /// The volatile secret store shared with the run loop. Every stage reads the same snapshot;
+    /// the entry is dropped when the run finishes, never by a stage.
     pub fn secrets(&self) -> Arc<SecretStore> {
         self.secrets.clone()
     }
