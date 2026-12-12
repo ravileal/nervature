@@ -210,17 +210,15 @@ async fn hub_get(cfg: &McpConfig, http: &reqwest::Client, path: &str) -> Result<
 }
 
 fn list_skills(skills_dir: &std::path::Path) -> Result<Value, ToolError> {
-    let entries = std::fs::read_dir(skills_dir).map_err(|e| {
-        ToolError::new(
-            "skills_dir_unreadable",
-            format!("cannot read skills dir {}: {e}", skills_dir.display()),
-        )
-    })?;
+    // Dir ausente/ilegivel (ex.: dentro do container do hub) nao derruba a
+    // lista: segue so com as skills embutidas.
     let mut names = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() && path.join("SKILL.md").is_file() {
-            names.push(entry.file_name().to_string_lossy().into_owned());
+    if let Ok(entries) = std::fs::read_dir(skills_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("SKILL.md").is_file() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
         }
     }
     names.sort();

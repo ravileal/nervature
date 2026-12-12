@@ -575,6 +575,24 @@ async fn skills_fallback_list_get_and_traversal_guard() {
 }
 
 #[tokio::test]
+async fn skills_list_without_skills_dir_returns_embedded_only() {
+    // Dentro do container do hub o diretorio de fallback nao existe: a lista
+    // segue servindo a skill embutida em vez de derrubar com erro.
+    let hub = spawn_fake_hub();
+    let base = tempfile::tempdir().expect("base tmp");
+    let missing = base.path().join("nao-existe");
+    let cfg = hub.config(missing);
+    let http = reqwest::Client::new();
+
+    let resp = handle_request(&call_req(1, "skills.list", json!({})), &cfg, &http)
+        .await
+        .expect("resposta");
+    let body = tool_text(&resp);
+    assert_eq!(body["skills"], json!(["nervature-hub-context"]), "{body}");
+    assert_eq!(body["embedded_skills"], json!(["nervature-hub-context"]), "{body}");
+}
+
+#[tokio::test]
 async fn hub_down_is_explicit_error_not_panic() {
     // Porta efêmera já liberada: conexão recusada determinística.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

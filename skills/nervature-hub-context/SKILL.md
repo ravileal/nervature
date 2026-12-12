@@ -1,6 +1,6 @@
 ---
 name: nervature-hub-context
-description: Operational context of the Nervature Hub orchestration channel — the manager, executor, operator and watcher roles, nrv chat announce/send/wait with a cursor, and token handling via variable. Use when coordinating agents on a hub run channel.
+description: Operational context of the Nervature Hub orchestration channel — the manager, executor, operator and watcher roles, nrv chat announce/send/wait with a cursor, and token handling via variable — plus how the hub's pipelines, deploys, traces, config sync and gated docker actions work. Use when coordinating agents on a hub run channel or operating the hub through the nerv-mcp tools.
 ---
 
 # nervature-hub-context
@@ -91,3 +91,89 @@ The chat above talks to the `nrv` hub (port 8097 in the local run setup).
 That is not the HTTP API the nerv-mcp server queries (`NERV_MCP_HUB_URL`,
 default `http://127.0.0.1:8095` in P1) — do not mix the ports or the auth
 surfaces when wiring skills served over MCP.
+
+## Pipelines and deploys
+
+- Read first, always: `pipelines.list` / `pipelines.get` (hub
+  `GET /pipelines`, `GET /pipelines/{slug}`, runs at
+  `GET /pipelines/{slug}/runs`, one run at `GET /pipeline-runs/{id}`).
+- A pipeline run flows trigger → stages (checkout, gates, build per the
+  pipeline config) → approval gate → deployable → deploy command applying
+  the stack compose. Gated runs can sit awaiting
+  `pipeline.approve` / `pipeline.reject`
+  (`POST /pipeline-runs/{id}/approve|reject`).
+- Write actions are gated tools (see Safety): `pipeline.trigger` and
+  `pipeline.deploy` both post to `POST /pipelines/{slug}/run` — deploys
+  are pipelines in this hub; there is no separate deploy endpoint.
+
+## Configuration and scripts
+
+- A repo declares its own namespace scope in a versioned
+  `.event-hub.yml` (fallbacks: `.event-hub/config.yml`, `.event-hub.json`);
+  the hub syncs topics/activities from it. Secrets never live in that
+  file — they stay in the hub environment.
+- Gated config tools: `config.plan` (always dry-run:
+  `POST /config/plan`), `config.apply` (`POST /config/apply`, optional
+  prune), `config.rollback` (`POST /config/rollback`), and
+  `config.sync_github` (`POST /config/sync/github`, webhook payload
+  shape). Plan before you apply, on the same namespace.
+- Executor commands are activities: named scripts run by the hub in
+  disposable executor containers on the stack network. Which env vars
+  reach them is explicit (per-flag `--executor-env` names on the hub) —
+  nothing leaks by default. Changing a script means changing the
+  executor image/stack scripts, not the hub config alone.
+
+## Docker through the hub
+
+- MCP clients never get a raw Docker socket or a shell. Docker work goes
+  through the hub: `executor.run` (gated) posts `POST /run` with a bare
+  command name — never a shell string — executed in a disposable
+  container on the stack network.
+- `docker.nginx_apply` (gated, `POST /nginx/apply`) is the only HTTP
+  surface that reaches a container recreate, and only in the nginx
+  plugin host-docker mode.
+- Stack deploys are pipeline deploys: the deploy command runs the
+  stack's compose fileset (`COMPOSE_FILE` order matters — last file
+  wins on conflicts). Single-service recreates outside that flow are
+  drift: measure `StartedAt` before/after and abort on unexpected
+  change.
+
+## Traces, spans and the flame view
+
+- Per-trace reads (mesh-token auth): `GET /trace/{trace_id}/spans` (raw
+  span rows) and `GET /trace/{trace_id}/wide` (summary with per-phase
+  totals). Aggregated read: `GET /trace/flame?window=30s|15m|1h|6h|24h|7d`
+  (default `1h`, invalid → `400 invalid_window`) or `?limit=N`
+  (recent traces, cap 100); scan is bounded (5000 spans) and the tree
+  is `all → service → name → route` with summed `value_ns` and counts.
+  Route precedence: `http.route`, then `route`, then `original_dst`,
+  else `(sem rota)`.
+- Span kinds you will see: `gateway.hop` (transparent gateway legs —
+  VIP mode has `gateway.vip`; real-IP capture mode has
+  `gateway.capture=real_ip` and identity `original_dst`/`backend`),
+  `hub.ingest` (the hub's own span when a request with a valid
+  `traceparent` hits `/ingest`, `POST /run` or `/activities*`),
+  `nervature.executor.task` (executor entrypoint child span).
+- Correlation is opt-in by header: legs only join one trace when the
+  caller propagates a W3C `traceparent`. No header → traffic still
+  flows, no span. Root synthesis is off by default; sampling follows
+  the hub `--otel-sample` (default 1% in the anime2 stack).
+- The hub being down means captured VIP legs blackhole until restart
+  or rollback — direct (non-VIP) traffic to the same services keeps
+  working. Rollback is flag-off plus route removal, or the global
+  path from the timestamped backup.
+
+## Safety rules for MCP actions
+
+- Read tools (`skills.*`, `pipelines.*` reads, traces/flame, health)
+  are safe to call freely. Write actions are gated: they only appear
+  in `tools/list` when `NERV_MCP_ENABLE_WRITE_ACTIONS=1` is set in the
+  server process, and every call still needs `confirm=true`;
+  `dry_run=true` only plans (zero HTTP sent). Without the env, execute
+  refuses with `write_actions_disabled` and sends nothing.
+- Prefer `dry_run=true` first, then the real call with the exact plan
+  the dry run returned. Never put the token in tool arguments, logs
+  or files — the server reads it from its own environment.
+- Deploys and recreates are production mutations: snapshot hashes and
+  `StartedAt` before, measure after, and abort on drift instead of
+  pushing through.
