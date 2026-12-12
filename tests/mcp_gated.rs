@@ -664,3 +664,235 @@ async fn events_publish_dry_run_e_gate_off_nao_enviam() {
     assert_eq!(recorded[0].path, "/ingest");
     assert_eq!(recorded[0].body, json!({ "id": 1 }));
 }
+
+// ---------------------------------------------------------------------------
+// Lote escrita — familia mesh (spec/nerv-mcp-write-tools.md)
+// ---------------------------------------------------------------------------
+
+fn heartbeat_ok() -> Value {
+    json!({
+        "node_id": "n1",
+        "name": "hub-a",
+        "namespace": "media",
+        "public_url": "http://127.0.0.1:8095",
+        "group_id": "g1",
+        "priority": 10,
+        "epoch": 3,
+    })
+}
+
+#[test]
+fn plano_mesh_bate_com_o_hub() {
+    let cases: Vec<(GatedAction, &str, &str, &str, Value)> = vec![
+        (
+            GatedAction::MeshSync,
+            "mesh.sync",
+            "POST",
+            "/mesh/sync",
+            json!({}),
+        ),
+        (
+            GatedAction::MeshGroupPromote {
+                node_id: "n2".to_string(),
+            },
+            "mesh.group_promote",
+            "POST",
+            "/mesh/group/promote/n2",
+            json!({}),
+        ),
+        (
+            GatedAction::MeshGroupWake {
+                epoch: 5,
+                reason: Some("manual".to_string()),
+                responsibility: Some("topic:anime.torrent".to_string()),
+                request_id: None,
+            },
+            "mesh.group.wake",
+            "POST",
+            "/mesh/group/wake",
+            json!({"epoch": 5, "reason": "manual", "responsibility": "topic:anime.torrent"}),
+        ),
+        (
+            GatedAction::MeshGroupSleep { epoch: 5 },
+            "mesh.group.sleep",
+            "POST",
+            "/mesh/group/sleep",
+            json!({"epoch": 5}),
+        ),
+        (
+            GatedAction::MeshGroupHeartbeat {
+                heartbeat: heartbeat_ok(),
+            },
+            "mesh.group.heartbeat",
+            "POST",
+            "/mesh/group/heartbeat",
+            heartbeat_ok(),
+        ),
+        (
+            GatedAction::MeshNamespacesPropose {
+                namespace: "media".to_string(),
+                manifest: None,
+            },
+            "mesh.namespaces_propose",
+            "POST",
+            "/mesh/namespaces/media/propose",
+            json!({}),
+        ),
+        (
+            GatedAction::MeshNamespacesPropose {
+                namespace: "media".to_string(),
+                manifest: Some(json!({ "schema_version": 1 })),
+            },
+            "mesh.namespaces_propose",
+            "POST",
+            "/mesh/namespaces/media/propose",
+            json!({"manifest": {"schema_version": 1}}),
+        ),
+        (
+            GatedAction::MeshNamespacesResolve {
+                namespace: "media".to_string(),
+                revision_id: "rev-1".to_string(),
+                action: "Accept".to_string(),
+            },
+            "mesh.namespaces_resolve",
+            "POST",
+            "/mesh/namespaces/media/resolve",
+            json!({"revision_id": "rev-1", "action": "accept"}),
+        ),
+        (
+            GatedAction::MeshRelease {
+                version: "1.2.3".to_string(),
+                image: "nervature:1.2.3".to_string(),
+                sha256: String::new(),
+                notes: String::new(),
+                url: String::new(),
+            },
+            "mesh.release",
+            "PUT",
+            "/mesh/release",
+            json!({"version": "1.2.3", "image": "nervature:1.2.3", "sha256": "", "notes": "", "url": ""}),
+        ),
+    ];
+
+    for (action, name, method, path, body) in cases {
+        let planned = plan(&action).unwrap_or_else(|e| panic!("{name} deveria planejar: {e}"));
+        assert_eq!(planned.action, name, "nome da acao");
+        assert_eq!(planned.method, method, "metodo de {name}");
+        assert_eq!(planned.path, path, "path de {name}");
+        assert_eq!(planned.body, body, "body de {name}");
+    }
+}
+
+#[tokio::test]
+async fn validacao_mesh_rejeita_sem_envio() {
+    let mut hb_sem_group = heartbeat_ok();
+    hb_sem_group
+        .as_object_mut()
+        .expect("obj")
+        .remove("group_id");
+    let mut hb_node_vazio = heartbeat_ok();
+    hb_node_vazio["node_id"] = json!("");
+    let mut hb_epoch_neg = heartbeat_ok();
+    hb_epoch_neg["epoch"] = json!(-1);
+    let mut hb_sem_priority = heartbeat_ok();
+    hb_sem_priority
+        .as_object_mut()
+        .expect("obj")
+        .remove("priority");
+
+    let invalid: Vec<GatedAction> = vec![
+        GatedAction::MeshGroupPromote {
+            node_id: "a/b".to_string(),
+        },
+        GatedAction::MeshGroupWake {
+            epoch: 1,
+            reason: Some("bogus".to_string()),
+            responsibility: None,
+            request_id: None,
+        },
+        GatedAction::MeshGroupHeartbeat {
+            heartbeat: json!([1, 2]),
+        },
+        GatedAction::MeshGroupHeartbeat {
+            heartbeat: hb_sem_group,
+        },
+        GatedAction::MeshGroupHeartbeat {
+            heartbeat: hb_node_vazio,
+        },
+        GatedAction::MeshGroupHeartbeat {
+            heartbeat: hb_epoch_neg,
+        },
+        GatedAction::MeshGroupHeartbeat {
+            heartbeat: hb_sem_priority,
+        },
+        GatedAction::MeshNamespacesPropose {
+            namespace: "a/b".to_string(),
+            manifest: None,
+        },
+        GatedAction::MeshNamespacesPropose {
+            namespace: "media".to_string(),
+            manifest: Some(json!([1])),
+        },
+        GatedAction::MeshNamespacesResolve {
+            namespace: "media".to_string(),
+            revision_id: "  ".to_string(),
+            action: "accept".to_string(),
+        },
+        GatedAction::MeshNamespacesResolve {
+            namespace: "media".to_string(),
+            revision_id: "rev-1".to_string(),
+            action: "maybe".to_string(),
+        },
+        GatedAction::MeshRelease {
+            version: "  ".to_string(),
+            image: String::new(),
+            sha256: String::new(),
+            notes: String::new(),
+            url: String::new(),
+        },
+    ];
+
+    for action in invalid {
+        let fake = FakeTransport::ok();
+        let result = execute(&policy(true), &fake, call(action.clone(), true, false)).await;
+        match result {
+            Err(GateError::InvalidArgument(_)) => {}
+            other => panic!("{action:?}: esperava InvalidArgument, veio {other:?}"),
+        }
+        assert_eq!(
+            fake.recorded().len(),
+            0,
+            "{action:?} nao pode gerar requisicao"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mesh_release_put_executado_uma_vez_e_gate_off_recusa() {
+    let release = || GatedAction::MeshRelease {
+        version: "1.2.3".to_string(),
+        image: String::new(),
+        sha256: String::new(),
+        notes: String::new(),
+        url: String::new(),
+    };
+
+    let fake = FakeTransport::ok();
+    let result = execute(&policy(false), &fake, call(release(), true, false)).await;
+    match result {
+        Err(GateError::WriteActionsDisabled) => {}
+        other => panic!("esperava WriteActionsDisabled, veio {other:?}"),
+    }
+    assert_eq!(fake.recorded().len(), 0);
+
+    let fake = FakeTransport::ok();
+    let result = execute(&policy(true), &fake, call(release(), true, false)).await;
+    match result {
+        Ok(GatedOutcome::Executed { .. }) => {}
+        other => panic!("esperava Executed, veio {other:?}"),
+    }
+    let recorded = fake.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].method, "PUT");
+    assert_eq!(recorded[0].path, "/mesh/release");
+}
