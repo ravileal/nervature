@@ -910,3 +910,16 @@ Spec: `spec/nerv-mcp-integration.md`. Branch `feat/nerv-mcp-integration`, worktr
 - [done] Step 3: GREEN do wiring em `src/mcp_hub.rs` (`gated_call` unico via `mcp_gated::execute` + 10 arms sem validacao duplicada, extracao `run_id`/`timeout_ms` no binario, `tools/list` gated so com `NERV_MCP_ENABLE_WRITE_ACTIONS=1`, instrucoes do `initialize` atualizadas, `skills.get` embutido com precedencia e `skills.list` composta com campo aditivo `embedded_skills`) + cabeca do binario e expectativa composta em `tests/mcp_hub.rs`. Focados: `mcp_gated` 9/0, `mcp_hub` 12/0, `mcp_hub_skill` 4/0, `mcp_integration` 5/0 (EXIT=0, log `/tmp/opencode/mcp-int-focused.log`).
 - [done] Step 4: suite completa 1 passada `cargo test --no-fail-fast` -> EXIT=0, 1057 passed / 0 failed em 94 blocos `test result: ok` (log `/tmp/opencode/mcp-int-full.log`); `rustfmt --check` nos paths tocados EXIT=0; `git diff --check` EXIT=0; grep de segredo no diff sem match. Commits locais: merges `a23421b` (P2) e `ef3060e` (hub-skill) + wiring neste commit, paths explicitos, sem push/merge em develop.
 - [pending] Step 5: contrato ao manager pelo canal (branch, commits, conflitos, comandos com resultados, arquivos, pendencias incl. reviewer separado a despachar e reviewer da F2 apos este contrato); sem push/merge em develop.
+
+---
+
+# Config reload online — Task 2: `POST /config/reload` (branch `feat/config-reload`, base `a3b8020`)
+
+Spec: `docs/superpowers/specs/2026-12-12-config-reload-design.md`. Brief: `.superpowers/sdd/2026-12-12-config-reload/task-2-brief.md`.
+Escopo: auth fail-closed, validação (`validate()` + dry-run) antes de mutar, aplicar DB com `prune=false`, sinalizar `recarga`, relatório `ReloadReport`. Sem mDNS/nginx/allowlist (Tasks 3–5). Sem migration.
+
+- [done] Step 1: teste RED em `tests/config_reload.rs` — 5 casos: 401 sem token configurado, 401 token errado/ausente, 400 JSON inválido com DB intacto, 400 config que passa `validate()` mas falha no dry-run (slug de activity duplicado) sem mutação, 200 aplicando `anime.downloaded` e sinalizando `recarga`.
+- [done] Step 2: RED medido antes da implementação — `cargo test --test config_reload -v` -> `0 passed; 5 failed`, EXIT=101 (404 em todas: rota inexistente).
+- [done] Step 3: `src/config_reload.rs` (`ReloadReport { applied, unchanged, failed, requires_restart }`, `reload` sob `reload_lock`, handler `route`, `router()`), rota `/config/reload` com `require_configured_token_layer` em `src/api.rs`, módulo em `src/lib.rs`, `sinalizar_recarga` pub(crate). Ordem: load -> validate -> dry-run -> aplicar(prune=false) -> sinalizar; inválida = `failed:["config"]` -> 400 sem escrita.
+- [done] Step 4: GREEN — focal `config_reload` 5/0, `repo_config_api` 40/0, `nerv_api` 8/0 (EXIT=0); suíte completa `cargo test --no-fail-fast` -> 1064 passed / 0 failed em 96 blocos, EXIT=0; `rustfmt --check` nos dois arquivos novos EXIT=0; `git diff --check` EXIT=0.
+- [done] Step 5: commit local com paths explícitos (`src/config_reload.rs`, `src/api.rs`, `src/lib.rs`, `tests/config_reload.rs`, `TODO.md`); sem push/merge/deploy e sem migration.

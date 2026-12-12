@@ -1,0 +1,124 @@
+//! Online reload of the `--config` file: `POST /config/reload`.
+//!
+//! The route re-reads the same path the hub booted with, validates it (including a dry-run of the
+//! DB reconcile, which catches what `validate()` alone cannot), and applies the declarative
+//! sections in place. The reload never prunes and never rewrites a section that did not change.
+//!
+//! Auth is the fail-closed layer of `/nginx/*` and `/nerv/*`: the route is wired with
+//! [`crate::api::require_configured_token_layer`] in [`crate::api::router`], so a hub without a
+//! configured mesh token answers `401` before any body extractor runs. The token is never read
+//! from the query, never logged and never echoed.
+//!
+//! Partial failure semantics: a section that fails after the pre-flight is reported in `failed`
+//! while the sections that already applied stay applied (same contract as `apply_text`). A
+//! pre-flight failure is different: the manifest is invalid, nothing was mutated, and the handler
+//! returns `400 invalid_config`.
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::api::AppState;
+use crate::provision;
+use crate::routes::EventsConfig;
+
+/// Sections that only change on boot (`argv`/binary) and therefore can never be reloaded here.
+const RESTART_SECTIONS: [&str; 3] = ["mesh", "token", "dashboard"];
+
+/// Section-level outcome of one reload.
+///
+/// `applied`, `unchanged` and `failed` carry short section names (`db`, and later `mdns`,
+/// `nginx`). The reserved name `config` in `failed` means the pre-flight rejected the manifest:
+/// the handler turns that case into `400 invalid_config`; every other failure is a `200` with a
+/// best-effort report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadReport {
+    pub applied: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub failed: Vec<String>,
+    pub requires_restart: Vec<String>,
+}
+
+impl ReloadReport {
+    /// `true` when the manifest was rejected before any mutation (load/validate/dry-run).
+    pub fn config_rejected(&self) -> bool {
+        self.failed.len() == 1 && self.failed[0] == "config"
+    }
+}
+
+/// Re-reads `state.config_path` and applies every section this build can hot-swap.
+///
+/// Serialized by `state.reload_lock`, held across the DB `.await`s: two reloads never interleave
+/// and the dry-run+real apply pair is atomic from the caller's point of view.
+pub async fn reload(state: &AppState) -> ReloadReport {
+    let _reload = state.reload_lock.lock().await;
+    let mut report = ReloadReport::default();
+
+    let config = match EventsConfig::load(&state.config_path) {
+        Ok(config) => config,
+        Err(_) => {
+            report.failed.push("config".to_string());
+            return report;
+        }
+    };
+    if config.validate().is_err() {
+        report.failed.push("config".to_string());
+        return report;
+    }
+
+    // A plugin-only file (mdns/nginx) declares no topology: provisioning it would be a no-op, so
+    // it is reported as unchanged instead of touching the DB.
+    if config.has_declarative_section() {
+        // Dry-run first: `validate()` does not catch duplicate activity slugs nor outputs that
+        // only fail against the DB, and the real apply would already have created topics.
+        if provision::aplicar(&state.pool, &config, true, false)
+            .await
+            .is_err()
+        {
+            report.failed.push("config".to_string());
+            return report;
+        }
+        match provision::aplicar(&state.pool, &config, false, false).await {
+            Ok(summary) => {
+                if summary.mudou() {
+                    report.applied.push("db".to_string());
+                } else {
+                    report.unchanged.push("db".to_string());
+                }
+                // After the DB is committed: wake the subscriber cache on its next tick.
+                state.sinalizar_recarga();
+            }
+            Err(_) => report.failed.push("db".to_string()),
+        }
+    } else {
+        report.unchanged.push("db".to_string());
+    }
+
+    report.requires_restart = RESTART_SECTIONS
+        .iter()
+        .map(|section| section.to_string())
+        .collect();
+    report
+}
+
+/// Handler of `POST /config/reload` (empty body).
+pub async fn route(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
+    let report = reload(&state).await;
+    if report.config_rejected() {
+        let mut body = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+        body["error"] = json!("invalid_config");
+        return (StatusCode::BAD_REQUEST, Json(body));
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(report).unwrap_or_else(|_| json!({}))),
+    )
+}
+
+/// Routes of the reload surface; the caller attaches the fail-closed auth layer.
+pub fn router() -> Router<AppState> {
+    Router::new().route("/config/reload", post(route))
+}

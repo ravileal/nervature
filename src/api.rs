@@ -124,7 +124,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn sinalizar_recarga(&self) {
+    pub(crate) fn sinalizar_recarga(&self) {
         let atual = *self.recarga.borrow();
         let _ = self.recarga.send(atual.wrapping_add(1));
     }
@@ -169,6 +169,16 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(delete_config_mapping),
         )
         .route("/config/sync/github", post(sync_github_config))
+        // Reload of the `--config` file in place. Same fail-closed auth as `/nginx/*`: a hub
+        // without a configured token answers 401 (never the permissive `/ingest` guard).
+        .merge(
+            crate::config_reload::router().route_layer(
+                axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    require_configured_token_layer,
+                ),
+            ),
+        )
         // Managed mDNS: resolve one name of the config block to its FQDN/A record.
         .route("/mdns/address", get(mdns_address))
         .route("/deliveries", get(list_deliveries))
