@@ -36,14 +36,39 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
 /// Conservative default: each in-flight run can hold a SQLite connection and a container.
 pub const MAX_RUNS_PADRAO: usize = 2;
 
+/// Prefix of the environment variable that carries one declared pipeline input.
+pub const INPUT_ENV_PREFIX: &str = "EVENT_HUB_INPUT_";
+
+/// Sentinel persisted in `pipeline_runs.input` in place of a secret value.
+pub const SECRET_MASK: &str = "***";
+
+/// How long a claimed run waits for its volatile secrets to be registered. `/nerv/run` writes the
+/// map right after `create_run`, but the loop poll can claim the run in that window; the wait
+/// closes the gap without keeping a secret that a restart already dropped.
+const SECRET_WAIT: Duration = Duration::from_millis(500);
+
 /// Volatile secret values of a pipeline run.
 ///
-/// Secrets never reach SQLite or logs: the hub keeps `{run_id -> {NAME: value}}` in this map,
-/// injects them into the stage environment and drops the entry once consumed. A restart before
-/// the stage therefore loses the secret on purpose (`secret_unavailable`).
-#[derive(Debug, Default)]
+/// Secrets never reach SQLite or logs: the hub keeps `{run_id -> {NAME: value}}` in this map and
+/// hands a copy to every stage of the run, so a run with several stages does not consume the value
+/// on the first stage. The entry is removed when the run finishes. A restart before the stage
+/// therefore loses the secret on purpose (`secret_unavailable`).
+#[derive(Default)]
 pub struct SecretStore {
     runs: Mutex<HashMap<i64, BTreeMap<String, String>>>,
+}
+
+impl std::fmt::Debug for SecretStore {
+    /// Redacted on purpose: run ids and field names are diagnostics, values never are.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let runs = self.runs.lock().unwrap_or_else(|err| err.into_inner());
+        let mut map = f.debug_map();
+        for (run_id, secrets) in runs.iter() {
+            let names: Vec<&str> = secrets.keys().map(String::as_str).collect();
+            map.entry(run_id, &names);
+        }
+        map.finish()
+    }
 }
 
 impl SecretStore {
@@ -62,12 +87,22 @@ impl SecretStore {
             .insert(run_id, secrets);
     }
 
-    /// Removes and returns every secret of the run (a stage consumes them once).
-    pub fn take(&self, run_id: i64) -> Option<BTreeMap<String, String>> {
+    /// Copies every secret of the run. Non-destructive: every stage of the run reads the same map
+    /// and only `remove` (when the run finishes) drops it.
+    pub fn resolve(&self, run_id: i64) -> Option<BTreeMap<String, String>> {
         self.runs
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .remove(&run_id)
+            .get(&run_id)
+            .cloned()
+    }
+
+    /// Drops the secrets of a run once it is no longer executing.
+    pub fn remove(&self, run_id: i64) {
+        self.runs
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&run_id);
     }
 
     /// Reads one secret without consuming the map; used by diagnostics and tests.
@@ -149,11 +184,13 @@ impl PipelineWorker {
         let loop_fila = fila.clone();
         let cache = Arc::new(SubscriberCache::new());
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let secrets = Arc::new(SecretStore::new());
         let task = tokio::spawn(run_loop(
             loop_pool,
             loop_ctx,
             loop_fila,
             cache.clone(),
+            secrets.clone(),
             max_runs,
             shutdown_rx,
             tasks.clone(),
@@ -164,7 +201,7 @@ impl PipelineWorker {
             pool,
             fila,
             ctx,
-            secrets: Arc::new(SecretStore::new()),
+            secrets,
             max_runs,
             shutdown,
             task: Arc::new(Mutex::new(Some(task))),
@@ -282,8 +319,12 @@ impl PipelineWorker {
             input_text.as_deref(),
         )
         .await?;
-        // Register before `notify`: a claimed run must already see its secrets.
-        self.secrets.put(run.id, secrets);
+        // Only a run the loop will still execute receives the secrets. A replay of a run that
+        // already finished must not leave a value behind with no one to drop it.
+        if run.status == "queued" {
+            // Register before `notify`: a claimed run must already see its secrets.
+            self.secrets.put(run.id, secrets);
+        }
         self.notify();
         Ok(run.id)
     }
@@ -329,6 +370,7 @@ async fn run_loop(
     ctx: Arc<DeliveryContext>,
     fila: FilaAviso,
     cache: Arc<SubscriberCache>,
+    secrets: Arc<SecretStore>,
     max_runs: usize,
     mut shutdown: watch::Receiver<bool>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -380,6 +422,7 @@ async fn run_loop(
                 let run_ctx = ctx.clone();
                 let run_fila = fila.clone();
                 let run_cache = cache.clone();
+                let run_secrets = secrets.clone();
                 let run_tasks = tasks.clone();
                 let handle = tokio::spawn(async move {
                     // Claimed work counts against the group gate's idle
@@ -393,9 +436,19 @@ async fn run_loop(
                     supervise_run(
                         &run_pool,
                         run_id,
-                        execute_run(&run_pool, &run_ctx, &run_fila, &run_cache, run),
+                        execute_run(
+                            &run_pool,
+                            &run_ctx,
+                            &run_fila,
+                            &run_cache,
+                            &run_secrets,
+                            run,
+                        ),
                     )
                     .await;
+                    // Success, failure and panic all leave the run terminal here: the volatile
+                    // secret has no reason to outlive it.
+                    run_secrets.remove(run_id);
                     drop(permit); // frees the slot for the next queued run
                 });
                 run_tasks
@@ -541,6 +594,7 @@ async fn execute_run(
     ctx: &Arc<DeliveryContext>,
     fila: &FilaAviso,
     cache: &Arc<SubscriberCache>,
+    secrets: &SecretStore,
     run: db::pipelines::Run,
 ) -> Result<()> {
     let requested = json!({
@@ -582,13 +636,24 @@ async fn execute_run(
             .as_deref()
             .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or(Value::Null);
+        // Resolve once, before opening any step: a missing secret closes the run with
+        // `secret_unavailable` and no stage starts. The wait absorbs the `create_run -> put`
+        // window without keeping a value a restart already dropped.
+        let stage_inputs = match resolve_run_inputs(secrets, run.id, &input_value).await {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                failure = Some(err.to_string());
+                BTreeMap::new()
+            }
+        };
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum SState { Pending, Running, Succeeded, Failed, Skipped, CondSkipped }
         let mut state: Vec<SState> = vec![SState::Pending; stages.len()];
         let name_to_idx: BTreeMap<String, usize> = stages.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
         let mut join: JoinSet<(usize, db::pipelines::Step, Evidence)> = JoinSet::new();
         let mut last_artifact: Option<String> = None;
-        let mut blocked = false;
+        // A resolution failure starts blocked: the loop records nothing and breaks immediately.
+        let mut blocked = failure.is_some();
 
         loop {
             // schedule ready stages
@@ -638,6 +703,7 @@ async fn execute_run(
                     let env_overrides = env_overrides.clone();
                     let selected_env_name = selected_env_name.clone();
                     let artifact = last_artifact.clone();
+                    let stage_inputs = stage_inputs.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -661,7 +727,7 @@ async fn execute_run(
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None })
                         };
                         (idx, step2, evidence)
@@ -775,6 +841,7 @@ async fn attempt_stage(
     env_overrides: &std::collections::BTreeMap<String, String>,
     environment_name: Option<&str>,
     artifact: Option<String>,
+    inputs: &BTreeMap<String, String>,
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -794,7 +861,7 @@ async fn attempt_stage(
     let mut evidence = Evidence::default();
 
     for attempt in 1..=max_attempts {
-        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref());
+        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs);
         let started = Instant::now();
         let result = command::execute_with_access(
             &ctx.executor,
@@ -871,8 +938,69 @@ async fn attempt_stage(
     Ok(evidence)
 }
 
+/// Extracts the declared input values from the run input.
+///
+/// Only the `inputs` object is read; only string and boolean values with an env-valid name are
+/// kept (`confirm` answers arrive as booleans). Arbitrary input of a direct
+/// `POST /pipelines/{slug}/run` never becomes an environment variable.
+fn declared_inputs(input: &Value) -> BTreeMap<String, String> {
+    let Some(map) = input.get("inputs").and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    map.iter()
+        .filter(|(name, _)| crate::routes::input_name_valid(name))
+        .filter_map(|(name, value)| {
+            let text = match value {
+                Value::String(text) => text.clone(),
+                Value::Bool(flag) => flag.to_string(),
+                _ => return None,
+            };
+            Some((name.clone(), text))
+        })
+        .collect()
+}
+
+/// Resolves the masked input of a run into the values handed to every stage.
+///
+/// A secret is persisted as `"***"`; the real value comes from the volatile `SecretStore` of the
+/// run. The store is read (not consumed), so all stages see the same value. When a masked name is
+/// not in the store (restart before the stage, or a run that never registered one), the run fails
+/// with `secret_unavailable`; the short wait covers the `create_run -> put` window of `/nerv/run`.
+async fn resolve_run_inputs(
+    secrets: &SecretStore,
+    run_id: i64,
+    input: &Value,
+) -> Result<BTreeMap<String, String>> {
+    let mut inputs = declared_inputs(input);
+    if !inputs.values().any(|value| value == SECRET_MASK) {
+        return Ok(inputs);
+    }
+
+    let deadline = Instant::now() + SECRET_WAIT;
+    loop {
+        if let Some(volatile) = secrets.resolve(run_id) {
+            for (name, value) in inputs.iter_mut() {
+                if value != SECRET_MASK {
+                    continue;
+                }
+                let Some(real) = volatile.get(name) else {
+                    bail!("secret_unavailable: input {name:?} was not registered for this run");
+                };
+                *value = real.clone();
+            }
+            return Ok(inputs);
+        }
+        if Instant::now() >= deadline {
+            // The value never reached this process (hub restart between create and stage).
+            bail!("secret_unavailable: volatile secrets of run {run_id} are no longer available");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// The contract every stage sees. Named variables come from the hub process environment: M2a
 /// accepts names only; values remain global (documented limitation of the design).
+#[allow(clippy::too_many_arguments)]
 fn stage_env(
     run: &db::pipelines::Run,
     stage: &StageConfig,
@@ -881,6 +1009,7 @@ fn stage_env(
     env_overrides: &std::collections::BTreeMap<String, String>,
     environment_name: Option<&str>,
     artifact: Option<&str>,
+    inputs: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut env = vec![
         ("EVENT_HUB_PIPELINE".to_string(), run.pipeline_slug.clone()),
@@ -915,6 +1044,11 @@ fn stage_env(
                 "pipeline stage env missing in the hub process"
             ),
         }
+    }
+    // Declared inputs go last: the value of THIS run wins over any static override with the
+    // same `EVENT_HUB_INPUT_*` name.
+    for (name, value) in inputs {
+        env.push((format!("{INPUT_ENV_PREFIX}{name}"), value.clone()));
     }
     env
 }
@@ -1022,5 +1156,199 @@ async fn emit_run_event(
     match service::ingest_event(pool, cache, None, topic, &body, None, Some(key), "").await {
         Ok(_) => info!(key, topic, "pipeline: observability event published"),
         Err(err) => warn!(topic, error = ?err, "pipeline: observability event not published"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_run(input: Value) -> db::pipelines::Run {
+        db::pipelines::Run {
+            id: 41,
+            pipeline_id: 1,
+            pipeline_slug: "anime-tracker".to_string(),
+            trigger: "manual".to_string(),
+            trigger_key: "manual:test".to_string(),
+            status: "running".to_string(),
+            input: Some(input.to_string()),
+            error: None,
+            created_at: "2026-12-11T00:00:00Z".to_string(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    fn sample_stage() -> StageConfig {
+        serde_json::from_value(json!({"name": "capture", "command": "/bin/true"}))
+            .expect("stage parses")
+    }
+
+    fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn stage_env_without_inputs_keeps_the_event_payload() {
+        let run = sample_run(json!({"url": "episode-1"}));
+        let env = stage_env(
+            &run,
+            &sample_stage(),
+            0,
+            1,
+            &BTreeMap::new(),
+            None,
+            None,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            env_value(&env, "EVENT_HUB_EVENT"),
+            Some(r#"{"url":"episode-1"}"#)
+        );
+        assert!(
+            env.iter().all(|(key, _)| !key.starts_with(INPUT_ENV_PREFIX)),
+            "a pipeline without inputs injects no EVENT_HUB_INPUT_*: {env:?}"
+        );
+    }
+
+    #[test]
+    fn stage_env_injects_every_declared_input() {
+        let run = sample_run(json!({"inputs": {"TARGET": "anime2", "TOKEN": "***"}}));
+        let inputs = BTreeMap::from([
+            ("TARGET".to_string(), "anime2".to_string()),
+            ("TOKEN".to_string(), "hunter2".to_string()),
+        ]);
+        let env = stage_env(
+            &run,
+            &sample_stage(),
+            0,
+            1,
+            &BTreeMap::new(),
+            None,
+            None,
+            &inputs,
+        );
+        assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TARGET"), Some("anime2"));
+        assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TOKEN"), Some("hunter2"));
+        // The event payload is untouched: inputs are an addition, not a replacement.
+        assert_eq!(
+            env_value(&env, "EVENT_HUB_EVENT"),
+            Some(r#"{"inputs":{"TARGET":"anime2","TOKEN":"***"}}"#)
+        );
+    }
+
+    #[test]
+    fn declared_inputs_only_accept_env_names_with_string_or_bool_values() {
+        let inputs = declared_inputs(&json!({
+            "inputs": {
+                "TARGET": "anime2",
+                "FORCE": true,
+                "lower": "ignored",
+                "WITH-DASH": "ignored",
+                "NUMBER": 7
+            }
+        }));
+        assert_eq!(
+            inputs,
+            BTreeMap::from([
+                ("FORCE".to_string(), "true".to_string()),
+                ("TARGET".to_string(), "anime2".to_string()),
+            ])
+        );
+        assert!(declared_inputs(&json!({"url": "episode-1"})).is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_run_inputs_replaces_the_mask_with_the_volatile_secret() {
+        let store = SecretStore::new();
+        store.put(
+            41,
+            BTreeMap::from([("TOKEN".to_string(), "hunter2".to_string())]),
+        );
+        let resolved = resolve_run_inputs(
+            &store,
+            41,
+            &json!({"inputs": {"TARGET": "anime2", "TOKEN": "***"}}),
+        )
+        .await
+        .expect("resolve");
+        assert_eq!(resolved.get("TARGET").map(String::as_str), Some("anime2"));
+        assert_eq!(resolved.get("TOKEN").map(String::as_str), Some("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn resolve_run_inputs_fails_closed_after_a_restart() {
+        let store = SecretStore::new();
+        let err = resolve_run_inputs(&store, 41, &json!({"inputs": {"TOKEN": "***"}}))
+            .await
+            .expect_err("missing secret");
+        assert!(
+            err.to_string().contains("secret_unavailable"),
+            "clear failure code: {err}"
+        );
+        assert!(
+            !err.to_string().contains("***"),
+            "the error must not echo the masked body: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_run_inputs_names_the_missing_secret() {
+        let store = SecretStore::new();
+        store.put(
+            41,
+            BTreeMap::from([("OTHER".to_string(), "unrelated".to_string())]),
+        );
+        let err = resolve_run_inputs(&store, 41, &json!({"inputs": {"TOKEN": "***"}}))
+            .await
+            .expect_err("missing secret");
+        let text = err.to_string();
+        assert!(text.contains("secret_unavailable"), "clear code: {text}");
+        assert!(text.contains("TOKEN"), "names the field: {text}");
+        assert!(!text.contains("***"), "does not echo the mask: {text}");
+    }
+
+    #[tokio::test]
+    async fn resolve_run_inputs_does_not_wait_when_no_value_is_masked() {
+        let store = SecretStore::new();
+        let started = Instant::now();
+        let resolved =
+            resolve_run_inputs(&store, 7, &json!({"inputs": {"TARGET": "anime2"}}))
+                .await
+                .expect("resolve");
+        assert!(started.elapsed() < SECRET_WAIT, "no wait without a secret");
+        assert_eq!(resolved.get("TARGET").map(String::as_str), Some("anime2"));
+    }
+
+    #[test]
+    fn secret_store_snapshot_is_not_destructive() {
+        let store = SecretStore::new();
+        store.put(
+            5,
+            BTreeMap::from([("TOKEN".to_string(), "hunter2".to_string())]),
+        );
+        for _ in 0..2 {
+            let snapshot = store.resolve(5).expect("secret still readable");
+            assert_eq!(snapshot.get("TOKEN").map(String::as_str), Some("hunter2"));
+        }
+        assert_eq!(store.get(5, "TOKEN").as_deref(), Some("hunter2"));
+        store.remove(5);
+        assert!(store.resolve(5).is_none());
+        assert!(store.get(5, "TOKEN").is_none());
+    }
+
+    #[test]
+    fn secret_store_debug_hides_the_values() {
+        let store = SecretStore::new();
+        store.put(
+            5,
+            BTreeMap::from([("TOKEN".to_string(), "hunter2".to_string())]),
+        );
+        let rendered = format!("{store:?}");
+        assert!(!rendered.contains("hunter2"), "value leaked: {rendered}");
+        assert!(rendered.contains("TOKEN"), "names stay visible: {rendered}");
     }
 }
