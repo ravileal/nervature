@@ -784,6 +784,16 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - NP-T6. [done] Manifesto `media-stack/nerv.setup.json` (uma pipeline `setup-apply`, stage `sync-stack` docker, sem `setup.sh`) + teste de parse/asserções (`tests/nerv_setup_manifest` 6/0) + gate final. Prova: commit `a0d63b9`; gate em HEAD `1f57a38` com 915 passed / 0 failed / 0 ignored em 84 alvos, EXIT 0 (baseline `ff3776e`: 821/0 em 78 alvos). `setup-apply` validado só por parse, nunca executado.
 - NP-fix. [done] Dono único de `constant_time_eq` (`refactor(hub)`) e URL raw GitHub autorizada pela regra lógica `github.com/<owner>/<repo>` (`fix(hub)`); commits registrados no gate final.
 
+# Prompt interativo do `nrv pipeline run` (lane `nervature-interactive-input`, branch `feat/nrv-interactive-input`, base `323ca21`)
+
+Plano: `docs/superpowers/plans/2026-12-11-nrv-interactive-input.md`; spec: `docs/superpowers/specs/2026-12-11-nrv-interactive-input-design.md`. Baseline da suíte: 915/0.
+
+- [done] T1 — schema `PipelineConfig.inputs`/`InputField`/`InputKind`, validação e defaults serde. Prova: commit `a54aedd`; RED com 11 erros de compilação antes (campo/tipo ausentes), GREEN `pipeline_inputs_config` 10/10 e `nginx_config` 20/20, suíte completa 925/0 em 85 alvos (baseline 915/0 em 84).
+- [pending] T2 — hub revalida `inputs` e mascara segredos.
+- [pending] T3 — injeção `EVENT_HUB_INPUT_*` no stage.
+- [pending] T4 — CLI `dialoguer`/`Prompter`.
+- [pending] T5 — teste de vazamento e gate final.
+
 ## Limitações conhecidas do run nrv-pipeline
 
 - Namespace não é pinado no registro de `nerv_sources`: `nrv update --force` aplica no namespace declarado pelo manifesto baixado, então uma troca de manifesto pode aplicar em outro namespace sob o mesmo nome.
