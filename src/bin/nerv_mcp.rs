@@ -1,4 +1,6 @@
-//! nerv-mcp: servidor MCP stdio do Nervature (P1 read-only).
+//! nerv-mcp: servidor MCP stdio do Nervature. Tools read-only, skill de
+//! contexto embutida e escritas gated atras de
+//! `NERV_MCP_ENABLE_WRITE_ACTIONS=1` + `confirm=true` por chamada.
 //!
 //! Lê requisições JSON-RPC (uma por linha) do stdin e escreve respostas no
 //! stdout, uma por linha. Logs vão somente para o stderr.

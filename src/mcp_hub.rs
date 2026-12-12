@@ -1,12 +1,22 @@
-//! nerv-mcp P1: núcleo read-only do servidor MCP (spec/nerv-mcp-p1.md).
+//! nerv-mcp: núcleo do servidor MCP (specs `nerv-mcp-p1.md`,
+//! `nerv-mcp-p2.md` e `nerv-mcp-integration.md`).
 //!
-//! Protocolo newline JSON-RPC sobre stdio (`handle_line`/`handle_request`),
-//! tools mapeadas para endpoints reais do hub via GET, e fallback RO de skills
-//! no filesystem. Nenhuma escrita de rede ou disco acontece aqui: toda chamada
-//! ao hub é GET e skills só lêem arquivos.
+//! Protocolo newline JSON-RPC sobre stdio (`handle_line`/`handle_request`).
+//! As tools read-only do P1 mapeiam para GETs no hub e skills sao lidas do
+//! filesystem (fallback) ou servidas embutidas (`nervature-hub-context`).
+//! As escritas do P2 existem atras do gate de `mcp_gated` (env
+//! `NERV_MCP_ENABLE_WRITE_ACTIONS=1` + `confirm=true` por chamada): sem o
+//! gate, nenhuma escrita e montada nem enviada; `tools/list` so expoe as
+//! tools gated com a env ligada. Nenhuma escrita em disco acontece aqui.
 
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
+
+use crate::mcp_gated::{
+    execute as gated_execute, GateError, GatePolicy, GatedAction, GatedCall, GatedOutcome,
+    HttpGateTransport, WRITE_ACTIONS_ENV,
+};
+use crate::mcp_hub_skill::{list_hub_skills, serve_hub_skill, HUB_CONTEXT_SKILL_NAME};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "nerv-mcp";
@@ -214,7 +224,24 @@ fn list_skills(skills_dir: &std::path::Path) -> Result<Value, ToolError> {
         }
     }
     names.sort();
-    Ok(json!({"source": "filesystem_fallback", "skills": names}))
+    // Integracao (spec/nerv-mcp-integration.md): a lista composta pelo
+    // fallback ganha os nomes embutidos sem duplicar; `embedded_skills`
+    // nomeia a proveniencia e `skills`/`source` mantem o formato do P1.
+    let embedded: Vec<String> = list_hub_skills()
+        .into_iter()
+        .map(|d| d.name.to_string())
+        .collect();
+    for name in &embedded {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names.sort();
+    Ok(json!({
+        "source": "filesystem_fallback",
+        "skills": names,
+        "embedded_skills": embedded,
+    }))
 }
 
 fn valid_skill_name(name: &str) -> bool {
@@ -255,6 +282,13 @@ fn get_skill(skills_dir: &std::path::Path, name: &str) -> Result<Value, ToolErro
 }
 
 pub fn tools_list() -> Value {
+    // A env e lida a cada chamada: com o gate desligado a lista e
+    // exatamente a do P1; as tools gated so aparecem com a env ligada
+    // (spec/nerv-mcp-integration.md, aceite 3).
+    tools_list_with_write_actions(GatePolicy::from_env().write_actions_enabled)
+}
+
+fn tools_list_with_write_actions(write_actions_enabled: bool) -> Value {
     fn schema(props: Value, required: &[&str]) -> Value {
         let mut s = json!({"type": "object", "properties": props});
         if !required.is_empty() {
@@ -262,28 +296,39 @@ pub fn tools_list() -> Value {
         }
         s
     }
-    json!([
-        {
+    fn gated_props(extra: Value) -> Value {
+        let mut props = extra.as_object().cloned().unwrap_or_default();
+        props.insert("confirm".to_string(), json!({"type": "boolean"}));
+        props.insert("dry_run".to_string(), json!({"type": "boolean"}));
+        Value::Object(props)
+    }
+    let gated_desc = |what: &str| {
+        format!(
+            "Gated write: {what}. Requires {WRITE_ACTIONS_ENV}=1 in the server environment and confirm=true on the call (dry_run=true only returns the plan and sends nothing)."
+        )
+    };
+    let mut tools = vec![
+        json!({
             "name": "skills.list",
-            "description": "List skills available in the local skills directory (filesystem fallback; the hub has no skills endpoint). Read-only.",
+            "description": "List skills available in the local skills directory (filesystem fallback; the hub has no skills endpoint) plus the embedded nervature-hub-context skill. Read-only.",
             "inputSchema": schema(json!({}), &[])
-        },
-        {
+        }),
+        json!({
             "name": "skills.get",
-            "description": "Read one SKILL.md from the local skills directory by name (filesystem fallback). Read-only.",
+            "description": "Read one SKILL.md by name: the embedded nervature-hub-context skill takes precedence, otherwise the local skills directory (filesystem fallback). Read-only.",
             "inputSchema": schema(json!({"name": {"type": "string"}}), &["name"])
-        },
-        {
+        }),
+        json!({
             "name": "pipelines.list",
             "description": "List hub pipelines via GET /pipelines. Read-only.",
             "inputSchema": schema(json!({}), &[])
-        },
-        {
+        }),
+        json!({
             "name": "pipelines.get",
             "description": "Get one hub pipeline by slug via GET /pipelines/{slug}. Read-only.",
             "inputSchema": schema(json!({"slug": {"type": "string"}}), &["slug"])
-        },
-        {
+        }),
+        json!({
             "name": "traces.list",
             "description": "Search traces by exactly one anchor (tvdb, tmdb, imdb, torrent or path) via GET /trace. Read-only.",
             "inputSchema": schema(json!({
@@ -291,29 +336,156 @@ pub fn tools_list() -> Value {
                 "imdb": {"type": "string"}, "torrent": {"type": "string"},
                 "path": {"type": "string"}
             }), &[])
-        },
-        {
+        }),
+        json!({
             "name": "traces.get",
             "description": "Get spans of one trace by trace_id via GET /trace/{trace_id}/spans. Read-only.",
             "inputSchema": schema(json!({
                 "trace_id": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1}
             }), &["trace_id"])
-        },
-        {
+        }),
+        json!({
             "name": "flame.get",
             "description": "Get the aggregated flame tree via GET /trace/flame (window and/or limit). Read-only.",
             "inputSchema": schema(json!({
                 "window": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 1}
             }), &[])
-        },
-        {
+        }),
+        json!({
             "name": "health.get",
             "description": "Hub health check via GET /health. Read-only.",
             "inputSchema": schema(json!({}), &[])
-        }
-    ])
+        }),
+    ];
+    if write_actions_enabled {
+        tools.extend([
+            json!({
+                "name": "pipeline.trigger",
+                "description": gated_desc("trigger pipeline run via POST /pipelines/{slug}/run"),
+                "inputSchema": schema(gated_props(json!({
+                    "slug": {"type": "string"}, "input": {"type": "object"}
+                })), &["slug"])
+            }),
+            json!({
+                "name": "pipeline.deploy",
+                "description": gated_desc("deploy by triggering a pipeline via POST /pipelines/{slug}/run (the hub has no distinct deploy endpoint)"),
+                "inputSchema": schema(gated_props(json!({
+                    "slug": {"type": "string"}, "input": {"type": "object"}
+                })), &["slug"])
+            }),
+            json!({
+                "name": "pipeline.approve",
+                "description": gated_desc("approve a pipeline run via POST /pipeline-runs/{run_id}/approve"),
+                "inputSchema": schema(gated_props(json!({
+                    "run_id": {"type": "integer", "minimum": 1}
+                })), &["run_id"])
+            }),
+            json!({
+                "name": "pipeline.reject",
+                "description": gated_desc("reject a pipeline run via POST /pipeline-runs/{run_id}/reject"),
+                "inputSchema": schema(gated_props(json!({
+                    "run_id": {"type": "integer", "minimum": 1}
+                })), &["run_id"])
+            }),
+            json!({
+                "name": "config.apply",
+                "description": gated_desc("apply versioned config via POST /config/apply"),
+                "inputSchema": schema(gated_props(json!({
+                    "namespace": {"type": "string"}, "config": {"type": "string"},
+                    "prune": {"type": "boolean"}
+                })), &["namespace", "config"])
+            }),
+            json!({
+                "name": "config.plan",
+                "description": gated_desc("plan a config apply via POST /config/plan"),
+                "inputSchema": schema(gated_props(json!({
+                    "namespace": {"type": "string"}, "config": {"type": "string"}
+                })), &["namespace", "config"])
+            }),
+            json!({
+                "name": "config.rollback",
+                "description": gated_desc("roll back config via POST /config/rollback"),
+                "inputSchema": schema(gated_props(json!({
+                    "namespace": {"type": "string"}
+                })), &["namespace"])
+            }),
+            json!({
+                "name": "config.sync_github",
+                "description": gated_desc("sync config from a GitHub payload via POST /config/sync/github"),
+                "inputSchema": schema(gated_props(json!({
+                    "payload": {"type": "object"}
+                })), &["payload"])
+            }),
+            json!({
+                "name": "executor.run",
+                "description": gated_desc("run one command in the hub executor via POST /run"),
+                "inputSchema": schema(gated_props(json!({
+                    "command": {"type": "string"}, "event": {"type": "object"},
+                    "timeout_ms": {"type": "integer", "minimum": 1}
+                })), &["command", "event"])
+            }),
+            json!({
+                "name": "docker.nginx_apply",
+                "description": gated_desc("apply the nginx plugin via POST /nginx/apply (the only HTTP surface that reaches a docker recreate)"),
+                "inputSchema": schema(gated_props(json!({
+                    "peer": {"type": "string"}
+                })), &[])
+            }),
+        ]);
+    }
+    Value::Array(tools)
+}
+
+/// Despacho gated unico (regras 1-2 da nota do spec P2): toda tool de
+/// escrita passa por aqui, que le a policy do ambiente a cada chamada e
+/// deixa o `plan()` do P2 validar antes de qualquer envio. Erro do gate
+/// vira `ToolError` com `code()`, `message` = Display e `hub_status` so
+/// no ramo `HubRejected`.
+async fn gated_call(
+    cfg: &McpConfig,
+    action: GatedAction,
+    arguments: &Value,
+) -> Result<Value, ToolError> {
+    let confirm = arguments
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dry_run = arguments
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let transport = HttpGateTransport::new(cfg.hub_url.clone(), cfg.hub_token.clone());
+    match gated_execute(
+        &GatePolicy::from_env(),
+        &transport,
+        GatedCall {
+            action,
+            confirm,
+            dry_run,
+        },
+    )
+    .await
+    {
+        Ok(GatedOutcome::DryRun(p)) => Ok(json!({
+            "dry_run": true, "action": p.action, "method": p.method, "path": p.path, "body": p.body
+        })),
+        Ok(GatedOutcome::Executed { body, .. }) => Ok(body),
+        Err(e) => Err(ToolError {
+            code: e.code().to_string(),
+            message: e.to_string(),
+            hub_status: match &e {
+                GateError::HubRejected { status, .. } => Some(*status),
+                _ => None,
+            },
+        }),
+    }
+}
+
+fn req_run_id(arguments: &Value) -> Result<i64, ToolError> {
+    opt_pos_int(arguments, "run_id")?
+        .ok_or_else(|| invalid("run_id is required and must be an integer >= 1"))
 }
 
 /// Executa uma tool. Sucesso devolve o payload (corpo do hub / objeto montado);
@@ -392,7 +564,130 @@ pub async fn call_tool(
         "skills.list" => list_skills(&cfg.skills_dir),
         "skills.get" => {
             let name = req_str(arguments, "name")?;
-            get_skill(&cfg.skills_dir, &name)
+            // A embutida tem precedencia; erro do modulo embutido so vira
+            // ToolError para o nome embutido exato. Qualquer outro nome
+            // segue o caminho do P1, dono unico da regra anti-traversal.
+            match serve_hub_skill(&name) {
+                Ok(skill) => Ok(json!({
+                    "name": skill.name,
+                    "source": skill.source,
+                    "content": skill.content,
+                })),
+                Err(e) if name == HUB_CONTEXT_SKILL_NAME => {
+                    Err(ToolError::new(e.code(), e.to_string()))
+                }
+                Err(_) => get_skill(&cfg.skills_dir, &name),
+            }
+        }
+        "pipeline.trigger" => {
+            gated_call(
+                cfg,
+                GatedAction::PipelineTrigger {
+                    slug: req_str(arguments, "slug")?,
+                    input: arguments.get("input").cloned().unwrap_or(Value::Null),
+                },
+                arguments,
+            )
+            .await
+        }
+        "pipeline.deploy" => {
+            gated_call(
+                cfg,
+                GatedAction::PipelineDeploy {
+                    slug: req_str(arguments, "slug")?,
+                    input: arguments.get("input").cloned().unwrap_or(Value::Null),
+                },
+                arguments,
+            )
+            .await
+        }
+        "pipeline.approve" => {
+            gated_call(
+                cfg,
+                GatedAction::PipelineApprove {
+                    run_id: req_run_id(arguments)?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "pipeline.reject" => {
+            gated_call(
+                cfg,
+                GatedAction::PipelineReject {
+                    run_id: req_run_id(arguments)?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "config.apply" => {
+            gated_call(
+                cfg,
+                GatedAction::ConfigApply {
+                    namespace: req_str(arguments, "namespace")?,
+                    config: req_str(arguments, "config")?,
+                    prune: arguments
+                        .get("prune")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                },
+                arguments,
+            )
+            .await
+        }
+        "config.plan" => {
+            gated_call(
+                cfg,
+                GatedAction::ConfigPlan {
+                    namespace: req_str(arguments, "namespace")?,
+                    config: req_str(arguments, "config")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "config.rollback" => {
+            gated_call(
+                cfg,
+                GatedAction::ConfigRollback {
+                    namespace: req_str(arguments, "namespace")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "config.sync_github" => {
+            gated_call(
+                cfg,
+                GatedAction::ConfigSyncGithub {
+                    payload: arguments.get("payload").cloned().unwrap_or(Value::Null),
+                },
+                arguments,
+            )
+            .await
+        }
+        "executor.run" => {
+            gated_call(
+                cfg,
+                GatedAction::ExecutorRun {
+                    command: req_str(arguments, "command")?,
+                    event: arguments.get("event").cloned().unwrap_or(Value::Null),
+                    timeout_ms: opt_pos_int(arguments, "timeout_ms")?.map(|n| n as u64),
+                },
+                arguments,
+            )
+            .await
+        }
+        "docker.nginx_apply" => {
+            gated_call(
+                cfg,
+                GatedAction::NginxApply {
+                    peer: opt_str(arguments, "peer")?,
+                },
+                arguments,
+            )
+            .await
         }
         other => Err(ToolError::new(
             "unknown_tool",
@@ -440,7 +735,7 @@ pub async fn handle_request(req: &Value, cfg: &McpConfig, http: &reqwest::Client
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "Read-only Nervature hub tools (P1). Writes are not exposed."
+                    "instructions": "Nervature hub tools: read-only tools, plus gated write actions that stay disabled unless NERV_MCP_ENABLE_WRITE_ACTIONS=1 and each call passes confirm=true (dry_run=true only plans)."
                 }),
             ))
         }

@@ -898,3 +898,15 @@ Padrao reutilizado: tools `skills.list`/`skills.get` do P1 (fallback filesystem)
 - [done] Step 3: suite completa 1 passada `cargo test --no-fail-fast` -> 1040 passed / 0 failed, EXIT=0 (log `/tmp/opencode/mcp-hub-skill-full.log`; soma coerente: 1036 da base P2 + 4 novos); rustfmt `--check` nos paths tocados EXIT=0; `git diff --check` EXIT=0. Paths tocados: `src/mcp_hub_skill.rs`, `tests/mcp_hub_skill.rs`, `skills/nervature-hub-context/SKILL.md`, `spec/nerv-mcp-hub-skill.md`, `src/lib.rs` (+1 linha), esta secao — nenhum path da ban-list, nenhum segredo no diff.
 - [pending] Step 4: reviewer separado read-only (1 passada, veredito por item `arquivo:linha`); corrigir lista e re-review. Pendente de dispatch pelo manager apos este contrato (nao declarado concluido sem o reviewer).
 - [pending] Step 5: contrato ao manager pelo `nrv chat send` (branch/worktree, arquivos, como o MCP serve, comandos com resultados, pendencias) + `status.md` do run; sem push/merge ate ok final do operador.
+
+---
+
+# Nerv MCP — integracao local P1+P2+hub-skill e wiring (executor-1-nerv-mcp2, Frente 1, run nerv-mcp2)
+
+Spec: `spec/nerv-mcp-integration.md`. Branch `feat/nerv-mcp-integration`, worktree `~/projects/.worktrees/nervature-mcp-integration`. Sem push/merge em develop ate ok final do operador.
+
+- [done] Step 1: merges locais — P2 sobre P1 (`a23421b`, conflitos so em `src/lib.rs`/`TODO.md`, resolvidos preservando os dois lados) e hub-skill sobre o integrado (`ef3060e`, conflito so em `src/lib.rs`, tres linhas de modulo).
+- [done] Step 2: RED em `tests/mcp_integration.rs` medido antes do wiring: `cargo test --test mcp_integration` -> EXIT=101, 0 passed / 5 failed (log `/tmp/opencode/mcp-int-red.log`): `unknown_tool` nas gated, `filesystem_fallback` vencendo a embutida no `skills.get`, lista sem a embutida. Correcao pos-RED no harness de teste: lock da env recupera de poison (sem mudar assercoes).
+- [done] Step 3: GREEN do wiring em `src/mcp_hub.rs` (`gated_call` unico via `mcp_gated::execute` + 10 arms sem validacao duplicada, extracao `run_id`/`timeout_ms` no binario, `tools/list` gated so com `NERV_MCP_ENABLE_WRITE_ACTIONS=1`, instrucoes do `initialize` atualizadas, `skills.get` embutido com precedencia e `skills.list` composta com campo aditivo `embedded_skills`) + cabeca do binario e expectativa composta em `tests/mcp_hub.rs`. Focados: `mcp_gated` 9/0, `mcp_hub` 12/0, `mcp_hub_skill` 4/0, `mcp_integration` 5/0 (EXIT=0, log `/tmp/opencode/mcp-int-focused.log`).
+- [done] Step 4: suite completa 1 passada `cargo test --no-fail-fast` -> EXIT=0, 1057 passed / 0 failed em 94 blocos `test result: ok` (log `/tmp/opencode/mcp-int-full.log`); `rustfmt --check` nos paths tocados EXIT=0; `git diff --check` EXIT=0; grep de segredo no diff sem match. Commits locais: merges `a23421b` (P2) e `ef3060e` (hub-skill) + wiring neste commit, paths explicitos, sem push/merge em develop.
+- [pending] Step 5: contrato ao manager pelo canal (branch, commits, conflitos, comandos com resultados, arquivos, pendencias incl. reviewer separado a despachar e reviewer da F2 apos este contrato); sem push/merge em develop.

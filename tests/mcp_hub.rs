@@ -505,7 +505,19 @@ async fn skills_fallback_list_get_and_traversal_guard() {
         .expect("resposta");
     let body = tool_text(&resp);
     assert_eq!(body["source"], json!("filesystem_fallback"));
-    assert_eq!(body["skills"], json!(["alpha", "beta"]), "{body}");
+    // Lista composta da integracao (spec/nerv-mcp-integration.md): os nomes
+    // do diretorio mais a skill embutida, sem duplicar, com proveniencia
+    // nomeada no campo aditivo `embedded_skills`.
+    assert_eq!(
+        body["skills"],
+        json!(["alpha", "beta", "nervature-hub-context"]),
+        "{body}"
+    );
+    assert_eq!(
+        body["embedded_skills"],
+        json!(["nervature-hub-context"]),
+        "{body}"
+    );
 
     let resp = handle_request(
         &call_req(2, "skills.get", json!({"name": "beta"})),
