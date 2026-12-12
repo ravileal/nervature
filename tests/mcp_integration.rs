@@ -73,10 +73,20 @@ fn spawn_fake_hub() -> FakeHub {
                 method: method.clone(),
                 path: path.clone(),
             });
-            let (status, reason, body) = if method == "POST" && path == "/pipelines/demo/run" {
-                (200, "OK", r#"{"ok":true,"run_id":7}"#.to_string())
-            } else {
-                (404, "Not Found", r#"{"error":"no_route"}"#.to_string())
+            let (status, reason, body) = match (method.as_str(), path.as_str()) {
+                ("POST", "/pipelines/demo/run") => {
+                    (200, "OK", r#"{"ok":true,"run_id":7}"#.to_string())
+                }
+                ("POST", "/activities/sync-media/pause") => {
+                    (200, "OK", r#"{"status":"paused"}"#.to_string())
+                }
+                ("PUT", "/mesh/release") => (
+                    200,
+                    "OK",
+                    r#"{"version":"1.2.3","status":"published"}"#.to_string(),
+                ),
+                ("POST", "/ingest") => (202, "Accepted", r#"{"accepted":1}"#.to_string()),
+                _ => (404, "Not Found", r#"{"error":"no_route"}"#.to_string()),
             };
             let resp = format!(
                 "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -331,6 +341,23 @@ async fn tools_list_gated_only_when_env_enabled() {
         "config.sync_github",
         "executor.run",
         "docker.nginx_apply",
+        // Lote escrita (spec/nerv-mcp-write-tools.md): +16 gated = 26 no total.
+        "activities.run",
+        "activities.pause",
+        "activities.resume",
+        "deliveries.retry",
+        "deliveries.retry_failed",
+        "events.publish",
+        "mesh.sync",
+        "mesh.group_promote",
+        "mesh.group.wake",
+        "mesh.group.sleep",
+        "mesh.group.heartbeat",
+        "mesh.namespaces_propose",
+        "mesh.namespaces_resolve",
+        "mesh.release",
+        "group.events.publish",
+        "group.pipeline.trigger",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -367,7 +394,10 @@ async fn tools_list_gated_only_when_env_enabled() {
     let (names, tools) = list_names(&cfg, &http).await;
     let mut expected = read_only.clone();
     expected.extend(gated.iter().cloned());
-    assert_eq!(names, expected, "com env 18 tools: {names:?}");
+    assert_eq!(
+        names, expected,
+        "com env 34 tools (8 leitura + 26 gated): {names:?}"
+    );
     for t in &tools {
         let name = t["name"].as_str().expect("name");
         if gated.contains(name) {
@@ -506,4 +536,130 @@ async fn embedded_skill_precedence_dedup_and_traversal_still_guarded() {
     assert_tool_error(&resp, "skill_not_found");
 
     assert_eq!(hub.count(), 0, "skills nao toca o hub: {:?}", hub.seen());
+}
+
+// ---------------------------------------------------------------------------
+// Lote escrita gated (spec/nerv-mcp-write-tools.md): matriz no binario para
+// as familias novas — gate off/sem confirm = zero HTTP, env+confirm = 1 envio.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn new_gated_families_matrix_and_put_release() {
+    let hub = spawn_fake_hub();
+    let tmp = tempfile::tempdir().expect("skills tmp");
+    let cfg = hub.config(tmp.path().to_path_buf());
+    let http = reqwest::Client::new();
+
+    // Gate off: activities.pause com confirm recusa sem tocar o hub.
+    {
+        let _guard = EnvGuard::set(None);
+        assert_eq!(hub.count(), 0);
+        let resp = handle_request(
+            &call_req(
+                1,
+                "activities.pause",
+                json!({"activity": "sync-media", "confirm": true}),
+            ),
+            &cfg,
+            &http,
+        )
+        .await
+        .expect("resposta");
+        assert_tool_error(&resp, "write_actions_disabled");
+        assert_eq!(hub.count(), 0, "gate off nao envia: {:?}", hub.seen());
+    }
+
+    let _guard = EnvGuard::set(Some("1"));
+
+    // Sem confirm: confirm_required, zero HTTP.
+    let resp = handle_request(
+        &call_req(2, "activities.pause", json!({"activity": "sync-media"})),
+        &cfg,
+        &http,
+    )
+    .await
+    .expect("resposta");
+    assert_tool_error(&resp, "confirm_required");
+    assert_eq!(hub.count(), 0, "sem confirm nao envia: {:?}", hub.seen());
+
+    // env+confirm: exatamente 1 POST no path do plano.
+    let resp = handle_request(
+        &call_req(
+            3,
+            "activities.pause",
+            json!({"activity": "sync-media", "confirm": true}),
+        ),
+        &cfg,
+        &http,
+    )
+    .await
+    .expect("resposta");
+    assert_eq!(tab_is_error_false(&resp), true, "{resp}");
+    assert_eq!(tool_text(&resp), json!({"status": "paused"}));
+    assert_eq!(
+        hub.seen(),
+        vec![Recorded {
+            method: "POST".to_string(),
+            path: "/activities/sync-media/pause".to_string(),
+        }]
+    );
+
+    // events.publish dry_run: plano /ingest, zero HTTP novo.
+    let resp = handle_request(
+        &call_req(
+            4,
+            "events.publish",
+            json!({"payload": {"id": 1}, "confirm": true, "dry_run": true}),
+        ),
+        &cfg,
+        &http,
+    )
+    .await
+    .expect("resposta");
+    let plan = tool_text(&resp);
+    assert_eq!(plan["action"], json!("events.publish"), "{plan}");
+    assert_eq!(plan["path"], json!("/ingest"), "{plan}");
+    assert_eq!(hub.count(), 1, "dry_run nao envia: {:?}", hub.seen());
+
+    // mesh.group.wake sem epoch: erro de extracao do binario, zero HTTP novo.
+    let resp = handle_request(
+        &call_req(5, "mesh.group.wake", json!({"confirm": true})),
+        &cfg,
+        &http,
+    )
+    .await
+    .expect("resposta");
+    assert_tool_error(&resp, "invalid_arguments");
+    assert_eq!(hub.count(), 1, "epoch ausente nao envia: {:?}", hub.seen());
+
+    // mesh.release: transporte real honra o PUT do plano, exatamente 1 envio.
+    let resp = handle_request(
+        &call_req(
+            6,
+            "mesh.release",
+            json!({"version": "1.2.3", "confirm": true}),
+        ),
+        &cfg,
+        &http,
+    )
+    .await
+    .expect("resposta");
+    assert_eq!(tab_is_error_false(&resp), true, "{resp}");
+    assert_eq!(
+        tool_text(&resp),
+        json!({"version": "1.2.3", "status": "published"})
+    );
+    let seen = hub.seen();
+    assert_eq!(seen.len(), 2, "release soma exatamente 1 envio: {seen:?}");
+    assert_eq!(
+        seen[1],
+        Recorded {
+            method: "PUT".to_string(),
+            path: "/mesh/release".to_string(),
+        }
+    );
+}
+
+fn tab_is_error_false(resp: &Value) -> bool {
+    resp["result"]["isError"] == json!(false)
 }
