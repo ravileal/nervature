@@ -192,6 +192,7 @@ pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
         mdns: Default::default(),
         nginx: Default::default(),
         nerv_sources: Default::default(),
+        tray: Default::default(),
     };
 
     // EventsConfig::validate() skips reference checks when topics is empty.

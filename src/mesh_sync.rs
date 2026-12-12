@@ -362,6 +362,7 @@ fn manifest_to_events_config(manifest: &mesh::ConfigManifest) -> crate::routes::
         mdns: Default::default(),
         nginx: Default::default(),
         nerv_sources: Default::default(),
+        tray: Default::default(),
     }
 }
 

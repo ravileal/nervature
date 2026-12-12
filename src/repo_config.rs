@@ -194,6 +194,8 @@ pub fn to_events_config(cfg: &RepoConfigFile) -> EventsConfig {
         mdns: cfg.mdns.clone(),
         nginx: cfg.nginx.clone(),
         nerv_sources: cfg.nerv_sources.clone(),
+        // Repo-owned config files do not carry the hub-local tray menu.
+        tray: Default::default(),
     }
 }
 
