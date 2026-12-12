@@ -357,3 +357,97 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: packages/python-legacy/dist/
+
+  publish-macos:
+    name: Publish macOS arm64 binaries
+    needs: [release]
+    if: needs.release.outputs.published == 'true'
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Apply release version
+        run: |
+          n=$(grep -c '^version = ' Cargo.toml)
+          if [ "$n" != "1" ]; then echo "expected exactly 1 '^version = ' line, found $n"; exit 1; fi
+          sed -i '' 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' Cargo.toml
+          grep -m1 '^version = ' Cargo.toml
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Pack tarball and checksum
+        run: |
+          STAGE="$RUNNER_TEMP/nerv-macos-arm64"
+          mkdir -p "$STAGE"
+          cp target/release/nervature target/release/nrv target/release/nerv_mcp "$STAGE/"
+          tar -czf "$RUNNER_TEMP/nerv-macos-arm64.tar.gz" -C "$STAGE" nervature nrv nerv_mcp
+          (cd "$RUNNER_TEMP" && shasum -a 256 nerv-macos-arm64.tar.gz > SHA256SUMS-macos-arm64.txt)
+      - name: Upload binaries to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          gh release upload "v$V" "$RUNNER_TEMP/nerv-macos-arm64.tar.gz" "$RUNNER_TEMP/SHA256SUMS-macos-arm64.txt" --clobber
+
+  bump-homebrew-tap:
+    name: Bump Homebrew tap
+    needs: [release, publish-macos]
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check tap token
+        id: gate
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "TAP_TOKEN not set; skipping tap bump (macOS asset is published in the release)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout tap
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ravileal/homebrew-nervature
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+      - name: Resolve asset checksum
+        if: steps.gate.outputs.skip != 'true'
+        id: sum
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          gh release download "v$V" --repo ravileal/nervature --pattern SHA256SUMS-macos-arm64.txt --dir "$RUNNER_TEMP" --clobber
+          SHA=$(awk '{print $1}' "$RUNNER_TEMP/SHA256SUMS-macos-arm64.txt")
+          if [ -z "$SHA" ]; then echo "empty checksum from release asset"; exit 1; fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Update formula and push tap
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: tap
+        env:
+          V: ${{ steps.sum.outputs.version }}
+          SHA: ${{ steps.sum.outputs.sha }}
+        run: |
+          sed -i "s/^  version \".*\"/  version \"$V\"/" Formula/nervature.rb
+          sed -i "s/^      sha256 \".*\"/      sha256 \"$SHA\"/" Formula/nervature.rb
+          grep -E '^  version|^      sha256' Formula/nervature.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/nervature.rb
+          if git diff --cached --quiet; then
+            echo "tap already at this version/sha; nothing to push"
+          else
+            git commit -m "nervature $V"
+            git push origin HEAD
+          fi
