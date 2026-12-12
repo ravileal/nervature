@@ -214,3 +214,22 @@ Per-stage numbers in channel/`status.md`; README B-mode section gains the captur
 - Task 0 gates everything (allowlist + synthesis decisions are operator-visible in the inventory doc).
 - Tasks 1–2 are hub-side and testable without touching apps; Task 3 is per-app independent; Task 4 proves the composition in isolation before any production stage.
 - The B gateway (VIP mode) remains the fallback at every stage: capture is additive config, rollback per stage is flag-off + route removal.
+
+
+## Task 1b (decisão ii do operador) — hub self-span no `/ingest`
+
+A captura TPROXY não captura o próprio hub; a leg `app -> hub` ficaria invisível
+sob a opção (a). A decisão (ii) adiciona um span do hub, sem loopback HTTP:
+
+- `src/hub_trace.rs`: `parse_traceparent_header` valida W3C (`00`, trace 32 hex
+  minúsculo, parent 16 hex minúsculo, flags 2 hex); inválido/ausente = sem span e
+  sem erro. `record` enfileira em fila limitada (2048) com worker e drop contado
+  (`note_span_dropped`), best-effort.
+- Span: `name=hub.ingest`, `service=nervature-hub`, `parent_span_id` do header,
+  atributos `original_dst=172.23.0.2:8095`, `http.method`, `http.route` e
+  `http.status_code`. Inserção direta no `SpanStore`.
+- O handler `/ingest` chama `record` ao final, com o status real; a resposta nunca
+  depende do span (fail-open).
+- Teste `tests/hub_ingest_span.rs`: POST com `traceparent` grava exatamente 1 span
+  `hub.ingest` com a leg `.2:8095`; sem header ou inválido grava 0; status 202 e
+  corpo inalterados. Suíte completa verde.
