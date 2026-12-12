@@ -341,6 +341,88 @@ async fn reload_disables_an_ephemeral_service_removed_from_the_file() {
     );
 }
 
+#[tokio::test]
+async fn reload_disables_every_ephemeral_service_when_the_file_declares_none() {
+    let (pool, dir) = pool_temporario().await;
+    let path = dir.path().join("events.json");
+    // Two services from the previous file, so "disable all" is not a single-row accident.
+    write_config(
+        &path,
+        r#"{"ephemeral_services":[
+            {"name":"wakeup","namespace":"anime2","containers":["svc"],
+             "target_url":"http://127.0.0.1:3000","gate_port":18084,
+             "idle_after_seconds":60,"wake_timeout_ms":5000},
+            {"name":"outro","namespace":"anime2","containers":["svc2"],
+             "target_url":"http://127.0.0.1:3001","gate_port":18085,
+             "idle_after_seconds":60,"wake_timeout_ms":5000}]}"#,
+    );
+    let manager = Arc::new(EphemeralManager::new(pool.clone(), None));
+    let app = api::router(state(
+        pool.clone(),
+        Some("secret"),
+        path.clone(),
+        None,
+        Some(manager.clone()),
+    ));
+
+    let (status, report) = reload(&app).await;
+    assert_eq!(status, StatusCode::OK, "primeiro reload: {report}");
+    let before = manager.list_status().await;
+    assert_eq!(before.len(), 2, "dois serviços ativos antes: {before:?}");
+    assert!(
+        before.iter().all(|svc| svc.state.as_str() == "idle"),
+        "ambos idle antes: {before:?}"
+    );
+
+    // The new file declares nothing: the reload must disable every service it no longer lists.
+    write_config(&path, "{}");
+    let (status, report) = reload(&app).await;
+    assert_eq!(status, StatusCode::OK, "segundo reload: {report}");
+    assert!(
+        section(&report, "failed").is_empty(),
+        "lista vazia não é falha: {report}"
+    );
+    // The disable is a DB change even though the file declares no topology.
+    assert!(
+        section(&report, "applied").contains(&"db"),
+        "desabilitar em massa é seção db aplicada: {report}"
+    );
+    assert!(
+        !section(&report, "unchanged").contains(&"db"),
+        "db não pode ser unchanged quando desabilitou: {report}"
+    );
+
+    // POSITIVO: both rows are disabled in memory...
+    let after = manager.list_status().await;
+    let states: Vec<(&str, &str)> = after
+        .iter()
+        .map(|svc| (svc.name.as_str(), svc.state.as_str()))
+        .collect();
+    assert!(
+        states.contains(&("wakeup", "disabled")),
+        "wakeup deve ficar disabled: {states:?}"
+    );
+    assert!(
+        states.contains(&("outro", "disabled")),
+        "outro deve ficar disabled: {states:?}"
+    );
+    // NEGATIVO: nothing stays idle/running after the file stopped declaring it.
+    assert!(
+        after
+            .iter()
+            .all(|svc| !matches!(svc.state.as_str(), "idle" | "running" | "starting")),
+        "nenhum serviço pode continuar ativo: {after:?}"
+    );
+
+    // The DB rows follow the same decision (single owner: `EphemeralManager::reconcile`).
+    let rows = db::ephemeral::list_services(&pool).await.expect("rows");
+    assert_eq!(rows.len(), 2, "rows: {rows:?}");
+    assert!(
+        rows.iter().all(|row| row.state == "disabled"),
+        "rows disabled no banco: {rows:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // CLI: fake hub over TCP (report + exit codes + token hygiene)
 // ---------------------------------------------------------------------------
@@ -544,6 +626,36 @@ fn reload_http_error_is_exit_4() {
         stderr(&output)
     );
     assert!(stdout(&output).is_empty(), "nada vai para stdout");
+}
+
+#[test]
+fn reload_connection_failure_is_exit_4() {
+    // Reserve a free port and close it: connecting there is refused, not an HTTP response.
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        listener.local_addr().expect("addr").port()
+    };
+    let base_url = format!("http://127.0.0.1:{port}");
+    let output = Command::new(env!("CARGO_BIN_EXE_nrv"))
+        .env_remove("NERVATURE_TOKEN")
+        .env("NERVATURE_TOKEN", TOKEN)
+        .args(["--base-url", &base_url, "config", "reload"])
+        .output()
+        .expect("executar nrv");
+
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "rede morta é exit 4: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("network error"),
+        "stderr deve citar o erro de rede: {}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).is_empty(), "nada vai para stdout");
+    assert_no_token_leak(&output);
 }
 
 #[test]

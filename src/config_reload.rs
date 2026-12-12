@@ -117,9 +117,23 @@ where
     // Reconcile runs after the apply (the manager upserts the same rows with its runtime state)
     // and a failure is reported on the same `db` section, exactly once.
     if let Some(ephemeral) = state.ephemeral.as_ref() {
-        if let Err(err) = ephemeral.reconcile(&config.ephemeral_services).await {
-            tracing::warn!(error = %err, "ephemeral reconcile on config reload failed");
-            mark_failed(&mut report, "db");
+        match ephemeral
+            .reconcile_replacing(&config.ephemeral_services)
+            .await
+        {
+            Ok(disabled) if disabled > 0 => {
+                // Services left the file: the in-memory/DB state changed even when the file
+                // declared no topology at all, so `db` is an applied section.
+                report.unchanged.retain(|item| item != "db");
+                if !report.applied.iter().any(|item| item == "db") {
+                    report.applied.push("db".to_string());
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "ephemeral reconcile on config reload failed");
+                mark_failed(&mut report, "db");
+            }
         }
     }
 

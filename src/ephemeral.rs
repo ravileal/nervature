@@ -130,6 +130,25 @@ impl EphemeralManager {
     }
 
     pub async fn reconcile(&self, configs: &[EphemeralServiceConfig]) -> Result<()> {
+        // Boot: an empty list means "this file does not manage ephemeral", not "disable all".
+        // The reload path uses `reconcile_replacing`, where the file is the complete truth.
+        self.reconcile_with(configs, !configs.is_empty())
+            .await
+            .map(|_| ())
+    }
+
+    /// Reload variant: `configs` is the complete desired set, so an empty list disables every
+    /// service that was active. The boot guard (empty = section absent) must not apply here.
+    /// Returns how many services transitioned to `disabled`.
+    pub async fn reconcile_replacing(&self, configs: &[EphemeralServiceConfig]) -> Result<usize> {
+        self.reconcile_with(configs, true).await
+    }
+
+    async fn reconcile_with(
+        &self,
+        configs: &[EphemeralServiceConfig],
+        disable_missing: bool,
+    ) -> Result<usize> {
         let mut map = self.inner.services.lock().await;
         let mut seen = std::collections::HashSet::new();
         for cfg in configs {
@@ -162,19 +181,23 @@ impl EphemeralManager {
                 );
             }
         }
-        // disable removed only when config explicitly declares ephemeral services
-        if !configs.is_empty() {
+        if disable_missing {
+            let mut disabled = 0usize;
             let names: Vec<String> = map.keys().cloned().collect();
             for name in names {
                 if !seen.contains(&name) {
                     if let Some(rt) = map.get_mut(&name) {
-                        rt.state = EphemeralState::Disabled;
+                        if rt.state != EphemeralState::Disabled {
+                            rt.state = EphemeralState::Disabled;
+                            disabled += 1;
+                        }
                     }
                     let _ = db::ephemeral::mark_disabled(&self.inner.pool, &name).await;
                 }
             }
+            return Ok(disabled);
         }
-        Ok(())
+        Ok(0)
     }
 
     pub async fn list_status(&self) -> Vec<EphemeralStatus> {

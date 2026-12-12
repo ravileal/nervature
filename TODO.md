@@ -6,6 +6,7 @@ CFG-T5. [done] Task 5 do plano `docs/superpowers/plans/2026-12-12-config-reload.
    - [x] Step 3: `AppState.routes` trocado no fim do reload (report `applied`/`unchanged`), `EphemeralManager::reconcile` na seção `db` e `nrv config reload` com `NERVATURE_TOKEN`/`--token`.
    - [x] Step 4: GREEN focal 11/0; focados 83/0 (`nerv_api` 40, `nrv_update` 6, `config_reload*` 26); suíte completa serial EXIT=0, 1094/0 em 99 blocos.
    - [x] Step 5: `git diff --check` EXIT=0, fmt check 0 e commit com paths explícitos (sem push/merge/deploy).
+   - [x] Fix round 1 (reviewer): `reconcile_replacing` desabilita TODOS os ephemeral quando a lista fica vazia (guarda de boot não se aplica ao reload; ruling do gestor); teste com dois serviços cobre positivo (disabled) e negativo (nenhum idle/running), e o report promove `db` a applied. Exit 4 de erro de rede pinado com porta fechada. RED 12/1 → GREEN 13/0; focados 89/0; suíte serial 1096/0 (primeira execução falhou só no flake pré-existente `agent_chat_binary_flags`, verde isolado e na segunda).
    - BAN-LIST: push/merge/deploy, migration, token em query/log/stdout, subagents.
 
 # Frente trace hub work span (branch `feat/trace-hub-work-span`, base `c9c4277`)
