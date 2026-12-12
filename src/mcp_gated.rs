@@ -68,6 +68,22 @@ pub enum GatedAction {
     /// `POST /nginx/apply` — the only HTTP surface that reaches a docker
     /// recreate (inside the nginx plugin, host-docker mode only).
     NginxApply { peer: Option<String> },
+    /// `POST /activities/{id_or_slug}/run` (manual fire, no body).
+    ActivityRun { activity: String },
+    /// `POST /activities/{id_or_slug}/pause` (no body).
+    ActivityPause { activity: String },
+    /// `POST /activities/{id_or_slug}/resume` (no body; finished -> hub 400).
+    ActivityResume { activity: String },
+    /// `POST /deliveries/{id}/retry` (no body).
+    DeliveryRetry { delivery_id: i64 },
+    /// `POST /deliveries/retry-falhas?confirmar=1&limite=&subscriber=&topic=`
+    /// (the hub itself only executes with `confirmar=1`; the plan always
+    /// carries it so the MCP gate is the single confirmation layer).
+    DeliveryRetryFailed {
+        subscriber: Option<String>,
+        topic: Option<String>,
+        limite: Option<i64>,
+    },
 }
 
 impl GatedAction {
@@ -84,6 +100,11 @@ impl GatedAction {
             Self::ConfigSyncGithub { .. } => "config.sync_github",
             Self::ExecutorRun { .. } => "executor.run",
             Self::NginxApply { .. } => "docker.nginx_apply",
+            Self::ActivityRun { .. } => "activities.run",
+            Self::ActivityPause { .. } => "activities.pause",
+            Self::ActivityResume { .. } => "activities.resume",
+            Self::DeliveryRetry { .. } => "deliveries.retry",
+            Self::DeliveryRetryFailed { .. } => "deliveries.retry_failed",
         }
     }
 }
@@ -260,6 +281,39 @@ fn require_slug(slug: &str) -> Result<(), GateError> {
     }
 }
 
+/// One safe path segment (activity id-or-slug, node id, topic, namespace):
+/// non-empty, never `.`/`..`, and only `[A-Za-z0-9._-]` — nothing that needs
+/// encoding or could change the path structure reaches the hub.
+fn require_segment(field: &str, value: &str) -> Result<(), GateError> {
+    let ok = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "invalid {field} {value:?}: use one segment of [A-Za-z0-9._-]"
+        )))
+    }
+}
+
+/// RFC 3986 unreserved percent-encoding for query values.
+fn query_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 fn require_non_empty(field: &str, value: &str) -> Result<(), GateError> {
     if value.trim().is_empty() {
         Err(invalid(format!("{field} is required")))
@@ -400,6 +454,65 @@ pub fn plan(action: &GatedAction) -> Result<PlannedRequest, GateError> {
                 None => json!({}),
             };
             Ok(planned("POST", "/nginx/apply".to_string(), body))
+        }
+        GatedAction::ActivityRun { activity } => {
+            require_segment("activity", activity)?;
+            Ok(planned(
+                "POST",
+                format!("/activities/{activity}/run"),
+                json!({}),
+            ))
+        }
+        GatedAction::ActivityPause { activity } => {
+            require_segment("activity", activity)?;
+            Ok(planned(
+                "POST",
+                format!("/activities/{activity}/pause"),
+                json!({}),
+            ))
+        }
+        GatedAction::ActivityResume { activity } => {
+            require_segment("activity", activity)?;
+            Ok(planned(
+                "POST",
+                format!("/activities/{activity}/resume"),
+                json!({}),
+            ))
+        }
+        GatedAction::DeliveryRetry { delivery_id } => {
+            if *delivery_id <= 0 {
+                return Err(invalid("delivery_id must be positive"));
+            }
+            Ok(planned(
+                "POST",
+                format!("/deliveries/{delivery_id}/retry"),
+                json!({}),
+            ))
+        }
+        GatedAction::DeliveryRetryFailed {
+            subscriber,
+            topic,
+            limite,
+        } => {
+            if let Some(s) = subscriber {
+                require_non_empty("subscriber", s)?;
+            }
+            if let Some(t) = topic {
+                require_non_empty("topic", t)?;
+            }
+            let limite = match limite {
+                Some(n) if *n >= 1 => *n,
+                Some(_) => return Err(invalid("limite must be >= 1")),
+                None => 100,
+            };
+            let mut path = format!("/deliveries/retry-falhas?confirmar=1&limite={limite}");
+            if let Some(s) = subscriber {
+                path.push_str(&format!("&subscriber={}", query_encode(s)));
+            }
+            if let Some(t) = topic {
+                path.push_str(&format!("&topic={}", query_encode(t)));
+            }
+            Ok(planned("POST", path, json!({})))
         }
     }
 }

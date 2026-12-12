@@ -910,3 +910,16 @@ Spec: `spec/nerv-mcp-integration.md`. Branch `feat/nerv-mcp-integration`, worktr
 - [done] Step 3: GREEN do wiring em `src/mcp_hub.rs` (`gated_call` unico via `mcp_gated::execute` + 10 arms sem validacao duplicada, extracao `run_id`/`timeout_ms` no binario, `tools/list` gated so com `NERV_MCP_ENABLE_WRITE_ACTIONS=1`, instrucoes do `initialize` atualizadas, `skills.get` embutido com precedencia e `skills.list` composta com campo aditivo `embedded_skills`) + cabeca do binario e expectativa composta em `tests/mcp_hub.rs`. Focados: `mcp_gated` 9/0, `mcp_hub` 12/0, `mcp_hub_skill` 4/0, `mcp_integration` 5/0 (EXIT=0, log `/tmp/opencode/mcp-int-focused.log`).
 - [done] Step 4: suite completa 1 passada `cargo test --no-fail-fast` -> EXIT=0, 1057 passed / 0 failed em 94 blocos `test result: ok` (log `/tmp/opencode/mcp-int-full.log`); `rustfmt --check` nos paths tocados EXIT=0; `git diff --check` EXIT=0; grep de segredo no diff sem match. Commits locais: merges `a23421b` (P2) e `ef3060e` (hub-skill) + wiring neste commit, paths explicitos, sem push/merge em develop.
 - [pending] Step 5: contrato ao manager pelo canal (branch, commits, conflitos, comandos com resultados, arquivos, pendencias incl. reviewer separado a despachar e reviewer da F2 apos este contrato); sem push/merge em develop.
+
+---
+
+# Nerv MCP — lote escrita gated, 16 novas actions (executor-1-nerv-mcp2, Frente escrita, run nerv-mcp2)
+
+Spec: `spec/nerv-mcp-write-tools.md`. Branch `feat/nerv-mcp-write-tools`, worktree `~/projects/.worktrees/nervature-mcp-write-tools`, base develop `f89c0ca`. Sem push/merge em develop ate ok final do operador.
+
+- [done] Step 0: auditoria handler por handler das 17 candidatas — 16 com rota real (incl. PUT `/mesh/release`); `mesh.rollout` BLOQUEADO sem rota de escrita (GET-only), documentado no spec. Baseline: 18 tools gate on / 8 gate off.
+- [done] Step 1 (familia activities+deliveries): RED EXIT=101 (variants ausentes, log `/tmp/opencode/mcp-write-red1.log`) -> GREEN `cargo test --test mcp_gated` 12 passed / 0 failed EXIT=0 (log `/tmp/opencode/mcp-write-green1.log`): actions `activities.run/pause/resume`, `deliveries.retry`, `deliveries.retry_failed` (path com `confirmar=1` + limite/filtros) com matriz gate off/sem confirm/env+confirm pinada.
+- [in progress] Step 2 (familia eventos): `events.publish` + `group.events.publish` (plan+testes+commit).
+- [pending] Step 3 (familia mesh): sync, group promote/wake/sleep/heartbeat, namespaces propose/resolve, release PUT + transporte honrando o metodo do plano (plan+testes+commit).
+- [pending] Step 4 (familia group pipeline): `group.pipeline.trigger` (plan+testes+commit).
+- [pending] Step 5 (wiring): arms em `call_tool` + entradas em `tools_list` (gate on 34 tools), testes de integracao (matriz no binario, zero HTTP nas recusas), suite completa 1x, fmt/diff-check, contrato ao manager.

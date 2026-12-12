@@ -380,3 +380,160 @@ async fn falha_de_transporte_vira_erro_explicito() {
     }
     assert_eq!(fake.recorded().len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Lote escrita (spec/nerv-mcp-write-tools.md) — familia activities+deliveries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plano_activities_deliveries_bate_com_o_hub() {
+    let cases: Vec<(GatedAction, &str, &str, &str, Value)> = vec![
+        (
+            GatedAction::ActivityRun {
+                activity: "sync-media".to_string(),
+            },
+            "activities.run",
+            "POST",
+            "/activities/sync-media/run",
+            json!({}),
+        ),
+        (
+            GatedAction::ActivityPause {
+                activity: "42".to_string(),
+            },
+            "activities.pause",
+            "POST",
+            "/activities/42/pause",
+            json!({}),
+        ),
+        (
+            GatedAction::ActivityResume {
+                activity: "sync-media".to_string(),
+            },
+            "activities.resume",
+            "POST",
+            "/activities/sync-media/resume",
+            json!({}),
+        ),
+        (
+            GatedAction::DeliveryRetry { delivery_id: 7 },
+            "deliveries.retry",
+            "POST",
+            "/deliveries/7/retry",
+            json!({}),
+        ),
+        (
+            GatedAction::DeliveryRetryFailed {
+                subscriber: Some("imob".to_string()),
+                topic: Some("anime.torrent".to_string()),
+                limite: Some(50),
+            },
+            "deliveries.retry_failed",
+            "POST",
+            "/deliveries/retry-falhas?confirmar=1&limite=50&subscriber=imob&topic=anime.torrent",
+            json!({}),
+        ),
+        (
+            GatedAction::DeliveryRetryFailed {
+                subscriber: None,
+                topic: None,
+                limite: None,
+            },
+            "deliveries.retry_failed",
+            "POST",
+            "/deliveries/retry-falhas?confirmar=1&limite=100",
+            json!({}),
+        ),
+    ];
+
+    for (action, name, method, path, body) in cases {
+        let planned = plan(&action).unwrap_or_else(|e| panic!("{name} deveria planejar: {e}"));
+        assert_eq!(planned.action, name, "nome da acao");
+        assert_eq!(planned.method, method, "metodo de {name}");
+        assert_eq!(planned.path, path, "path de {name}");
+        assert_eq!(planned.body, body, "body de {name}");
+    }
+}
+
+#[tokio::test]
+async fn validacao_activities_deliveries_rejeita_sem_envio() {
+    let invalid: Vec<GatedAction> = vec![
+        GatedAction::ActivityRun {
+            activity: String::new(),
+        },
+        GatedAction::ActivityPause {
+            activity: "a/b".to_string(),
+        },
+        GatedAction::ActivityResume {
+            activity: "a b".to_string(),
+        },
+        GatedAction::ActivityRun {
+            activity: "..".to_string(),
+        },
+        GatedAction::DeliveryRetry { delivery_id: 0 },
+        GatedAction::DeliveryRetry { delivery_id: -3 },
+        GatedAction::DeliveryRetryFailed {
+            subscriber: Some("  ".to_string()),
+            topic: None,
+            limite: None,
+        },
+        GatedAction::DeliveryRetryFailed {
+            subscriber: None,
+            topic: None,
+            limite: Some(0),
+        },
+    ];
+
+    for action in invalid {
+        let fake = FakeTransport::ok();
+        let result = execute(&policy(true), &fake, call(action.clone(), true, false)).await;
+        match result {
+            Err(GateError::InvalidArgument(_)) => {}
+            other => panic!("{action:?}: esperava InvalidArgument, veio {other:?}"),
+        }
+        assert_eq!(
+            fake.recorded().len(),
+            0,
+            "{action:?} nao pode gerar requisicao"
+        );
+    }
+}
+
+#[tokio::test]
+async fn activities_pause_gate_off_recusa_e_env_confirm_executa_uma_vez() {
+    let pause = || GatedAction::ActivityPause {
+        activity: "sync-media".to_string(),
+    };
+
+    // Sem env: recusa explicita, zero envios.
+    let fake = FakeTransport::ok();
+    let result = execute(&policy(false), &fake, call(pause(), true, false)).await;
+    match result {
+        Err(GateError::WriteActionsDisabled) => {}
+        other => panic!("esperava WriteActionsDisabled, veio {other:?}"),
+    }
+    assert_eq!(fake.recorded().len(), 0);
+
+    // Sem confirm: recusa explicita, zero envios.
+    let fake = FakeTransport::ok();
+    let result = execute(&policy(true), &fake, call(pause(), false, false)).await;
+    match result {
+        Err(GateError::ConfirmRequired) => {}
+        other => panic!("esperava ConfirmRequired, veio {other:?}"),
+    }
+    assert_eq!(fake.recorded().len(), 0);
+
+    // env+confirm: exatamente 1 envio no path exato.
+    let fake = FakeTransport::ok();
+    let result = execute(&policy(true), &fake, call(pause(), true, false)).await;
+    match result {
+        Ok(GatedOutcome::Executed { .. }) => {}
+        other => panic!("esperava Executed, veio {other:?}"),
+    }
+    let recorded = fake.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].action, "activities.pause");
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].path, "/activities/sync-media/pause");
+    assert_eq!(recorded[0].body, json!({}));
+}
