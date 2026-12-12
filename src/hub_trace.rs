@@ -5,19 +5,12 @@
 //! `hub.ingest` quando o ingest chega com um `traceparent` W3C valido; sem header
 //! ou header invalido nada e' escrito e nada e' logado como erro.
 
-use crate::spanstore::{self, SpanRow, SpanStore};
-use std::sync::OnceLock;
+use crate::spanstore::{SpanRow, SpanStore};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
 
 pub const HUB_SERVICE: &str = "nervature-hub";
 pub const HUB_SPAN_NAME: &str = "hub.ingest";
 pub const HUB_ORIGINAL_DST: &str = "172.23.0.2:8095";
-pub const QUEUE_CAPACITY: usize = 2048;
-
-/// A fila carrega o store junto da linha: um processo pode ter mais de um banco
-/// (testes em paralelo), e o worker global grava cada span no store de origem.
-static TX: OnceLock<mpsc::Sender<(SpanStore, SpanRow)>> = OnceLock::new();
 
 /// Valida o valor do header `traceparent` (W3C): versao `00`, trace id 32 hex
 /// minusculo, parent id 16 hex minusculo, flags 2 hex. Invalido = None.
@@ -45,27 +38,20 @@ fn now_ns() -> i64 {
     }
 }
 
-/// Enfileira o span do hub sem bloquear o ingest. Fila cheia = drop contado,
-/// como no gateway; a resposta do ingest nunca depende disto (fail-open).
+/// Grava o span do hub sem bloquear o ingest: cada chamada agenda a escrita no
+/// runtime ativo. Um worker global com `OnceLock` prendia a gravação ao runtime
+/// do primeiro chamador — ao terminar esse runtime, os spans seguintes nunca
+/// eram gravados. A resposta do ingest nunca depende disto (fail-open).
 pub fn record(store: SpanStore, traceparent: Option<&str>, method: &str, route: &str, status: u16) {
     let Some((trace_id, parent_id)) = traceparent.and_then(parse_traceparent_header) else {
         return;
     };
     let row = span_row(trace_id, parent_id, method, route, status);
-    let tx = TX.get_or_init(|| {
-        let (tx, mut rx) = mpsc::channel::<(SpanStore, SpanRow)>(QUEUE_CAPACITY);
-        tokio::spawn(async move {
-            while let Some((store, row)) = rx.recv().await {
-                if let Err(error) = store.insert_batch(vec![row]).await {
-                    tracing::warn!(error = %error, "hub work span insert error");
-                }
-            }
-        });
-        tx
+    tokio::spawn(async move {
+        if let Err(error) = store.insert_batch(vec![row]).await {
+            tracing::warn!(error = %error, "hub work span insert error");
+        }
     });
-    if tx.try_send((store, row)).is_err() {
-        spanstore::note_span_dropped();
-    }
 }
 
 fn span_row(trace_id: String, parent_id: String, method: &str, route: &str, status: u16) -> SpanRow {
