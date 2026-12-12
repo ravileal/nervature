@@ -49,14 +49,20 @@ fn serve_by_exact_name_returns_factual_hub_context() {
     }
     // factual anchors: the only nrv chat subcommands, with cursor + token var
     for anchor in [
-        "nrv chat announce",
-        "nrv chat send",
-        "nrv chat wait",
+        "nrv chat announce|send|wait",
         "--since",
-        "--token \"$TOK\"",
+        "--token",
         "status.md",
     ] {
         assert!(content.contains(anchor), "missing anchor {anchor:?}");
+    }
+    // use-case shape: the skill is organized by cases, not reference sections
+    for anchor in [
+        "Case: run a pipeline now",
+        "Case: read one request end to end",
+        "Case: coordinate a multi-agent run",
+    ] {
+        assert!(content.contains(anchor), "missing use-case anchor {anchor:?}");
     }
     // factual anchors: prohibitions the skill must state explicitly
     for anchor in [
