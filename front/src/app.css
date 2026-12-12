@@ -406,6 +406,149 @@ body {
   padding: 0 12px 10px;
 }
 
+/* ---- spans por trace_id (waterfall/flame) ---- */
+
+.hub-span-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--ui-border);
+}
+
+.hub-span-input {
+  flex: 1 1 230px;
+  min-width: 180px;
+  background: var(--ui-bg);
+  color: var(--ui-text);
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  padding: 5px 9px;
+  font: inherit;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.hub-span-go,
+.hub-span-tab {
+  background: transparent;
+  color: var(--ui-text-3);
+  border: 1px solid var(--ui-border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.hub-span-tab-on {
+  color: var(--ui-text);
+  border-color: var(--ui-blue);
+}
+
+.hub-span-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.hub-span-list {
+  padding: 6px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hub-span-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.hub-span-row:hover {
+  background: var(--ui-bg);
+}
+
+.hub-span-row-sel {
+  background: var(--ui-bg);
+  box-shadow: inset 2px 0 0 var(--ui-blue);
+}
+
+.hub-span-label {
+  flex: 0 0 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.hub-span-track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 12px;
+}
+
+.hub-span-bar {
+  position: absolute;
+  top: 2px;
+  height: 8px;
+  border-radius: 3px;
+  background: var(--ui-blue);
+  opacity: 0.85;
+}
+
+.hub-span-bar-bad {
+  background: var(--ui-red);
+}
+
+.hub-span-tick {
+  position: absolute;
+  top: 1px;
+  width: 2px;
+  height: 10px;
+  background: var(--ui-amber);
+  border-radius: 1px;
+}
+
+.hub-span-dur {
+  flex: 0 0 64px;
+  text-align: right;
+  color: var(--ui-text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.hub-span-detail {
+  border-top: 1px solid var(--ui-border);
+  padding: 8px 12px 10px;
+  font-size: 12px;
+}
+
+.hub-span-detail-head {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  color: var(--ui-text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.hub-span-attrs {
+  margin-top: 6px;
+  color: var(--ui-text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+
 
 /* ---- pipelines ---- */
 

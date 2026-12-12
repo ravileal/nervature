@@ -12,6 +12,7 @@ import PipelinesView from './components/PipelinesView';
 import Schedules from './components/Schedules';
 import SequenceView from './components/SequenceView';
 import Shell from './components/Shell';
+import SpanTraceView from './components/SpanTraceView';
 import TraceView from './components/TraceView';
 import { isView } from './views';
 import type { View } from './views';
@@ -417,6 +418,7 @@ export default function App() {
           error={traceError}
           onAnchor={setAnchorKey}
         />
+        <SpanTraceView />
         <FooterNote>
           each particle is one event received · probes run from inside the docker network ·
           auto-refresh 10s

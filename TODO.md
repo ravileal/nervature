@@ -815,3 +815,11 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - [done] R27.2: build `hub-executor:trace-0d2d9fe` + validar entrypoint e `iproute2`
 - [done] R27.3: prova em netns de duas redes (media em eth1) de `_inject_peer_routes` e da derivacao do `route get`
 - [done] R27.4: plano de prova E2E curto (evento, legs e leitura do wide) + rollback via `.env`
+
+## F1 — tela de spans: waterfall + flame por trace_id (executor-2)
+
+- [done] F1.1: logica pura de layout (validacao, waterfall, arvore flame, cap) com testes RED/GREEN
+- [done] F1.2: api.ts (fetch spans/wide com token) + componente SpanTraceView (abas, estados, clique detalhe) + CSS
+- [done] F1.3: montar no App apos o TraceView; typecheck + vitest + build verdes
+- [done] F1.4: screenshots (waterfall, flame, vazio, invalido/erro) em /tmp/opencode/trace-front/
+- [done] F1.5: commit local com paths explicitos (sem push/merge) e relatorio ao manager
