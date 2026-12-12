@@ -21,6 +21,7 @@ pub mod hub_trace;
 pub mod ingest;
 pub mod mcp_gated;
 pub mod mcp_hub;
+pub mod mcp_hub_skill;
 pub mod mdns;
 pub mod mesh;
 pub mod mesh_group;
