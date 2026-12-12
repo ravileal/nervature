@@ -164,3 +164,211 @@ async fn ingest_com_traceparent_grava_span_do_hub_e_resposta_nao_muda() {
     assert!(!row.attributes_json.contains("token"), "atributo vazou token");
     assert_eq!(json!({"count": rows.len()})["count"], 1);
 }
+
+
+// ---------------------------------------------------------------------------------------------
+// T3 — POSTs de trabalho (/run e /activities*) emitem o span do hub; GETs ficam de fora.
+// ---------------------------------------------------------------------------------------------
+
+fn post_json_uri(
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+    traceparent: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    if let Some(value) = traceparent {
+        builder = builder.header("traceparent", value);
+    }
+    builder
+        .body(Body::from(body.unwrap_or("").to_string()))
+        .expect("request")
+}
+
+async fn call(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<&str>,
+    traceparent: Option<&str>,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(post_json_uri(method, uri, body, traceparent))
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Um trace id novo a cada request: cada leg de trabalho tem o seu.
+fn trace_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn traceparent_for(trace: &str) -> String {
+    format!("00-{trace}-00f067aa0ba902b7-01")
+}
+
+async fn wait_trace(store: &SpanStore, trace: &str) -> Vec<nervature::spanstore::SpanRow> {
+    for _ in 0..100 {
+        let rows = store.by_trace_id(trace).await.expect("by trace");
+        if !rows.is_empty() {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Vec::new()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn posts_de_trabalho_gravam_span_e_gets_nao() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = db::init(dir.path().join("hub_work_span.db").to_str().unwrap())
+        .await
+        .expect("pool");
+    db::create_topic(&pool, "media.imported", None)
+        .await
+        .expect("topic");
+    db::create_topic(&pool, "not.classified", None)
+        .await
+        .expect("topic default");
+    db::create_topic(&pool, "anime.scan", None)
+        .await
+        .expect("topic activities");
+    let store = SpanStore::new(pool.clone());
+    let app = router(state(pool.clone()));
+
+    // ANTES: sem header, os POSTs de trabalho nao gravam span e a resposta nao muda.
+    let (status_run_sem, body_sem) = call(&app, "POST", "/run", Some("{}"), None).await;
+    assert_eq!(status_run_sem, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = call(&app, "POST", "/activities", Some("{}"), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/activities/nao-existe/pause",
+        Some("{}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(count_spans(&pool).await, 0, "sem header gravou span");
+
+    // DURANTE: POST /run com traceparent -> 1 span com rota e status reais.
+    let trace_run = trace_id();
+    let (status_run, body_com) = call(
+        &app,
+        "POST",
+        "/run",
+        Some("{}"),
+        Some(&traceparent_for(&trace_run)),
+    )
+    .await;
+    assert_eq!(status_run, status_run_sem, "status do /run mudou");
+    assert_eq!(status_run, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_com, body_sem, "resposta do /run mudou com o header");
+    let rows = wait_trace(&store, &trace_run).await;
+    assert_eq!(rows.len(), 1, "esperado 1 span do /run, veio {}", rows.len());
+    assert_eq!(rows[0].service, "nervature-hub");
+    assert_eq!(rows[0].name, "hub.ingest");
+    assert_eq!(rows[0].parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
+    let attrs: Value = serde_json::from_str(&rows[0].attributes_json).expect("attrs");
+    assert_eq!(attrs["original_dst"], "172.23.0.2:8095");
+    assert_eq!(attrs["http.method"], "POST");
+    assert_eq!(attrs["http.route"], "/run");
+    assert_eq!(attrs["http.status_code"], 503);
+    assert!(!rows[0].attributes_json.contains("token"), "vazou token");
+
+    // POST /activities valido com traceparent -> 1 span 201.
+    let trace_create = trace_id();
+    let activity = json!({
+        "name": "T3 scan",
+        "topic": "anime.scan",
+        "payload": {"scope": "all"},
+        "schedule": {"kind": "interval", "interval_minutes": 30}
+    });
+    let (status_create, body) = call(
+        &app,
+        "POST",
+        "/activities",
+        Some(&activity.to_string()),
+        Some(&traceparent_for(&trace_create)),
+    )
+    .await;
+    assert_eq!(status_create, StatusCode::CREATED, "body: {body}");
+    let rows = wait_trace(&store, &trace_create).await;
+    assert_eq!(rows.len(), 1, "esperado 1 span do create");
+    let attrs: Value = serde_json::from_str(&rows[0].attributes_json).expect("attrs");
+    assert_eq!(attrs["http.route"], "/activities");
+    assert_eq!(attrs["http.status_code"], 201);
+
+    // POST /activities/:id/{run,pause,resume} com traceparent -> 1 span cada, status real.
+    for action in ["run", "pause", "resume"] {
+        let trace = trace_id();
+        let uri = format!("/activities/42/{action}");
+        let (status, _) = call(&app, "POST", &uri, Some("{}"), Some(&traceparent_for(&trace))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "rota {uri}");
+        let rows = wait_trace(&store, &trace).await;
+        assert_eq!(rows.len(), 1, "esperado 1 span de {uri}");
+        let attrs: Value = serde_json::from_str(&rows[0].attributes_json).expect("attrs");
+        assert_eq!(attrs["http.method"], "POST");
+        assert_eq!(attrs["http.route"], uri);
+        assert_eq!(attrs["http.status_code"], 404);
+        assert_eq!(attrs["original_dst"], "172.23.0.2:8095");
+    }
+
+    // Negativo: traceparent invalido em POST nao grava nada e nao muda a resposta.
+    let spans_antes = count_spans(&pool).await;
+    let (status_bad, _) = call(
+        &app,
+        "POST",
+        "/activities",
+        Some("{}"),
+        Some("01-NOT-A-TRACEPARENT"),
+    )
+    .await;
+    assert_eq!(status_bad, StatusCode::BAD_REQUEST, "validacao segue igual");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        count_spans(&pool).await,
+        spans_antes,
+        "traceparent invalido gravou span"
+    );
+
+    // GETs ficam de fora, mesmo com header: /health e a listagem de atividades.
+    let trace_health = trace_id();
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/health",
+        None,
+        Some(&traceparent_for(&trace_health)),
+    )
+    .await;
+    assert!(status.is_success() || status.is_server_error(), "health: {status}");
+    assert!(
+        store.by_trace_id(&trace_health).await.expect("by trace").is_empty(),
+        "GET /health gravou span"
+    );
+    let trace_list = trace_id();
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/activities",
+        None,
+        Some(&traceparent_for(&trace_list)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        store.by_trace_id(&trace_list).await.expect("by trace").is_empty(),
+        "GET /activities gravou span"
+    );
+}

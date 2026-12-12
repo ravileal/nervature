@@ -233,3 +233,22 @@ sob a opção (a). A decisão (ii) adiciona um span do hub, sem loopback HTTP:
 - Teste `tests/hub_ingest_span.rs`: POST com `traceparent` grava exatamente 1 span
   `hub.ingest` com a leg `.2:8095`; sem header ou inválido grava 0; status 202 e
   corpo inalterados. Suíte completa verde.
+
+
+## Task 1c (opção a do operador) — span do hub nos POSTs de trabalho
+
+O `/health` do tracker não serve de prova: poll frequente não vira span. A leg
+`app -> hub` dos POSTs de trabalho ganha span, com o mesmo contrato do `/ingest`:
+
+- `hub_span_layer` em `src/api.rs`: só `POST`; `traceparent` W3C válido vira
+  `hub.ingest` (`service=nervature-hub`, `original_dst=172.23.0.2:8095`,
+  `http.method`, `http.route`, `http.status_code` reais). GETs, inclusive
+  `/health` e listagens, não geram span. Fail-open.
+- Rotas: `POST /run` e o router de `/activities` (`create`, `run`, `pause`,
+  `resume`). Nós que fazem proxy para o líder não gravam, para não duplicar.
+- Fila limitada (2048) e drop contado como no T2; cada mensagem carrega o
+  `SpanStore` de origem, o que isola bancos diferentes em testes paralelos.
+- Teste em `tests/hub_ingest_span.rs`: `/run` 503 grava 1 span `/run`; create 201
+  e `run/pause/resume` 404 gravam 1 span com a rota e o status reais; `GET
+  /health` e `GET /activities` com header não gravam; header inválido não grava;
+  respostas inalteradas. Suíte completa verde.
