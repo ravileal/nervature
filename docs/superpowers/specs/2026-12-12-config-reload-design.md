@@ -49,6 +49,15 @@ O operador quer trocar declarações do hub — em especial nomes/IPs mDNS — s
 - **Relatório:** `{"applied":[...],"unchanged":[...],"failed":[...],"requires_restart":["mesh","token","dashboard"]}`.
 - **Testes:** RED antes de cada mudança; unit de validação/ordem/reconciliação; integração com hub fake; teste de troca de nome mDNS sem restart (contagem de `spawn_count`), troca de allowlist sem restart, config inválida sem mutação; suíte completa.
 
+## Decisões do gestor (builder check, 2026-12-12)
+
+- **mDNS em runtime (aprovado pelo operador):** se `enabled` mudar no arquivo, o reload cria ou retira o `MdnsManager` e arbitra com as flags legadas (`--mdns-backend`/`--mdns-name`): enquanto as flags legadas estiverem ativas, o publisher gerenciado não assume. Ao desligar, `withdraw()` e o legado volta a ser o dono se estiver configurado. Custo: criação de manager em runtime e testes de ownership — aceito para que qualquer mudança de mDNS, inclusive habilitar, fique sem restart.
+- **Auth:** `/config/reload` usa o guard **fail-closed** de `/nginx/*` (401 com token vazio), não o `require_mesh_token` permissivo de `/ingest`. Um hub padrão nunca expõe sem auth uma rota que reescreve DB e nginx.
+- **Nginx:** aplicar **só se o bloco `nginx` mudou** em relação à config anterior (comparar valor), para não derrubar o container a cada reload de mDNS. `NginxRuntime.config` passa a ser atualizável (`RwLock`) para `/nginx/status` e `/nginx/plan` refletirem o arquivo novo. Mudanças em `mode`, `render.stack` ou `host_mode` são `requires_restart` (vêm de CLI/Docker no boot); bloco `nginx` ausente também é `requires_restart` (o runtime foi construído como host-docker).
+- **Ephemeral:** o reload chama `EphemeralManager::reconcile` depois de `provision::aplicar`, senão serviço novo não ganha gate e removido continua ativo em memória. Faz parte da seção `db`.
+- **Validação:** antes de qualquer mutação, rodar `aplicar(dry_run=true)` além de `validate()`, porque `validate()` não pega slug duplicado nem `outputs` inválidos contra o DB e `aplicar` já teria criado topics. Config inválida = 400 e nenhuma escrita.
+- **Falha parcial:** continuar pelas seções seguintes (best-effort) e responder 200 com `failed` preenchido; o CLI imprime o relatório e usa exit 5 quando `failed` não está vazio (exit 4 continua sendo erro de rede/HTTP).
+
 ## Deixado ao builder
 
 - Nome exato do método de reconciliação e se o lock de `routes` é `RwLock` ou `ArcSwap` (preferência: `RwLock`, sem dependência nova).
