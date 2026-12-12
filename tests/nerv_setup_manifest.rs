@@ -1,9 +1,10 @@
 //! Versioned `media-stack/nerv.setup.json` (Task 6): one declarative `setup-apply` pipeline that
-//! renders the stack configs and delegates the restart to the existing helper. It is validated by
+//! provisions the stack from the declared inputs, renders the stack configs (sync) and delegates
+//! the restart to the existing helper, then verifies the stack health. It is validated by
 //! parse only — nothing here executes a pipeline or a shell script.
 
 use nervature::repo_config;
-use nervature::routes::{EventsConfig, PipelineConfig, StageConfig};
+use nervature::routes::{EventsConfig, InputKind, PipelineConfig, StageConfig};
 
 const MANIFEST: &str = include_str!("../media-stack/nerv.setup.json");
 const NAMESPACE: &str = "media-stack";
@@ -99,6 +100,156 @@ fn every_command_is_safe_and_never_setup() {
 }
 
 #[test]
+fn declared_inputs_cover_the_provision_contract() {
+    let cfg = parsed();
+    // The whole manifest (secret without a literal default included) still validates.
+    repo_config::validate(&cfg, NAMESPACE).expect("manifest with declared inputs validates");
+    let pipeline = setup_pipeline(&cfg);
+
+    let names: Vec<&str> = pipeline
+        .inputs
+        .iter()
+        .map(|input| input.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "MEDIA_DIR",
+            "DOWNLOAD_DIR",
+            "STACK",
+            "LAN_DOMAIN",
+            "PLEX_CLAIM"
+        ],
+        "inputs: {names:?}"
+    );
+    // Negative: no duplicate and no undeclared input sneaks in.
+    assert_eq!(names.len(), 5);
+    assert!(!names.contains(&"PLEX_TOKEN"));
+
+    let by_name = |name: &str| {
+        pipeline
+            .inputs
+            .iter()
+            .find(|input| input.name == name)
+            .expect("declared input")
+    };
+
+    for dir in ["MEDIA_DIR", "DOWNLOAD_DIR"] {
+        let input = by_name(dir);
+        assert_eq!(input.kind, InputKind::Text, "{dir}: {:?}", input.kind);
+        assert!(input.required, "{dir} is required");
+        assert!(input.default.is_none(), "{dir} declares no default");
+        assert!(input.options.is_empty(), "{dir}: {:?}", input.options);
+    }
+
+    let stack = by_name("STACK");
+    assert_eq!(stack.kind, InputKind::Select);
+    assert!(stack.required, "STACK is required");
+    assert_eq!(stack.options, ["plex", "jellyfin", "headless"]);
+    assert_eq!(stack.default.as_deref(), Some("plex"));
+    // Negative: no flavor outside the select options.
+    assert!(!stack.options.contains(&"emby".to_string()));
+
+    let lan = by_name("LAN_DOMAIN");
+    assert_eq!(lan.kind, InputKind::Text);
+    assert!(!lan.required, "LAN_DOMAIN is optional");
+    assert!(lan.default.is_none(), "LAN_DOMAIN declares no default");
+
+    let claim = by_name("PLEX_CLAIM");
+    assert_eq!(claim.kind, InputKind::Secret);
+    assert!(
+        !claim.required,
+        "PLEX_CLAIM is optional: only the plex flavor uses it"
+    );
+    // Negative: a secret never carries a literal default in the committed manifest.
+    assert!(
+        claim.default.is_none(),
+        "PLEX_CLAIM must not declare a default"
+    );
+}
+
+#[test]
+fn stages_run_provision_sync_verify_in_order() {
+    let cfg = parsed();
+    let pipeline = setup_pipeline(&cfg);
+
+    let names: Vec<&str> = pipeline
+        .stages
+        .iter()
+        .map(|stage| stage.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["provision", "sync-stack", "verify"],
+        "stages: {names:?}"
+    );
+    // Negative: exactly the three stages, in that order — provision is not after sync
+    // and verify is not before it.
+    assert_eq!(names.len(), 3);
+    let provision_at = names
+        .iter()
+        .position(|name| *name == "provision")
+        .expect("provision");
+    let sync_at = names
+        .iter()
+        .position(|name| *name == "sync-stack")
+        .expect("sync-stack");
+    let verify_at = names
+        .iter()
+        .position(|name| *name == "verify")
+        .expect("verify");
+    assert!(provision_at < sync_at, "provision runs before sync");
+    assert!(sync_at < verify_at, "verify runs after sync");
+
+    let provision: &StageConfig = &pipeline.stages[provision_at];
+    assert_eq!(provision.command, "pipeline-provision-stack");
+    assert!(provision.docker, "provision runs dockerized like sync");
+    assert_eq!(provision.timeout_ms, Some(1_800_000));
+    assert_eq!(
+        provision.env,
+        [
+            "EVENT_HUB_INPUT_MEDIA_DIR",
+            "EVENT_HUB_INPUT_DOWNLOAD_DIR",
+            "EVENT_HUB_INPUT_STACK",
+            "EVENT_HUB_INPUT_LAN_DOMAIN",
+            "EVENT_HUB_INPUT_PLEX_CLAIM",
+        ],
+        "provision env is exactly the declared-input env names: {:?}",
+        provision.env
+    );
+    assert!(
+        provision.outputs.is_empty(),
+        "outputs: {:?}",
+        provision.outputs
+    );
+    assert!(!provision.manual, "the stage runs, it does not pause");
+
+    let verify: &StageConfig = &pipeline.stages[verify_at];
+    assert_eq!(verify.command, "pipeline-verify-stack");
+    assert!(verify.docker, "verify runs dockerized like sync");
+    assert_eq!(verify.timeout_ms, Some(300_000));
+    assert_eq!(
+        verify.env,
+        [
+            "EVENT_HUB_ARTIFACT",
+            "STACK_DIR",
+            "EVENT_HUB_INPUT_STACK",
+            "EVENT_HUB_INPUT_LAN_DOMAIN",
+        ],
+        "verify env: {:?}",
+        verify.env
+    );
+    assert!(verify.outputs.is_empty(), "outputs: {:?}", verify.outputs);
+    assert!(!verify.manual, "the stage runs, it does not pause");
+    // Negative: verify never receives the secret input.
+    assert!(
+        !verify.env.iter().any(|name| name.contains("PLEX_CLAIM")),
+        "verify env must not carry the secret: {:?}",
+        verify.env
+    );
+}
+
+#[test]
 fn sync_stack_is_dockerized_with_the_expected_env_and_no_outputs() {
     let cfg = parsed();
     let pipeline = setup_pipeline(&cfg);
@@ -164,6 +315,8 @@ fn manifest_never_ships_a_setup_script() {
         !MANIFEST.contains("setup.sh"),
         "manifest must not reference the interactive host provisioner"
     );
-    // Positive control: the declarative command is the one present.
+    // Positive control: the declarative commands are the ones present.
+    assert!(MANIFEST.contains("\"command\": \"pipeline-provision-stack\""));
     assert!(MANIFEST.contains("\"command\": \"pipeline-sync-stack\""));
+    assert!(MANIFEST.contains("\"command\": \"pipeline-verify-stack\""));
 }
