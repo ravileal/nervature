@@ -86,8 +86,8 @@ async fn seed_input_pipeline(pool: &SqlitePool, command: &str) {
                     {"name": "TOKEN", "label": "Token", "kind": "secret", "required": true}
                 ],
                 "stages": [
-                    {"name": "capture", "command": command, "timeout_ms": 30000},
-                    {"name": "deploy", "command": command, "timeout_ms": 30000}
+                    {"name": "capture", "command": command, "timeout_ms": 30000, "max_attempts": 1},
+                    {"name": "deploy", "command": command, "timeout_ms": 30000, "max_attempts": 1}
                 ]
             }]
         }),
@@ -208,7 +208,13 @@ async fn declared_inputs_reach_every_stage_and_secret_never_reaches_sqlite() {
         .request_with_secrets(
             "anime-tracker",
             "manual",
-            json!({"inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"}}),
+            json!({
+                "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"},
+                "__nrv_inputs": {
+                    "declared": ["TARGET", "MODE", "TOKEN"],
+                    "secret": ["TOKEN"]
+                }
+            }),
             secrets(&[("TOKEN", "hunter2")]),
         )
         .await
@@ -296,7 +302,13 @@ async fn missing_secret_fails_the_run_and_never_starts_a_stage() {
         .request(
             "anime-tracker",
             "manual",
-            json!({"inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"}}),
+            json!({
+                "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"},
+                "__nrv_inputs": {
+                    "declared": ["TARGET", "MODE", "TOKEN"],
+                    "secret": ["TOKEN"]
+                }
+            }),
         )
         .await
         .expect("enqueue run");
@@ -336,7 +348,11 @@ async fn replay_does_not_rerun_the_pipeline_nor_keep_a_secret() {
 
     let body = json!({
         "trigger_key": "manual:fixed",
-        "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"}
+        "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"},
+        "__nrv_inputs": {
+            "declared": ["TARGET", "MODE", "TOKEN"],
+            "secret": ["TOKEN"]
+        }
     });
     let run_id = worker
         .request_with_secrets(
@@ -375,6 +391,203 @@ async fn replay_does_not_rerun_the_pipeline_nor_keep_a_secret() {
         "a replay must not leave a secret behind"
     );
     assert_eq!(step_count(&pool, run_id).await, 2);
+    worker.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task 5 — leakage: stdout/stderr printed by the stage, the published event payload and every
+// SQLite column keep only the mask. BEFORE (nothing queued), DURING (stage running) and AFTER
+// (run failed) are measured; the positive assert proves the redaction ran instead of the output
+// being lost.
+// ---------------------------------------------------------------------------------------------
+
+async fn all_persisted_output(pool: &SqlitePool, run_id: i64) -> String {
+    let run: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT input, error FROM pipeline_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_one(pool)
+            .await
+            .expect("run row");
+    let steps: Vec<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT output, error FROM pipeline_steps WHERE run_id = ? ORDER BY idx")
+            .bind(run_id)
+            .fetch_all(pool)
+            .await
+            .expect("steps");
+    let attempts: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT a.output, a.error FROM pipeline_step_attempts a \
+         JOIN pipeline_steps s ON s.id = a.step_id WHERE s.run_id = ? ORDER BY a.attempt",
+    )
+    .bind(run_id)
+    .fetch_all(pool)
+    .await
+    .expect("attempts");
+    let mut out = String::new();
+    for text in [run.0, run.1]
+        .into_iter()
+        .chain(steps.into_iter().flat_map(|(a, b)| [a, b]))
+        .chain(attempts.into_iter().flat_map(|(a, b)| [a, b]))
+        .flatten()
+    {
+        out.push_str(&text);
+        out.push('\n');
+    }
+    out
+}
+
+#[tokio::test]
+async fn stage_printing_the_secret_never_persists_it() {
+    let pool = pool_test("leak-db").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let command = script(
+        dir.path(),
+        "leak.sh",
+        "printf 'out:%s\\n' \"$EVENT_HUB_INPUT_TOKEN\"\n\
+         printf 'err:%s\\n' \"$EVENT_HUB_INPUT_TOKEN\" >&2\n\
+         printf '{\"kind\":\"payload\",\"leak\":\"%s\"}' \"$EVENT_HUB_INPUT_TOKEN\"\n\
+         exit 3",
+    );
+    seed_input_pipeline(&pool, &command).await;
+    let worker = PipelineWorker::spawn(pool.clone(), ctx_local(), FilaAviso::nova(), 2);
+
+    // BEFORE: nothing queued, no stage output anywhere.
+    assert_eq!(run_count(&pool).await, 0);
+
+    let run_id = worker
+        .request_with_secrets(
+            "anime-tracker",
+            "manual",
+            json!({
+                "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"},
+                "__nrv_inputs": {
+                    "declared": ["TARGET", "MODE", "TOKEN"],
+                    "secret": ["TOKEN"]
+                }
+            }),
+            secrets(&[("TOKEN", "hunter2-leak")]),
+        )
+        .await
+        .expect("enqueue run");
+
+    wait_for!(
+        "the run to fail",
+        run_status(&pool, run_id).await.0 == "failed"
+    );
+
+    // AFTER: the stage really printed the secret (positive: the lines exist and carry the mask).
+    let persisted = all_persisted_output(&pool, run_id).await;
+    assert!(
+        persisted.contains("out:***") && persisted.contains("err:***"),
+        "the stage output was redacted, not dropped: {persisted}"
+    );
+    assert!(
+        !persisted.contains("hunter2-leak"),
+        "secret leaked to SQLite: {persisted}"
+    );
+    let stored_input = run_input(&pool, run_id).await;
+    assert!(
+        stored_input.contains("\"TOKEN\":\"***\"") && !stored_input.contains("hunter2-leak"),
+        "run input leaked: {stored_input}"
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn published_event_from_stdout_is_redacted() {
+    let pool = pool_test("leak-event").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let command = script(
+        dir.path(),
+        "emit.sh",
+        "printf '{\"kind\":\"payload\",\"leak\":\"%s\"}' \"$EVENT_HUB_INPUT_TOKEN\"",
+    );
+    seed_config(
+        &pool,
+        json!({
+            "topics": {"pipeline.leak": {}},
+            "pipelines": [{
+                "slug": "anime-tracker",
+                "name": "Anime tracker",
+                "inputs": [
+                    {"name": "TARGET", "label": "Target", "required": true},
+                    {"name": "TOKEN", "label": "Token", "kind": "secret", "required": true}
+                ],
+                "stages": [{
+                    "name": "capture",
+                    "command": command,
+                    "outputs": [{"kind": "event", "topic": "pipeline.leak"}]
+                }]
+            }]
+        }),
+    )
+    .await;
+    let worker = PipelineWorker::spawn(pool.clone(), ctx_local(), FilaAviso::nova(), 2);
+
+    let run_id = worker
+        .request_with_secrets(
+            "anime-tracker",
+            "manual",
+            json!({
+                "inputs": {"TARGET": "anime2", "TOKEN": "***"},
+                "__nrv_inputs": {"declared": ["TARGET", "TOKEN"], "secret": ["TOKEN"]}
+            }),
+            secrets(&[("TOKEN", "hunter2-event")]),
+        )
+        .await
+        .expect("enqueue run");
+
+    wait_for!(
+        "the run to succeed",
+        run_status(&pool, run_id).await.0 == "succeeded"
+    );
+    let key = format!("pipeline:{run_id}:0:pipeline.leak:0");
+    let payload: Option<String> =
+        sqlx::query_scalar("SELECT payload FROM events WHERE idempotency_key = ?")
+            .bind(&key)
+            .fetch_optional(&pool)
+            .await
+            .expect("event payload");
+    let payload = payload.expect("event published");
+    assert!(
+        payload.contains("\"leak\":\"***\""),
+        "event payload not redacted: {payload}"
+    );
+    assert!(
+        !payload.contains("hunter2-event"),
+        "secret leaked to the events table: {payload}"
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_post_inputs_never_become_env_vars_without_a_manifest_declaration() {
+    let pool = pool_test("direct-inputs").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let trace = dir.path().join("direct.txt");
+    let command = script(
+        dir.path(),
+        "direct.sh",
+        &format!(
+            "printf '%s' \"${{EVENT_HUB_INPUT_FOO-unset}}\" > '{}'",
+            trace.display()
+        ),
+    );
+    seed_plain_pipeline(&pool, &command).await;
+    let worker = PipelineWorker::spawn(pool.clone(), ctx_local(), FilaAviso::nova(), 2);
+
+    let run_id = worker
+        .request("plain", "manual", json!({"inputs": {"FOO": "bar"}}))
+        .await
+        .expect("enqueue run");
+    wait_for!(
+        "the run to succeed",
+        run_status(&pool, run_id).await.0 == "succeeded"
+    );
+    let seen = std::fs::read_to_string(&trace).expect("trace file");
+    assert_eq!(
+        seen, "unset",
+        "a direct POST cannot invent a declared input"
+    );
     worker.shutdown().await;
 }
 

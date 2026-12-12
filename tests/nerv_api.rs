@@ -1388,10 +1388,14 @@ async fn nerv_run_missing_required_input_is_400_before_apply() {
     )
     .await;
 
-    // Absent key and empty secret both count as missing required values.
+    // Absent key, empty and whitespace-only secret all count as missing required values.
     let mut without = declared_inputs();
     without["inputs"].as_object_mut().expect("object").remove("TOKEN");
-    for input in [without, json!({"inputs": {"TARGET": "anime2", "MODE": "a", "TOKEN": ""}})] {
+    for input in [
+        without,
+        json!({"inputs": {"TARGET": "anime2", "MODE": "a", "TOKEN": ""}}),
+        json!({"inputs": {"TARGET": "anime2", "MODE": "a", "TOKEN": "   "}}),
+    ] {
         let (status, body) = post_declared_run(&app, input).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert_eq!(body["error"], json!("missing_input"), "body: {body}");
@@ -1426,6 +1430,13 @@ async fn nerv_run_masks_secret_in_sqlite_and_keeps_the_value_in_memory() {
     let stored: Value = serde_json::from_str(&text).expect("input json");
     assert_eq!(stored["inputs"]["TOKEN"], json!("***"));
     assert_eq!(stored["inputs"]["TARGET"], json!("anime2"));
+    // The persisted body records which names the manifest declared, so the worker injects only
+    // the intersection and never invents an `EVENT_HUB_INPUT_*` from arbitrary input.
+    assert_eq!(
+        stored["__nrv_inputs"]["declared"],
+        json!(["FORCE", "MODE", "TARGET", "TOKEN"])
+    );
+    assert_eq!(stored["__nrv_inputs"]["secret"], json!(["TOKEN"]));
     assert!(!text.contains("hunter2"), "secret leaked to SQLite: {text}");
 
     // The real value lives only in the worker's volatile map, keyed by run id.

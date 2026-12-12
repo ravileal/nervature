@@ -515,6 +515,63 @@ fn optional_missing_input_is_not_sent() {
     );
 }
 
+// 16b. Ramos de erro do `--values` falham com exit 3 e nenhum POST.
+#[test]
+fn values_file_errors_exit_3_without_post() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_manifest(dir.path(), MANIFEST_CLIP);
+    let hub = FakeHub::healthy();
+    let invalid = write_values(dir.path(), "{not json");
+    let array = write_values(dir.path(), "[]");
+    let number = write_values(dir.path(), r#"{"CLIP": 3}"#);
+    let missing = dir.path().join("absent.json").display().to_string();
+
+    for path in [
+        invalid.as_str(),
+        array.as_str(),
+        number.as_str(),
+        missing.as_str(),
+    ] {
+        let output = cli(dir.path(), &hub, &["--values", path], &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "path={path} stderr: {}",
+            stderr(&output)
+        );
+        assert_no_token_leak(&output);
+    }
+    assert!(hub.requests().is_empty(), "nada vai ao hub");
+}
+
+// 16c. Segredo de env não vaza para a URL, para o stdout `--json` nem para o stderr.
+#[test]
+fn secret_never_reaches_the_request_url_or_json_output() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_manifest(dir.path(), MANIFEST_SECRET);
+    let hub = FakeHub::healthy();
+    let secret = "s3cr3t-url-7c1";
+
+    let output = cli(
+        dir.path(),
+        &hub,
+        &["--json"],
+        &[("NERVATURE_INPUT_TOKEN", secret)],
+    );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let requests = wait_requests(&hub, 1);
+    assert_eq!(requests[0].path, "/nerv/run", "segredo na URL");
+    assert!(
+        !requests[0].path.contains(secret),
+        "segredo na URL: {}",
+        requests[0].path
+    );
+    let printed = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(!printed.contains(secret), "segredo na saída: {printed}");
+    // Positive control: the value reached the body as declared input.
+    assert_eq!(body_inputs(&requests[0])["TOKEN"], secret);
+}
+
 // 16. Segredo em `--values` também é recusado antes do POST; o valor não ecoa.
 #[test]
 fn secret_from_values_file_is_rejected_before_post() {

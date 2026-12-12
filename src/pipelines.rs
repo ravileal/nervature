@@ -42,6 +42,12 @@ pub const INPUT_ENV_PREFIX: &str = "EVENT_HUB_INPUT_";
 /// Sentinel persisted in `pipeline_runs.input` in place of a secret value.
 pub const SECRET_MASK: &str = "***";
 
+/// Internal key of the run input that records the names the manifest declared and which of them
+/// are secrets. `/nerv/run` writes it after validation; the worker reads it to inject only the
+/// declared intersection, to find the masked secrets, and to keep a text value that is literally
+/// `"***"` from being mistaken for a secret. The key never reaches `EVENT_HUB_EVENT`.
+pub const INPUT_META_KEY: &str = "__nrv_inputs";
+
 /// How long a claimed run waits for its volatile secrets to be registered. `/nerv/run` writes the
 /// map right after `create_run`, but the loop poll can claim the run in that window; the wait
 /// closes the gap without keeping a secret that a restart already dropped.
@@ -598,12 +604,17 @@ async fn execute_run(
     secrets: &SecretStore,
     run: db::pipelines::Run,
 ) -> Result<()> {
+    let requested_input = run
+        .input
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .map(|input| event_payload(&input))
+        .unwrap_or(Value::Null);
     let requested = json!({
         "run_id": run.id,
         "pipeline": run.pipeline_slug,
         "trigger": run.trigger,
-        "input": run.input.as_deref().and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or(Value::Null),
+        "input": requested_input,
     });
     emit_run_event(
         pool,
@@ -647,6 +658,8 @@ async fn execute_run(
                 BTreeMap::new()
             }
         };
+        // Real secret values only in memory: every persisted/published text goes through this.
+        let redactions = secret_values(&input_value, &stage_inputs);
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum SState { Pending, Running, Succeeded, Failed, Skipped, CondSkipped }
         let mut state: Vec<SState> = vec![SState::Pending; stages.len()];
@@ -705,6 +718,7 @@ async fn execute_run(
                     let selected_env_name = selected_env_name.clone();
                     let artifact = last_artifact.clone();
                     let stage_inputs = stage_inputs.clone();
+                    let redactions = redactions.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -728,7 +742,7 @@ async fn execute_run(
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None })
                         };
                         (idx, step2, evidence)
@@ -843,6 +857,7 @@ async fn attempt_stage(
     environment_name: Option<&str>,
     artifact: Option<String>,
     inputs: &BTreeMap<String, String>,
+    redactions: &[String],
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -878,9 +893,9 @@ async fn attempt_stage(
         let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
 
         let error = if let Some(transport) = result.error.as_deref() {
-            Some(transport.to_string())
+            Some(redact_secrets(transport, redactions))
         } else if result.timed_out || result.code != Some(0) {
-            Some(result.detail.clone())
+            Some(redact_secrets(&result.detail, redactions))
         } else {
             None
         };
@@ -897,7 +912,7 @@ async fn attempt_stage(
         };
         evidence = Evidence {
             code: result.code.map(i64::from),
-            output: result.detail.clone(),
+            output: redact_secrets(&result.detail, redactions),
             error: error.clone(),
             artifact,
         };
@@ -923,7 +938,7 @@ async fn attempt_stage(
                     idx,
                     &stage.name,
                     &stage.outputs,
-                    &result.stdout,
+                    &redact_secrets(&result.stdout, redactions),
                 )
                 .await
                 {
@@ -939,17 +954,45 @@ async fn attempt_stage(
     Ok(evidence)
 }
 
+/// The names `/nerv/run` recorded in the persisted input: `(declared, secret)`.
+///
+/// An input without the metadata (a direct `POST /pipelines/{slug}/run`, or a legacy row) declares
+/// nothing, so the worker injects no `EVENT_HUB_INPUT_*` for it. Names are filtered by the same
+/// env-name rule as the declaration itself.
+fn input_declarations(input: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let read = |key: &str| -> BTreeSet<String> {
+        input
+            .get(INPUT_META_KEY)
+            .and_then(|meta| meta.get(key))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| crate::routes::input_name_valid(name))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (read("declared"), read("secret"))
+}
+
 /// Extracts the declared input values from the run input.
 ///
-/// Only the `inputs` object is read; only string and boolean values with an env-valid name are
-/// kept (`confirm` answers arrive as booleans). Arbitrary input of a direct
-/// `POST /pipelines/{slug}/run` never becomes an environment variable.
+/// Only names that the manifest declared (recorded in [`INPUT_META_KEY`]) are kept: a direct
+/// `POST /pipelines/{slug}/run` cannot invent an environment variable. Only string and boolean
+/// values with an env-valid name are accepted (`confirm` answers arrive as booleans).
 fn declared_inputs(input: &Value) -> BTreeMap<String, String> {
     let Some(map) = input.get("inputs").and_then(Value::as_object) else {
         return BTreeMap::new();
     };
+    let (declared, _) = input_declarations(input);
+    if declared.is_empty() {
+        return BTreeMap::new();
+    }
     map.iter()
-        .filter(|(name, _)| crate::routes::input_name_valid(name))
+        .filter(|(name, _)| declared.contains(name.as_str()))
         .filter_map(|(name, value)| {
             let text = match value {
                 Value::String(text) => text.clone(),
@@ -959,6 +1002,57 @@ fn declared_inputs(input: &Value) -> BTreeMap<String, String> {
             Some((name.clone(), text))
         })
         .collect()
+}
+
+/// The run input without the internal declaration metadata: what stages see as `EVENT_HUB_EVENT`.
+fn event_payload(input: &Value) -> Value {
+    match input {
+        Value::Object(map) => {
+            let mut map = map.clone();
+            map.remove(INPUT_META_KEY);
+            Value::Object(map)
+        }
+        other => other.clone(),
+    }
+}
+
+/// The real secret values of a resolved run, longest first so a value that contains another one is
+/// redacted whole.
+fn secret_values(input: &Value, values: &BTreeMap<String, String>) -> Vec<String> {
+    let (_, secret) = input_declarations(input);
+    let mut out: Vec<String> = secret
+        .iter()
+        .filter_map(|name| values.get(name))
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .collect();
+    out.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    out
+}
+
+/// Replaces every occurrence of a volatile secret with [`SECRET_MASK`]. Used before any value is
+/// persisted (attempts, steps, run error) or published (event/stream payload), so a stage that
+/// prints its own environment never writes the secret to SQLite or to the event log.
+pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut ordered: Vec<String> = Vec::new();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        ordered.push(secret.clone());
+        // A stage that prints JSON writes the escaped form (`a\"b`, `\n`), not the raw value.
+        if let Ok(quoted) = serde_json::to_string(secret) {
+            if let Some(escaped) = quoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                if !escaped.is_empty() && escaped != secret {
+                    ordered.push(escaped.to_string());
+                }
+            }
+        }
+    }
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    ordered.dedup();
+    let mut out = text.to_string();
+    for secret in &ordered {
+        out = out.replace(secret, SECRET_MASK);
+    }
+    out
 }
 
 /// Resolves the masked input of a run into the values handed to every stage.
@@ -973,21 +1067,26 @@ async fn resolve_run_inputs(
     input: &Value,
 ) -> Result<BTreeMap<String, String>> {
     let mut inputs = declared_inputs(input);
-    if !inputs.values().any(|value| value == SECRET_MASK) {
+    let (_, secret) = input_declarations(input);
+    // Only the fields the manifest declared as secret are resolved. A text input whose literal
+    // value is `"***"` is ordinary text, not a mask.
+    let masked: Vec<String> = secret
+        .iter()
+        .filter(|name| inputs.contains_key(name.as_str()))
+        .cloned()
+        .collect();
+    if masked.is_empty() {
         return Ok(inputs);
     }
 
     let deadline = Instant::now() + SECRET_WAIT;
     loop {
         if let Some(volatile) = secrets.resolve(run_id) {
-            for (name, value) in inputs.iter_mut() {
-                if value != SECRET_MASK {
-                    continue;
-                }
+            for name in &masked {
                 let Some(real) = volatile.get(name) else {
                     bail!("secret_unavailable: input {name:?} was not registered for this run");
                 };
-                *value = real.clone();
+                inputs.insert(name.clone(), real.clone());
             }
             return Ok(inputs);
         }
@@ -1012,6 +1111,12 @@ fn stage_env(
     artifact: Option<&str>,
     inputs: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
+    let event = run
+        .input
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .map(|input| event_payload(&input).to_string())
+        .unwrap_or_else(|| "{}".to_string());
     let mut env = vec![
         ("EVENT_HUB_PIPELINE".to_string(), run.pipeline_slug.clone()),
         ("EVENT_HUB_RUN_ID".to_string(), run.id.to_string()),
@@ -1021,10 +1126,7 @@ fn stage_env(
         ("EVENT_HUB_STAGE".to_string(), stage.name.clone()),
         ("EVENT_HUB_STAGE_INDEX".to_string(), idx.to_string()),
         ("EVENT_HUB_ATTEMPT".to_string(), attempt.to_string()),
-        (
-            "EVENT_HUB_EVENT".to_string(),
-            run.input.clone().unwrap_or_else(|| "{}".to_string()),
-        ),
+        ("EVENT_HUB_EVENT".to_string(), event),
     ];
     if let Some(artifact) = artifact {
         env.push(("EVENT_HUB_ARTIFACT".to_string(), artifact.to_string()));
@@ -1250,6 +1352,10 @@ mod tests {
                 "lower": "ignored",
                 "WITH-DASH": "ignored",
                 "NUMBER": 7
+            },
+            "__nrv_inputs": {
+                "declared": ["TARGET", "FORCE", "lower", "WITH-DASH", "NUMBER"],
+                "secret": []
             }
         }));
         assert_eq!(
@@ -1272,7 +1378,10 @@ mod tests {
         let resolved = resolve_run_inputs(
             &store,
             41,
-            &json!({"inputs": {"TARGET": "anime2", "TOKEN": "***"}}),
+            &json!({
+                "inputs": {"TARGET": "anime2", "TOKEN": "***"},
+                "__nrv_inputs": {"declared": ["TARGET", "TOKEN"], "secret": ["TOKEN"]}
+            }),
         )
         .await
         .expect("resolve");
@@ -1283,9 +1392,16 @@ mod tests {
     #[tokio::test]
     async fn resolve_run_inputs_fails_closed_after_a_restart() {
         let store = SecretStore::new();
-        let err = resolve_run_inputs(&store, 41, &json!({"inputs": {"TOKEN": "***"}}))
-            .await
-            .expect_err("missing secret");
+        let err = resolve_run_inputs(
+            &store,
+            41,
+            &json!({
+                "inputs": {"TOKEN": "***"},
+                "__nrv_inputs": {"declared": ["TOKEN"], "secret": ["TOKEN"]}
+            }),
+        )
+        .await
+        .expect_err("missing secret");
         assert!(
             err.to_string().contains("secret_unavailable"),
             "clear failure code: {err}"
@@ -1303,9 +1419,16 @@ mod tests {
             41,
             BTreeMap::from([("OTHER".to_string(), "unrelated".to_string())]),
         );
-        let err = resolve_run_inputs(&store, 41, &json!({"inputs": {"TOKEN": "***"}}))
-            .await
-            .expect_err("missing secret");
+        let err = resolve_run_inputs(
+            &store,
+            41,
+            &json!({
+                "inputs": {"TOKEN": "***"},
+                "__nrv_inputs": {"declared": ["TOKEN"], "secret": ["TOKEN"]}
+            }),
+        )
+        .await
+        .expect_err("missing secret");
         let text = err.to_string();
         assert!(text.contains("secret_unavailable"), "clear code: {text}");
         assert!(text.contains("TOKEN"), "names the field: {text}");
@@ -1316,10 +1439,16 @@ mod tests {
     async fn resolve_run_inputs_does_not_wait_when_no_value_is_masked() {
         let store = SecretStore::new();
         let started = Instant::now();
-        let resolved =
-            resolve_run_inputs(&store, 7, &json!({"inputs": {"TARGET": "anime2"}}))
-                .await
-                .expect("resolve");
+        let resolved = resolve_run_inputs(
+            &store,
+            7,
+            &json!({
+                "inputs": {"TARGET": "anime2"},
+                "__nrv_inputs": {"declared": ["TARGET"], "secret": []}
+            }),
+        )
+        .await
+        .expect("resolve");
         assert!(started.elapsed() < SECRET_WAIT, "no wait without a secret");
         assert_eq!(resolved.get("TARGET").map(String::as_str), Some("anime2"));
     }
@@ -1339,6 +1468,78 @@ mod tests {
         store.remove(5);
         assert!(store.resolve(5).is_none());
         assert!(store.get(5, "TOKEN").is_none());
+    }
+
+    #[test]
+    fn declared_inputs_intersects_with_the_names_the_manifest_declared() {
+        let inputs = declared_inputs(&json!({
+            "inputs": {"TARGET": "anime2", "EXTRA": "not-declared"},
+            "__nrv_inputs": {"declared": ["TARGET"], "secret": []}
+        }));
+        assert_eq!(
+            inputs,
+            BTreeMap::from([("TARGET".to_string(), "anime2".to_string())]),
+            "only the declared names become EVENT_HUB_INPUT_*"
+        );
+    }
+
+    #[test]
+    fn redact_secrets_replaces_every_occurrence_and_ignores_empty_values() {
+        let redacted = redact_secrets(
+            "token=hunter2; again hunter2; nested hunter",
+            &["hunter".to_string(), "hunter2".to_string(), String::new()],
+        );
+        assert_eq!(
+            redacted,
+            format!("token={m}; again {m}; nested {m}", m = SECRET_MASK)
+        );
+        assert!(!redacted.contains("hunter"), "secret survived: {redacted}");
+        assert_eq!(redact_secrets("clean", &[]), "clean");
+    }
+
+    #[test]
+    fn redact_secrets_covers_the_json_escaped_form() {
+        let secret = "a\"b\nc".to_string();
+        let text = r#"{"leak":"a\"b\nc"}"#;
+        let redacted = redact_secrets(text, &[secret]);
+        assert_eq!(redacted, r#"{"leak":"***"}"#, "escaped leak: {redacted}");
+    }
+
+    #[test]
+    fn stage_env_hides_the_declaration_metadata_from_the_event_payload() {
+        let run = sample_run(json!({
+            "inputs": {"TARGET": "anime2"},
+            "__nrv_inputs": {"declared": ["TARGET"], "secret": []}
+        }));
+        let env = stage_env(
+            &run,
+            &sample_stage(),
+            0,
+            1,
+            &BTreeMap::new(),
+            None,
+            None,
+            &BTreeMap::from([("TARGET".to_string(), "anime2".to_string())]),
+        );
+        assert_eq!(
+            env_value(&env, "EVENT_HUB_EVENT"),
+            Some(r#"{"inputs":{"TARGET":"anime2"}}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_text_input_literal_mask_is_not_a_secret() {
+        let resolved = resolve_run_inputs(
+            &SecretStore::new(),
+            41,
+            &json!({
+                "inputs": {"NOTE": "***"},
+                "__nrv_inputs": {"declared": ["NOTE"], "secret": []}
+            }),
+        )
+        .await
+        .expect("a literal mask in a text field is just text");
+        assert_eq!(resolved.get("NOTE").map(String::as_str), Some("***"));
     }
 
     #[test]

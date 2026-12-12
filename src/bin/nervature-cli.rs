@@ -104,12 +104,25 @@ fn prompt_error(err: dialoguer::Error) -> CliError {
     config_error(format!("prompt failed: {err}"))
 }
 
+/// Prompt text: the label plus the manifest `help`, when declared.
+fn prompt_label(field: &InputField) -> String {
+    match field
+        .help
+        .as_deref()
+        .map(str::trim)
+        .filter(|help| !help.is_empty())
+    {
+        Some(help) => format!("{} [{help}]", field.label),
+        None => field.label.clone(),
+    }
+}
+
 struct DialoguerPrompter;
 
 impl Prompter for DialoguerPrompter {
     fn text(&mut self, field: &InputField) -> Result<String, CliError> {
         let mut prompt = dialoguer::Input::<String>::new()
-            .with_prompt(&field.label)
+            .with_prompt(prompt_label(field))
             .allow_empty(!field.required);
         if let Some(default) = field.default.as_deref() {
             prompt = prompt.default(default.to_string());
@@ -119,7 +132,7 @@ impl Prompter for DialoguerPrompter {
 
     fn select(&mut self, field: &InputField) -> Result<String, CliError> {
         let mut prompt = dialoguer::Select::new()
-            .with_prompt(&field.label)
+            .with_prompt(prompt_label(field))
             .items(&field.options);
         if let Some(default) = field.default.as_deref() {
             if let Some(index) = field.options.iter().position(|option| option == default) {
@@ -132,7 +145,7 @@ impl Prompter for DialoguerPrompter {
 
     fn confirm(&mut self, field: &InputField) -> Result<bool, CliError> {
         dialoguer::Confirm::new()
-            .with_prompt(&field.label)
+            .with_prompt(prompt_label(field))
             .default(field.default.as_deref() == Some("true"))
             .interact()
             .map_err(prompt_error)
@@ -140,7 +153,7 @@ impl Prompter for DialoguerPrompter {
 
     fn secret(&mut self, field: &InputField) -> Result<String, CliError> {
         dialoguer::Password::new()
-            .with_prompt(&field.label)
+            .with_prompt(prompt_label(field))
             .allow_empty_password(!field.required)
             .interact()
             .map_err(prompt_error)
@@ -296,6 +309,11 @@ fn resolve_pipeline_inputs(
             },
         };
         validate_input_value(field, &value)?;
+        // An empty answer to an optional field means "not supplied": the non-TTY path already
+        // omits it, and the hub would store an empty string otherwise.
+        if !field.required && value.is_empty() {
+            continue;
+        }
         resolved.insert(field.name.clone(), value);
     }
     Ok(resolved)
@@ -2742,6 +2760,68 @@ mod tests {
         .expect("opcional é omitido");
 
         assert!(resolved.is_empty(), "opcional não entra: {resolved:?}");
+    }
+
+    #[test]
+    fn prompt_label_appends_the_declared_help() {
+        let with_help = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"CLIP","label":"Clip","help":"episode or URL"}
+            ]}"#,
+        );
+        let field = &with_help.inputs[0];
+        assert_eq!(prompt_label(field), "Clip [episode or URL]");
+
+        let without =
+            input_pipeline(r#"{"slug":"p","name":"P","inputs":[{"name":"CLIP","label":"Clip"}]}"#);
+        assert_eq!(prompt_label(&without.inputs[0]), "Clip");
+    }
+
+    #[test]
+    fn optional_empty_answer_is_omitted_like_the_non_tty_path() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"OPT","label":"Optional","required":false}
+            ]}"#,
+        );
+        let mut prompter = fake_answers(vec![FakeAnswer::Text(String::new())]);
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &|_| None,
+            true,
+            &mut prompter,
+        )
+        .expect("opcional vazio é omitido");
+        assert!(
+            resolved.is_empty(),
+            "TTY and non-TTY must agree on an absent optional: {resolved:?}"
+        );
+    }
+
+    #[test]
+    fn cli_values_and_env_beat_a_manifest_default() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"A","label":"A","default":"def"},
+                {"name":"B","label":"B","default":"def"},
+                {"name":"C","label":"C","default":"def"}
+            ]}"#,
+        );
+        let cli = BTreeMap::from([("A".to_string(), "cli".to_string())]);
+        let values = BTreeMap::from([("B".to_string(), "values".to_string())]);
+        let env = BTreeMap::from([("C".to_string(), "env".to_string())]);
+        let env_lookup = |name: &str| env.get(name).map(|value| value.to_string());
+        let mut prompter = fake_answers(Vec::new());
+
+        let resolved =
+            resolve_pipeline_inputs(&pipeline, &cli, &values, &env_lookup, false, &mut prompter)
+                .expect("fontes vencem o default");
+        assert_eq!(resolved["A"], "cli");
+        assert_eq!(resolved["B"], "values");
+        assert_eq!(resolved["C"], "env");
     }
 
     #[test]

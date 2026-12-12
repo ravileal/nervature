@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use crate::api::AppState;
 use crate::db::nerv_sources::{AgentNervSourcesStore, NervSource};
+use crate::pipelines::{INPUT_META_KEY, SECRET_MASK};
 use crate::repo_config;
 use crate::routes::{parse_nerv_source, InputKind, PipelineConfig};
 
@@ -269,6 +270,11 @@ fn prepare_run_inputs(
     input: &mut Value,
 ) -> Result<BTreeMap<String, String>, (&'static str, String)> {
     if pipeline.inputs.is_empty() {
+        // A pipeline without declarations has nothing to inject; drop any metadata a direct
+        // caller tried to smuggle into an otherwise arbitrary `input`.
+        if let Value::Object(top) = input {
+            top.remove(INPUT_META_KEY);
+        }
         return Ok(BTreeMap::new());
     }
     let Value::Object(top) = input else {
@@ -306,6 +312,8 @@ fn prepare_run_inputs(
     }
 
     let mut secrets = BTreeMap::new();
+    let mut declared = Vec::new();
+    let mut secret_names = Vec::new();
     for field in &pipeline.inputs {
         let Some(value) = provided.and_then(|map| map.get(&field.name)) else {
             if field.required {
@@ -316,6 +324,10 @@ fn prepare_run_inputs(
             }
             continue;
         };
+        declared.push(field.name.clone());
+        if field.kind == InputKind::Secret {
+            secret_names.push(field.name.clone());
+        }
         match field.kind {
             InputKind::Text | InputKind::Secret => {
                 if !value.is_string() {
@@ -327,7 +339,7 @@ fn prepare_run_inputs(
                         ),
                     ));
                 }
-                if field.required && value.as_str().is_some_and(str::is_empty) {
+                if field.required && value.as_str().is_some_and(|text| text.trim().is_empty()) {
                     return Err((
                         "missing_input",
                         format!(
@@ -378,14 +390,23 @@ fn prepare_run_inputs(
         }
     }
 
-    // Mask in place: the persisted `pipeline_runs.input` only ever sees `"***"`.
+    // Mask in place: the persisted `pipeline_runs.input` only ever sees the shared sentinel.
     if let Some(map) = top.get_mut("inputs").and_then(Value::as_object_mut) {
-        for field in pipeline.inputs.iter().filter(|field| field.kind == InputKind::Secret) {
-            if map.contains_key(&field.name) {
-                map.insert(field.name.clone(), Value::String("***".to_string()));
+        for name in &secret_names {
+            if map.contains_key(name) {
+                map.insert(name.clone(), Value::String(SECRET_MASK.to_string()));
             }
         }
     }
+    // Persist the declaration set with the body: it makes the mask unambiguous (a text field may
+    // legitimately hold `"***"`) and lets the worker inject only the declared intersection, even
+    // after a restart.
+    declared.sort();
+    secret_names.sort();
+    top.insert(
+        INPUT_META_KEY.to_string(),
+        json!({"declared": declared, "secret": secret_names}),
+    );
     Ok(secrets)
 }
 

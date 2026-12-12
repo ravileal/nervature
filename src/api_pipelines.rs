@@ -324,6 +324,13 @@ fn expand_matrix(input: &Value) -> Option<Vec<Value>> {
 
 /// `POST /pipelines/{slug}/run` → 202 `{"run_id": N}`; 404 for an absent or disabled pipeline.
 /// When `input.matrix` is an object of key -> array, enqueues one run per cartesian combination.
+///
+/// Boundary: this route is not `/nerv/run`, so it does not revalidate `input.inputs` against the
+/// manifest and does not write the `__nrv_inputs` metadata. The worker therefore injects no
+/// `EVENT_HUB_INPUT_*` for a direct POST: arbitrary input stays in `EVENT_HUB_EVENT` only. The
+/// route requires the fail-closed `x-mesh-token`, so a caller that forges the metadata already
+/// holds the token and could send any input; the manifest revalidation remains an `/nerv/run`
+/// guarantee.
 async fn run(
     State(state): State<AppState>,
     headers: HeaderMap,
