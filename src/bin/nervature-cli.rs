@@ -8,7 +8,9 @@ use nervature::nrv_chat::{
     ack_frame, channel_endpoint, first_object, message_frame, parse_ack_line,
     parse_message as parse_chat_message, should_emit, url_encode,
 };
-use std::collections::{BTreeSet, HashSet};
+use nervature::routes::{InputField, InputKind};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::IsTerminal;
 use std::time::Duration as StdDuration;
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Duration, Instant};
@@ -83,6 +85,271 @@ fn lines(text: &str) -> Result<BTreeSet<String>> {
 struct CliError {
     code: i32,
     message: String,
+}
+
+fn config_error(message: String) -> CliError {
+    CliError { code: 3, message }
+}
+
+/// One declared run input, answered interactively. The fake keeps the prompt path deterministic
+/// in tests; the real impl is the only place that touches `dialoguer`.
+trait Prompter {
+    fn text(&mut self, field: &InputField) -> Result<String, CliError>;
+    fn select(&mut self, field: &InputField) -> Result<String, CliError>;
+    fn confirm(&mut self, field: &InputField) -> Result<bool, CliError>;
+    fn secret(&mut self, field: &InputField) -> Result<String, CliError>;
+}
+
+fn prompt_error(err: dialoguer::Error) -> CliError {
+    config_error(format!("prompt failed: {err}"))
+}
+
+struct DialoguerPrompter;
+
+impl Prompter for DialoguerPrompter {
+    fn text(&mut self, field: &InputField) -> Result<String, CliError> {
+        let mut prompt = dialoguer::Input::<String>::new()
+            .with_prompt(&field.label)
+            .allow_empty(!field.required);
+        if let Some(default) = field.default.as_deref() {
+            prompt = prompt.default(default.to_string());
+        }
+        prompt.interact_text().map_err(prompt_error)
+    }
+
+    fn select(&mut self, field: &InputField) -> Result<String, CliError> {
+        let mut prompt = dialoguer::Select::new()
+            .with_prompt(&field.label)
+            .items(&field.options);
+        if let Some(default) = field.default.as_deref() {
+            if let Some(index) = field.options.iter().position(|option| option == default) {
+                prompt = prompt.default(index);
+            }
+        }
+        let index = prompt.interact().map_err(prompt_error)?;
+        Ok(field.options[index].clone())
+    }
+
+    fn confirm(&mut self, field: &InputField) -> Result<bool, CliError> {
+        dialoguer::Confirm::new()
+            .with_prompt(&field.label)
+            .default(field.default.as_deref() == Some("true"))
+            .interact()
+            .map_err(prompt_error)
+    }
+
+    fn secret(&mut self, field: &InputField) -> Result<String, CliError> {
+        dialoguer::Password::new()
+            .with_prompt(&field.label)
+            .allow_empty_password(!field.required)
+            .interact()
+            .map_err(prompt_error)
+    }
+}
+
+#[cfg(test)]
+enum FakeAnswer {
+    Text(String),
+    Select(String),
+    Confirm(bool),
+    Secret(String),
+}
+
+/// Deterministic `Prompter` for tests: answers are consumed in order and the asked fields are
+/// recorded so tests can prove that a supplied value never reached the prompt.
+#[cfg(test)]
+struct FakePrompter {
+    answers: std::collections::VecDeque<FakeAnswer>,
+    asked: Vec<String>,
+}
+
+#[cfg(test)]
+impl FakePrompter {
+    fn new(answers: Vec<FakeAnswer>) -> Self {
+        Self {
+            answers: answers.into(),
+            asked: Vec::new(),
+        }
+    }
+
+    fn next(&mut self, field: &InputField) -> FakeAnswer {
+        self.asked.push(field.name.clone());
+        self.answers
+            .pop_front()
+            .unwrap_or_else(|| panic!("prompt inesperado para {}", field.name))
+    }
+}
+
+#[cfg(test)]
+impl Prompter for FakePrompter {
+    fn text(&mut self, field: &InputField) -> Result<String, CliError> {
+        match self.next(field) {
+            FakeAnswer::Text(value) => Ok(value),
+            _ => panic!("resposta de texto esperada para {}", field.name),
+        }
+    }
+
+    fn select(&mut self, field: &InputField) -> Result<String, CliError> {
+        match self.next(field) {
+            FakeAnswer::Select(value) => Ok(value),
+            _ => panic!("resposta de select esperada para {}", field.name),
+        }
+    }
+
+    fn confirm(&mut self, field: &InputField) -> Result<bool, CliError> {
+        match self.next(field) {
+            FakeAnswer::Confirm(value) => Ok(value),
+            _ => panic!("resposta de confirm esperada para {}", field.name),
+        }
+    }
+
+    fn secret(&mut self, field: &InputField) -> Result<String, CliError> {
+        match self.next(field) {
+            FakeAnswer::Secret(value) => Ok(value),
+            _ => panic!("resposta de secret esperada para {}", field.name),
+        }
+    }
+}
+
+/// Answers one declared field through the injected prompter.
+fn prompt_input(field: &InputField, prompter: &mut dyn Prompter) -> Result<String, CliError> {
+    match field.kind {
+        InputKind::Text => prompter.text(field),
+        InputKind::Select => prompter.select(field),
+        InputKind::Confirm => prompter.confirm(field).map(|flag| flag.to_string()),
+        InputKind::Secret => prompter.secret(field),
+    }
+}
+
+/// CLI-side validation of a resolved value. Messages name the field and never echo the value.
+fn validate_input_value(field: &InputField, value: &str) -> Result<(), CliError> {
+    if field.required && value.trim().is_empty() {
+        return Err(config_error(format!("input {:?} is required", field.name)));
+    }
+    match field.kind {
+        InputKind::Select if !field.options.iter().any(|option| option == value) => {
+            Err(config_error(format!(
+                "input {:?} must be one of the declared options",
+                field.name
+            )))
+        }
+        InputKind::Confirm if !matches!(value, "true" | "false") => Err(config_error(format!(
+            "input {:?} must be \"true\" or \"false\"",
+            field.name
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Canonical resolution of the declared inputs: `--input` > `--values` > `NERVATURE_INPUT_<NAME>`
+/// > prompt (TTY only) > manifest default. The CLI applies the default before the POST so a
+/// `required` field with a default never depends on the hub's `missing_input` rule.
+fn resolve_pipeline_inputs(
+    pipeline: &nervature::routes::PipelineConfig,
+    cli: &BTreeMap<String, String>,
+    values: &BTreeMap<String, String>,
+    env: &dyn Fn(&str) -> Option<String>,
+    tty: bool,
+    prompter: &mut dyn Prompter,
+) -> Result<BTreeMap<String, String>, CliError> {
+    let declared = |name: &str| pipeline.inputs.iter().any(|field| field.name == name);
+    if let Some(name) = cli
+        .keys()
+        .chain(values.keys())
+        .find(|name| !declared(name.as_str()))
+    {
+        return Err(config_error(format!(
+            "input {name:?} is not declared by pipeline {:?}",
+            pipeline.slug
+        )));
+    }
+    if let Some(name) = cli.keys().chain(values.keys()).find(|name| {
+        pipeline
+            .inputs
+            .iter()
+            .any(|field| field.name == name.as_str() && field.kind == InputKind::Secret)
+    }) {
+        return Err(config_error(format!(
+            "input {name:?} is a secret: pass it via NERVATURE_INPUT_{name} or the TTY prompt, never --input/--values"
+        )));
+    }
+
+    let mut resolved = BTreeMap::new();
+    for field in &pipeline.inputs {
+        let supplied = cli
+            .get(&field.name)
+            .cloned()
+            .or_else(|| values.get(&field.name).cloned())
+            .or_else(|| env(&field.name));
+        let value = match supplied {
+            Some(value) => value,
+            None if tty => prompt_input(field, prompter)?,
+            None => match field.default.as_deref() {
+                Some(default) => default.to_string(),
+                None if field.required => {
+                    return Err(config_error(format!(
+                        "input {:?} is required; pass --input {}=<value>, --values <file> or set NERVATURE_INPUT_{} (no TTY to prompt)",
+                        field.name, field.name, field.name
+                    )))
+                }
+                None => continue,
+            },
+        };
+        validate_input_value(field, &value)?;
+        resolved.insert(field.name.clone(), value);
+    }
+    Ok(resolved)
+}
+
+/// Parses repeated `--input NAME=VALUE` flags. Values are not echoed in errors.
+fn parse_input_flags(raw: &[String]) -> Result<BTreeMap<String, String>, CliError> {
+    let mut inputs = BTreeMap::new();
+    for item in raw {
+        let Some((name, value)) = item.split_once('=') else {
+            return Err(config_error(
+                "--input expects NAME=VALUE (a value without '=' is refused)".to_string(),
+            ));
+        };
+        if name.is_empty() {
+            return Err(config_error(
+                "--input expects a non-empty NAME before '='".to_string(),
+            ));
+        }
+        inputs.insert(name.to_string(), value.to_string());
+    }
+    Ok(inputs)
+}
+
+/// Reads the plain `--values` JSON (`{NAME: value}`); strings and booleans are accepted.
+fn load_values_file(path: &str) -> Result<BTreeMap<String, String>, CliError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|_| config_error(format!("cannot read --values file {path:?}")))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|err| config_error(format!("invalid --values JSON: {err}")))?;
+    let Some(map) = value.as_object() else {
+        return Err(config_error(
+            "--values must be a JSON object {NAME: value}".to_string(),
+        ));
+    };
+    let mut values = BTreeMap::new();
+    for (name, value) in map {
+        let text = match value {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Bool(flag) => flag.to_string(),
+            _ => {
+                return Err(config_error(format!(
+                    "--values field {name:?} must be a string or boolean"
+                )))
+            }
+        };
+        values.insert(name.clone(), text);
+    }
+    Ok(values)
+}
+
+/// Reads `NERVATURE_INPUT_<NAME>` for a declared field.
+fn env_input(name: &str) -> Option<String> {
+    std::env::var(format!("NERVATURE_INPUT_{name}")).ok()
 }
 
 /// Validação local: não existe `/config/validate`, nada é enviado ao hub.
@@ -197,19 +464,24 @@ fn resolve_pipeline_slug(
 }
 
 /// Builds the `POST /nerv/run` body: local mode sends no `source`/`name` (nothing to pin), remote
-/// mode sends the canonical source and the name (default: the slug).
+/// mode sends the canonical source and the name (default: the slug). Declared inputs are
+/// normalized under `input.inputs`; a pipeline without inputs keeps the exact old body.
 fn nerv_run_body(
     cfg: &nervature::repo_config::RepoConfigFile,
     text: &str,
     slug: &str,
     source: Option<&nervature::routes::NervSourceSpec>,
     name: Option<String>,
+    inputs: &BTreeMap<String, String>,
 ) -> Result<serde_json::Value, CliError> {
     let mut body = serde_json::json!({
         "namespace": cfg.namespace,
         "config": text,
         "pipeline": slug,
     });
+    if !inputs.is_empty() {
+        body["input"] = serde_json::json!({ "inputs": inputs });
+    }
     match source {
         Some(spec) => {
             body["source"] = serde_json::Value::String(spec.canonical_url.clone());
@@ -238,6 +510,8 @@ async fn pipeline_run(
     slug: Option<String>,
     from: Option<String>,
     name: Option<String>,
+    input_flags: Vec<String>,
+    values_file: Option<String>,
     compact: bool,
 ) -> Result<(), CliError> {
     let Some(secret) = token.map(str::trim).filter(|token| !token.is_empty()) else {
@@ -275,7 +549,35 @@ async fn pipeline_run(
     })?;
     let slug = resolve_pipeline_slug(&cfg, slug)?;
 
-    let body = nerv_run_body(&cfg, &text, &slug, source.as_ref(), name)?;
+    let cli_inputs = parse_input_flags(&input_flags)?;
+    let file_inputs = match values_file.as_deref() {
+        Some(path) => load_values_file(path)?,
+        None => BTreeMap::new(),
+    };
+    let inputs = match cfg.pipelines.iter().find(|pipeline| pipeline.slug == slug) {
+        Some(pipeline) => {
+            let tty = std::io::stdin().is_terminal();
+            let mut prompter = DialoguerPrompter;
+            resolve_pipeline_inputs(
+                pipeline,
+                &cli_inputs,
+                &file_inputs,
+                &env_input,
+                tty,
+                &mut prompter,
+            )?
+        }
+        // A manifest may pin the run slug without declaring it; the hub rejects that run. Keep
+        // the old behavior unless the caller supplied values for undeclared fields.
+        None if cli_inputs.is_empty() && file_inputs.is_empty() => BTreeMap::new(),
+        None => {
+            return Err(config_error(format!(
+                "pipeline {slug:?} is not declared by the manifest"
+            )))
+        }
+    };
+
+    let body = nerv_run_body(&cfg, &text, &slug, source.as_ref(), name, &inputs)?;
 
     let value = request_json(base, "/nerv/run", Some(body), Some(secret)).await?;
     if value.get("run_id").and_then(|v| v.as_i64()).is_none() {
@@ -813,6 +1115,12 @@ enum PipelineCommand {
         /// Nome lógico da fonte para `nrv update` (default: slug)
         #[arg(long)]
         name: Option<String>,
+        /// Valor de um campo declarado (`NOME=valor`); repita para cada campo
+        #[arg(long = "input", value_name = "NAME=VALUE")]
+        input: Vec<String>,
+        /// Arquivo JSON plano `{NOME: valor}` com os campos declarados
+        #[arg(long, value_name = "FILE")]
+        values: Option<String>,
     },
 }
 
@@ -1475,8 +1783,24 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
         },
         Command::Pipeline { command } => match command {
-            PipelineCommand::Run { slug, from, name } => {
-                pipeline_run(&base, token.as_deref(), slug, from, name, compact).await
+            PipelineCommand::Run {
+                slug,
+                from,
+                name,
+                input,
+                values,
+            } => {
+                pipeline_run(
+                    &base,
+                    token.as_deref(),
+                    slug,
+                    from,
+                    name,
+                    input,
+                    values,
+                    compact,
+                )
+                .await
             }
         },
         Command::Update { name, force } => {
@@ -1730,13 +2054,21 @@ mod tests {
     #[test]
     fn pipeline_body_local_mode_omits_source_and_name() {
         let cfg = nervature::repo_config::parse(PIPELINE_MANIFEST).expect("manifest");
-        let body = nerv_run_body(&cfg, PIPELINE_MANIFEST, "anime-tracker", None, None)
-            .expect("local body");
+        let body = nerv_run_body(
+            &cfg,
+            PIPELINE_MANIFEST,
+            "anime-tracker",
+            None,
+            None,
+            &BTreeMap::new(),
+        )
+        .expect("local body");
         assert_eq!(body["namespace"], "anime2");
         assert_eq!(body["config"], PIPELINE_MANIFEST);
         assert_eq!(body["pipeline"], "anime-tracker");
         assert!(body.get("source").is_none(), "body: {body}");
         assert!(body.get("name").is_none(), "body: {body}");
+        assert!(body.get("input").is_none(), "body sem inputs mudou: {body}");
     }
 
     #[test]
@@ -1747,8 +2079,15 @@ mod tests {
         )
         .expect("spec");
 
-        let body = nerv_run_body(&cfg, PIPELINE_MANIFEST, "anime-tracker", Some(&spec), None)
-            .expect("remote body");
+        let body = nerv_run_body(
+            &cfg,
+            PIPELINE_MANIFEST,
+            "anime-tracker",
+            Some(&spec),
+            None,
+            &BTreeMap::new(),
+        )
+        .expect("remote body");
         assert_eq!(
             body["source"],
             "https://raw.githubusercontent.com/ravileal/nervature/v1/stacks/nerv.json"
@@ -1761,6 +2100,7 @@ mod tests {
             "anime-tracker",
             Some(&spec),
             Some("anime2-prod".to_string()),
+            &BTreeMap::new(),
         )
         .expect("remote body with name");
         assert_eq!(body["name"], "anime2-prod");
@@ -1772,6 +2112,7 @@ mod tests {
             "anime-tracker",
             None,
             Some("anime2-prod".to_string()),
+            &BTreeMap::new(),
         )
         .expect_err("name without source must fail");
         assert_eq!(err.code, 3);
@@ -2212,5 +2553,350 @@ mod tests {
                 "alias falhou: {args:?}"
             );
         }
+    }
+
+    fn input_pipeline(json: &str) -> nervature::routes::PipelineConfig {
+        serde_json::from_str(json).expect("fixture de pipeline com inputs")
+    }
+
+    #[test]
+    fn pipeline_body_carries_inputs_under_input_inputs() {
+        let cfg = nervature::repo_config::parse(PIPELINE_MANIFEST).expect("manifest");
+        let inputs = BTreeMap::from([
+            ("CLIP".to_string(), "anime-01".to_string()),
+            ("TOKEN".to_string(), "real".to_string()),
+        ]);
+        let body = nerv_run_body(
+            &cfg,
+            PIPELINE_MANIFEST,
+            "anime-tracker",
+            None,
+            None,
+            &inputs,
+        )
+        .expect("body com inputs");
+        assert_eq!(body["input"]["inputs"]["CLIP"], "anime-01");
+        assert_eq!(body["input"]["inputs"]["TOKEN"], "real");
+        assert_eq!(body["pipeline"], "anime-tracker");
+    }
+
+    #[test]
+    fn input_flags_parse_repeated_pairs_and_never_echo_a_malformed_item() {
+        let parsed =
+            parse_input_flags(&["A=1".to_string(), "B=x=y".to_string(), "A=2".to_string()])
+                .expect("flags válidas");
+        assert_eq!(parsed["A"], "2", "a última ocorrência vence");
+        assert_eq!(parsed["B"], "x=y", "só o primeiro '=' separa");
+
+        let err =
+            parse_input_flags(&["segredo-sem-igual".to_string()]).expect_err("item sem '=' é erro");
+        assert_eq!(err.code, 3);
+        assert!(
+            !err.message.contains("segredo-sem-igual"),
+            "item ecoado no erro: {}",
+            err.message
+        );
+    }
+
+    fn fake_answers(answers: Vec<FakeAnswer>) -> FakePrompter {
+        FakePrompter::new(answers)
+    }
+
+    #[test]
+    fn fake_prompter_answers_text_select_confirm_and_secret() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"TEXT","label":"Text"},
+                {"name":"MODE","label":"Mode","kind":"select","options":["fast","slow"]},
+                {"name":"DRY","label":"Dry","kind":"confirm"},
+                {"name":"TOKEN","label":"Token","kind":"secret"}
+            ]}"#,
+        );
+        let mut prompter = fake_answers(vec![
+            FakeAnswer::Text("typed".to_string()),
+            FakeAnswer::Select("slow".to_string()),
+            FakeAnswer::Confirm(true),
+            FakeAnswer::Secret("hunter2".to_string()),
+        ]);
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &|_| None,
+            true,
+            &mut prompter,
+        )
+        .expect("prompt preenche todos os campos");
+
+        assert_eq!(resolved["TEXT"], "typed");
+        assert_eq!(resolved["MODE"], "slow");
+        assert_eq!(resolved["DRY"], "true");
+        assert_eq!(resolved["TOKEN"], "hunter2");
+        assert_eq!(prompter.asked, ["TEXT", "MODE", "DRY", "TOKEN"]);
+    }
+
+    #[test]
+    fn precedence_is_cli_then_values_then_env_then_prompt_then_default() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"A","label":"A","required":true},
+                {"name":"B","label":"B","required":true},
+                {"name":"C","label":"C","required":true},
+                {"name":"D","label":"D","required":true},
+                {"name":"E","label":"E","required":true,"default":"def"}
+            ]}"#,
+        );
+        let cli = BTreeMap::from([("A".to_string(), "from-cli".to_string())]);
+        let values = BTreeMap::from([
+            ("A".to_string(), "from-values".to_string()),
+            ("B".to_string(), "from-values".to_string()),
+        ]);
+        let env = BTreeMap::from([
+            ("B".to_string(), "from-env".to_string()),
+            ("C".to_string(), "from-env".to_string()),
+        ]);
+        let env_lookup = |name: &str| env.get(name).map(|value| value.to_string());
+        let mut prompter = fake_answers(vec![
+            FakeAnswer::Text("prompt-D".to_string()),
+            FakeAnswer::Text("prompt-E".to_string()),
+        ]);
+
+        let resolved =
+            resolve_pipeline_inputs(&pipeline, &cli, &values, &env_lookup, true, &mut prompter)
+                .expect("precedência resolve todos");
+
+        assert_eq!(resolved["A"], "from-cli", "CLI vence values e env");
+        assert_eq!(resolved["B"], "from-values", "values vence env");
+        assert_eq!(resolved["C"], "from-env", "env vence prompt");
+        assert_eq!(resolved["D"], "prompt-D", "prompt sem outra fonte");
+        assert_eq!(resolved["E"], "prompt-E", "prompt vence default em TTY");
+        assert_eq!(
+            prompter.asked,
+            ["D", "E"],
+            "só campos sem fonte são perguntados"
+        );
+    }
+
+    #[test]
+    fn default_is_used_only_when_nothing_else_supplies_the_field() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"E","label":"E","required":true,"default":"def"}
+            ]}"#,
+        );
+        let mut prompter = fake_answers(Vec::new());
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect("default preenche sem TTY");
+
+        assert_eq!(resolved["E"], "def");
+        assert!(prompter.asked.is_empty(), "sem TTY nada é perguntado");
+    }
+
+    #[test]
+    fn required_without_any_source_errors_3_naming_the_field() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[{"name":"REQ","label":"Required","required":true}]}"#,
+        );
+        let mut prompter = fake_answers(Vec::new());
+
+        let err = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect_err("fonte ausente é erro");
+
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("REQ"), "{}", err.message);
+    }
+
+    #[test]
+    fn optional_without_value_is_skipped() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"OPT","label":"Optional","required":false}
+            ]}"#,
+        );
+        let mut prompter = fake_answers(Vec::new());
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect("opcional é omitido");
+
+        assert!(resolved.is_empty(), "opcional não entra: {resolved:?}");
+    }
+
+    #[test]
+    fn secret_from_cli_is_rejected_without_echoing_the_value() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"TOKEN","label":"Token","kind":"secret","required":true}
+            ]}"#,
+        );
+        let cli = BTreeMap::from([("TOKEN".to_string(), "argv-secret".to_string())]);
+        let mut prompter = fake_answers(Vec::new());
+
+        let err = resolve_pipeline_inputs(
+            &pipeline,
+            &cli,
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect_err("segredo em argv é recusado");
+
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("TOKEN"), "{}", err.message);
+        assert!(err.message.contains("secret"), "{}", err.message);
+        assert!(
+            !err.message.contains("argv-secret"),
+            "valor vazou: {}",
+            err.message
+        );
+
+        let values = BTreeMap::from([("TOKEN".to_string(), "file-secret".to_string())]);
+        let err = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &values,
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect_err("segredo em --values também é recusado");
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("TOKEN"), "{}", err.message);
+        assert!(
+            !err.message.contains("file-secret"),
+            "valor vazou: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn select_and_confirm_values_are_validated_before_prompting() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"MODE","label":"Mode","kind":"select","options":["fast","slow"]},
+                {"name":"DRY","label":"Dry","kind":"confirm"}
+            ]}"#,
+        );
+        let cli = BTreeMap::from([
+            ("MODE".to_string(), "bogus".to_string()),
+            ("DRY".to_string(), "yes".to_string()),
+        ]);
+        let mut prompter = fake_answers(Vec::new());
+
+        let select_err = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::from([("MODE".to_string(), "bogus".to_string())]),
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect_err("select fora das options é recusado");
+        assert_eq!(select_err.code, 3);
+        assert!(
+            select_err.message.contains("MODE"),
+            "{}",
+            select_err.message
+        );
+        assert!(
+            !select_err.message.contains("bogus"),
+            "valor vazou: {}",
+            select_err.message
+        );
+
+        let confirm_err = resolve_pipeline_inputs(
+            &pipeline,
+            &cli,
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        );
+        assert!(confirm_err.is_err(), "campo select inválido já falha antes");
+        let dry_pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[{"name":"DRY","label":"Dry","kind":"confirm"}]}"#,
+        );
+        let dry_err = resolve_pipeline_inputs(
+            &dry_pipeline,
+            &BTreeMap::from([("DRY".to_string(), "yes".to_string())]),
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect_err("confirm só aceita true/false");
+        assert_eq!(dry_err.code, 3);
+        assert!(dry_err.message.contains("DRY"), "{}", dry_err.message);
+    }
+
+    #[test]
+    fn undeclared_fields_and_pipelines_without_inputs_are_rejected() {
+        let pipeline = input_pipeline(r#"{"slug":"p","name":"P","inputs":[]}"#);
+        let mut prompter = fake_answers(Vec::new());
+
+        let cli_err = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::from([("X".to_string(), "1".to_string())]),
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect_err("pipeline sem inputs recusa --input");
+        assert_eq!(cli_err.code, 3);
+        assert!(cli_err.message.contains('X'), "{}", cli_err.message);
+
+        let values_err = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::from([("Y".to_string(), "2".to_string())]),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect_err("pipeline sem inputs recusa --values");
+        assert_eq!(values_err.code, 3);
+        assert!(values_err.message.contains('Y'), "{}", values_err.message);
+
+        let declared =
+            input_pipeline(r#"{"slug":"p","name":"P","inputs":[{"name":"CLIP","label":"Clip"}]}"#);
+        let unknown_err = resolve_pipeline_inputs(
+            &declared,
+            &BTreeMap::from([("NOPE".to_string(), "x".to_string())]),
+            &BTreeMap::new(),
+            &|_| None,
+            false,
+            &mut prompter,
+        )
+        .expect_err("campo desconhecido é recusado");
+        assert_eq!(unknown_err.code, 3);
+        assert!(
+            unknown_err.message.contains("NOPE"),
+            "{}",
+            unknown_err.message
+        );
     }
 }
