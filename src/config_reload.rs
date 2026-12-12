@@ -20,6 +20,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::Path;
 
 use crate::api::AppState;
 use crate::mdns::{AddressBackend, MdnsManager};
@@ -137,7 +138,36 @@ pub async fn reload(state: &AppState) -> ReloadReport {
         .iter()
         .map(|section| section.to_string())
         .collect();
+    // --- nginx: reaplica **somente quando o bloco mudou** em relação à cópia do runtime. O bloco
+    // mora no runtime, não no `state.routes`; um reload de mDNS não pode derrubar o container.
+    if let Some(runtime) = state.nginx.as_ref() {
+        if !nginx_block_present(&state.config_path) || runtime.requires_restart_for(&config.nginx) {
+            // Bloco removido, `mode`/`render.stack`/`host_mode`: o runtime do boot não pode
+            // assumir outro dono sem restart.
+            report.requires_restart.push("nginx".to_string());
+        } else {
+            match runtime.apply_if_changed(&config.nginx).await {
+                Ok(true) => report.applied.push("nginx".to_string()),
+                Ok(false) => report.unchanged.push("nginx".to_string()),
+                Err(err) => {
+                    tracing::warn!(error = %err, "nginx apply on config reload failed");
+                    report.failed.push("nginx".to_string());
+                }
+            }
+        }
+    }
     report
+}
+
+/// `true` quando o arquivo de reload declara a seção `nginx`.
+///
+/// `EventsConfig` preenche campos ausentes com `Default` (o bloco ausente vira `container`),
+/// então só o JSON cru distingue "sem bloco" de "bloco vazio explícito".
+fn nginx_block_present(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|value| value.get("nginx").is_some())
 }
 
 /// Applies the `mdns` block. Returns `false` when the section failed (already logged).
