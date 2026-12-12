@@ -12,6 +12,8 @@ COPY src ./src
 COPY tests ./tests
 # a pagina do dashboard entra por include_str! (src/dashboard.rs) — precisa estar no contexto
 COPY static ./static
+# a skill embutida do MCP entra por include_str! (src/mcp_hub_skill.rs)
+COPY skills ./skills
 
 RUN cargo build --release
 
