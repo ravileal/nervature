@@ -214,7 +214,7 @@ async fn valid_manifest_applies_the_db_and_signals_recarga() {
 
     // DURANTE/DEPOIS: 200 with the section report, the topic exists and `recarga` moved.
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["applied"], json!(["db"]), "{body}");
+    assert_eq!(body["applied"], json!(["db", "routes"]), "{body}");
     // `mdns` is an inert block here (absent in CONFIG): reported unchanged, never applied.
     assert_eq!(body["unchanged"], json!(["mdns"]), "{body}");
     assert_eq!(body["failed"], json!([]), "{body}");

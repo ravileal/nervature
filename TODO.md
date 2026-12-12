@@ -1,3 +1,13 @@
+# Frente config reload T5 (branch `feat/config-reload`, base `4352a6e`, worktree `nervature-config-reload`)
+
+CFG-T5. [done] Task 5 do plano `docs/superpowers/plans/2026-12-12-config-reload.md`: swap final de `routes`, reconcile de ephemeral e `nrv config reload`.
+   - [x] Step 1: teste RED em `tests/nrv_config_reload.rs` (allowlist usada por `/nerv/run` sem restart; `ephemeral.reconcile` em memória; CLI com exit 0/5/4/3/1).
+   - [x] Step 2: RED medido — `cargo test --test nrv_config_reload` → 0 passed, 11 failed, EXIT=101.
+   - [x] Step 3: `AppState.routes` trocado no fim do reload (report `applied`/`unchanged`), `EphemeralManager::reconcile` na seção `db` e `nrv config reload` com `NERVATURE_TOKEN`/`--token`.
+   - [x] Step 4: GREEN focal 11/0; focados 83/0 (`nerv_api` 40, `nrv_update` 6, `config_reload*` 26); suíte completa serial EXIT=0, 1094/0 em 99 blocos.
+   - [x] Step 5: `git diff --check` EXIT=0, fmt check 0 e commit com paths explícitos (sem push/merge/deploy).
+   - BAN-LIST: push/merge/deploy, migration, token em query/log/stdout, subagents.
+
 # Frente trace hub work span (branch `feat/trace-hub-work-span`, base `c9c4277`)
 
 GW-TRACE-HUB-WORK. [done] Opção (a) do operador: span do hub também nos POSTs de trabalho.

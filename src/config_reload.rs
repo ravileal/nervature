@@ -21,6 +21,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::api::AppState;
 use crate::mdns::{AddressBackend, MdnsManager};
@@ -111,6 +112,17 @@ where
         report.unchanged.push("db".to_string());
     }
 
+    // Ephemeral lives in memory as well as in the DB: `provision::aplicar` only reconciles rows,
+    // so a service added by the file would have no gate and a removed one would stay active.
+    // Reconcile runs after the apply (the manager upserts the same rows with its runtime state)
+    // and a failure is reported on the same `db` section, exactly once.
+    if let Some(ephemeral) = state.ephemeral.as_ref() {
+        if let Err(err) = ephemeral.reconcile(&config.ephemeral_services).await {
+            tracing::warn!(error = %err, "ephemeral reconcile on config reload failed");
+            mark_failed(&mut report, "db");
+        }
+    }
+
     // --- mdns: create/withdraw the managed manager and reconcile the A records in place.
     let previous_mdns = state
         .mdns_config
@@ -169,7 +181,39 @@ where
             }
         }
     }
+    // --- routes: the final swap. Every section above used the parsed snapshot; later requests
+    // read this slot (`/nerv/*` allowlist, `/ingest` routing). A section that failed does not undo
+    // the swap: the file stays the source of truth and `failed` names what did not apply.
+    let changed = state
+        .routes
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map(|current| {
+            serde_json::to_value(current.as_ref()).ok() != serde_json::to_value(&config).ok()
+        })
+        .unwrap_or(true);
+    match state.routes.write() {
+        Ok(mut slot) => {
+            *slot = Some(Arc::new(config));
+            if changed {
+                report.applied.push("routes".to_string());
+            } else {
+                report.unchanged.push("routes".to_string());
+            }
+        }
+        Err(_) => report.failed.push("routes".to_string()),
+    }
     report
+}
+
+/// Moves `section` to `failed` without listing it twice (it may already be in `applied`).
+fn mark_failed(report: &mut ReloadReport, section: &str) {
+    report.applied.retain(|item| item != section);
+    report.unchanged.retain(|item| item != section);
+    if !report.failed.iter().any(|item| item == section) {
+        report.failed.push(section.to_string());
+    }
 }
 
 /// Applies the `mdns` block. Returns `false` when the section failed (already logged).
