@@ -1047,6 +1047,10 @@ as validacoes (parse, namespace, stages pipeline-*, secret sem default literal, 
    include_str do caminho removido e validacoes intactas no diff (so doc + include).
 2. [done] `cargo test --test nerv_setup_manifest` verde — prova: baseline antes da mudanca
    8 passed rc=0 e depois da mudanca 8 passed rc=0 (mesma contagem); rustfmt --check rc=0.
-3. [in progress] Commit conventional com paths explicitos (sem tocar os untracked pre-existentes
+3. [done] Commit conventional com paths explicitos (sem tocar os untracked pre-existentes
    .env/.playwright-mcp/AGENTS.md), merge --no-ff na develop e push — prova:
-   HEAD=origin/develop e arvore limpa.
+   merge c27eb7f, push rc=0, HEAD=origin/develop, arvore limpa (so os 3 untracked
+   pre-existentes), worktree temporaria removida. CI do GitHub bloqueada por billing da
+   conta (run 49034208730 cancelado sem iniciar nenhum job, mesmo padrao dos runs
+   anteriores); evidencia local na arvore mergeada: nerv_setup_manifest 8/8 e
+   nervature-cli 45/45 verdes.
