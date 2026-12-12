@@ -608,7 +608,7 @@ async fn execute_run(
         .input
         .as_deref()
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .map(|input| event_payload(&input))
+        .map(|input| public_input(&input))
         .unwrap_or(Value::Null);
     let requested = json!({
         "run_id": run.id,
@@ -879,7 +879,7 @@ async fn attempt_stage(
     for attempt in 1..=max_attempts {
         let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs);
         let started = Instant::now();
-        let result = command::execute_with_access(
+        let result = command::execute_with_access_redacted(
             &ctx.executor,
             &ctx.config,
             &stage.command,
@@ -888,6 +888,7 @@ async fn attempt_stage(
             capture,
             stage.docker,
             stage.data_dir.as_deref(),
+            redactions,
         )
         .await;
         let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
@@ -1004,8 +1005,9 @@ fn declared_inputs(input: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// The run input without the internal declaration metadata: what stages see as `EVENT_HUB_EVENT`.
-fn event_payload(input: &Value) -> Value {
+/// The run input without the internal declaration metadata. Single owner of the filter: stages use
+/// it for `EVENT_HUB_EVENT` and the read API uses it before rendering a run.
+pub fn public_input(input: &Value) -> Value {
     match input {
         Value::Object(map) => {
             let mut map = map.clone();
@@ -1115,7 +1117,7 @@ fn stage_env(
         .input
         .as_deref()
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .map(|input| event_payload(&input).to_string())
+        .map(|input| public_input(&input).to_string())
         .unwrap_or_else(|| "{}".to_string());
     let mut env = vec![
         ("EVENT_HUB_PIPELINE".to_string(), run.pipeline_slug.clone()),

@@ -21,6 +21,7 @@ use tracing::error;
 
 use crate::api::{self, AppState};
 use crate::db;
+use crate::pipelines::public_input;
 
 /// All pipeline read/approval routes. The write trigger lives in [`run_router`] so `api.rs` can
 /// attach the fail-closed token layer to that route alone.
@@ -138,7 +139,8 @@ fn run_json(run: &db::pipelines::Run) -> Value {
         "trigger": run.trigger,
         "trigger_key": run.trigger_key,
         "status": run.status,
-        "input": stored_json(run.input.as_deref()),
+        // The persisted body carries `__nrv_inputs` for the worker; the read API never exposes it.
+        "input": public_input(&stored_json(run.input.as_deref())),
         "error": run.error,
         "created_at": run.created_at,
         "started_at": run.started_at,

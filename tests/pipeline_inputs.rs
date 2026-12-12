@@ -439,13 +439,21 @@ async fn all_persisted_output(pool: &SqlitePool, run_id: i64) -> String {
 async fn stage_printing_the_secret_never_persists_it() {
     let pool = pool_test("leak-db").await;
     let dir = tempfile::tempdir().expect("tempdir");
+    let started = dir.path().join("started");
+    let release = dir.path().join("release");
     let command = script(
         dir.path(),
         "leak.sh",
-        "printf 'out:%s\\n' \"$EVENT_HUB_INPUT_TOKEN\"\n\
-         printf 'err:%s\\n' \"$EVENT_HUB_INPUT_TOKEN\" >&2\n\
-         printf '{\"kind\":\"payload\",\"leak\":\"%s\"}' \"$EVENT_HUB_INPUT_TOKEN\"\n\
-         exit 3",
+        &format!(
+            "printf 'out:%s\\n' \"$EVENT_HUB_INPUT_TOKEN\"\n\
+             printf 'err:%s\\n' \"$EVENT_HUB_INPUT_TOKEN\" >&2\n\
+             printf '{{\"kind\":\"payload\",\"leak\":\"%s\"}}' \"$EVENT_HUB_INPUT_TOKEN\"\n\
+             touch '{started}'\n\
+             while [ ! -f '{release}' ]; do sleep 0.05; done\n\
+             exit 3",
+            started = started.display(),
+            release = release.display(),
+        ),
     );
     seed_input_pipeline(&pool, &command).await;
     let worker = PipelineWorker::spawn(pool.clone(), ctx_local(), FilaAviso::nova(), 2);
@@ -469,6 +477,33 @@ async fn stage_printing_the_secret_never_persists_it() {
         .await
         .expect("enqueue run");
 
+    // DURING: the stage is blocked after printing, before the attempt is recorded. The run is
+    // already masked in SQLite and no output row exists yet.
+    wait_for!(
+        "the first stage to block in the running state",
+        started.exists() && run_status(&pool, run_id).await.0 == "running"
+    );
+    assert_eq!(
+        step_states(&pool, run_id).await,
+        vec![("capture".to_string(), "running".to_string())],
+        "only the blocked stage is open"
+    );
+    let attempts_during: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_step_attempts a \
+         JOIN pipeline_steps s ON s.id = a.step_id WHERE s.run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .expect("attempt count");
+    assert_eq!(attempts_during, 0, "no attempt before the command returns");
+    let during = all_persisted_output(&pool, run_id).await;
+    assert!(
+        during.contains("\"TOKEN\":\"***\"") && !during.contains("hunter2-leak"),
+        "DURING must already be masked: {during}"
+    );
+
+    std::fs::write(&release, b"go").expect("release the stage");
     wait_for!(
         "the run to fail",
         run_status(&pool, run_id).await.0 == "failed"
@@ -488,6 +523,53 @@ async fn stage_printing_the_secret_never_persists_it() {
     assert!(
         stored_input.contains("\"TOKEN\":\"***\"") && !stored_input.contains("hunter2-leak"),
         "run input leaked: {stored_input}"
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_crossing_the_output_limit_is_redacted_before_truncation() {
+    let pool = pool_test("leak-boundary").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    // 1995 chars of padding put the secret across the 2000-char truncation boundary: truncating
+    // first would persist "hunte", the first five characters of the secret.
+    let command = script(
+        dir.path(),
+        "boundary.sh",
+        "head -c 1995 /dev/zero | tr '\\0' a\n\
+         printf 'hunter2-boundary'",
+    );
+    seed_input_pipeline(&pool, &command).await;
+    let worker = PipelineWorker::spawn(pool.clone(), ctx_local(), FilaAviso::nova(), 2);
+
+    let run_id = worker
+        .request_with_secrets(
+            "anime-tracker",
+            "manual",
+            json!({
+                "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"},
+                "__nrv_inputs": {
+                    "declared": ["TARGET", "MODE", "TOKEN"],
+                    "secret": ["TOKEN"]
+                }
+            }),
+            secrets(&[("TOKEN", "hunter2-boundary")]),
+        )
+        .await
+        .expect("enqueue run");
+    wait_for!(
+        "the run to succeed",
+        run_status(&pool, run_id).await.0 == "succeeded"
+    );
+
+    let persisted = all_persisted_output(&pool, run_id).await;
+    assert!(
+        persisted.contains("***"),
+        "the secret was replaced before truncation: {persisted}"
+    );
+    assert!(
+        !persisted.contains("hunter2-boundary") && !persisted.contains("hunte"),
+        "a partial secret crossed the output limit: {persisted}"
     );
     worker.shutdown().await;
 }

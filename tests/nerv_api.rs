@@ -1445,6 +1445,57 @@ async fn nerv_run_masks_secret_in_sqlite_and_keeps_the_value_in_memory() {
 }
 
 #[tokio::test]
+async fn read_routes_hide_the_internal_input_metadata() {
+    let pool = pool_test("nerv-read-input-meta").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let (status, body) = post_declared_run(&app, declared_inputs()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let run_id = body["run_id"].as_i64().expect("run id");
+
+    let (status, detail) = send(
+        &app,
+        Method::GET,
+        &format!("/pipeline-runs/{run_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {detail}");
+    assert!(
+        detail["run"]["input"].get("__nrv_inputs").is_none(),
+        "internal metadata leaked from the detail: {detail}"
+    );
+    assert_eq!(detail["run"]["input"]["inputs"]["TARGET"], json!("anime2"));
+    assert_eq!(detail["run"]["input"]["inputs"]["TOKEN"], json!("***"));
+
+    let (status, body) = send(
+        &app,
+        Method::GET,
+        &format!("/pipelines/{SLUG}/runs"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let runs = body.as_array().expect("runs array");
+    assert_eq!(runs.len(), 1, "body: {body}");
+    assert!(
+        runs[0]["input"].get("__nrv_inputs").is_none(),
+        "internal metadata leaked from the list: {}",
+        runs[0]
+    );
+    assert_eq!(runs[0]["input"]["inputs"]["TARGET"], json!("anime2"));
+    assert_eq!(runs[0]["input"]["inputs"]["TOKEN"], json!("***"));
+}
+
+#[tokio::test]
 async fn nerv_run_without_declared_inputs_keeps_arbitrary_input() {
     let pool = pool_test("nerv-arbitrary-input").await;
     let app = app_with_hub(

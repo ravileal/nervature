@@ -311,7 +311,7 @@ fn resolve_pipeline_inputs(
         validate_input_value(field, &value)?;
         // An empty answer to an optional field means "not supplied": the non-TTY path already
         // omits it, and the hub would store an empty string otherwise.
-        if !field.required && value.is_empty() {
+        if !field.required && value.trim().is_empty() {
             continue;
         }
         resolved.insert(field.name.clone(), value);
@@ -2784,21 +2784,22 @@ mod tests {
                 {"name":"OPT","label":"Optional","required":false}
             ]}"#,
         );
-        let mut prompter = fake_answers(vec![FakeAnswer::Text(String::new())]);
-
-        let resolved = resolve_pipeline_inputs(
-            &pipeline,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &|_| None,
-            true,
-            &mut prompter,
-        )
-        .expect("opcional vazio é omitido");
-        assert!(
-            resolved.is_empty(),
-            "TTY and non-TTY must agree on an absent optional: {resolved:?}"
-        );
+        for answer in ["", "   "] {
+            let mut prompter = fake_answers(vec![FakeAnswer::Text(answer.to_string())]);
+            let resolved = resolve_pipeline_inputs(
+                &pipeline,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &|_| None,
+                true,
+                &mut prompter,
+            )
+            .expect("opcional vazio é omitido");
+            assert!(
+                resolved.is_empty(),
+                "TTY and non-TTY must agree on an absent optional ({answer:?}): {resolved:?}"
+            );
+        }
     }
 
     #[test]
