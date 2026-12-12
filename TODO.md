@@ -808,3 +808,10 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - Namespace não é pinado no registro de `nerv_sources`: `nrv update --force` aplica no namespace declarado pelo manifesto baixado, então uma troca de manifesto pode aplicar em outro namespace sob o mesmo nome.
 - `apply_text` e o upsert do pin não são atômicos: uma falha de banco no upsert deixa a config aplicada com o hash antigo.
 - O fetch HTTPS real do `--from` não tem E2E (o corpo é pinado por unit test do bin e a falha de rede é coberta; sem CA local, conforme decisão do operador).
+
+## R27 — estagio 3: imagem do executor com peer routes (executor-2)
+
+- [done] R27.1: derivar a imagem a partir do HEAD atual (0d2d9fe) sem sobrescrever `hub-executor:local-otel`
+- [done] R27.2: build `hub-executor:trace-0d2d9fe` + validar entrypoint e `iproute2`
+- [done] R27.3: prova em netns de duas redes (media em eth1) de `_inject_peer_routes` e da derivacao do `route get`
+- [done] R27.4: plano de prova E2E curto (evento, legs e leitura do wide) + rollback via `.env`
