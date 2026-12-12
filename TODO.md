@@ -1032,3 +1032,21 @@ TRAY-T2. [done] Rota `GET /tray/menu` read-only com guard fail-closed, snapshot 
 - [x] F3 (done) — `src/tray_api.rs`: `filter_items(dir, declared, io::Result<BTreeSet<String>>)` como seam único do fail-closed; teste unitário injeta `PermissionDenied` (não-vácuo como root) e cobre filtro/ordem. `tests/tray_api.rs`: o caso sem permissão deixa de retornar verde silencioso — como root injeta ELOOP determinístico (symlink auto-referente) e mede o mesmo fail-closed.
 - [x] Suíte completa serial no hub (`cargo test --no-fail-fast -- --test-threads=1`): 1152 passed / 1 failed / 0 ignored em 102 blocos; a única falha é a `mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir`, pré-existente e fora do escopo. `tray_api` lib 2/2 e integração 10/10 dentro da suíte.
 - [ ] Commit único com paths explícitos (`src/tray_api.rs`, `tests/tray_api.rs`, `TODO.md`).
+
+# TODO — nerv-json-manifest: remover nerv.setup.json deste repo (frente seguinte)
+
+Contrato: decisao do operador id 50 + despacho do manager id 73 no canal provision-indexers-01.
+O manifesto de dominio passa a morar na raiz do repo media-stack como nerv.json (identico,
+sha256 provado la). Aqui: remover `media-stack/nerv.setup.json` e adaptar
+`tests/nerv_setup_manifest.rs` para fixture minima de schema DENTRO deste repo, preservando
+as validacoes (parse, namespace, stages pipeline-*, secret sem default literal, sem setup bare).
+
+1. [done] Remover o manifesto de dominio e criar a fixture minima em
+   `tests/fixtures/nerv_setup_manifest.fixture.json` (mesmos valores asseverados pelo teste,
+   sem description/help nao-asseverados); teste passa a ler a fixture — prova: nenhum
+   include_str do caminho removido e validacoes intactas no diff (so doc + include).
+2. [done] `cargo test --test nerv_setup_manifest` verde — prova: baseline antes da mudanca
+   8 passed rc=0 e depois da mudanca 8 passed rc=0 (mesma contagem); rustfmt --check rc=0.
+3. [in progress] Commit conventional com paths explicitos (sem tocar os untracked pre-existentes
+   .env/.playwright-mcp/AGENTS.md), merge --no-ff na develop e push — prova:
+   HEAD=origin/develop e arvore limpa.

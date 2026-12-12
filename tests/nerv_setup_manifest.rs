@@ -1,12 +1,13 @@
-//! Versioned `media-stack/nerv.setup.json` (Task 6): one declarative `setup-apply` pipeline that
-//! provisions the stack from the declared inputs, renders the stack configs (sync) and delegates
-//! the restart to the existing helper, then verifies the stack health. It is validated by
-//! parse only — nothing here executes a pipeline or a shell script.
+//! Minimal schema fixture for the media-stack domain manifest: the real `nerv.json` lives at
+//! the root of the media-stack repo (the CLI's default path), so this file keeps only the
+//! smallest manifest that exercises the same parse/validate contract — one declarative
+//! `setup-apply` pipeline. It is validated by parse only — nothing here executes a pipeline
+//! or a shell script.
 
 use nervature::repo_config;
 use nervature::routes::{EventsConfig, InputKind, PipelineConfig, StageConfig};
 
-const MANIFEST: &str = include_str!("../media-stack/nerv.setup.json");
+const MANIFEST: &str = include_str!("fixtures/nerv_setup_manifest.fixture.json");
 const NAMESPACE: &str = "media-stack";
 const SETUP_SLUG: &str = "setup-apply";
 

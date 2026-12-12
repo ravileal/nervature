@@ -5,21 +5,18 @@
     {
       "slug": "setup-apply",
       "name": "Media stack setup (declarative)",
-      "description": "Provisiona o stack a partir dos inputs declarados, aplica as configs versionadas e delega o restart ao helper pipeline-restart-hub chamado pelo proprio pipeline-sync-stack, e verifica a saude do stack ao final. Nunca executa o provisionador interativo do host.",
       "inputs": [
         {
           "name": "MEDIA_DIR",
           "label": "Media directory",
           "kind": "text",
-          "required": true,
-          "help": "Existing media library directory"
+          "required": true
         },
         {
           "name": "DOWNLOAD_DIR",
           "label": "Download directory",
           "kind": "text",
-          "required": true,
-          "help": "Download directory (completed and incomplete)"
+          "required": true
         },
         {
           "name": "STACK",
@@ -33,15 +30,13 @@
           "name": "LAN_DOMAIN",
           "label": "LAN domain",
           "kind": "text",
-          "required": false,
-          "help": "Optional LAN suffix for service names; empty disables LAN names"
+          "required": false
         },
         {
           "name": "PLEX_CLAIM",
           "label": "Plex claim token",
           "kind": "secret",
-          "required": false,
-          "help": "Only used when STACK is plex; prompted or provided via env, never stored in the manifest"
+          "required": false
         }
       ],
       "stages": [
