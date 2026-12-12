@@ -56,7 +56,7 @@ async fn make_state(
         cache: Arc::new(SubscriberCache::new()),
         recarga: watch::channel(0u64).0,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().unwrap(),
         started: Utc::now(),
@@ -66,9 +66,11 @@ async fn make_state(
         pipeline_worker: None,
         group_gate: Some(gate.clone()),
         ephemeral: None,
-        mdns: None,
-        mdns_config: Default::default(),
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
         nginx: None,
+        config_path: std::path::PathBuf::new(),
+        reload_lock: Arc::new(std::sync::Mutex::new(())),
     };
     (st, gate, node_id)
 }

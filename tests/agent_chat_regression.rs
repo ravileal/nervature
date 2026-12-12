@@ -24,7 +24,7 @@ fn app(pool: SqlitePool) -> Router {
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
@@ -33,10 +33,12 @@ fn app(pool: SqlitePool) -> Router {
         mesh: mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
-        mdns: None,
-        mdns_config: Default::default(),
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
         pipeline_worker: None,
         nginx: None,
+        config_path: std::path::PathBuf::new(),
+        reload_lock: Arc::new(std::sync::Mutex::new(())),
     })
 }
 

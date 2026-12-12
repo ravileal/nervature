@@ -185,8 +185,10 @@ async fn update(State(state): State<AppState>, body: Bytes) -> Response {
     // Allowlist is the hub's, never the stored record's provenance.
     let allowed = state
         .routes
-        .as_ref()
-        .map(|routes| source_allowed(routes, &spec))
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map(|routes| source_allowed(routes.as_ref(), &spec))
         .unwrap_or(false);
     if !allowed {
         return error(
@@ -442,8 +444,10 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
             };
             let allowed = state
                 .routes
-                .as_ref()
-                .map(|routes| source_allowed(routes, &spec))
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .map(|routes| source_allowed(routes.as_ref(), &spec))
                 .unwrap_or(false);
             if !allowed {
                 return error(

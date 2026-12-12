@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::watch;
@@ -774,7 +774,9 @@ async fn main() -> Result<()> {
         cache,
         recarga: recarga_tx,
         hmac_secret: args.hmac_secret.map(Arc::new),
-        routes,
+        routes: Arc::new(RwLock::new(routes)),
+        config_path: PathBuf::from(&args.routes),
+        reload_lock: Arc::new(Mutex::new(())),
         fila,
         http: nervature::dashboard::probe_client()?,
         started: chrono::Utc::now(),
@@ -784,8 +786,8 @@ async fn main() -> Result<()> {
         pipeline_worker: Some(pipeline_worker_api),
         group_gate: group_gate.clone(),
         ephemeral: ephemeral_mgr,
-        mdns: managed_mdns.then(|| mdns.clone()),
-        mdns_config: mdns_config.clone(),
+        mdns: Arc::new(RwLock::new(managed_mdns.then(|| mdns.clone()))),
+        mdns_config: Arc::new(RwLock::new(mdns_config.clone())),
         nginx: Some(nginx_runtime),
     };
 

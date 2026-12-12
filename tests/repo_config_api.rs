@@ -18,7 +18,7 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
@@ -28,9 +28,11 @@ fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
         mesh: mesh_cfg,
         group_gate: None,
         ephemeral: None,
-        mdns: None,
-        mdns_config: Default::default(),
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
         nginx: None,
+        config_path: std::path::PathBuf::new(),
+        reload_lock: Arc::new(std::sync::Mutex::new(())),
     }
 }
 

@@ -83,7 +83,7 @@ fn state(
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes,
+        routes: Arc::new(std::sync::RwLock::new(routes)),
         fila: FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
@@ -96,10 +96,12 @@ fn state(
         },
         group_gate: None,
         ephemeral: None,
-        mdns: None,
-        mdns_config: Default::default(),
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
         pipeline_worker: worker,
         nginx: None,
+        config_path: std::path::PathBuf::new(),
+        reload_lock: Arc::new(std::sync::Mutex::new(())),
     }
 }
 
