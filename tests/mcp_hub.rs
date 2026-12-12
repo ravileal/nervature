@@ -196,6 +196,8 @@ async fn protocol_initialize_ping_tools_list_unknown_method() {
         .iter()
         .map(|t| t["name"].as_str().expect("name").to_string())
         .collect();
+    // Gate desligado: 8 read-only do P1 + 19 do lote leitura
+    // (spec/nerv-mcp-read-tools.md), nenhuma gated.
     let expected: BTreeSet<String> = [
         "skills.list",
         "skills.get",
@@ -205,6 +207,25 @@ async fn protocol_initialize_ping_tools_list_unknown_method() {
         "traces.get",
         "flame.get",
         "health.get",
+        "activities.list",
+        "activities.runs",
+        "deliveries.list",
+        "topics.list",
+        "flow.get",
+        "mesh.peers",
+        "mesh.status",
+        "mesh.identity",
+        "mesh.group",
+        "mesh.subscriptions",
+        "mesh.namespaces.head",
+        "config.status",
+        "config.sync_runs",
+        "metrics.get",
+        "metrics.prometheus",
+        "ephemeral.list",
+        "stream.stats",
+        "proxied.list",
+        "mdns.address",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -589,7 +610,11 @@ async fn skills_list_without_skills_dir_returns_embedded_only() {
         .expect("resposta");
     let body = tool_text(&resp);
     assert_eq!(body["skills"], json!(["nervature-hub-context"]), "{body}");
-    assert_eq!(body["embedded_skills"], json!(["nervature-hub-context"]), "{body}");
+    assert_eq!(
+        body["embedded_skills"],
+        json!(["nervature-hub-context"]),
+        "{body}"
+    );
 }
 
 #[tokio::test]

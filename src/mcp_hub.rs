@@ -17,6 +17,7 @@ use crate::mcp_gated::{
     HttpGateTransport, WRITE_ACTIONS_ENV,
 };
 use crate::mcp_hub_skill::{list_hub_skills, serve_hub_skill, HUB_CONTEXT_SKILL_NAME};
+use crate::mcp_read::{plan_get, tool_definitions, ReadError as ReadPlanError, ResponseKind};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SERVER_NAME: &str = "nerv-mcp";
@@ -98,7 +99,7 @@ fn invalid(message: impl Into<String>) -> ToolError {
 }
 
 /// Percent-encode de um segmento/valores de query (unreserved de RFC 3986 passam).
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
         match b {
@@ -202,6 +203,52 @@ async fn hub_get(cfg: &McpConfig, http: &reqwest::Client, path: &str) -> Result<
             .get("error")
             .and_then(Value::as_str)
             .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("hub returned HTTP {}", status.as_u16()));
+        let mut err = ToolError::new(code, detail);
+        err.hub_status = Some(status.as_u16());
+        Err(err)
+    }
+}
+
+/// GET de resposta texto puro (ex.: `GET /metrics/prometheus`), espelhando
+/// os codes de erro do `hub_get` JSON: sucesso vira `{"content": <texto>}`.
+async fn hub_get_text(
+    cfg: &McpConfig,
+    http: &reqwest::Client,
+    path: &str,
+) -> Result<Value, ToolError> {
+    let url = format!(
+        "{}/{}",
+        cfg.hub_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    );
+    let mut req = http.get(&url);
+    if let Some(token) = &cfg.hub_token {
+        req = req.header("x-mesh-token", token.as_str());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ToolError::new("hub_unavailable", format!("hub request failed: {e}")))?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| {
+        ToolError::new(
+            "hub_invalid_response",
+            format!("failed to read hub response: {e}"),
+        )
+    })?;
+    if status.is_success() {
+        Ok(json!({"content": text}))
+    } else {
+        let code = match status.as_u16() {
+            404 => "not_found",
+            400 => "hub_bad_request",
+            401 | 403 => "hub_unauthorized",
+            _ => "hub_error",
+        };
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|b| b.get("error").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_else(|| format!("hub returned HTTP {}", status.as_u16()));
         let mut err = ToolError::new(code, detail);
         err.hub_status = Some(status.as_u16());
@@ -357,6 +404,9 @@ fn tools_list_with_write_actions(write_actions_enabled: bool) -> Value {
             "inputSchema": schema(json!({}), &[])
         }),
     ];
+    // Lote leitura (`spec/nerv-mcp-read-tools.md`): tools GET restantes do
+    // hub, definidas em `mcp_read`; leitura nao e gated, entram nos dois modos.
+    tools.extend(tool_definitions());
     if write_actions_enabled {
         tools.extend([
             json!({
@@ -431,6 +481,122 @@ fn tools_list_with_write_actions(write_actions_enabled: bool) -> Value {
                     "peer": {"type": "string"}
                 })), &[])
             }),
+            json!({
+                "name": "activities.run",
+                "description": gated_desc("fire an activity manually via POST /activities/{activity}/run"),
+                "inputSchema": schema(gated_props(json!({
+                    "activity": {"type": "string"}
+                })), &["activity"])
+            }),
+            json!({
+                "name": "activities.pause",
+                "description": gated_desc("pause an activity via POST /activities/{activity}/pause"),
+                "inputSchema": schema(gated_props(json!({
+                    "activity": {"type": "string"}
+                })), &["activity"])
+            }),
+            json!({
+                "name": "activities.resume",
+                "description": gated_desc("resume an activity via POST /activities/{activity}/resume"),
+                "inputSchema": schema(gated_props(json!({
+                    "activity": {"type": "string"}
+                })), &["activity"])
+            }),
+            json!({
+                "name": "deliveries.retry",
+                "description": gated_desc("retry one failed delivery via POST /deliveries/{delivery_id}/retry"),
+                "inputSchema": schema(gated_props(json!({
+                    "delivery_id": {"type": "integer", "minimum": 1}
+                })), &["delivery_id"])
+            }),
+            json!({
+                "name": "deliveries.retry_failed",
+                "description": gated_desc("requeue failed deliveries in bulk via POST /deliveries/retry-falhas (confirmar=1, optional limite/subscriber/topic filters)"),
+                "inputSchema": schema(gated_props(json!({
+                    "limite": {"type": "integer", "minimum": 1},
+                    "subscriber": {"type": "string"}, "topic": {"type": "string"}
+                })), &[])
+            }),
+            json!({
+                "name": "events.publish",
+                "description": gated_desc("publish one event payload via POST /ingest (optional origem query)"),
+                "inputSchema": schema(gated_props(json!({
+                    "payload": {}, "origem": {"type": "string"}
+                })), &["payload"])
+            }),
+            json!({
+                "name": "mesh.sync",
+                "description": gated_desc("trigger one mesh sync round via POST /mesh/sync"),
+                "inputSchema": schema(gated_props(json!({})), &[])
+            }),
+            json!({
+                "name": "mesh.group_promote",
+                "description": gated_desc("promote a mesh group node via POST /mesh/group/promote/{node_id}"),
+                "inputSchema": schema(gated_props(json!({
+                    "node_id": {"type": "string"}
+                })), &["node_id"])
+            }),
+            json!({
+                "name": "mesh.group.wake",
+                "description": gated_desc("wake the mesh group gate via POST /mesh/group/wake"),
+                "inputSchema": schema(gated_props(json!({
+                    "epoch": {"type": "integer", "minimum": 0},
+                    "reason": {"type": "string", "enum": ["ingress", "schedule", "config", "manual"]},
+                    "responsibility": {"type": "string"}, "request_id": {"type": "string"}
+                })), &["epoch"])
+            }),
+            json!({
+                "name": "mesh.group.sleep",
+                "description": gated_desc("put the mesh group gate to sleep via POST /mesh/group/sleep"),
+                "inputSchema": schema(gated_props(json!({
+                    "epoch": {"type": "integer", "minimum": 0}
+                })), &["epoch"])
+            }),
+            json!({
+                "name": "mesh.group.heartbeat",
+                "description": gated_desc("send a mesh group heartbeat via POST /mesh/group/heartbeat"),
+                "inputSchema": schema(gated_props(json!({
+                    "heartbeat": {"type": "object"}
+                })), &["heartbeat"])
+            }),
+            json!({
+                "name": "mesh.namespaces_propose",
+                "description": gated_desc("propose a mesh namespace manifest via POST /mesh/namespaces/{namespace}/propose (manifest optional; hub derives it from routes config when absent)"),
+                "inputSchema": schema(gated_props(json!({
+                    "namespace": {"type": "string"}, "manifest": {"type": "object"}
+                })), &["namespace"])
+            }),
+            json!({
+                "name": "mesh.namespaces_resolve",
+                "description": gated_desc("resolve a mesh namespace revision via POST /mesh/namespaces/{namespace}/resolve (action accept|reject)"),
+                "inputSchema": schema(gated_props(json!({
+                    "namespace": {"type": "string"}, "revision_id": {"type": "string"},
+                    "action": {"type": "string", "enum": ["accept", "reject"]}
+                })), &["namespace", "revision_id", "action"])
+            }),
+            json!({
+                "name": "mesh.release",
+                "description": gated_desc("publish the desired mesh release via PUT /mesh/release"),
+                "inputSchema": schema(gated_props(json!({
+                    "version": {"type": "string"},
+                    "image": {"type": "string"}, "sha256": {"type": "string"},
+                    "notes": {"type": "string"}, "url": {"type": "string"}
+                })), &["version"])
+            }),
+            json!({
+                "name": "group.events.publish",
+                "description": gated_desc("publish an event to a topic inside the mesh group via POST /group/events/{topic}"),
+                "inputSchema": schema(gated_props(json!({
+                    "topic": {"type": "string"}, "payload": {}
+                })), &["topic", "payload"])
+            }),
+            json!({
+                "name": "group.pipeline.trigger",
+                "description": gated_desc("trigger a pipeline through the mesh group via POST /group/pipelines/{slug}/run"),
+                "inputSchema": schema(gated_props(json!({
+                    "slug": {"type": "string"}, "input": {"type": "object"}
+                })), &["slug"])
+            }),
         ]);
     }
     Value::Array(tools)
@@ -484,6 +650,18 @@ async fn gated_call(
 fn req_run_id(arguments: &Value) -> Result<i64, ToolError> {
     opt_pos_int(arguments, "run_id")?
         .ok_or_else(|| invalid("run_id is required and must be an integer >= 1"))
+}
+
+fn req_pos_i64(arguments: &Value, field: &str) -> Result<i64, ToolError> {
+    opt_pos_int(arguments, field)?
+        .ok_or_else(|| invalid(format!("{field} is required and must be an integer >= 1")))
+}
+
+fn req_epoch(arguments: &Value) -> Result<u64, ToolError> {
+    arguments
+        .get("epoch")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("epoch is required and must be an unsigned integer"))
 }
 
 /// Executa uma tool. Sucesso devolve o payload (corpo do hub / objeto montado);
@@ -687,10 +865,185 @@ pub async fn call_tool(
             )
             .await
         }
-        other => Err(ToolError::new(
-            "unknown_tool",
-            format!("unknown tool: {other}"),
-        )),
+        "activities.run" => {
+            gated_call(
+                cfg,
+                GatedAction::ActivityRun {
+                    activity: req_str(arguments, "activity")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "activities.pause" => {
+            gated_call(
+                cfg,
+                GatedAction::ActivityPause {
+                    activity: req_str(arguments, "activity")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "activities.resume" => {
+            gated_call(
+                cfg,
+                GatedAction::ActivityResume {
+                    activity: req_str(arguments, "activity")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "deliveries.retry" => {
+            gated_call(
+                cfg,
+                GatedAction::DeliveryRetry {
+                    delivery_id: req_pos_i64(arguments, "delivery_id")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "deliveries.retry_failed" => {
+            gated_call(
+                cfg,
+                GatedAction::DeliveryRetryFailed {
+                    subscriber: opt_str(arguments, "subscriber")?,
+                    topic: opt_str(arguments, "topic")?,
+                    limite: opt_pos_int(arguments, "limite")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "events.publish" => {
+            gated_call(
+                cfg,
+                GatedAction::EventsPublish {
+                    payload: arguments.get("payload").cloned().unwrap_or(Value::Null),
+                    origem: opt_str(arguments, "origem")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "mesh.sync" => gated_call(cfg, GatedAction::MeshSync, arguments).await,
+        "mesh.group_promote" => {
+            gated_call(
+                cfg,
+                GatedAction::MeshGroupPromote {
+                    node_id: req_str(arguments, "node_id")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "mesh.group.wake" => {
+            gated_call(
+                cfg,
+                GatedAction::MeshGroupWake {
+                    epoch: req_epoch(arguments)?,
+                    reason: opt_str(arguments, "reason")?,
+                    responsibility: opt_str(arguments, "responsibility")?,
+                    request_id: opt_str(arguments, "request_id")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "mesh.group.sleep" => {
+            gated_call(
+                cfg,
+                GatedAction::MeshGroupSleep {
+                    epoch: req_epoch(arguments)?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "mesh.group.heartbeat" => {
+            gated_call(
+                cfg,
+                GatedAction::MeshGroupHeartbeat {
+                    heartbeat: arguments.get("heartbeat").cloned().unwrap_or(Value::Null),
+                },
+                arguments,
+            )
+            .await
+        }
+        "mesh.namespaces_propose" => {
+            gated_call(
+                cfg,
+                GatedAction::MeshNamespacesPropose {
+                    namespace: req_str(arguments, "namespace")?,
+                    manifest: arguments.get("manifest").filter(|v| !v.is_null()).cloned(),
+                },
+                arguments,
+            )
+            .await
+        }
+        "mesh.namespaces_resolve" => {
+            gated_call(
+                cfg,
+                GatedAction::MeshNamespacesResolve {
+                    namespace: req_str(arguments, "namespace")?,
+                    revision_id: req_str(arguments, "revision_id")?,
+                    action: req_str(arguments, "action")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "mesh.release" => {
+            gated_call(
+                cfg,
+                GatedAction::MeshRelease {
+                    version: req_str(arguments, "version")?,
+                    image: opt_str(arguments, "image")?.unwrap_or_default(),
+                    sha256: opt_str(arguments, "sha256")?.unwrap_or_default(),
+                    notes: opt_str(arguments, "notes")?.unwrap_or_default(),
+                    url: opt_str(arguments, "url")?.unwrap_or_default(),
+                },
+                arguments,
+            )
+            .await
+        }
+        "group.events.publish" => {
+            gated_call(
+                cfg,
+                GatedAction::GroupEventsPublish {
+                    topic: req_str(arguments, "topic")?,
+                    payload: arguments.get("payload").cloned().unwrap_or(Value::Null),
+                },
+                arguments,
+            )
+            .await
+        }
+        "group.pipeline.trigger" => {
+            gated_call(
+                cfg,
+                GatedAction::GroupPipelineTrigger {
+                    slug: req_str(arguments, "slug")?,
+                    input: arguments.get("input").cloned().unwrap_or(Value::Null),
+                },
+                arguments,
+            )
+            .await
+        }
+        other => match plan_get(other, arguments) {
+            // Lote leitura: plano puro do `mcp_read`, executado pelo
+            // `hub_get`/`hub_get_text` existente (validacao antes de HTTP).
+            Ok(planned) => match planned.response {
+                ResponseKind::Json => hub_get(cfg, http, &planned.path).await,
+                ResponseKind::Text => hub_get_text(cfg, http, &planned.path).await,
+            },
+            Err(ReadPlanError::UnknownTool(_)) => Err(ToolError::new(
+                "unknown_tool",
+                format!("unknown tool: {other}"),
+            )),
+            Err(e) => Err(ToolError::new(e.code(), e.to_string())),
+        },
     }
 }
 

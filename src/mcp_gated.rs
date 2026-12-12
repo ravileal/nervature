@@ -68,6 +68,74 @@ pub enum GatedAction {
     /// `POST /nginx/apply` — the only HTTP surface that reaches a docker
     /// recreate (inside the nginx plugin, host-docker mode only).
     NginxApply { peer: Option<String> },
+    /// `POST /activities/{id_or_slug}/run` (manual fire, no body).
+    ActivityRun { activity: String },
+    /// `POST /activities/{id_or_slug}/pause` (no body).
+    ActivityPause { activity: String },
+    /// `POST /activities/{id_or_slug}/resume` (no body; finished -> hub 400).
+    ActivityResume { activity: String },
+    /// `POST /deliveries/{id}/retry` (no body).
+    DeliveryRetry { delivery_id: i64 },
+    /// `POST /deliveries/retry-falhas?confirmar=1&limite=&subscriber=&topic=`
+    /// (the hub itself only executes with `confirmar=1`; the plan always
+    /// carries it so the MCP gate is the single confirmation layer).
+    DeliveryRetryFailed {
+        subscriber: Option<String>,
+        topic: Option<String>,
+        limite: Option<i64>,
+    },
+    /// `POST /ingest` — publish one event payload through hub routing
+    /// (any non-null JSON; topic resolution is the hub's job).
+    EventsPublish {
+        payload: Value,
+        origem: Option<String>,
+    },
+    /// `POST /group/events/{topic}` — publish to the topic owners inside
+    /// the mesh group (raw body forwarded by the hub).
+    GroupEventsPublish { topic: String, payload: Value },
+    /// `POST /mesh/sync` — trigger one mesh sync round (no body).
+    MeshSync,
+    /// `POST /mesh/group/promote/{node_id}` (no body).
+    MeshGroupPromote { node_id: String },
+    /// `POST /mesh/group/wake` (`WakeRequest`: epoch is required by the
+    /// hub struct; reason/responsibility/request_id have hub defaults).
+    MeshGroupWake {
+        epoch: u64,
+        reason: Option<String>,
+        responsibility: Option<String>,
+        request_id: Option<String>,
+    },
+    /// `POST /mesh/group/sleep` (`SleepRequest{epoch}`).
+    MeshGroupSleep { epoch: u64 },
+    /// `POST /mesh/group/heartbeat` — opaque heartbeat object, validated
+    /// only on the fields the hub struct/handler require (see `plan`).
+    MeshGroupHeartbeat { heartbeat: Value },
+    /// `POST /mesh/namespaces/{ns}/propose` — manifest optional; without
+    /// one the hub derives it from its loaded routes config.
+    MeshNamespacesPropose {
+        namespace: String,
+        manifest: Option<Value>,
+    },
+    /// `POST /mesh/namespaces/{ns}/resolve` (`accept`|`reject`).
+    MeshNamespacesResolve {
+        namespace: String,
+        revision_id: String,
+        action: String,
+    },
+    /// `PUT /mesh/release` — publish the desired release row. This is the
+    /// one non-POST route in the gated surface; the transport honors the
+    /// planned method.
+    MeshRelease {
+        version: String,
+        image: String,
+        sha256: String,
+        notes: String,
+        url: String,
+    },
+    /// `POST /group/pipelines/{slug}/run` — trigger a pipeline through the
+    /// mesh group (body forwarded raw to `/pipelines/{slug}/run`, so the
+    /// same input rule as `PipelineTrigger` applies).
+    GroupPipelineTrigger { slug: String, input: Value },
 }
 
 impl GatedAction {
@@ -84,6 +152,22 @@ impl GatedAction {
             Self::ConfigSyncGithub { .. } => "config.sync_github",
             Self::ExecutorRun { .. } => "executor.run",
             Self::NginxApply { .. } => "docker.nginx_apply",
+            Self::ActivityRun { .. } => "activities.run",
+            Self::ActivityPause { .. } => "activities.pause",
+            Self::ActivityResume { .. } => "activities.resume",
+            Self::DeliveryRetry { .. } => "deliveries.retry",
+            Self::DeliveryRetryFailed { .. } => "deliveries.retry_failed",
+            Self::EventsPublish { .. } => "events.publish",
+            Self::GroupEventsPublish { .. } => "group.events.publish",
+            Self::MeshSync => "mesh.sync",
+            Self::MeshGroupPromote { .. } => "mesh.group_promote",
+            Self::MeshGroupWake { .. } => "mesh.group.wake",
+            Self::MeshGroupSleep { .. } => "mesh.group.sleep",
+            Self::MeshGroupHeartbeat { .. } => "mesh.group.heartbeat",
+            Self::MeshNamespacesPropose { .. } => "mesh.namespaces_propose",
+            Self::MeshNamespacesResolve { .. } => "mesh.namespaces_resolve",
+            Self::MeshRelease { .. } => "mesh.release",
+            Self::GroupPipelineTrigger { .. } => "group.pipeline.trigger",
         }
     }
 }
@@ -141,10 +225,12 @@ impl GateTransport for HttpGateTransport {
     fn send<'a>(&'a self, request: &'a PlannedRequest) -> GateFuture<'a> {
         Box::pin(async move {
             let url = format!("{}{}", self.base_url, request.path);
-            let mut builder = self
-                .client
-                .request(reqwest::Method::POST, &url)
-                .json(&request.body);
+            // Honor the planned method: every gated route is POST except
+            // `PUT /mesh/release`. An unparseable method falls back to POST
+            // (all planned methods are internal constants, never caller text).
+            let method = reqwest::Method::from_bytes(request.method.as_bytes())
+                .unwrap_or(reqwest::Method::POST);
+            let mut builder = self.client.request(method, &url).json(&request.body);
             if let Some(token) = &self.token {
                 builder = builder.header("x-mesh-token", token);
             }
@@ -258,6 +344,39 @@ fn require_slug(slug: &str) -> Result<(), GateError> {
             "invalid slug {slug:?}: use ^[a-z0-9][a-z0-9-]{{0,63}}$"
         )))
     }
+}
+
+/// One safe path segment (activity id-or-slug, node id, topic, namespace):
+/// non-empty, never `.`/`..`, and only `[A-Za-z0-9._-]` — nothing that needs
+/// encoding or could change the path structure reaches the hub.
+fn require_segment(field: &str, value: &str) -> Result<(), GateError> {
+    let ok = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "invalid {field} {value:?}: use one segment of [A-Za-z0-9._-]"
+        )))
+    }
+}
+
+/// RFC 3986 unreserved percent-encoding for query values.
+fn query_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn require_non_empty(field: &str, value: &str) -> Result<(), GateError> {
@@ -400,6 +519,232 @@ pub fn plan(action: &GatedAction) -> Result<PlannedRequest, GateError> {
                 None => json!({}),
             };
             Ok(planned("POST", "/nginx/apply".to_string(), body))
+        }
+        GatedAction::ActivityRun { activity } => {
+            require_segment("activity", activity)?;
+            Ok(planned(
+                "POST",
+                format!("/activities/{activity}/run"),
+                json!({}),
+            ))
+        }
+        GatedAction::ActivityPause { activity } => {
+            require_segment("activity", activity)?;
+            Ok(planned(
+                "POST",
+                format!("/activities/{activity}/pause"),
+                json!({}),
+            ))
+        }
+        GatedAction::ActivityResume { activity } => {
+            require_segment("activity", activity)?;
+            Ok(planned(
+                "POST",
+                format!("/activities/{activity}/resume"),
+                json!({}),
+            ))
+        }
+        GatedAction::DeliveryRetry { delivery_id } => {
+            if *delivery_id <= 0 {
+                return Err(invalid("delivery_id must be positive"));
+            }
+            Ok(planned(
+                "POST",
+                format!("/deliveries/{delivery_id}/retry"),
+                json!({}),
+            ))
+        }
+        GatedAction::DeliveryRetryFailed {
+            subscriber,
+            topic,
+            limite,
+        } => {
+            if let Some(s) = subscriber {
+                require_non_empty("subscriber", s)?;
+            }
+            if let Some(t) = topic {
+                require_non_empty("topic", t)?;
+            }
+            let limite = match limite {
+                Some(n) if *n >= 1 => *n,
+                Some(_) => return Err(invalid("limite must be >= 1")),
+                None => 100,
+            };
+            let mut path = format!("/deliveries/retry-falhas?confirmar=1&limite={limite}");
+            if let Some(s) = subscriber {
+                path.push_str(&format!("&subscriber={}", query_encode(s)));
+            }
+            if let Some(t) = topic {
+                path.push_str(&format!("&topic={}", query_encode(t)));
+            }
+            Ok(planned("POST", path, json!({})))
+        }
+        GatedAction::EventsPublish { payload, origem } => {
+            if payload.is_null() {
+                return Err(invalid("payload is required and must not be null"));
+            }
+            let path = match origem {
+                Some(o) => {
+                    require_non_empty("origem", o)?;
+                    format!("/ingest?origem={}", query_encode(o))
+                }
+                None => "/ingest".to_string(),
+            };
+            Ok(planned("POST", path, payload.clone()))
+        }
+        GatedAction::GroupEventsPublish { topic, payload } => {
+            require_segment("topic", topic)?;
+            if payload.is_null() {
+                return Err(invalid("payload is required and must not be null"));
+            }
+            Ok(planned(
+                "POST",
+                format!("/group/events/{topic}"),
+                payload.clone(),
+            ))
+        }
+        GatedAction::MeshSync => Ok(planned("POST", "/mesh/sync".to_string(), json!({}))),
+        GatedAction::MeshGroupPromote { node_id } => {
+            require_segment("node_id", node_id)?;
+            Ok(planned(
+                "POST",
+                format!("/mesh/group/promote/{node_id}"),
+                json!({}),
+            ))
+        }
+        GatedAction::MeshGroupWake {
+            epoch,
+            reason,
+            responsibility,
+            request_id,
+        } => {
+            if let Some(r) = reason {
+                if !matches!(r.as_str(), "ingress" | "schedule" | "config" | "manual") {
+                    return Err(invalid(format!(
+                        "invalid wake reason {r:?}: use ingress|schedule|config|manual"
+                    )));
+                }
+            }
+            let mut body = json!({ "epoch": epoch });
+            if let Some(r) = reason {
+                body["reason"] = json!(r);
+            }
+            if let Some(r) = responsibility {
+                body["responsibility"] = json!(r);
+            }
+            if let Some(r) = request_id {
+                body["request_id"] = json!(r);
+            }
+            Ok(planned("POST", "/mesh/group/wake".to_string(), body))
+        }
+        GatedAction::MeshGroupSleep { epoch } => Ok(planned(
+            "POST",
+            "/mesh/group/sleep".to_string(),
+            json!({ "epoch": epoch }),
+        )),
+        GatedAction::MeshGroupHeartbeat { heartbeat } => {
+            let obj = heartbeat
+                .as_object()
+                .ok_or_else(|| invalid("heartbeat must be a JSON object"))?;
+            // Fields the hub serde struct requires present, with the
+            // non-empty rule the handler itself enforces (400 otherwise).
+            for field in ["node_id", "name", "namespace", "group_id"] {
+                match obj.get(field).and_then(Value::as_str) {
+                    Some(s) if !s.trim().is_empty() => {}
+                    _ => {
+                        return Err(invalid(format!(
+                            "heartbeat.{field} is required and must be a non-empty string"
+                        )))
+                    }
+                }
+            }
+            if !obj.get("public_url").is_some_and(Value::is_string) {
+                return Err(invalid(
+                    "heartbeat.public_url is required and must be a string",
+                ));
+            }
+            if !obj.get("priority").is_some_and(Value::is_i64) {
+                return Err(invalid(
+                    "heartbeat.priority is required and must be an integer",
+                ));
+            }
+            if !obj.get("epoch").is_some_and(|v| v.as_u64().is_some()) {
+                return Err(invalid(
+                    "heartbeat.epoch is required and must be an unsigned integer",
+                ));
+            }
+            Ok(planned(
+                "POST",
+                "/mesh/group/heartbeat".to_string(),
+                heartbeat.clone(),
+            ))
+        }
+        GatedAction::MeshNamespacesPropose {
+            namespace,
+            manifest,
+        } => {
+            require_segment("namespace", namespace)?;
+            let body = match manifest {
+                Some(m) => {
+                    if !m.is_object() {
+                        return Err(invalid("manifest must be a JSON object"));
+                    }
+                    json!({ "manifest": m })
+                }
+                None => json!({}),
+            };
+            Ok(planned(
+                "POST",
+                format!("/mesh/namespaces/{namespace}/propose"),
+                body,
+            ))
+        }
+        GatedAction::MeshNamespacesResolve {
+            namespace,
+            revision_id,
+            action,
+        } => {
+            require_segment("namespace", namespace)?;
+            require_non_empty("revision_id", revision_id)?;
+            let action = action.trim().to_lowercase();
+            if !matches!(action.as_str(), "accept" | "reject") {
+                return Err(invalid(format!(
+                    "invalid action {action:?}: use accept|reject"
+                )));
+            }
+            Ok(planned(
+                "POST",
+                format!("/mesh/namespaces/{namespace}/resolve"),
+                json!({ "revision_id": revision_id, "action": action }),
+            ))
+        }
+        GatedAction::MeshRelease {
+            version,
+            image,
+            sha256,
+            notes,
+            url,
+        } => {
+            require_non_empty("version", version)?;
+            Ok(planned(
+                "PUT",
+                "/mesh/release".to_string(),
+                json!({
+                    "version": version,
+                    "image": image,
+                    "sha256": sha256,
+                    "notes": notes,
+                    "url": url,
+                }),
+            ))
+        }
+        GatedAction::GroupPipelineTrigger { slug, input } => {
+            require_slug(slug)?;
+            Ok(planned(
+                "POST",
+                format!("/group/pipelines/{slug}/run"),
+                pipeline_body(input)?,
+            ))
         }
     }
 }
