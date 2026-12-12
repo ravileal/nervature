@@ -15,7 +15,9 @@ pub const HUB_SPAN_NAME: &str = "hub.ingest";
 pub const HUB_ORIGINAL_DST: &str = "172.23.0.2:8095";
 pub const QUEUE_CAPACITY: usize = 2048;
 
-static TX: OnceLock<mpsc::Sender<SpanRow>> = OnceLock::new();
+/// A fila carrega o store junto da linha: um processo pode ter mais de um banco
+/// (testes em paralelo), e o worker global grava cada span no store de origem.
+static TX: OnceLock<mpsc::Sender<(SpanStore, SpanRow)>> = OnceLock::new();
 
 /// Valida o valor do header `traceparent` (W3C): versao `00`, trace id 32 hex
 /// minusculo, parent id 16 hex minusculo, flags 2 hex. Invalido = None.
@@ -50,25 +52,18 @@ pub fn record(store: SpanStore, traceparent: Option<&str>, method: &str, route: 
         return;
     };
     let row = span_row(trace_id, parent_id, method, route, status);
-    let tx = TX.get_or_init(move || {
-        let (tx, mut rx) = mpsc::channel::<SpanRow>(QUEUE_CAPACITY);
-        let store = store.clone();
+    let tx = TX.get_or_init(|| {
+        let (tx, mut rx) = mpsc::channel::<(SpanStore, SpanRow)>(QUEUE_CAPACITY);
         tokio::spawn(async move {
-            let mut batch: Vec<SpanRow> = Vec::with_capacity(64);
-            loop {
-                let recebidos = rx.recv_many(&mut batch, 64).await;
-                if recebidos == 0 {
-                    break;
-                }
-                let rows = std::mem::take(&mut batch);
-                if let Err(error) = store.insert_batch(rows).await {
-                    tracing::warn!(error = %error, "hub ingest span insert error");
+            while let Some((store, row)) = rx.recv().await {
+                if let Err(error) = store.insert_batch(vec![row]).await {
+                    tracing::warn!(error = %error, "hub work span insert error");
                 }
             }
         });
         tx
     });
-    if tx.try_send(row).is_err() {
+    if tx.try_send((store, row)).is_err() {
         spanstore::note_span_dropped();
     }
 }
