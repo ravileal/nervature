@@ -5,8 +5,59 @@
     {
       "slug": "setup-apply",
       "name": "Media stack setup (declarative)",
-      "description": "Aplica as configs versionadas do stack e delega o restart ao helper pipeline-restart-hub chamado pelo proprio pipeline-sync-stack. Nunca executa o provisionador interativo do host.",
+      "description": "Provisiona o stack a partir dos inputs declarados, aplica as configs versionadas e delega o restart ao helper pipeline-restart-hub chamado pelo proprio pipeline-sync-stack, e verifica a saude do stack ao final. Nunca executa o provisionador interativo do host.",
+      "inputs": [
+        {
+          "name": "MEDIA_DIR",
+          "label": "Media directory",
+          "kind": "text",
+          "required": true,
+          "help": "Existing media library directory"
+        },
+        {
+          "name": "DOWNLOAD_DIR",
+          "label": "Download directory",
+          "kind": "text",
+          "required": true,
+          "help": "Download directory (completed and incomplete)"
+        },
+        {
+          "name": "STACK",
+          "label": "Media server stack",
+          "kind": "select",
+          "required": true,
+          "default": "plex",
+          "options": ["plex", "jellyfin", "headless"]
+        },
+        {
+          "name": "LAN_DOMAIN",
+          "label": "LAN domain",
+          "kind": "text",
+          "required": false,
+          "help": "Optional LAN suffix for service names; empty disables LAN names"
+        },
+        {
+          "name": "PLEX_CLAIM",
+          "label": "Plex claim token",
+          "kind": "secret",
+          "required": false,
+          "help": "Only used when STACK is plex; prompted or provided via env, never stored in the manifest"
+        }
+      ],
       "stages": [
+        {
+          "name": "provision",
+          "command": "pipeline-provision-stack",
+          "docker": true,
+          "timeout_ms": 1800000,
+          "env": [
+            "EVENT_HUB_INPUT_MEDIA_DIR",
+            "EVENT_HUB_INPUT_DOWNLOAD_DIR",
+            "EVENT_HUB_INPUT_STACK",
+            "EVENT_HUB_INPUT_LAN_DOMAIN",
+            "EVENT_HUB_INPUT_PLEX_CLAIM"
+          ]
+        },
         {
           "name": "sync-stack",
           "command": "pipeline-sync-stack",
@@ -17,6 +68,18 @@
             "STACK_DIR",
             "PIPELINE_STACK_RENDER_ARGS",
             "PIPELINE_RESTART_SCRIPT"
+          ]
+        },
+        {
+          "name": "verify",
+          "command": "pipeline-verify-stack",
+          "docker": true,
+          "timeout_ms": 300000,
+          "env": [
+            "EVENT_HUB_ARTIFACT",
+            "STACK_DIR",
+            "EVENT_HUB_INPUT_STACK",
+            "EVENT_HUB_INPUT_LAN_DOMAIN"
           ]
         }
       ],

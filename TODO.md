@@ -1,3 +1,12 @@
+# Frente pipeline-provision FASE 1 (branch `feat/pipeline-provision`, base `develop` e98e3e2, worktree `.worktrees/nervature-pipeline-provision`)
+
+PP-F1. [done] Manifesto `media-stack/nerv.setup.json`: inputs MEDIA_DIR, DOWNLOAD_DIR, STACK select plex/jellyfin/headless, LAN_DOMAIN, PLEX_CLAIM secret; stages provision antes do sync e verify depois do sync no `setup-apply`; atualizar `tests/nerv_setup_manifest.rs`.
+   - [x] Step 1 (done): manager confirmou (canal id 35) command `pipeline-verify-stack`, stage.env do provision so com os 5 `EVENT_HUB_INPUT_*`, defaults STACK=plex/media+download required/LAN_DOMAIN+PLEX_CLAIM optional.
+   - [x] Step 2 (done): `media-stack/nerv.setup.json` com os 5 inputs e stages provision (1800000 ms, env so EVENT_HUB_INPUT_*) → sync-stack intacto → verify `pipeline-verify-stack` (300000 ms); PLEX_CLAIM secret sem default.
+   - [x] Step 3 (done): `tests/nerv_setup_manifest.rs` com `declared_inputs_cover_the_provision_contract` e `stages_run_provision_sync_verify_in_order` (assertivas positivas e negativas); `cargo test --test nerv_setup_manifest` = 8 passed/0 failed (reexecutado apos rustfmt, verde); `rustfmt --check` no arquivo EXIT=0; `git diff --check` EXIT=0.
+   - [x] Step 4 (done): render/events — `manifest_parses_and_validates_for_its_namespace` converte para EventsConfig e `cargo test --test pipeline_inputs_config` = 12 passed/0 failed; `python3 -m json.tool` no manifesto EXIT=0; commit com paths explicitos neste repo, sem push/merge/deploy; `cargo clean` executado apos o commit (target removido, arvore limpa).
+   - BAN-LIST: push/merge/deploy, checkout principal, outro repo/agent, token em URL/log/arquivo de estado.
+
 # Frente platform-adapters — NetworkAdapter trait (branch `feat/platform-adapters`, base `f5020ca`)
 
 PA. [done] Tasks 1-3 do plano `docs/superpowers/plans/2026-12-12-platform-adapters.md` + evidence-check da Task 5, só nesta worktree (`/home/ravi/projects/.worktrees/nervature-platform-adapters`), sem push/merge, sem `/opt/stacks`/produção, sem git no checkout principal. Linux inalterado: mesmos logs, spans e contagens (suíte final 1090/1 pré-existente/0 vs baseline 1083/1/0).
