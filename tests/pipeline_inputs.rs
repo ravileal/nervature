@@ -641,6 +641,229 @@ async fn published_event_from_stdout_is_redacted() {
     worker.shutdown().await;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Final review — replay/registration races and the artifact handoff.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn replay_while_queued_keeps_the_secret_paired_with_the_persisted_mask() {
+    let pool = pool_test("replay-queued").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let command = script(dir.path(), "noop.sh", "/bin/true");
+    seed_input_pipeline(&pool, &command).await;
+    // The loop is already stopped, so the run stays `queued` and the second request is a replay
+    // of a run the worker will still execute.
+    let (_tx, rx) = tokio::sync::watch::channel(true);
+    let worker =
+        PipelineWorker::spawn_with_shutdown(pool.clone(), ctx_local(), FilaAviso::nova(), 1, rx);
+
+    let body = json!({
+        "trigger_key": "manual:queued-replay",
+        "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"},
+        "__nrv_inputs": {
+            "declared": ["TARGET", "MODE", "TOKEN"],
+            "secret": ["TOKEN"]
+        }
+    });
+    // BEFORE: one queued run, the persisted input already masked.
+    let run_id = worker
+        .request_with_secrets(
+            "anime-tracker",
+            "manual",
+            body.clone(),
+            secrets(&[("TOKEN", "first-secret")]),
+        )
+        .await
+        .expect("enqueue run");
+    assert_eq!(run_status(&pool, run_id).await.0, "queued");
+
+    // DURING: the replay carries a different value for the same masked input.
+    let replay_id = worker
+        .request_with_secrets(
+            "anime-tracker",
+            "manual",
+            body,
+            secrets(&[("TOKEN", "second-secret")]),
+        )
+        .await
+        .expect("replay");
+
+    // AFTER: same run, one row, and the value that belongs to the persisted mask is kept.
+    assert_eq!(replay_id, run_id, "replay keeps the run id");
+    assert_eq!(run_count(&pool).await, 1);
+    assert_eq!(
+        worker.secret(run_id, "TOKEN").as_deref(),
+        Some("first-secret"),
+        "a replay must not replace the secret paired with the persisted mask"
+    );
+    assert!(
+        worker.secret(run_id, "TOKEN").as_deref() != Some("second-secret"),
+        "the replay value must never win"
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn secret_registration_reaches_a_still_queued_run() {
+    let pool = pool_test("register-queued").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let command = script(dir.path(), "noop.sh", "/bin/true");
+    seed_input_pipeline(&pool, &command).await;
+    let (_tx, rx) = tokio::sync::watch::channel(true);
+    let worker =
+        PipelineWorker::spawn_with_shutdown(pool.clone(), ctx_local(), FilaAviso::nova(), 1, rx);
+
+    let run_id = worker
+        .request(
+            "anime-tracker",
+            "manual",
+            json!({
+                "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"},
+                "__nrv_inputs": {
+                    "declared": ["TARGET", "MODE", "TOKEN"],
+                    "secret": ["TOKEN"]
+                }
+            }),
+        )
+        .await
+        .expect("enqueue run");
+    assert!(
+        worker.secret(run_id, "TOKEN").is_none(),
+        "no value before registration"
+    );
+
+    // DURING: the value arrives for a run that can still consume it.
+    worker
+        .register_secrets(run_id, secrets(&[("TOKEN", "registered")]))
+        .await
+        .expect("register");
+    assert_eq!(
+        worker.secret(run_id, "TOKEN").as_deref(),
+        Some("registered")
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn delayed_secret_registration_never_outlives_a_terminal_run() {
+    let pool = pool_test("late-registration").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let trace = dir.path().join("ran.txt");
+    let command = script(
+        dir.path(),
+        "late.sh",
+        &format!("printf ran > '{}'", trace.display()),
+    );
+    seed_input_pipeline(&pool, &command).await;
+    let worker = PipelineWorker::spawn(pool.clone(), ctx_local(), FilaAviso::nova(), 2);
+
+    // BEFORE: a masked run without its volatile value fails closed and no stage starts.
+    let run_id = worker
+        .request(
+            "anime-tracker",
+            "manual",
+            json!({
+                "inputs": {"TARGET": "anime2", "MODE": "b", "TOKEN": "***"},
+                "__nrv_inputs": {
+                    "declared": ["TARGET", "MODE", "TOKEN"],
+                    "secret": ["TOKEN"]
+                }
+            }),
+        )
+        .await
+        .expect("enqueue run");
+    wait_for!(
+        "the run to fail without the secret",
+        run_status(&pool, run_id).await.0 == "failed"
+    );
+    assert!(!trace.exists());
+    assert!(worker.secret(run_id, "TOKEN").is_none());
+
+    // DURING: a slow `/nerv/run` registers the value after the run already went terminal.
+    worker
+        .register_secrets(run_id, secrets(&[("TOKEN", "late-secret")]))
+        .await
+        .expect("late registration");
+
+    // AFTER: the value is rejected; nothing is left for a cleanup that will never run.
+    assert!(
+        worker.secret(run_id, "TOKEN").is_none(),
+        "a late registration left an orphan secret"
+    );
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn artifact_handed_to_the_next_stage_is_redacted() {
+    let pool = pool_test("artifact-redaction").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let trace = dir.path().join("artifact.txt");
+    let producer = script(
+        dir.path(),
+        "produce.sh",
+        "printf '{\"kind\":\"image\",\"ref\":\"%s\"}' \"$EVENT_HUB_INPUT_TOKEN\"",
+    );
+    let consumer = script(
+        dir.path(),
+        "consume.sh",
+        &format!(
+            "printf '%s' \"$EVENT_HUB_ARTIFACT\" > '{}'",
+            trace.display()
+        ),
+    );
+    seed_config(
+        &pool,
+        json!({
+            "topics": {"pipeline.artifact": {}},
+            "pipelines": [{
+                "slug": "anime-tracker",
+                "name": "Anime tracker",
+                "inputs": [
+                    {"name": "TARGET", "label": "Target", "required": true},
+                    {"name": "TOKEN", "label": "Token", "kind": "secret", "required": true}
+                ],
+                "stages": [
+                    {"name": "capture", "command": producer,
+                     "outputs": [{"kind": "event", "topic": "pipeline.artifact"}]},
+                    {"name": "deploy", "command": consumer}
+                ]
+            }]
+        }),
+    )
+    .await;
+    let worker = PipelineWorker::spawn(pool.clone(), ctx_local(), FilaAviso::nova(), 2);
+
+    let run_id = worker
+        .request_with_secrets(
+            "anime-tracker",
+            "manual",
+            json!({
+                "inputs": {"TARGET": "anime2", "TOKEN": "***"},
+                "__nrv_inputs": {"declared": ["TARGET", "TOKEN"], "secret": ["TOKEN"]}
+            }),
+            secrets(&[("TOKEN", "hunter2-artifact")]),
+        )
+        .await
+        .expect("enqueue run");
+    wait_for!(
+        "the run to succeed",
+        run_status(&pool, run_id).await.0 == "succeeded"
+    );
+
+    let seen = std::fs::read_to_string(&trace).expect("artifact trace");
+    // Positive: the redaction ran on the artifact instead of the handoff being dropped.
+    assert!(
+        seen.contains("\"ref\":\"***\""),
+        "artifact not redacted: {seen}"
+    );
+    // Negative: the secret never crosses the stage boundary through the artifact channel.
+    assert!(
+        !seen.contains("hunter2-artifact"),
+        "secret leaked through EVENT_HUB_ARTIFACT: {seen}"
+    );
+    worker.shutdown().await;
+}
+
 #[tokio::test]
 async fn direct_post_inputs_never_become_env_vars_without_a_manifest_declaration() {
     let pool = pool_test("direct-inputs").await;

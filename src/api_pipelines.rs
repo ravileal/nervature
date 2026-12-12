@@ -328,11 +328,10 @@ fn expand_matrix(input: &Value) -> Option<Vec<Value>> {
 /// When `input.matrix` is an object of key -> array, enqueues one run per cartesian combination.
 ///
 /// Boundary: this route is not `/nerv/run`, so it does not revalidate `input.inputs` against the
-/// manifest and does not write the `__nrv_inputs` metadata. The worker therefore injects no
-/// `EVENT_HUB_INPUT_*` for a direct POST: arbitrary input stays in `EVENT_HUB_EVENT` only. The
-/// route requires the fail-closed `x-mesh-token`, so a caller that forges the metadata already
-/// holds the token and could send any input; the manifest revalidation remains an `/nerv/run`
-/// guarantee.
+/// manifest. Only `/nerv/run`, after validating the manifest, may write the reserved
+/// `__nrv_inputs` key that authorizes `EVENT_HUB_INPUT_*`; the direct route strips it, so a caller
+/// that forges the metadata still gets its input in `EVENT_HUB_EVENT` only. The route requires the
+/// fail-closed `x-mesh-token`, but the token alone must not grant the injection contract.
 async fn run(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -363,6 +362,10 @@ async fn run(
         Ok(input) => input,
         Err(response) => return response,
     };
+    // Only `/nerv/run`, after revalidating the manifest, may record the declaration metadata that
+    // authorizes `EVENT_HUB_INPUT_*`. Rejecting the whole body would break arbitrary input on this
+    // route, so the reserved key is stripped here and the input stays in `EVENT_HUB_EVENT`.
+    let input = public_input(&input);
 
     let Some(worker) = state.pipeline_worker.as_deref() else {
         return api::json_status(

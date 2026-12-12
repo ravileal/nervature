@@ -50,7 +50,8 @@ pub const INPUT_META_KEY: &str = "__nrv_inputs";
 
 /// How long a claimed run waits for its volatile secrets to be registered. `/nerv/run` writes the
 /// map right after `create_run`, but the loop poll can claim the run in that window; the wait
-/// closes the gap without keeping a secret that a restart already dropped.
+/// closes the gap without keeping a secret that a restart already dropped. A registration that
+/// arrives after the run closed is dropped by [`PipelineWorker::register_secrets`].
 const SECRET_WAIT: Duration = Duration::from_millis(500);
 
 /// Volatile secret values of a pipeline run.
@@ -82,7 +83,9 @@ impl SecretStore {
         Self::default()
     }
 
-    /// Registers the secrets of a run. An empty map writes nothing.
+    /// Registers the secrets of a run. An empty map writes nothing. The first registration wins:
+    /// a replay of a run that is still `queued` carries the same masked input, so replacing the
+    /// value would pair that mask with a secret the caller never had a run to see.
     pub fn put(&self, run_id: i64, secrets: BTreeMap<String, String>) {
         if secrets.is_empty() {
             return;
@@ -90,7 +93,8 @@ impl SecretStore {
         self.runs
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(run_id, secrets);
+            .entry(run_id)
+            .or_insert(secrets);
     }
 
     /// Copies every secret of the run. Non-destructive: every stage of the run reads the same map
@@ -330,10 +334,53 @@ impl PipelineWorker {
         // already finished must not leave a value behind with no one to drop it.
         if run.status == "queued" {
             // Register before `notify`: a claimed run must already see its secrets.
-            self.secrets.put(run.id, secrets);
+            self.register_secrets(run.id, secrets).await?;
         }
         self.notify();
         Ok(run.id)
+    }
+
+    /// Registers the volatile secrets of a run that can still consume them.
+    ///
+    /// A run that already left the live states has no task left to `remove` the value, so a late
+    /// registration (`/nerv/run` stalled past the worker's wait) is dropped instead of leaving an
+    /// orphan in the store. The status is read again after the `put` because the worker can claim
+    /// and close the run in that window; if it went terminal, the value is removed here.
+    pub async fn register_secrets(
+        &self,
+        run_id: i64,
+        secrets: BTreeMap<String, String>,
+    ) -> Result<()> {
+        if secrets.is_empty() {
+            return Ok(());
+        }
+        if !self.run_accepts_secrets(run_id).await? {
+            warn!(
+                run_id,
+                "pipeline worker: secret registration for a finished run rejected"
+            );
+            return Ok(());
+        }
+        self.secrets.put(run_id, secrets);
+        if !self.run_accepts_secrets(run_id).await? {
+            self.secrets.remove(run_id);
+        }
+        Ok(())
+    }
+
+    /// A run accepts a registration while it is queued, waiting for approval or already running
+    /// (the claim can beat the `put`). Terminal runs never do.
+    async fn run_accepts_secrets(&self, run_id: i64) -> Result<bool> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(&self.pool)
+                .await
+                .with_context(|| format!("lendo o status do run {run_id}"))?;
+        Ok(matches!(
+            status.as_deref(),
+            Some("queued") | Some("running") | Some("waiting")
+        ))
     }
 }
 
@@ -901,13 +948,14 @@ async fn attempt_stage(
             None
         };
         // A stdout that parses as one JSON object with a `kind` field is an artifact:
-        // handed to later stages as EVENT_HUB_ARTIFACT (capture outputs, build results).
+        // handed to later stages as EVENT_HUB_ARTIFACT (capture outputs, build results). It crosses
+        // a stage boundary, so the same secrets redacted from the log are redacted here.
         let artifact = if error.is_none() {
             let text = result.stdout.trim();
             serde_json::from_str::<Value>(text)
                 .ok()
                 .filter(|v| v.get("kind").is_some())
-                .map(|_| text.to_string())
+                .map(|_| redact_secrets(text, redactions))
         } else {
             None
         };
@@ -1453,6 +1501,24 @@ mod tests {
         .expect("resolve");
         assert!(started.elapsed() < SECRET_WAIT, "no wait without a secret");
         assert_eq!(resolved.get("TARGET").map(String::as_str), Some("anime2"));
+    }
+
+    #[test]
+    fn secret_store_first_registration_wins() {
+        let store = SecretStore::new();
+        store.put(
+            9,
+            BTreeMap::from([("TOKEN".to_string(), "first".to_string())]),
+        );
+        store.put(
+            9,
+            BTreeMap::from([("TOKEN".to_string(), "second".to_string())]),
+        );
+        assert_eq!(
+            store.get(9, "TOKEN").as_deref(),
+            Some("first"),
+            "a replay must not replace the value paired with the persisted mask"
+        );
     }
 
     #[test]

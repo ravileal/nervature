@@ -9,7 +9,10 @@ use axum::http::{Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration as StdDuration, Instant};
 use tokio::sync::watch;
 use tower::ServiceExt;
 
@@ -116,6 +119,35 @@ async fn seed_pipeline(pool: &SqlitePool) {
     provision::aplicar(pool, &cfg, false, false)
         .await
         .expect("seed pipeline");
+}
+
+/// Same pipeline, but declaring an `inputs` block so the injection path is live.
+async fn seed_input_pipeline(pool: &SqlitePool, command: &str) {
+    let cfg: EventsConfig = serde_json::from_value(json!({
+        "topics": {},
+        "pipelines": [{
+            "slug": SLUG,
+            "name": "Anime tracker",
+            "inputs": [
+                {"name": "TARGET", "label": "Target", "required": true},
+                {"name": "TOKEN", "label": "Token", "kind": "secret", "required": true}
+            ],
+            "stages": [{"name": "capture", "command": command}]
+        }]
+    }))
+    .expect("config parses");
+    provision::aplicar(pool, &cfg, false, false)
+        .await
+        .expect("seed input pipeline");
+}
+
+fn script(dir: &Path, name: &str, body: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+    let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).expect("chmod");
+    path.to_str().expect("utf8 path").to_string()
 }
 
 async fn runs_count(pool: &SqlitePool) -> i64 {
@@ -250,6 +282,94 @@ async fn correct_token_accepts_and_enqueues_one_run() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
     assert_eq!(runs_count(&pool).await, 2);
+}
+
+// 6b. Final review: the direct route strips the internal declaration metadata, so a caller with
+// the mesh token cannot forge `__nrv_inputs` and inject `EVENT_HUB_INPUT_*`.
+#[tokio::test]
+async fn direct_run_strips_forged_input_metadata() {
+    let pool = pool_test("direct-forged-metadata").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let env_dump = dir.path().join("input-env.txt");
+    let event_dump = dir.path().join("event.json");
+    let command = script(
+        dir.path(),
+        "dump.sh",
+        &format!(
+            "set | grep '^EVENT_HUB_INPUT_' > '{env}' || true\n\
+             printf '%s' \"$EVENT_HUB_EVENT\" > '{event}'",
+            env = env_dump.display(),
+            event = event_dump.display()
+        ),
+    );
+    seed_input_pipeline(&pool, &command).await;
+    let worker = Arc::new(PipelineWorker::spawn(
+        pool.clone(),
+        ctx_local(),
+        FilaAviso::nova(),
+        2,
+    ));
+    let app = app(pool.clone(), Some("secret"), Some(worker.clone())).await;
+
+    // BEFORE: nothing queued.
+    assert_eq!(runs_count(&pool).await, 0);
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("/pipelines/{SLUG}/run"),
+        Some("secret"),
+        Some(json!({
+            "inputs": {"TOKEN": "forged-value"},
+            "__nrv_inputs": {"declared": ["TOKEN"], "secret": []}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    let run_id = body["run_id"].as_i64().expect("run id");
+
+    // DURING/AFTER: wait for the real stage to run, then measure what it saw.
+    let deadline = Instant::now() + StdDuration::from_secs(10);
+    loop {
+        let status: String = sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_one(&pool)
+            .await
+            .expect("run status");
+        if status == "succeeded" {
+            break;
+        }
+        assert_ne!(status, "failed", "the run failed instead of completing");
+        assert!(Instant::now() < deadline, "timeout waiting for the run");
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+
+    // Negative: the forged declaration never reached the stage environment.
+    let env_text = std::fs::read_to_string(&env_dump).expect("env dump");
+    assert!(
+        !env_text.contains("EVENT_HUB_INPUT_"),
+        "forged metadata injected an env var: {env_text:?}"
+    );
+    assert!(
+        !env_text.contains("forged-value"),
+        "the forged value reached the env: {env_text:?}"
+    );
+    // Positive control: the stage ran and the arbitrary input stayed in `EVENT_HUB_EVENT`.
+    let event = std::fs::read_to_string(&event_dump).expect("event dump");
+    assert!(
+        event.contains("\"TOKEN\":\"forged-value\""),
+        "arbitrary input dropped: {event:?}"
+    );
+    assert!(
+        !event.contains("__nrv_inputs"),
+        "the reserved key leaked into the event: {event:?}"
+    );
+    let stored = run_input(&pool, run_id).await.expect("stored input");
+    assert!(
+        !stored.contains("__nrv_inputs"),
+        "forged metadata was persisted: {stored}"
+    );
+    worker.shutdown().await;
 }
 
 // 7. Correct token + unknown slug -> 404, no orphan run.

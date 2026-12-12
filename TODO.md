@@ -805,3 +805,12 @@ Plano: `docs/superpowers/plans/2026-12-11-nrv-interactive-input.md`; spec: `docs
 - Namespace não é pinado no registro de `nerv_sources`: `nrv update --force` aplica no namespace declarado pelo manifesto baixado, então uma troca de manifesto pode aplicar em outro namespace sob o mesmo nome.
 - `apply_text` e o upsert do pin não são atômicos: uma falha de banco no upsert deixa a config aplicada com o hash antigo.
 - O fetch HTTPS real do `--from` não tem E2E (o corpo é pinado por unit test do bin e a falha de rede é coberta; sem CA local, conforme decisão do operador).
+
+## Fix wave final (revisão do branch `feat/nrv-interactive-input`)
+
+TF. [done] Três findings Important + minor de artifact; sem merge/push/deploy.
+   - [done] Fix 1: POST direto remove `__nrv_inputs` na fronteira (`api_pipelines::run`); teste E2E prova que metadata forjada não injeta `EVENT_HUB_INPUT_*`.
+   - [done] Fix 2: `SecretStore::put` insert-if-absent (replay `queued` não troca o segredo); teste de replay com segredo diferente.
+   - [done] Fix 3: registro guardado por status (`PipelineWorker::register_secrets`), `put` tardio em run terminal é rejeitado/removido; teste do caminho atrasado.
+   - [done] Minor: `EVENT_HUB_ARTIFACT` redigido antes do handoff; teste stage seguinte não vê o segredo.
+   - [done] RED → GREEN focado; suíte completa serial 1007/0 em 87 alvos, EXIT 0; `git diff --check` 0; commit único e report apendado.
