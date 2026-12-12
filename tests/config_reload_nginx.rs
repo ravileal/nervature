@@ -575,8 +575,10 @@ async fn concurrent_write_after_the_snapshot_does_not_change_the_decision() {
 
     let report = reload_with(&state, |file| {
         // Deterministic seam: snapshot first, then swap the file before the nginx decision.
+        // The replacement **removes** the `nginx` key: a second read would report
+        // `requires_restart: ["nginx"]`, so only the loaded snapshot can produce `applied`.
         let snapshot = EventsConfig::load_with_document(file).expect("snapshot read");
-        let replacement = json!({ "nginx": { "mode": "container" } });
+        let replacement = json!({});
         std::fs::write(file, replacement.to_string()).expect("swap file");
         Ok(snapshot)
     })
@@ -591,12 +593,16 @@ async fn concurrent_write_after_the_snapshot_does_not_change_the_decision() {
     assert_eq!(runtime.config().mode, NginxMode::HostDocker);
     assert_eq!(docker.call_count().await, 5);
 
-    // NEGATIVO: the swapped `container` block was never consulted.
+    // NEGATIVO: the swapped document (no `nginx` key) was never consulted; a re-read would set
+    // `requires_restart: ["nginx"]`.
     assert!(
         !report.requires_restart.contains(&"nginx".to_string()),
         "the decision must bind to the loaded snapshot, not the swapped file: {report:?}"
     );
-    // Prove the swap actually happened: the file on disk is now the container block.
+    // Prove the swap actually happened: the file on disk no longer declares `nginx`.
     let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(on_disk["nginx"]["mode"], "container");
+    assert!(
+        on_disk.get("nginx").is_none(),
+        "the swap must remove the nginx key: {on_disk}"
+    );
 }
