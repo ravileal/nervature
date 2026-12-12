@@ -1,3 +1,12 @@
+# Frente trace hub ingest span (branch `feat/trace-hub-ingest-span`, base `323ca21`)
+
+GW-TRACE-HUB. [done] Opção (ii): span próprio do hub na leg app→hub do `POST /ingest` (T2).
+   - [done] RED: unit de parse falhando e teste HTTP sem span (`/tmp/opencode/t2-red-lib.log` e `t2-red-http.log`).
+   - [done] `src/hub_trace.rs`: `parse_traceparent_header` W3C (versão 00, 32/16 hex minúsculo, flags 2 hex), `record` best-effort com fila 2048 + worker e drop contado via `note_span_dropped`; span `hub.ingest`, service `nervature-hub`, attrs `original_dst=172.23.0.2:8095`, método/path/status.
+   - [done] Hook no handler `/ingest` (api.rs) depois da decisão de status, fail-open: resposta e status não mudam.
+   - [done] GREEN: lib hub_trace 3/0; teste HTTP `tests/hub_ingest_span.rs` 1/0 (com header grava 1 span; sem header/inválido grava 0; 202 preservado); suíte completa em medição.
+   - BAN-LIST: push/merge, produção, Task 5.
+
 # Spec 22 — guarda de pid colhido no teste default (lane `nervature-mdns-minors`, branch `fix/mdns-minors`, base `7128694`)
 
 M22. [done] Cobrir a guarda de pid colhido do caminho `signal_only` na suíte default, sem tocar features.

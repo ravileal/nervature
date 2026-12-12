@@ -23,6 +23,7 @@ use crate::cache::SubscriberCache;
 use crate::db;
 use crate::destinations::command;
 use crate::destinations::{DeliveryContext, Executor};
+use crate::hub_trace;
 use crate::ingest::{self, ErrorIngest};
 use crate::models::{NewSubscriberRequest, NewTipoRequest};
 use crate::otel;
@@ -1901,7 +1902,11 @@ async fn ingest(
     {
         return resp;
     }
-    match ingest::process(
+    let traceparent = headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let (status, payload) = match ingest::process(
         &state.pool,
         &state.cache,
         state.routes.as_deref(),
@@ -1947,7 +1952,16 @@ async fn ingest(
             error!("failure in /ingest: {}", e);
             error_internal(&e)
         }
-    }
+    };
+    // Best-effort/fail-open: o span da leg app->hub nunca altera a resposta.
+    hub_trace::record(
+        SpanStore::new(state.pool.clone()),
+        traceparent.as_deref(),
+        "POST",
+        "/ingest",
+        status.as_u16(),
+    );
+    (status, payload)
 }
 
 /// Reads the idempotency key from the request headers, preferring the English
