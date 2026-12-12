@@ -195,30 +195,38 @@ export default function SpanTraceView() {
     } else {
       const rows = aggRows(agg.root);
       const shown = capSpans(rows, ROW_CAP);
+      const byDepth = new Map<number, typeof shown.shown>();
+      for (const row of shown.shown) {
+        const bucket = byDepth.get(row.depth);
+        if (bucket) bucket.push(row);
+        else byDepth.set(row.depth, [row]);
+      }
+      const levels = [...byDepth.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([depth, levelRows]) => ({ depth, rows: levelRows }));
       body = (
-        <div className="hub-span-list" data-testid="agg-flame">
-          {shown.shown.map((row) => {
-            const key = row.path.join('/');
-            return (
-              <button
-                type="button"
-                key={key}
-                className={`hub-span-row${aggSelected === key ? ' hub-span-row-sel' : ''}`}
-                onClick={() => setAggSelected(key)}
-              >
-                <span className="hub-span-label" style={{ paddingLeft: `${row.depth * 14}px` }}>
-                  {row.node.name} · {row.node.count}
-                </span>
-                <span className="hub-span-track">
-                  <span
-                    className="hub-span-bar"
-                    style={{ left: `${row.leftPct}%`, width: `${Math.max(row.widthPct, 0.4)}%` }}
-                  />
-                </span>
-                <span className="hub-span-dur">{fmtDur(row.node.value_ns / 1_000_000)}</span>
-              </button>
-            );
-          })}
+        <div className="hub-agg" data-testid="agg-flame">
+          {levels.map((level) => (
+            <div className="hub-agg-strip" key={level.depth}>
+              {level.rows.map((row) => {
+                const key = row.path.join('/');
+                return (
+                  <button
+                    type="button"
+                    key={key}
+                    className={`hub-agg-seg${aggSelected === key ? ' hub-agg-seg-sel' : ''}`}
+                    style={{ width: `${Math.max(row.widthPct, 0.8)}%` }}
+                    onClick={() => setAggSelected(key)}
+                    title={`${row.node.name} · ${row.node.count} spans · ${fmtDur(row.node.value_ns / 1_000_000)}`}
+                  >
+                    <span className="hub-agg-seg-label">
+                      {row.node.name} · {row.node.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
           {shown.hidden > 0 ? (
             <div className="hub-empty-row">mostrando {shown.shown.length} de {rows.length} nós</div>
           ) : null}

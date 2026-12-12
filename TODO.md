@@ -831,3 +831,4 @@ Decisões do operador (2026-12-11): allowlist mantém a forma `owner/repo` (nunc
 - [pending] F2.3 (front): tipo/fetch na api.ts, aba "Flame agregada" com seletor de janela, renderer proporcional em divs, estados loading/vazio/erro/401; testes dirigidos de layout
 - [done] F2.4: cargo test dirigido + suite Rust uma passada, typecheck/test/build do front, print aggregated-flame.png
 - [done] F2.5: commit seguinte na feat/hub-trace-waterfall-flame (sem push/merge) e relatorio ao manager
+- [done] F2.6 (ajuste R35/operador): layout icicle por bandas de profundidade (raiz 100% no topo, filhos particionando a largura do pai pelo value_ns) com TDD de particao e print novo aggregated-flame.png

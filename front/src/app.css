@@ -528,6 +528,48 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+/* Aggregated flame (icicle): one strip per depth, segments partitioning the
+   parent width side by side — deliberately unlike the per-trace waterfall. */
+.hub-agg {
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hub-agg-strip {
+  display: flex;
+  gap: 1px;
+  height: 22px;
+}
+
+.hub-agg-seg {
+  min-width: 0;
+  overflow: hidden;
+  background: var(--ui-blue);
+  opacity: 0.85;
+  border: 0;
+  border-radius: 2px;
+  color: #fff;
+  font: inherit;
+  font-size: 11px;
+  padding: 0 6px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.hub-agg-seg-sel {
+  opacity: 1;
+  box-shadow: inset 0 0 0 2px #fff;
+}
+
+.hub-agg-seg-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .hub-span-detail {
   border-top: 1px solid var(--ui-border);
   padding: 8px 12px 10px;

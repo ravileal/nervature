@@ -169,3 +169,43 @@ describe('normalizeFlame', () => {
     expect(normalizeFlame({ name: 'x' }).children).toEqual([]);
   });
 });
+
+import { aggLevels } from '../traceSpans';
+
+describe('aggLevels (icicle por profundidade)', () => {
+  const root = agg('all', 1000, 5, [
+    agg('svc-a', 700, 3, [
+      agg('hop', 700, 3, [agg('/run', 400, 2), agg('172.23.0.9:8481', 300, 1)]),
+    ]),
+    agg('svc-b', 300, 2, [agg('task', 300, 2, [agg('(sem rota)', 300, 2)])]),
+  ]);
+
+  it('root occupies the full width on the top level', () => {
+    const levels = aggLevels(root);
+    expect(levels.map((l) => l.depth)).toEqual([0, 1, 2, 3]);
+    expect(levels[0].rows).toHaveLength(1);
+    expect(levels[0].rows[0]).toMatchObject({ leftPct: 0, widthPct: 100 });
+  });
+
+  it('children sit side by side inside the parent width and sum to it', () => {
+    const levels = aggLevels(root);
+    const level1 = levels[1].rows;
+    expect(level1.map((r) => r.node.name)).toEqual(['svc-a', 'svc-b']);
+    expect(level1[0]).toMatchObject({ leftPct: 0, widthPct: 70 });
+    expect(level1[1]).toMatchObject({ leftPct: 70, widthPct: 30 });
+    // A soma dos filhos particiona exatamente a largura do pai.
+    expect(level1.reduce((acc, r) => acc + r.widthPct, 0)).toBe(100);
+    const hopChildren = levels[3].rows.filter((r) => r.path.includes('hop'));
+    expect(hopChildren.reduce((acc, r) => acc + r.widthPct, 0)).toBe(70);
+    expect(hopChildren[0]).toMatchObject({ leftPct: 0, widthPct: 40 });
+    expect(hopChildren[1]).toMatchObject({ leftPct: 40, widthPct: 30 });
+  });
+
+  it('no segment escapes the root width at any level', () => {
+    for (const level of aggLevels(root)) {
+      for (const row of level.rows) {
+        expect(row.leftPct + row.widthPct).toBeLessThanOrEqual(100);
+      }
+    }
+  });
+});

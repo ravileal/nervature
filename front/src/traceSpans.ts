@@ -219,6 +219,29 @@ export function aggRows(root: FlameAggNode): AggRow[] {
   return rows;
 }
 
+export interface AggLevel {
+  depth: number;
+  rows: AggRow[];
+}
+
+/**
+ * The icicle bands: rows grouped by depth so each level renders as one strip
+ * where siblings sit side by side inside their parent's segment. Because a
+ * parent's value is the sum of its children, every level partitions its
+ * parent's width exactly and no segment escapes the root.
+ */
+export function aggLevels(root: FlameAggNode): AggLevel[] {
+  const byDepth = new Map<number, AggRow[]>();
+  for (const row of aggRows(root)) {
+    const bucket = byDepth.get(row.depth);
+    if (bucket) bucket.push(row);
+    else byDepth.set(row.depth, [row]);
+  }
+  return [...byDepth.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([depth, rows]) => ({ depth, rows }));
+}
+
 /** Caps what gets rendered; the hidden count feeds the visible note. */
 export function capSpans<T>(items: T[], cap: number): { shown: T[]; hidden: number } {
   return {
