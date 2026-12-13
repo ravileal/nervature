@@ -471,6 +471,7 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         activities: vec![],
         pipelines: vec![],
         ephemeral_services: vec![],
+        mdns: None,
     };
     let (revision_id, body_hash, body_json, created_at, signature) =
         signed_revision("member", &member_id, "", "secret", manifest);

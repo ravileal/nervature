@@ -253,6 +253,8 @@ fn manifest_from_routes(namespace: &str, routes: &EventsConfig) -> ConfigManifes
         activities: routes.activities.clone(),
         pipelines: routes.pipelines.clone(),
         ephemeral_services: routes.ephemeral_services.clone(),
+        // Filled from `routes.mdns` when enabled (Task 2); absent keeps the legacy hash.
+        mdns: None,
     }
 }
 

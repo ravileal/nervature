@@ -171,6 +171,10 @@ pub struct ConfigManifest {
     /// Ephemeral services. Optional and skipped when empty for manifest hash stability.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ephemeral_services: Vec<crate::routes::EphemeralServiceConfig>,
+    /// mDNS publisher block owned by the originating node. Skipped when absent so revisions
+    /// published before this field existed keep their canonical hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns: Option<crate::routes::MdnsConfig>,
 }
 
 pub fn canonical_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
@@ -181,6 +185,11 @@ pub fn canonical_json(value: &impl Serialize) -> Result<String, serde_json::Erro
 /// Validate mesh manifest topology using the same rules as route provisioning.
 /// Rejects unknown topic references from producers/default_topic/activities.
 pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
+    // Validate the transported block before any mutation; a disabled block is inert.
+    if let Some(mdns) = manifest.mdns.as_ref() {
+        mdns.validate()?;
+    }
+
     let config = EventsConfig {
         producers: manifest.producers.clone(),
         default_topic: manifest.default_topic.clone(),
@@ -188,7 +197,7 @@ pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
         activities: manifest.activities.clone(),
         pipelines: manifest.pipelines.clone(),
         ephemeral_services: manifest.ephemeral_services.clone(),
-        // Mesh manifests do not carry the hub-local mDNS/nginx blocks.
+        // mDNS is validated explicitly above; the mesh manifest carries no nginx block.
         mdns: Default::default(),
         nginx: Default::default(),
         nerv_sources: Default::default(),
@@ -608,6 +617,7 @@ mod tests {
             activities: vec![],
             pipelines: Vec::new(),
             ephemeral_services: Vec::new(),
+            mdns: None,
         }
     }
 

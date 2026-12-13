@@ -515,6 +515,7 @@ async fn ingest_revision_classifies_and_stores() {
         activities: vec![],
         pipelines: Vec::new(),
         ephemeral_services: Vec::new(),
+        mdns: None,
     };
     let body_json = mesh::canonical_json(&manifest).unwrap();
     let body_hash = mesh::body_hash(&manifest).unwrap();
@@ -1445,6 +1446,7 @@ async fn ingest_rejects_invalid_manifest_topology() {
         activities: vec![],
         pipelines: Vec::new(),
         ephemeral_services: Vec::new(),
+        mdns: None,
     };
     let body_json = mesh::canonical_json(&manifest).unwrap();
     let body_hash = mesh::body_hash(&manifest).unwrap();
