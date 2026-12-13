@@ -29,8 +29,15 @@ use crate::routes::{
 pub enum BootstrapOutcome {
     /// Nothing declared and nothing derivable: keep the boot-configured `/scripts`.
     Legacy,
-    /// HOST path of the scripts directory inside the executor clone.
-    Scripts(PathBuf),
+    /// The bootstrap produced a clone: HOST path of its scripts directory, the clone
+    /// root (the writable copy the stage works on, spec 12), the resolved ref and the
+    /// clone HEAD commit (empty when the clone carries no readable `.git`).
+    Scripts {
+        scripts: PathBuf,
+        root: PathBuf,
+        git_ref: String,
+        commit: String,
+    },
 }
 
 /// How a repo gets cloned. Production uses [`GitCloner`] (argv, never a shell); tests
@@ -155,6 +162,29 @@ pub fn resolve_bootstrap_dir(flag: &str, env: Option<&str>, db: &Path) -> Option
     }
 }
 
+/// Builds the `Scripts` outcome for a validated clone, reading its HEAD commit.
+fn scripts_outcome(scripts: PathBuf, root: PathBuf, git_ref: String) -> BootstrapOutcome {
+    BootstrapOutcome::Scripts {
+        commit: clone_head_commit(&root),
+        scripts,
+        root,
+        git_ref,
+    }
+}
+
+/// HEAD commit of a clone, read with `git rev-parse` (argv, never a shell). Any failure
+/// (fixture clones without `.git`, missing git) degrades to an empty commit — the
+/// seeded artifact still carries kind/ref and never invents a hash.
+fn clone_head_commit(dest: &Path) -> String {
+    std::process::Command::new("git")
+        .args(["-C", dest.to_str().unwrap_or_default(), "rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
 /// Resolve the executor scripts source for one run and make sure it is cloned.
 ///
 /// `declared` is the manifest's `executor_source`; `persisted` is the hub's stored
@@ -199,7 +229,7 @@ pub fn ensure_executor_scripts(
     if dest.is_dir() {
         let scripts_dir = scripts_dir_in(&dest, &scripts_path, &url, &git_ref)?;
         check_commands(&scripts_dir, stage_commands, &url, &git_ref)?;
-        return Ok(BootstrapOutcome::Scripts(scripts_dir));
+        return Ok(scripts_outcome(scripts_dir, dest, git_ref));
     }
 
     // Unique per clone attempt: pid distinguishes processes, the process-wide
@@ -225,12 +255,12 @@ pub fn ensure_executor_scripts(
     // Atomic publish: a concurrent run that won the rename keeps its clone. The
     // returned path is always under the cache destination, never the staging dir.
     match std::fs::rename(&staging, &dest) {
-        Ok(()) => Ok(BootstrapOutcome::Scripts(dest.join(&scripts_path))),
+        Ok(()) => Ok(scripts_outcome(dest.join(&scripts_path), dest, git_ref)),
         Err(_) if dest.is_dir() => {
             let _ = std::fs::remove_dir_all(&staging);
             let scripts_dir = scripts_dir_in(&dest, &scripts_path, &url, &git_ref)?;
             check_commands(&scripts_dir, stage_commands, &url, &git_ref)?;
-            Ok(BootstrapOutcome::Scripts(scripts_dir))
+            Ok(scripts_outcome(scripts_dir, dest, git_ref))
         }
         Err(err) => {
             let _ = std::fs::remove_dir_all(&staging);

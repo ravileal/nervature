@@ -638,6 +638,7 @@ async fn main() -> Result<()> {
             scripts: executor_scripts.clone(),
             bootstrap_dir: executor_bootstrap_dir.clone(),
             stack_dir: args.executor_stack_dir.clone(),
+            writable_root: String::new(),
             run_timeout_max_ms: args.run_timeout_max_ms,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
                 nervature::destinations::ExecutorLimits {

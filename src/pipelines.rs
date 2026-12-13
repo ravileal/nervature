@@ -710,6 +710,8 @@ async fn execute_run(
         // and mount its scripts directory instead of the boot-configured one. A named
         // failure closes the run here — a stage never starts against an empty mount.
         // No source anywhere keeps the legacy boot-configured mount untouched.
+        let mut writable_override: Option<String> = None;
+        let mut seeded_artifact: Option<String> = None;
         let scripts_override: Option<String> = if failure.is_none() {
             let declared = db::pipelines::executor_source_for_pipeline(pool, run.pipeline_id)
                 .await
@@ -738,8 +740,20 @@ async fn execute_run(
             })
             .await;
             match outcome {
-                Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Scripts(path))) => {
-                    Some(path.to_string_lossy().into_owned())
+                Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Scripts {
+                    scripts,
+                    root,
+                    git_ref,
+                    commit,
+                })) => {
+                    // Spec 12 (G1): the hub seeds the source artifact from the clone it
+                    // just produced, and the clone root becomes the run's writable root.
+                    seeded_artifact = Some(
+                        serde_json::json!({"kind": "source", "ref": git_ref, "commit": commit})
+                            .to_string(),
+                    );
+                    writable_override = Some(root.to_string_lossy().into_owned());
+                    Some(scripts.to_string_lossy().into_owned())
                 }
                 Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Legacy)) => None,
                 Ok(Err(err)) => {
@@ -761,7 +775,7 @@ async fn execute_run(
         let mut state: Vec<SState> = vec![SState::Pending; stages.len()];
         let name_to_idx: BTreeMap<String, usize> = stages.iter().enumerate().map(|(i, s)| (s.name.clone(), i)).collect();
         let mut join: JoinSet<(usize, db::pipelines::Step, Evidence)> = JoinSet::new();
-        let mut last_artifact: Option<String> = None;
+        let mut last_artifact: Option<String> = seeded_artifact;
         // A resolution failure starts blocked: the loop records nothing and breaks immediately.
         let mut blocked = failure.is_some();
 
@@ -816,6 +830,7 @@ async fn execute_run(
                     let stage_inputs = stage_inputs.clone();
                     let redactions = redactions.clone();
                     let scripts_override = scripts_override.clone();
+                    let writable_override = writable_override.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -839,7 +854,7 @@ async fn execute_run(
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref()).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref()).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None })
                         };
                         (idx, step2, evidence)
@@ -956,6 +971,7 @@ async fn attempt_stage(
     inputs: &BTreeMap<String, String>,
     redactions: &[String],
     scripts_override: Option<&str>,
+    writable_override: Option<&str>,
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -975,13 +991,16 @@ async fn attempt_stage(
     let mut evidence = Evidence::default();
 
     for attempt in 1..=max_attempts {
-        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs);
+        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs, writable_override);
         let started = Instant::now();
         // Per-run effective config: the bootstrap may point `scripts` at the cloned
         // executor source; `scripts_mount` and the boot config stay untouched.
         let mut effective_config = ctx.config.clone();
         if let Some(scripts) = scripts_override {
             effective_config.scripts = scripts.to_string();
+        }
+        if let Some(writable) = writable_override {
+            effective_config.writable_root = writable.to_string();
         }
         let result = command::execute_with_access_redacted(
             &ctx.executor,
@@ -1217,6 +1236,7 @@ fn stage_env(
     environment_name: Option<&str>,
     artifact: Option<&str>,
     inputs: &BTreeMap<String, String>,
+    writable_root: Option<&str>,
 ) -> Vec<(String, String)> {
     let event = run
         .input
@@ -1237,6 +1257,20 @@ fn stage_env(
     ];
     if let Some(artifact) = artifact {
         env.push(("EVENT_HUB_ARTIFACT".to_string(), artifact.to_string()));
+    }
+    // Spec 12 interface with the media lane: docker stages get the writable clone root
+    // (container path + same clone on the host); host stages never see these names.
+    if stage.docker {
+        if let Some(writable) = writable_root.filter(|root| !root.trim().is_empty()) {
+            env.push((
+                "EXECUTOR_WRITABLE_ROOT".to_string(),
+                crate::destinations::EXECUTOR_WRITABLE_TARGET.to_string(),
+            ));
+            env.push((
+                "EXECUTOR_WRITABLE_ROOT_HOST".to_string(),
+                writable.to_string(),
+            ));
+        }
     }
     if let Some(name) = environment_name {
         env.push(("EVENT_HUB_ENVIRONMENT".to_string(), name.to_string()));
@@ -1413,6 +1447,7 @@ mod tests {
             None,
             None,
             &BTreeMap::new(),
+            None,
         );
         assert_eq!(
             env_value(&env, "EVENT_HUB_EVENT"),
@@ -1440,6 +1475,7 @@ mod tests {
             None,
             None,
             &inputs,
+            None,
         );
         assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TARGET"), Some("anime2"));
         assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TOKEN"), Some("hunter2"));
@@ -1448,6 +1484,48 @@ mod tests {
             env_value(&env, "EVENT_HUB_EVENT"),
             Some(r#"{"inputs":{"TARGET":"anime2","TOKEN":"***"}}"#)
         );
+    }
+
+    #[test]
+    fn stage_env_exposes_writable_root_only_to_docker_stages() {
+        let run = sample_run(json!({}));
+        let mut docker_stage = sample_stage();
+        docker_stage.docker = true;
+        let env = stage_env(
+            &run,
+            &docker_stage,
+            0,
+            1,
+            &BTreeMap::new(),
+            None,
+            Some(r#"{"kind":"source","ref":"develop","commit":"abc"}"#),
+            &BTreeMap::new(),
+            Some("/srv/clone"),
+        );
+        assert_eq!(
+            env_value(&env, "EXECUTOR_WRITABLE_ROOT"),
+            Some(crate::destinations::EXECUTOR_WRITABLE_TARGET)
+        );
+        assert_eq!(env_value(&env, "EXECUTOR_WRITABLE_ROOT_HOST"), Some("/srv/clone"));
+        assert_eq!(
+            env_value(&env, "EVENT_HUB_ARTIFACT"),
+            Some(r#"{"kind":"source","ref":"develop","commit":"abc"}"#)
+        );
+
+        // Non-docker stage on the host fs: no writable-root envs leak in.
+        let plain = stage_env(
+            &run,
+            &sample_stage(),
+            0,
+            1,
+            &BTreeMap::new(),
+            None,
+            None,
+            &BTreeMap::new(),
+            Some("/srv/clone"),
+        );
+        assert_eq!(env_value(&plain, "EXECUTOR_WRITABLE_ROOT"), None);
+        assert_eq!(env_value(&plain, "EXECUTOR_WRITABLE_ROOT_HOST"), None);
     }
 
     #[test]
@@ -1645,6 +1723,7 @@ mod tests {
             None,
             None,
             &BTreeMap::from([("TARGET".to_string(), "anime2".to_string())]),
+            None,
         );
         assert_eq!(
             env_value(&env, "EVENT_HUB_EVENT"),
