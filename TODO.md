@@ -1084,3 +1084,11 @@ CF-3. [done] Implementacao minima no CLI: polling do endpoint existente, progres
 CF-4. [done] GREEN + suites: nrv_pipeline_run, nervature-cli unit, suites pertinentes verdes; fmt/diff --check nos hunks tocados.
 CF-5. [done] Review separado read-only (executor-2) por item de aceite.
 CF-6. [done] Merge+push na develop: merge fb1b7b7 (--no-ff) + feat 01c2de8; suites no mergeado nrv_pipeline_run 18/0, bin cli 45/0, nerv_api 42/0; sem deploy. Merge+push na develop (convencional, caminhos explicitos); sem deploy.
+# Frente input condicional generico (spec 4 do run source-autotrust-01, branch feat/conditional-input, worktree ~/projects/.worktrees/nervature-conditional-input, base develop 9c9ee00)
+
+CI-1. [done] Discovery: InputField routes.rs:1081 (sem condicao), PipelineConfig::validate :1099, resolve_pipeline_inputs nervature-cli.rs:260, prepare_run_inputs nerv_api.rs (required incondicional). Precedente stage.when BTreeMap routes.rs:1185.
+CI-2. [done] RED: schema preserva `when` e rejeita referencia futura/self/desconhecida/malformada; FakePrompter nao pergunta segredo quando condicao nao bate, pergunta quando bate, valor fornecido nao pergunta; hub: STACK=headless sem claim aceita (hoje 400), STACK=plex sem claim segue 400.
+CI-3. [done] Implementacao: `when: Option<String>` "NAME=value" + parser canonico em routes.rs, validacao de referencia anterior, salto no CLI, required condicional no hub. Sem hardcode de dominio.
+CI-4. [done] GREEN + suites: pipeline_inputs*, nrv_pipeline_inputs, nerv_api, bin nervature-cli verdes.
+CI-5. [in progress] Review separado read-only (executor-2) por item de aceite.
+CI-6. [pending] Merge+push na develop; sem deploy. Parte media-stack (nerv.json PLEX_CLAIM) e do executor-2 apos merge.

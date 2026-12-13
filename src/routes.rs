@@ -1091,6 +1091,40 @@ pub struct InputField {
     pub options: Vec<String>,
     #[serde(default)]
     pub help: Option<String>,
+    /// Collection condition `NAME=value`: this field is only collected (prompted) and only
+    /// required when the earlier declared input `NAME` resolves to `value`. Absent means
+    /// unconditional. Skipped when absent, skipped serialization keeps pre-existing
+    /// manifests on the same canonical hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+}
+
+impl InputField {
+    /// Parses `when` into `(name, expected)`; `None` when absent or malformed
+    /// (`PipelineConfig::validate` owns refusing the malformed form).
+    pub fn when_condition(&self) -> Option<(String, String)> {
+        self.when
+            .as_ref()
+            .and_then(|raw| raw.split_once('='))
+            .map(|(name, value)| (name.trim().to_string(), value.to_string()))
+    }
+}
+
+/// Canonical `when` gate shared by the CLI prompt and the hub's required check: an
+/// unconditional field always passes; a conditional one passes when `resolved` carries the
+/// referenced input with the expected value (an absent reference matches only an expected
+/// empty value). A malformed `when` never passes — validation refuses it before this runs.
+pub fn input_condition_met(field: &InputField, resolved: &BTreeMap<String, String>) -> bool {
+    if field.when.is_none() {
+        return true;
+    }
+    match field.when_condition() {
+        Some((name, expected)) => resolved
+            .get(&name)
+            .map(|value| value == &expected)
+            .unwrap_or(expected.is_empty()),
+        None => false,
+    }
 }
 
 impl PipelineConfig {
@@ -1113,6 +1147,21 @@ impl PipelineConfig {
                     "pipeline '{}': input '{}' declared twice",
                     self.slug, input.name
                 ));
+            }
+            if let Some(raw_when) = &input.when {
+                let Some((ref_name, _value)) = raw_when.split_once('=') else {
+                    return Err(format!(
+                        "pipeline '{}': input '{}': when {:?} must be NAME=value referencing an earlier declared input",
+                        self.slug, input.name, raw_when
+                    ));
+                };
+                let ref_name = ref_name.trim();
+                if ref_name == input.name || !names.contains(ref_name) {
+                    return Err(format!(
+                        "pipeline '{}': input '{}': when references '{ref_name}' which is not an earlier declared input",
+                        self.slug, input.name
+                    ));
+                }
             }
             let label = input.label.trim();
             if label.is_empty() || label.chars().count() > 120 {

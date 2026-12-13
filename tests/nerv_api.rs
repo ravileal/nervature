@@ -1625,6 +1625,66 @@ async fn nerv_run_missing_required_input_is_400_before_apply() {
     assert!(pipeline_slugs(&app).await.is_empty());
 }
 
+const MANIFEST_CONDITIONAL: &str = r#"{
+  "version": 1,
+  "namespace": "anime2",
+  "pipelines": [{
+    "slug": "anime-tracker",
+    "name": "Anime tracker",
+    "stages": [{"name": "capture", "command": "pipeline-capture"}],
+    "inputs": [
+      {"name": "STACK", "label": "Stack", "kind": "select", "required": true, "options": ["headless", "plex"]},
+      {"name": "CLAIM", "label": "Claim", "kind": "secret", "required": true, "when": "STACK=plex"}
+    ]
+  }]
+}"#;
+
+#[tokio::test]
+async fn conditional_required_input_only_bites_when_condition_matches() {
+    let pool = pool_test("nerv-conditional-input").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let post = |input: Value| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                Method::POST,
+                "/nerv/run",
+                Some("secret"),
+                Some(json!({
+                    "namespace": "anime2",
+                    "config": MANIFEST_CONDITIONAL,
+                    "pipeline": SLUG,
+                    "input": input
+                })),
+            )
+            .await
+        }
+    };
+
+    // Condition misses (headless): the conditional required field may be absent.
+    let (status, body) = post(json!({"inputs": {"STACK": "headless"}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+
+    // Condition matches (plex) without the field: still missing_input, nothing applied.
+    let (status, body) = post(json!({"inputs": {"STACK": "plex"}})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("missing_input"), "body: {body}");
+
+    // Condition matches with the field: accepted.
+    let (status, body) = post(json!({"inputs": {"STACK": "plex", "CLAIM": "claim-1"}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+
+    assert_eq!(runs_count(&pool).await, 2);
+}
+
 #[tokio::test]
 async fn nerv_run_masks_secret_in_sqlite_and_keeps_the_value_in_memory() {
     let pool = pool_test("nerv-secret-mask").await;
