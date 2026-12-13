@@ -1153,3 +1153,11 @@ MDNS-T3. [done] Task 3 do plano `docs/superpowers/plans/2026-12-13-mesh-mdns-rep
    - [x] Step 4 (done): GREEN focal 79/0 (`mesh_mdns_owner` 3/3, `mesh_mdns_apply` 6/6, `api_mesh` 36/36, `mesh_group` 9/9, `mesh_mdns_manifest` 5/5, `config_reload` 7/7, `config_reload_mdns` 11/11, `config_reload_state` 2/2); suíte completa serial 1209 passed/1 failed em 106 targets — única falha é a pré-existente `embedded_skill_served_and_listed_with_empty_skills_dir` (`tests/mcp_integration.rs:471`, alheia a mesh/mdns); `rustfmt --check` e `git diff --check` limpos.
    - [x] Step 5 (done): commit com paths explícitos, sem push/merge/deploy.
    - BAN-LIST: push/merge/deploy, migration, token em log, subagents, mesh_sync (fora dos Files da task).
+# Frente A token automatico no CLI (spec 10 do run source-autotrust-01, branch feat/token-auto, worktree ~/projects/.worktrees/nervature-token-auto, base develop 7fd6891)
+
+TA-1. [done] Discovery: resolve_base_url nervature-cli.rs:1566 (flag>NERVATURE_URL>default 127.0.0.1:8097 :430); resolve_token :1574 unico ponto (hoje env>flag, invertido vs spec); main resolve base+token :2041-2042; convencao host ~/.config/event-hub/mesh-token + MESH_TOKEN_FILE (gateway/rollout/rollout.sh:188); CLI nao tem --db/STATE (ancora STATE via env).
+TA-2. [done] RED integracao: HOME falso com fixture roda sem --token/env (loopback), nao-loopback nao le arquivo, sem arquivo erro claro, precedencia flag>env>arquivo, valor nunca na saida.
+TA-3. [done] Implementacao: resolve_token_from canonico (flag>env>arquivo so loopback; candidatos MESH_TOKEN_FILE > HOME/.config/event-hub/mesh-token > NERVATURE_STATE_DIR/mesh-token), sem logar valor.
+TA-4. [done] GREEN suites separadas com timeout: bin cli, nrv_pipeline_inputs, nrv_pipeline_run, agent_chat_* (consomem resolve_token).
+TA-5. [done] Review separado read-only (executor-2) por item de aceite.
+TA-6. [done] Merge+push na develop: merge 92e75a5 (--no-ff) + feat ab9f2f9; suites separadas no mergeado verdes (bin 52/0, inputs 22/0, run 19/0, config 16/0, nerv_api 44/0); sem deploy. Merge+push na develop; sem deploy.

@@ -1346,7 +1346,7 @@ struct Cli {
     /// Base URL do hub (padrão: http://127.0.0.1:8097)
     #[arg(long, global = true)]
     base_url: Option<String>,
-    /// Token de mesh (preferência: NERVATURE_TOKEN)
+    /// Token de mesh (--token > NERVATURE_TOKEN > arquivo local em loopback)
     #[arg(long, global = true)]
     token: Option<String>,
     /// Saída JSON compacta
@@ -1570,11 +1570,75 @@ fn resolve_base_url(cli: &Cli) -> String {
         .unwrap_or_else(default_base_url)
 }
 
-/// NERVATURE_TOKEN (preferido) ou --token; nunca impresso em stdout/stderr.
-fn resolve_token(cli: &Cli) -> Option<String> {
-    std::env::var("NERVATURE_TOKEN")
+/// Whether a base URL points at this machine (the only case where a local token file may
+/// be read): loopback hosts only — `127.0.0.1`, `localhost`, `::1`. Unparsable URLs fail
+/// closed (no file read).
+fn is_loopback_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
         .ok()
-        .or_else(|| cli.token.clone())
+        .and_then(|url| url.host_str().map(|host| host.to_string()))
+        .map(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        .unwrap_or(false)
+}
+
+fn read_token_file(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Canonical token resolution (single owner): `--token` flag > `NERVATURE_TOKEN` env >
+/// local token file — the file only when `base_url` is loopback (or the loopback
+/// default), trying `MESH_TOKEN_FILE`, then `$HOME/.config/event-hub/mesh-token`, then
+/// `mesh-token` beside the state directory (`NERVATURE_STATE_DIR`, the run.sh STATE
+/// anchor). The value is never logged or printed.
+fn resolve_token_from(
+    flag: Option<&str>,
+    env_token: Option<&str>,
+    base_url: &str,
+    token_file: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+    state_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    if let Some(flag) = flag.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(flag.to_string());
+    }
+    if let Some(env) = env_token.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(env.to_string());
+    }
+    if !is_loopback_base_url(base_url) {
+        return None;
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(path) = token_file {
+        candidates.push(path.to_path_buf());
+    }
+    if let Some(home) = home {
+        candidates.push(home.join(".config").join("event-hub").join("mesh-token"));
+    }
+    if let Some(state_dir) = state_dir {
+        candidates.push(state_dir.join("mesh-token"));
+    }
+    candidates
+        .into_iter()
+        .find_map(|path| read_token_file(&path))
+}
+
+fn resolve_token(cli: &Cli, base_url: &str) -> Option<String> {
+    let env_token = std::env::var("NERVATURE_TOKEN").ok();
+    let path_var = |name: &str| {
+        std::env::var_os(name)
+            .map(std::path::PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+    };
+    resolve_token_from(
+        cli.token.as_deref(),
+        env_token.as_deref(),
+        base_url,
+        path_var("MESH_TOKEN_FILE").as_deref(),
+        path_var("HOME").as_deref(),
+        path_var("NERVATURE_STATE_DIR").as_deref(),
+    )
 }
 
 fn read_config(file: &std::path::Path) -> Result<String, CliError> {
@@ -2039,7 +2103,7 @@ async fn wait_messages(
 
 async fn run(cli: Cli) -> Result<(), CliError> {
     let base = resolve_base_url(&cli);
-    let token = resolve_token(&cli);
+    let token = resolve_token(&cli, &base);
     let compact = cli.json;
     match cli.command {
         Command::Hub { command } => match command {
@@ -3490,5 +3554,66 @@ mod tests {
         assert_eq!(prompter.seen_default, Some(Some(cwd.clone())));
         assert_eq!(answered, cwd);
         assert_ne!(answered, "$cwd");
+    }
+
+    #[test]
+    fn token_resolution_flag_env_file_precedence_and_loopback_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_file = dir.path().join(".config/event-hub/mesh-token");
+        std::fs::create_dir_all(home_file.parent().expect("parent")).expect("mkdirs");
+        std::fs::write(&home_file, "from-home-file\n").expect("fixture");
+        let home = Some(dir.path());
+        let loopback = "http://127.0.0.1:8097";
+
+        // Flag beats env and file; env beats file.
+        assert_eq!(
+            resolve_token_from(
+                Some("flag-val"),
+                Some("env-val"),
+                loopback,
+                None,
+                home,
+                None
+            )
+            .as_deref(),
+            Some("flag-val")
+        );
+        assert_eq!(
+            resolve_token_from(None, Some("env-val"), loopback, None, home, None).as_deref(),
+            Some("env-val")
+        );
+        // File on loopback variants (default, localhost, ::1).
+        for base in [loopback, "http://localhost:8095", "http://[::1]:8095"] {
+            assert_eq!(
+                resolve_token_from(None, None, base, None, home, None).as_deref(),
+                Some("from-home-file"),
+                "base {base}"
+            );
+        }
+        // Non-loopback never reads the file.
+        assert_eq!(
+            resolve_token_from(None, None, "http://203.0.113.10:8097", None, home, None),
+            None
+        );
+        assert_eq!(
+            resolve_token_from(None, None, "not a url", None, home, None),
+            None,
+            "unparsable base fails closed"
+        );
+        // Explicit MESH_TOKEN_FILE wins over the home convention; blank env counts absent.
+        let explicit = dir.path().join("explicit-token");
+        std::fs::write(&explicit, "from-explicit").expect("fixture");
+        assert_eq!(
+            resolve_token_from(None, Some("  "), loopback, Some(&explicit), home, None).as_deref(),
+            Some("from-explicit")
+        );
+        // State-dir sibling is the candidate of last resort.
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("mesh-token"), "from-state").expect("fixture");
+        assert_eq!(
+            resolve_token_from(None, None, loopback, None, None, Some(&state)).as_deref(),
+            Some("from-state")
+        );
     }
 }
