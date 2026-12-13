@@ -133,8 +133,8 @@ fn t1_empty_mount_resolves_nothing_and_bootstrap_resolves_all_three() {
     )
     .expect("bootstrap resolve a partir da fonte declarada");
 
-    let BootstrapOutcome::Scripts(scripts_dir) = outcome else {
-        panic!("esperado Scripts(_), veio outro outcome");
+    let BootstrapOutcome::Scripts { scripts: scripts_dir, .. } = outcome else {
+        panic!("esperado Scripts{{..}}, veio outro outcome");
     };
     // GREEN: os 3 comandos resolvem para arquivos do clone.
     for cmd in COMMANDS {
@@ -162,7 +162,7 @@ fn t1_empty_mount_resolves_nothing_and_bootstrap_resolves_all_three() {
         &cloner,
     )
     .expect("cache reutilizado");
-    assert!(matches!(again, BootstrapOutcome::Scripts(_)));
+    assert!(matches!(again, BootstrapOutcome::Scripts { .. }));
     assert_eq!(
         cloner.calls.load(Ordering::SeqCst),
         1,
@@ -190,7 +190,7 @@ fn t2_fallback_derives_url_and_ref_from_persisted_source() {
         &cloner,
     )
     .expect("fallback deriva da fonte persistida");
-    assert!(matches!(outcome, BootstrapOutcome::Scripts(_)));
+    assert!(matches!(outcome, BootstrapOutcome::Scripts { .. }));
     assert_eq!(cloner.calls.load(Ordering::SeqCst), 1);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -337,7 +337,7 @@ fn t4_concurrent_clones_use_distinct_staging_dirs() {
     // reusa o clone vencedor apos o rename).
     for result in &results {
         let outcome = result.as_ref().expect("chamada concorrente deve resolver");
-        assert!(matches!(outcome, BootstrapOutcome::Scripts(_)));
+        assert!(matches!(outcome, BootstrapOutcome::Scripts { .. }));
     }
     let dests = cloner.dests.lock().unwrap();
     assert_eq!(dests.len(), 2, "esperados 2 clones concorrentes: {dests:?}");
@@ -527,5 +527,42 @@ fn boot_without_flag_or_env_derives_bootstrap_dir_from_db() {
         "hub nao logou o derivado (esperado {}) nem seguiu vivo; log: {seen}",
         expected.display()
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// Spec 12 (G1): o outcome carrega a raiz do clone, o ref resolvido e o commit lido do clone.
+#[test]
+fn bootstrap_outcome_carries_clone_root_ref_and_commit() {
+    let root = tmpdir("g1-outcome");
+    let fixture = fixture_repo(&root.join("fixture-src"));
+    let cloner = FakeCloner {
+        source: fixture,
+        calls: AtomicUsize::new(0),
+    };
+    let outcome = ensure_executor_scripts(
+        Some(&declared()),
+        None,
+        &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+        Some(&root.join("cache")),
+        &cloner,
+    )
+    .expect("bootstrap resolve");
+    let BootstrapOutcome::Scripts {
+        scripts,
+        root: clone_root,
+        url,
+        git_ref,
+        commit,
+    } = outcome
+    else {
+        panic!("esperado Scripts{{..}}");
+    };
+    assert!(clone_root.is_dir(), "raiz do clone existe: {}", clone_root.display());
+    assert_eq!(scripts, clone_root.join("executor/scripts"));
+    assert_eq!(git_ref, declared().git_ref.expect("ref declarado"));
+    // O contrato do artifact do sync le `ref` como URL do clone.
+    assert_eq!(url, declared().url);
+    // FakeCloner nao cria .git: commit degrada p/ vazio, nunca inventa hash.
+    assert_eq!(commit, "");
     let _ = std::fs::remove_dir_all(&root);
 }

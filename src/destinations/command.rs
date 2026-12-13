@@ -336,6 +336,20 @@ fn executor_mounts(
                 ..Default::default()
             });
         }
+
+        // Writable clone root (spec 12): only for docker stages of a pipeline run whose
+        // bootstrap produced a clone; the stage works on this copy, never on the
+        // read-only /stack. Absent/blank keeps the historical mounts byte-identical.
+        let writable = config.writable_root.trim();
+        if !writable.is_empty() {
+            mounts.push(Mount {
+                typ: Some(MountTypeEnum::BIND),
+                source: Some(writable.to_string()),
+                target: Some(crate::destinations::EXECUTOR_WRITABLE_TARGET.to_string()),
+                read_only: Some(false),
+                ..Default::default()
+            });
+        }
     }
 
     if let Some(data_dir) = data_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
@@ -732,6 +746,7 @@ mod tests {
             scripts: scripts.to_string(),
             bootstrap_dir: String::new(),
             stack_dir: stack_dir.to_string(),
+            writable_root: String::new(),
             run_timeout_max_ms: 60000,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
                 crate::destinations::ExecutorLimits::default(),
@@ -828,6 +843,35 @@ mod tests {
         assert_eq!(mounts[2].target.as_deref(), Some("/stack"));
         assert_eq!(mounts[2].typ, Some(MountTypeEnum::BIND));
         assert_eq!(mounts[2].read_only, Some(true));
+    }
+
+    #[test]
+    fn executor_mounts_with_writable_root_adds_rw_work_only_for_docker() {
+        let mut config = executor_config("/srv/commands", "/srv/stack", "/run/host-docker.sock");
+        config.writable_root = "/srv/clone-root".to_string();
+        let mounts = executor_mounts(&config, true, Some("/srv/data")).expect("mounts");
+
+        // scripts ro, socket rw, stack ro, writable rw at /work, data_dir rw last.
+        assert_eq!(mounts.len(), 5);
+        let work = &mounts[3];
+        assert_eq!(work.source.as_deref(), Some("/srv/clone-root"));
+        assert_eq!(
+            work.target.as_deref(),
+            Some(crate::destinations::EXECUTOR_WRITABLE_TARGET)
+        );
+        assert_eq!(work.read_only, Some(false));
+        assert_eq!(
+            mounts[4].target.as_deref(),
+            Some(crate::destinations::EXECUTOR_DATA_TARGET)
+        );
+
+        // Without docker the writable root is never mounted (host stages run on the host fs).
+        let local = executor_mounts(&config, false, None).expect("mounts");
+        assert_eq!(local.len(), 1);
+        assert!(local
+            .iter()
+            .all(|mount| mount.target.as_deref()
+                != Some(crate::destinations::EXECUTOR_WRITABLE_TARGET)));
     }
 
     #[test]

@@ -655,6 +655,30 @@ async fn pipeline_run(
     follow_run(base, secret, &value, &redactions, compact).await
 }
 
+/// Last lines of a finished step's output, redacted like every other user-facing text.
+fn stage_output_tail(
+    step: &serde_json::Value,
+    token: &str,
+    redactions: &[String],
+) -> Option<String> {
+    let output = step.get("output").and_then(|o| o.as_str())?;
+    if output.trim().is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = output.lines().collect();
+    let tail = &lines[lines.len().saturating_sub(5)..];
+    let mut text = tail.join("\n");
+    for value in redactions {
+        if !value.is_empty() {
+            text = text.replace(value.as_str(), REDACTED);
+        }
+    }
+    if !token.is_empty() {
+        text = text.replace(token, REDACTED);
+    }
+    Some(redact_text(&text))
+}
+
 /// Polls `GET /pipeline-runs/{run_id}` until the run reaches a terminal status.
 ///
 /// Progress goes to stderr (suppressed under `--json`, where stdout carries a single final
@@ -677,10 +701,20 @@ async fn follow_run(
         .filter(|ms| *ms >= 10)
         .unwrap_or(1000);
     let mut last_progress = String::new();
+    // Live progress (spec 11 option i): a cliclack spinner per running stage on a TTY,
+    // plain-text signature lines otherwise — never ANSI on a pipe, never under --json.
+    let use_spinner = !compact && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let mut bar: Option<cliclack::ProgressBar> = None;
+    let mut bar_step = String::new();
+    let mut prev_status: BTreeMap<String, String> = BTreeMap::new();
+    let mut stage_started: BTreeMap<String, std::time::Instant> = BTreeMap::new();
     loop {
         let path = format!("/pipeline-runs/{run_id}");
         let (status, text) = request_raw(base, &path, None, Some(token)).await?;
         if !status.is_success() {
+            if let Some(active) = bar.take() {
+                active.error("falha ao consultar o run");
+            }
             return Err(CliError {
                 code: 1,
                 message: http_error_message(status, &text, Some(token)),
@@ -696,7 +730,7 @@ async fn follow_run(
             .and_then(|s| s.as_str())
             .unwrap_or_default()
             .to_string();
-        if !compact {
+        if !compact && !use_spinner {
             let signature = detail
                 .get("steps")
                 .and_then(|s| s.as_array())
@@ -719,18 +753,86 @@ async fn follow_run(
                 last_progress = signature;
             }
         }
+        if !compact {
+            if let Some(steps) = detail.get("steps").and_then(|s| s.as_array()) {
+                for step in steps {
+                    let name = step
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let step_status = step
+                        .get("status")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    if prev_status.get(&name).map(|s| s.as_str()) == Some(step_status.as_str()) {
+                        continue;
+                    }
+                    if step_status == "running" {
+                        stage_started
+                            .entry(name.clone())
+                            .or_insert_with(std::time::Instant::now);
+                        if use_spinner && bar_step != name {
+                            if let Some(old) = bar.take() {
+                                let elapsed = stage_started
+                                    .get(&bar_step)
+                                    .map(|t| t.elapsed().as_secs())
+                                    .unwrap_or(0);
+                                old.stop(format!("{bar_step} em {elapsed}s"));
+                            }
+                            let next = cliclack::ProgressBar::new(0).with_spinner_template();
+                            next.start(name.clone());
+                            bar = Some(next);
+                            bar_step = name.clone();
+                        }
+                    }
+                    if matches!(step_status.as_str(), "succeeded" | "failed") {
+                        let elapsed = stage_started
+                            .remove(&name)
+                            .map(|t| t.elapsed().as_secs())
+                            .unwrap_or(0);
+                        if use_spinner && bar_step == name {
+                            if let Some(active) = bar.take() {
+                                if step_status == "succeeded" {
+                                    active.stop(format!("{name} concluido em {elapsed}s"));
+                                } else {
+                                    active.error(format!("{name} falhou apos {elapsed}s"));
+                                }
+                            }
+                            bar_step.clear();
+                        }
+                        if let Some(tail) = stage_output_tail(step, token, redactions) {
+                            eprintln!("{tail}");
+                        }
+                    }
+                    prev_status.insert(name, step_status);
+                }
+            }
+            if use_spinner {
+                if let (Some(active), Some(started)) = (&bar, stage_started.get(&bar_step)) {
+                    active.set_message(format!("{bar_step} · {}s", started.elapsed().as_secs()));
+                }
+            }
+        }
         match run_status.as_str() {
             "succeeded" => {
+                if let Some(active) = bar.take() {
+                    active.stop("concluido");
+                }
                 let mut final_value = dispatched.clone();
                 final_value["status"] = serde_json::json!("succeeded");
                 final_value["error"] = serde_json::Value::Null;
-                if !compact {
+                if !compact && !use_spinner {
                     eprintln!("[run {run_id}] concluido com sucesso");
                 }
                 print_json(&final_value, compact);
                 return Ok(());
             }
             "failed" => {
+                if let Some(active) = bar.take() {
+                    active.error("falhou");
+                }
                 return Err(CliError {
                     code: 1,
                     message: follow_failure_message(run_id, &detail, token, redactions),
@@ -742,6 +844,9 @@ async fn follow_run(
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(poll_ms)) => {}
                     _ = tokio::signal::ctrl_c() => {
+                        if let Some(active) = bar.take() {
+                            active.cancel("acompanhamento interrompido");
+                        }
                         eprintln!(
                             "[run {run_id}] acompanhamento interrompido; o run continua no hub. \
                              Consulte o estado com GET /pipeline-runs/{run_id}."
@@ -755,6 +860,9 @@ async fn follow_run(
                 }
             }
             other => {
+                if let Some(active) = bar.take() {
+                    active.error("status desconhecido");
+                }
                 return Err(CliError {
                     code: 1,
                     message: format!(
