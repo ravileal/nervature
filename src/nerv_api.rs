@@ -390,7 +390,7 @@ fn prepare_run_inputs(
                         ),
                     ));
                 };
-                if !field.options.iter().any(|option| option == text) {
+                if !field.allows_option_value(text) {
                     return Err((
                         "invalid_input",
                         format!(

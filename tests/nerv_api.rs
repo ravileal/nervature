@@ -1685,6 +1685,61 @@ async fn conditional_required_input_only_bites_when_condition_matches() {
     assert_eq!(runs_count(&pool).await, 2);
 }
 
+const MANIFEST_LABELED_SELECT: &str = r#"{
+  "version": 1,
+  "namespace": "anime2",
+  "pipelines": [{
+    "slug": "anime-tracker",
+    "name": "Anime tracker",
+    "stages": [{"name": "capture", "command": "pipeline-capture"}],
+    "inputs": [
+      {"name": "STACK", "label": "Stack", "kind": "select", "required": true, "default": "headless",
+       "options": [{"value": "headless", "label": "AniDeck"}, "plex", "jellyfin"]}
+    ]
+  }]
+}"#;
+
+#[tokio::test]
+async fn labeled_select_accepts_value_and_rejects_label() {
+    let pool = pool_test("nerv-labeled-select").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes()),
+    )
+    .await;
+
+    let post = |input: Value| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                Method::POST,
+                "/nerv/run",
+                Some("secret"),
+                Some(json!({
+                    "namespace": "anime2",
+                    "config": MANIFEST_LABELED_SELECT,
+                    "pipeline": SLUG,
+                    "input": input
+                })),
+            )
+            .await
+        }
+    };
+
+    // The value is what the run carries; the label is display-only.
+    let (status, body) = post(json!({"inputs": {"STACK": "headless"}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+
+    let (status, body) = post(json!({"inputs": {"STACK": "AniDeck"}})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("invalid_input"), "body: {body}");
+
+    assert_eq!(runs_count(&pool).await, 1);
+}
+
 #[tokio::test]
 async fn nerv_run_masks_secret_in_sqlite_and_keeps_the_value_in_memory() {
     let pool = pool_test("nerv-secret-mask").await;

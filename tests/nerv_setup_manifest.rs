@@ -146,10 +146,11 @@ fn declared_inputs_cover_the_provision_contract() {
     let stack = by_name("STACK");
     assert_eq!(stack.kind, InputKind::Select);
     assert!(stack.required, "STACK is required");
-    assert_eq!(stack.options, ["plex", "jellyfin", "headless"]);
+    let stack_values: Vec<&str> = stack.options.iter().map(|option| option.value()).collect();
+    assert_eq!(stack_values, ["plex", "jellyfin", "headless"]);
     assert_eq!(stack.default.as_deref(), Some("plex"));
     // Negative: no flavor outside the select options.
-    assert!(!stack.options.contains(&"emby".to_string()));
+    assert!(!stack.allows_option_value("emby"));
 
     let lan = by_name("LAN_DOMAIN");
     assert_eq!(lan.kind, InputKind::Text);

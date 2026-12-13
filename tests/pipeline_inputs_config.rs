@@ -69,7 +69,8 @@ fn declared_fields_keep_every_property() {
 
     let mode = &pipeline.inputs[1];
     assert_eq!(mode.kind, InputKind::Select);
-    assert_eq!(mode.options, vec!["a", "b"]);
+    let mode_values: Vec<&str> = mode.options.iter().map(|option| option.value()).collect();
+    assert_eq!(mode_values, vec!["a", "b"]);
     assert_eq!(mode.default.as_deref(), Some("b"));
 
     assert_eq!(pipeline.inputs[2].kind, InputKind::Confirm);
@@ -275,4 +276,35 @@ fn when_referencing_future_self_unknown_or_malformed_is_rejected() {
         ]"#,
     );
     assert!(err.contains("when"), "erro deve nomear o when: {err}");
+}
+
+#[test]
+fn labeled_select_options_parse_validate_and_roundtrip() {
+    let pipeline = parsed_pipeline(
+        r#"[{"name":"STACK","label":"Stack","kind":"select","required":true,"default":"headless","options":[{"value":"headless","label":"AniDeck"},"plex","jellyfin"]}]"#,
+    );
+    validate_ok(
+        r#"[{"name":"STACK","label":"Stack","kind":"select","required":true,"default":"headless","options":[{"value":"headless","label":"AniDeck"},"plex","jellyfin"]}]"#,
+    );
+    let value = serde_json::to_value(&pipeline).expect("serializa");
+    assert_eq!(
+        value["inputs"][0]["options"][0],
+        serde_json::json!({"value":"headless","label":"AniDeck"})
+    );
+    assert_eq!(value["inputs"][0]["options"][1], serde_json::json!("plex"));
+    assert_eq!(
+        value["inputs"][0]["options"][2],
+        serde_json::json!("jellyfin")
+    );
+}
+
+#[test]
+fn labeled_select_default_must_be_a_value_not_a_label() {
+    let err = validation_error(
+        r#"[{"name":"STACK","label":"Stack","kind":"select","required":true,"default":"AniDeck","options":[{"value":"headless","label":"AniDeck"},"plex"]}]"#,
+    );
+    assert!(
+        err.contains("options"),
+        "default por label deve falhar nomeando options: {err}"
+    );
 }

@@ -1088,7 +1088,7 @@ pub struct InputField {
     #[serde(default)]
     pub default: Option<String>,
     #[serde(default)]
-    pub options: Vec<String>,
+    pub options: Vec<SelectOption>,
     #[serde(default)]
     pub help: Option<String>,
     /// Collection condition `NAME=value`: this field is only collected (prompted) and only
@@ -1099,7 +1099,62 @@ pub struct InputField {
     pub when: Option<String>,
 }
 
+/// One `select` option: either the legacy bare string (label == value) or a labeled object
+/// `{value, label}` where the prompt shows `label` and the run carries `value`. Untagged so
+/// both forms share the one canonical `options` list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum SelectOption {
+    /// `{value, label}` object form; a missing label displays the value itself.
+    Labeled {
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Legacy bare string: the value is its own label.
+    Legacy(String),
+}
+
+impl SelectOption {
+    /// The value the run carries (and `default` resolves against).
+    pub fn value(&self) -> &str {
+        match self {
+            SelectOption::Labeled { value, .. } => value,
+            SelectOption::Legacy(value) => value,
+        }
+    }
+
+    /// What the prompt displays: the label when declared, otherwise the value.
+    pub fn display_label(&self) -> &str {
+        match self {
+            SelectOption::Labeled { value, label } => label.as_deref().unwrap_or(value),
+            SelectOption::Legacy(value) => value,
+        }
+    }
+}
+
 impl InputField {
+    /// Prompt items for a `select` field: display labels in declaration order.
+    pub fn select_items(&self) -> Vec<String> {
+        self.options
+            .iter()
+            .map(|option| option.display_label().to_string())
+            .collect()
+    }
+
+    /// Index of the declared `default` among `options`, resolved by **value** (never label).
+    pub fn select_default_index(&self) -> Option<usize> {
+        let default = self.default.as_deref()?;
+        self.options
+            .iter()
+            .position(|option| option.value() == default)
+    }
+
+    /// Whether `value` is one of the declared option values.
+    pub fn allows_option_value(&self, value: &str) -> bool {
+        self.options.iter().any(|option| option.value() == value)
+    }
+
     /// Parses `when` into `(name, expected)`; `None` when absent or malformed
     /// (`PipelineConfig::validate` owns refusing the malformed form).
     pub fn when_condition(&self) -> Option<(String, String)> {
@@ -1179,7 +1234,7 @@ impl PipelineConfig {
                         ));
                     }
                     if let Some(default) = input.default.as_deref() {
-                        if !input.options.iter().any(|option| option == default) {
+                        if !input.allows_option_value(default) {
                             return Err(format!(
                                 "pipeline '{}': input '{}': default '{default}' is not in `options`",
                                 self.slug, input.name
