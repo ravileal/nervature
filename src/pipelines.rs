@@ -1017,19 +1017,117 @@ async fn attempt_stage(
             redactions.to_vec(),
             live_rx,
         ));
-        let result = command::execute_with_access_redacted(
-            &ctx.executor,
-            &effective_config,
-            &stage.command,
-            &env,
-            timeout,
-            capture,
-            stage.docker,
-            stage.data_dir.as_deref(),
-            redactions,
-            Some(live_tx),
-        )
-        .await;
+        // Provision-engine seam: a stage whose command is exactly a builtin
+        // action name runs in the engine (sync transport on a blocking
+        // thread, PROGRESS flowing through the same live sink); an unknown
+        // builtin-looking name fails before any spawn; anything else keeps
+        // the legacy execution below untouched.
+        let result = match crate::provision_engine::builtin_action_for_command(&stage.command) {
+            Ok(Some(action)) => {
+                let host_root = writable_override
+                    .map(std::path::PathBuf::from)
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .or_else(|| {
+                        let configured = ctx.config.writable_root.trim();
+                        (!configured.is_empty()).then(|| std::path::PathBuf::from(configured))
+                    });
+                match host_root {
+                    Some(host_root) => {
+                        let mut ports = crate::docker_adapter::PortAllocator::new();
+                        match (ports.allocate(80), ports.allocate(32560)) {
+                            (Ok(http_port), Ok(alt_port)) => {
+                                let project_name =
+                                    crate::run_workspace::project_name_for(None, run.id);
+                                let builtin_ctx = crate::provision_engine::BuiltinCtx {
+                                    run_id: run.id,
+                                    workspace: crate::run_workspace::RunWorkspace {
+                                        host_root,
+                                        container_root: std::path::PathBuf::from(
+                                            crate::run_workspace::CONTAINER_ROOT,
+                                        ),
+                                        project_name: project_name.clone(),
+                                    },
+                                    project_name,
+                                    transport: std::sync::Arc::new(
+                                        crate::docker_adapter::DockerComposeTransport::new(
+                                            ctx.config.socket.clone(),
+                                        ),
+                                    ),
+                                    live: Some(live_tx.clone()),
+                                    redactions: redactions.to_vec(),
+                                    http_port,
+                                    alt_port,
+                                    sections: Vec::new(),
+                                    compose_files: Vec::new(),
+                                    env: env_overrides.clone(),
+                                };
+                                let joined = tokio::task::spawn_blocking(move || {
+                                    crate::provision_engine::execute_builtin(action, &builtin_ctx)
+                                })
+                                .await;
+                                match joined {
+                                    Ok(Ok(outcome)) => command::ExecRun {
+                                        code: outcome.code,
+                                        stdout: outcome.output.clone(),
+                                        stderr: String::new(),
+                                        detail: outcome.output,
+                                        timed_out: false,
+                                        error: None,
+                                        ms: 0,
+                                    },
+                                    Ok(Err(err)) => command::ExecRun {
+                                        detail: redact_secrets(&err.to_string(), redactions),
+                                        error: Some(redact_secrets(&err.to_string(), redactions)),
+                                        ..Default::default()
+                                    },
+                                    Err(err) => command::ExecRun {
+                                        detail: format!("builtin provision task failed: {err}"),
+                                        error: Some(format!(
+                                            "builtin provision task failed: {err}"
+                                        )),
+                                        ..Default::default()
+                                    },
+                                }
+                            }
+                            (Err(err), _) | (_, Err(err)) => command::ExecRun {
+                                detail: format!("builtin port allocation failed: {err}"),
+                                error: Some(format!("builtin port allocation failed: {err}")),
+                                ..Default::default()
+                            },
+                        }
+                    }
+                    None => command::ExecRun {
+                        detail: "builtin stage requires a run workspace (no writable clone root)"
+                            .to_string(),
+                        error: Some(
+                            "builtin stage requires a run workspace (no writable clone root)"
+                                .to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                }
+            }
+            Ok(None) => {
+                command::execute_with_access_redacted(
+                    &ctx.executor,
+                    &effective_config,
+                    &stage.command,
+                    &env,
+                    timeout,
+                    capture,
+                    stage.docker,
+                    stage.data_dir.as_deref(),
+                    redactions,
+                    Some(live_tx),
+                )
+                .await
+            }
+            Err(err) => command::ExecRun {
+                detail: err.to_string(),
+                error: Some(err.to_string()),
+                ..Default::default()
+            },
+        };
         let _ = forwarder.await;
         let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
 

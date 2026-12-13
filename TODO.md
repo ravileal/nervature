@@ -1226,3 +1226,11 @@ PF1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-foundation.
    - [x] Fix round 1 (done): 6 findings do review corrigidos por escrito (política de produção com descendentes, schema canônico do `provision.yaml` irmão, traversal absoluto em `translate_for_bind`, symlinks fora da fonte falham fechado, `TODO.md` restaurado da base + seção reapendada, `schema == "provision/v1"` exato); não compilados/testados nesta rodada ("não verificado — aguardando liberação de CPU"), `git diff --check` limpo, commit único de fix com paths explícitos (este commit).
    - [x] Fix round 2 (done): symlink cuja resolução canônica não pode ser comprovada dentro da fonte (canonicalize falhou, dangling, alvo inexistente) faz `prepare` falhar sem criar o link; teste do dangling acrescentado, link interno válido segue coberto — escrito, não compilado/testado nesta rodada ("não verificado — aguardando liberação de CPU"), `git diff --check` limpo, commit único de fix com paths explícitos (este commit).
    - BAN-LIST: compilar/testar/docker agora, push/merge/deploy, media-stack, `/opt/stacks`, segredo em log, imagens `hub-executor:*`, subagents.
+
+# Frente provision-engine-runtime (mesma worktree/branch) — Tasks 3–4, CODAR SEM COMPILAR/TESTAR
+
+PER1. [done] Spec `docs/superpowers/specs/2026-12-13-provision-engine-runtime.md`.
+   - [x] Step 1 (done): adapter Docker (portas + compose tipado via bollard) escrito com testes (não compilados/testados nesta rodada).
+   - [x] Step 2 (done): dispatch builtin + `PROGRESS` + resumo de falha persistido (escritos, não compilados/testados nesta rodada).
+   - [x] Step 3 (done): `git diff --check` limpo, commit explícito, report em `.superpowers/sdd/provision-engine-runtime/report.md` — "não verificado — aguardando liberação de CPU" (nada compilado/testado nesta rodada).
+   - BAN-LIST: compilar/testar/docker agora, `Command::new("sh")`, push/merge/deploy, media-stack, `/opt/stacks`, imagens `hub-executor:*`, subagents.

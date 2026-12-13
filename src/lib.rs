@@ -13,6 +13,7 @@ pub mod dashboard;
 pub mod db;
 pub mod destinations;
 pub mod dispatcher;
+pub mod docker_adapter;
 pub mod docker_plugin;
 pub mod ephemeral;
 pub mod executor_bootstrap;
@@ -47,6 +48,7 @@ pub mod platform_linux;
 #[cfg(any(target_os = "macos", test))]
 pub mod platform_macos;
 pub mod provision;
+pub mod provision_engine;
 pub mod provision_spec;
 pub mod proxy;
 pub mod proxy_server;
