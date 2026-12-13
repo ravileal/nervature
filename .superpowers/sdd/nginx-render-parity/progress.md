@@ -13,3 +13,5 @@ Pre-flight: um arquivo de código (`src/nginx_render.rs`) + testes; sem dependen
 - [done] RED em `tests/nginx_render.rs`: template com `plex2.localhost` explícito + `plex.localhost` base → falha com alias duplicado no bloco base (1 failed, medido).
 - [done] Implementação mínima em `src/nginx_render.rs` (`parse_server_name` único + `HashSet` de nomes declarados; explícito vence, paridade com `lan-domain-render.py`).
 - [done] GREEN: `cargo test --test nginx_render -v` 13/13; suítes nginx relacionadas 100/100; `git diff --check` limpo; commit com paths explícitos.
+
+- [done] Fix round 1/5 (1 Important): asserção explícita de `transmission2` → `192.168.1.12:8491` com marcador `$tr2_upstream`; RED por mutação (`:8499` → falha na própria asserção), GREEN 13/13, `git diff --check` limpo.

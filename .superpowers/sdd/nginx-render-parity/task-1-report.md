@@ -48,3 +48,23 @@ Scope: `src/nginx_render.rs` + `tests/nginx_render.rs`. Sem migration, sem merge
 - Validação de duplicata é por token literal; `server_name` multi-linha fora do formato
   de uma linha por diretiva não é reconhecido (mesma limitação do regex Python).
 - Sem `cargo clean`: `target/` do worktree fica para o fechamento da frente.
+
+## Fix round 1 — asserção do destino transmission2 (Important)
+
+Reviewer: o teste afirmava `plex2` → `192.168.1.12:8497` mas não que `transmission2`
+conserva `192.168.1.12:8491`.
+
+- `tests/nginx_render.rs`: novo par `server_block_containing(&rendered, "$tr2_upstream")`
+  + `assert!(tr2_block.contains("set $tr2_upstream 192.168.1.12:8491;"), ...)`.
+  O marcador é a variável, não o valor: com o valor como marcador, uma regressão que
+  troca o destino só faria o bloco "não ser encontrado" e a asserção nunca rodaria.
+- RED por mutação (o teste passava sem mudança de produção): primeira tentativa trocou
+  o destino para `:8499` e o teste falhou em `server_block_containing` (`marker presente`,
+  linha 284) — falha certa, prova errada. Com o marcador em `$tr2_upstream`:
+  `sed -i '0,/set \$tr2_upstream 192\.168\.1\.12:8491;/s//set $tr2_upstream 192.168.1.12:8499;/' tests/nginx_render.rs`
+  → `cargo test --test nginx_render explicit_server_names_win` →
+  `1 failed`, panique em `tests/nginx_render.rs:495` com
+  `destino sandbox do transmission2 intacto: server { ... }`.
+- Revertida a mutação (fixture de volta a `:8491`).
+- GREEN: `cargo test --test nginx_render -v` → **13 passed, 0 failed**.
+- `git diff --check` limpo (exit 0).

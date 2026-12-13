@@ -491,6 +491,11 @@ fn explicit_server_names_win_over_generated_suffix_aliases() {
         1,
         "transmission2.internal pertence só ao bloco explícito: {rendered}"
     );
+    let tr2_block = server_block_containing(&rendered, "$tr2_upstream");
+    assert!(
+        tr2_block.contains("set $tr2_upstream 192.168.1.12:8491;"),
+        "destino sandbox do transmission2 intacto: {tr2_block}"
+    );
 
     // Regra geral: só o alias explicitamente declarado é poupado, domínio a domínio.
     let bar_block = server_block_containing(&rendered, "bar:1");
