@@ -279,6 +279,71 @@ fn t3_no_source_anywhere_keeps_legacy_behaviour() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Cloner que registra os destinos de staging e sincroniza as chamadas com uma
+/// barreira: duas chamadas simultaneas ficam dentro do clone ao mesmo tempo.
+struct BarrierCloner {
+    source: PathBuf,
+    dests: std::sync::Mutex<Vec<PathBuf>>,
+    barrier: std::sync::Barrier,
+}
+
+impl RepoCloner for BarrierCloner {
+    fn clone_repo(&self, _url: &str, _git_ref: &str, dest: &Path) -> Result<(), String> {
+        self.dests.lock().unwrap().push(dest.to_path_buf());
+        let _ = self.barrier.wait();
+        copy_dir(&self.source, dest).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn t4_concurrent_clones_use_distinct_staging_dirs() {
+    let root = tmpdir("t4");
+    let fixture = fixture_repo(&root.join("fixture-src"));
+    let bootstrap_dir = root.join("bootstrap-cache");
+    let cloner = std::sync::Arc::new(BarrierCloner {
+        source: fixture,
+        dests: std::sync::Mutex::new(Vec::new()),
+        barrier: std::sync::Barrier::new(2),
+    });
+    let commands: Vec<String> = COMMANDS.iter().map(|c| c.to_string()).collect();
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let cloner = cloner.clone();
+            let declared = declared();
+            let commands = commands.clone();
+            let bootstrap_dir = bootstrap_dir.clone();
+            handles.push(scope.spawn(move || {
+                ensure_executor_scripts(
+                    Some(&declared),
+                    None,
+                    &commands,
+                    Some(&bootstrap_dir),
+                    cloner.as_ref(),
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("thread do bootstrap"))
+            .collect()
+    });
+    // As duas chamadas terminam com scripts validos (uma publica o cache, a outra
+    // reusa o clone vencedor apos o rename).
+    for result in &results {
+        let outcome = result.as_ref().expect("chamada concorrente deve resolver");
+        assert!(matches!(outcome, BootstrapOutcome::Scripts(_)));
+    }
+    let dests = cloner.dests.lock().unwrap();
+    assert_eq!(dests.len(), 2, "esperados 2 clones concorrentes: {dests:?}");
+    assert_ne!(
+        dests[0], dests[1],
+        "staging deve ser unico por chamada, ambos usaram {:?}",
+        dests[0]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn schema_executor_source_present_parses_and_absent_defaults_none() {
     let with_source = r#"{

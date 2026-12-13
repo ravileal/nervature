@@ -1065,3 +1065,4 @@ EB-3. [done] Modulo canonico `executor_bootstrap`: resolve declarado ou fallback
 EB-4. [done] Config `HUB_EXECUTOR_BOOTSTRAP_DIR`/`--executor-bootstrap-dir` (padrao --executor-scripts) + worker chama bootstrap 1x/run antes dos stages com config efetiva; legado intacto sem campo/fallback/diretorio.
 EB-5. [done] Testes T2 fallback, T3 negativos (travessia, sem scripts, declarado sem diretorio), T4 regressao pipeline/nerv_api/schema verdes; df antes/depois; cargo clean.
 EB-6. [done] Commit convencional com caminhos explicitos (testes junto), sem push/merge; relatorio ao manager com SHAs, diff --stat, numeros e ressalvas.
+EB-7. [done] Fix pos-review (spec 6): staging unico por tentativa de clone (pid + contador atomico) com teste T4 de concorrencia (barreira, destinos distintos, 5 repeticoes verdes) — prova: cargo test --test executor_bootstrap 9 passed.

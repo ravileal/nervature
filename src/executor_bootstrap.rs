@@ -178,7 +178,12 @@ pub fn ensure_executor_scripts(
         return Ok(BootstrapOutcome::Scripts(scripts_dir));
     }
 
-    let staging = bootstrap_dir.join(format!(".cloning-{key}-{}", std::process::id()));
+    // Unique per clone attempt: pid distinguishes processes, the process-wide
+    // counter distinguishes concurrent threads cloning the same source — a shared
+    // staging dir would let one thread's cleanup delete the other's clone.
+    static CLONE_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let attempt = CLONE_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = bootstrap_dir.join(format!(".cloning-{key}-{}-{attempt}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     let clone_result = cloner.clone_repo(&url, &git_ref, &staging);
     if let Err(err) = clone_result {
