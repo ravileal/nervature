@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bollard::container::{
@@ -11,6 +12,7 @@ use bollard::models::{HostConfig, Mount, MountTypeEnum};
 use bollard::Docker;
 use futures_util::StreamExt;
 use std::process::Stdio;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::{DeliveryContext, Executor, ExecutorConfig, Outcome};
@@ -33,6 +35,11 @@ pub struct Capture {
     pub stderr: bool,
     pub combined: bool,
 }
+
+/// Optional live-output sink: raw captured chunks are forwarded as they are
+/// produced (in memory only — a consumer must redact before persisting, see
+/// the pipeline forwarder). `None` keeps the historical buffered behavior.
+pub type LiveSink = tokio::sync::mpsc::Sender<String>;
 
 /// One execution of the disposable container, with the delivery detail already computed.
 ///
@@ -91,6 +98,7 @@ pub async fn execute_with_access(
         docker_access,
         data_dir,
         &[],
+        None,
     )
     .await
 }
@@ -109,6 +117,7 @@ pub async fn execute_with_access_redacted(
     docker_access: bool,
     data_dir: Option<&str>,
     redactions: &[String],
+    live: Option<LiveSink>,
 ) -> ExecRun {
     match executor {
         Executor::Docker(docker) => {
@@ -128,6 +137,7 @@ pub async fn execute_with_access_redacted(
                 docker_access,
                 data_dir,
                 redactions,
+                live,
             )
             .await
         }
@@ -142,6 +152,7 @@ pub async fn execute_with_access_redacted(
                 timeout,
                 capture,
                 redactions,
+                live,
             )
             .await
         }
@@ -406,6 +417,7 @@ async fn docker_run(
     docker_access: bool,
     data_dir: Option<&str>,
     redactions: &[String],
+    live: Option<LiveSink>,
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -439,6 +451,37 @@ async fn docker_run(
             };
         }
     };
+
+    // Live follow (best-effort): replay + stream chunks while the container
+    // runs. The authoritative final logs are still read after the wait below.
+    let live_handle = live.map(|sink| {
+        let docker = docker.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            let opcoes = LogsOptions::<String> {
+                stdout: true,
+                stderr: true,
+                follow: true,
+                tail: "all".to_string(),
+                ..Default::default()
+            };
+            let mut stream = docker.logs(&id, Some(opcoes));
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(bloco) => {
+                        if sink
+                            .send(String::from_utf8_lossy(bloco.as_ref()).into_owned())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    });
 
     let wait = async {
         docker
@@ -488,6 +531,10 @@ async fn docker_run(
     } else {
         String::new()
     };
+
+    if let Some(handle) = live_handle {
+        handle.abort();
+    }
 
     let _ = docker
         .remove_container(
@@ -560,6 +607,7 @@ async fn local_run(
     timeout: Duration,
     capture: Capture,
     redactions: &[String],
+    live: Option<LiveSink>,
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -584,6 +632,10 @@ async fn local_run(
             };
         }
     };
+
+    if let Some(sink) = live {
+        return local_run_live(filho, timeout, capture, redactions, sink, start).await;
+    }
 
     match tokio::time::timeout(timeout, filho.wait_with_output()).await {
         Ok(Ok(output)) => {
@@ -642,6 +694,137 @@ async fn local_run(
             timed_out: true,
             ..Default::default()
         },
+    }
+}
+
+/// Live local execution: piped readers forward chunks to the sink as they are
+/// produced and keep the full stdout/stderr for the final detail, preserving
+/// the buffered path's semantics (concat order, redact, truncate, timeout
+/// string). Partial output on timeout exists only in the live chunks.
+async fn local_run_live(
+    mut child: tokio::process::Child,
+    timeout: Duration,
+    capture: Capture,
+    redactions: &[String],
+    sink: LiveSink,
+    start: Instant,
+) -> ExecRun {
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let buf = Arc::clone(&stdout_buf);
+        let sink = sink.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut live_on = true;
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push_str(&text);
+                        }
+                        if live_on && sink.send(text).await.is_err() {
+                            live_on = false;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let buf = Arc::clone(&stderr_buf);
+        let sink = sink.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut live_on = true;
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push_str(&text);
+                        }
+                        if live_on && sink.send(text).await.is_err() {
+                            live_on = false;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    drop(sink);
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            for reader in readers {
+                let _ = tokio::time::timeout(Duration::from_secs(5), reader).await;
+            }
+            let ms = start.elapsed().as_millis() as u64;
+            let stdout_full = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let stderr_full = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let mut text = stdout_full.clone();
+            if !stderr_full.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&stderr_full);
+            }
+            let code = status.code();
+            let text = redact_secrets(&text, redactions);
+            let mut detail = truncate(&text);
+            if code != Some(0) && detail.trim().is_empty() {
+                detail = match code {
+                    Some(code) => format!("exit {code}"),
+                    None => "encerrado by sinal".to_string(),
+                };
+            }
+            ExecRun {
+                code,
+                stdout: if capture.stdout {
+                    stdout_full
+                } else {
+                    String::new()
+                },
+                stderr: if capture.stderr {
+                    stderr_full
+                } else {
+                    String::new()
+                },
+                detail,
+                ms,
+                timed_out: false,
+                error: None,
+            }
+        }
+        Ok(Err(e)) => {
+            for reader in readers {
+                reader.abort();
+            }
+            let detail = format!("executando command local: {e}");
+            ExecRun {
+                detail: detail.clone(),
+                ms: start.elapsed().as_millis() as u64,
+                error: Some(detail),
+                ..Default::default()
+            }
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            for reader in readers {
+                reader.abort();
+            }
+            ExecRun {
+                code: None,
+                detail: format!("timeout of {}ms", timeout.as_millis()),
+                ms: start.elapsed().as_millis() as u64,
+                timed_out: true,
+                ..Default::default()
+            }
+        }
     }
 }
 
@@ -967,5 +1150,60 @@ mod tests {
         assert!(ajustado.contains(&("EVENT_HUB_DATA_DIR".to_string(), "/data".to_string())));
         assert!(ajustado.contains(&("OTHER".to_string(), "1".to_string())));
         assert!(!ajustado.contains(&("EVENT_HUB_DATA_DIR".to_string(), "/stale".to_string())));
+    }
+
+    #[tokio::test]
+    async fn local_live_sink_delivers_chunks_during_run() {
+        // DURANTE: com sink vivo, chunk chega enquanto o processo ainda roda
+        // (script dorme 2x1s); o ExecRun final mantem a semantica de hoje.
+        let secret = "SEGREDO-LIVE-xyz";
+        let dir = std::env::temp_dir().join(format!("nrv-live-sink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let script = dir.join("stub.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'PROGRESS 1/17 primeira secao\\n'\nsleep 1\nprintf 'token=%s\\n' 'SEGREDO-LIVE-xyz'\nprintf 'PROGRESS 2/17 segunda secao\\n'\nsleep 1\nprintf 'PROGRESS 3/17 terceira secao\\n'\n",
+        )
+        .expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let started = std::time::Instant::now();
+        let script_str = script.to_str().expect("path").to_string();
+        let redactions = vec![secret.to_string()];
+        let handle = tokio::spawn(async move {
+            super::local_run(
+                &script_str,
+                &[],
+                std::time::Duration::from_secs(30),
+                super::Capture {
+                    stdout: true,
+                    stderr: false,
+                    combined: true,
+                },
+                &redactions,
+                Some(tx),
+            )
+            .await
+        });
+        let first = tokio::time::timeout(std::time::Duration::from_millis(900), rx.recv())
+            .await
+            .expect("primeiro chunk DURANTE o run")
+            .expect("sink aberto");
+        assert!(first.contains("PROGRESS 1/17"), "primeiro chunk durante: {first}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1900),
+            "chunk so chegou depois do fim: {:?}",
+            started.elapsed()
+        );
+        let result = handle.await.expect("join local_run");
+        assert_eq!(result.code, Some(0));
+        assert!(result.detail.contains("PROGRESS 3/17"), "detail final: {}", result.detail);
+        assert!(!result.detail.contains(secret), "segredo vazou no detail: {}", result.detail);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1010,6 +1010,13 @@ async fn attempt_stage(
         if let Some(writable) = writable_override {
             effective_config.writable_root = writable.to_string();
         }
+        let (live_tx, live_rx) = tokio::sync::mpsc::channel::<String>(128);
+        let forwarder = tokio::spawn(forward_live_output(
+            pool.clone(),
+            step.id,
+            redactions.to_vec(),
+            live_rx,
+        ));
         let result = command::execute_with_access_redacted(
             &ctx.executor,
             &effective_config,
@@ -1020,8 +1027,10 @@ async fn attempt_stage(
             stage.docker,
             stage.data_dir.as_deref(),
             redactions,
+            Some(live_tx),
         )
         .await;
+        let _ = forwarder.await;
         let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
 
         let error = if let Some(transport) = result.error.as_deref() {
@@ -1085,6 +1094,32 @@ async fn attempt_stage(
         }
     }
     Ok(evidence)
+}
+
+/// Drains one attempt's live chunks into redacted step snapshots (impl 2).
+/// Best-effort by design: a failed snapshot never fails the stage — the final
+/// evidence still comes from the completed `ExecRun` via `finish_step`.
+async fn forward_live_output(
+    pool: SqlitePool,
+    step_id: i64,
+    redactions: Vec<String>,
+    mut rx: tokio::sync::mpsc::Receiver<String>,
+) {
+    let mut buffer = LiveBuffer::new();
+    while let Some(chunk) = rx.recv().await {
+        if let Some(snapshot) = buffer.push(&chunk, Instant::now(), &redactions) {
+            if let Err(err) =
+                db::pipelines::update_step_live_output(&pool, step_id, &snapshot).await
+            {
+                warn!(step_id, error = %err, "live progress snapshot nao gravado");
+            }
+        }
+    }
+    if let Some(snapshot) = buffer.finish(&redactions) {
+        if let Err(err) = db::pipelines::update_step_live_output(&pool, step_id, &snapshot).await {
+            warn!(step_id, error = %err, "live progress final nao gravado");
+        }
+    }
 }
 
 /// The names `/nerv/run` recorded in the persisted input: `(declared, secret)`.
@@ -1162,6 +1197,90 @@ fn secret_values(input: &Value, values: &BTreeMap<String, String>) -> Vec<String
         .collect();
     out.sort_by_key(|value| std::cmp::Reverse(value.len()));
     out
+}
+
+/// Accumulated live output of one attempt (impl 2). Snapshots are emitted at
+/// most once per second and only over complete lines: a secret split across
+/// writes is never persisted as a prefix, and the snapshot text that reaches
+/// the database is always the redacted tail of the accumulated output.
+pub(crate) struct LiveBuffer {
+    text: String,
+    sent_upto: usize,
+    last_sent: Option<Instant>,
+}
+
+const LIVE_TAIL_LINES: usize = 64;
+const LIVE_BUFFER_KEEP: usize = 256 * 1024;
+
+impl LiveBuffer {
+    pub(crate) fn new() -> Self {
+        Self {
+            text: String::new(),
+            sent_upto: 0,
+            last_sent: None,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        chunk: &str,
+        now: Instant,
+        redactions: &[String],
+    ) -> Option<String> {
+        self.text.push_str(chunk);
+        self.drain_old();
+        let complete = live_complete_len(&self.text);
+        if complete <= self.sent_upto {
+            return None;
+        }
+        if let Some(last) = self.last_sent {
+            if now.duration_since(last) < Duration::from_secs(1) {
+                return None;
+            }
+        }
+        self.emit(complete, now, redactions)
+    }
+
+    pub(crate) fn finish(&mut self, redactions: &[String]) -> Option<String> {
+        let complete = live_complete_len(&self.text);
+        if complete <= self.sent_upto {
+            return None;
+        }
+        self.emit(complete, Instant::now(), redactions)
+    }
+
+    fn emit(&mut self, complete: usize, now: Instant, redactions: &[String]) -> Option<String> {
+        let snapshot = live_tail_lines(&self.text[..complete], LIVE_TAIL_LINES);
+        self.sent_upto = complete;
+        self.last_sent = Some(now);
+        Some(redact_secrets(&snapshot, redactions))
+    }
+
+    fn drain_old(&mut self) {
+        if self.text.len() <= LIVE_BUFFER_KEEP {
+            return;
+        }
+        let mut cut = self.text.len() - LIVE_BUFFER_KEEP;
+        while cut < self.text.len() && !self.text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        self.text.drain(..cut);
+        self.sent_upto = self.sent_upto.saturating_sub(cut);
+    }
+}
+
+fn live_complete_len(text: &str) -> usize {
+    text.rfind('\n').map(|i| i + 1).unwrap_or(0)
+}
+
+fn live_tail_lines(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max);
+    let mut snapshot = lines[start..].join("\n");
+    if text.ends_with('\n') {
+        snapshot.push('\n');
+    }
+    snapshot
 }
 
 /// Replaces every occurrence of a volatile secret with [`SECRET_MASK`]. Used before any value is
@@ -1764,5 +1883,63 @@ mod tests {
         let rendered = format!("{store:?}");
         assert!(!rendered.contains("hunter2"), "value leaked: {rendered}");
         assert!(rendered.contains("TOKEN"), "names stay visible: {rendered}");
+    }
+
+    #[test]
+    fn live_buffer_emits_only_complete_lines_throttled_and_redacted() {
+        // Segredo partido entre writes: snapshot so sai em fim de linha
+        // completa (prefixo nunca vaza), com throttle de 1s e redacao total.
+        let secret = "SEGREDO-parcial-continua";
+        let redactions = vec![secret.to_string()];
+        let t0 = std::time::Instant::now();
+        let mut buf = LiveBuffer::new();
+
+        let first = buf
+            .push("PROGRESS 1/17 primeira\ntoken=SEGREDO-par", t0, &redactions)
+            .expect("linha completa emite snapshot");
+        assert!(first.contains("PROGRESS 1/17"), "snapshot 1: {first}");
+        assert!(
+            !first.contains("SEGREDO-par"),
+            "prefixo de segredo vazou antes da linha completar: {first}"
+        );
+
+        assert!(
+            buf.push(
+                "cial-continua\nPROGRESS 2/17 segunda\n",
+                t0 + Duration::from_millis(100),
+                &redactions
+            )
+            .is_none(),
+            "throttle de 1s nao pode emitir de novo"
+        );
+
+        let second = buf
+            .push("", t0 + Duration::from_millis(1100), &redactions)
+            .expect("apos o throttle emite o acumulado");
+        assert!(second.contains("PROGRESS 2/17"), "snapshot 2: {second}");
+        assert!(!second.contains(secret), "segredo cru no snapshot: {second}");
+        assert!(second.contains("***"), "snapshot redigido esperado: {second}");
+
+        // DEPOIS: sem linha completa nova, finish nao inventa snapshot.
+        assert!(buf.push("parcial-sem-newline", t0 + Duration::from_millis(2200), &redactions).is_none());
+        assert!(buf.finish(&redactions).is_none(), "finish sem linha completa nova");
+    }
+
+    #[test]
+    fn live_buffer_tail_keeps_the_latest_progress_marker() {
+        let redactions: Vec<String> = Vec::new();
+        let t0 = std::time::Instant::now();
+        let mut buf = LiveBuffer::new();
+        let mut out = String::from("PROGRESS 1/17 primeira\n");
+        for i in 0..200 {
+            out.push_str(&format!("ruido {i}\n"));
+        }
+        out.push_str("PROGRESS 17/17 verifica claim do Plex\n");
+        let snap = buf.push(&out, t0, &redactions).expect("snapshot");
+        assert!(
+            snap.contains("PROGRESS 17/17"),
+            "ultimo marcador fora da cauda live: {snap}"
+        );
+        assert!(snap.lines().count() <= 64, "cauda live acima do cap: {}", snap.lines().count());
     }
 }

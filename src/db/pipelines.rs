@@ -654,6 +654,19 @@ pub async fn finish_step(
     Ok(())
 }
 
+/// Stores a live-progress snapshot of a still-running step (impl 2): updates
+/// `output` only while the step is `running`, so a late snapshot can never
+/// overwrite the final evidence written by [`finish_step`].
+pub async fn update_step_live_output(pool: &SqlitePool, step_id: i64, output: &str) -> Result<()> {
+    sqlx::query("UPDATE pipeline_steps SET output = ? WHERE id = ? AND status = 'running'")
+        .bind(output)
+        .bind(step_id)
+        .execute(pool)
+        .await
+        .with_context(|| format!("gravando progresso vivo do step {step_id}"))?;
+    Ok(())
+}
+
 /// Records one attempt and increments the step counter in the same transaction, so a crash can
 /// never leave an attempt row without its `attempts` total (or the other way around).
 #[allow(clippy::too_many_arguments)]

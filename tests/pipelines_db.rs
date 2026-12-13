@@ -707,3 +707,53 @@ async fn padded_config_is_normalized_before_persistence() {
     assert_eq!(step.name, "capture");
     assert_eq!(step.outputs[0].topic, "pipeline.deployable");
 }
+
+#[tokio::test]
+async fn update_step_live_output_only_while_running() {
+    // ANTES: step running sem output. DURANTE: snapshot live grava sem
+    // finalizar. DEPOIS: evidencia final vence e live tardio e ignorado.
+    let pool = pool_test("live-output").await;
+    seeded(&pool).await;
+    let anime = id(&pool, "anime-tracker").await;
+    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:live", None)
+        .await
+        .expect("create");
+    db::pipelines::claim_next_run(&pool).await.expect("claim").expect("run");
+    let step = db::pipelines::start_step(&pool, run.id, 0).await.expect("start step");
+
+    let detail = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run detail");
+    assert!(
+        detail.steps[0].output.is_none(),
+        "ANTES: output deveria estar vazio: {:?}",
+        detail.steps[0].output
+    );
+
+    db::pipelines::update_step_live_output(&pool, step.id, "PROGRESS 1/17 primeira\n")
+        .await
+        .expect("live durante");
+    let detail = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run detail");
+    assert_eq!(detail.steps[0].output.as_deref(), Some("PROGRESS 1/17 primeira\n"));
+    assert_eq!(detail.steps[0].status, "running", "DURANTE: live nao finaliza o step");
+
+    db::pipelines::finish_step(&pool, step.id, "succeeded", Some(0), Some("saida final"), None)
+        .await
+        .expect("finish");
+    db::pipelines::update_step_live_output(&pool, step.id, "PROGRESS 99/99 tardio\n")
+        .await
+        .expect("live pos-finish nao pode erro");
+    let detail = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run detail");
+    assert_eq!(
+        detail.steps[0].output.as_deref(),
+        Some("saida final"),
+        "live pos-finish sobrescreveu a evidencia final"
+    );
+}
