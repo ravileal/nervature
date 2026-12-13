@@ -1082,5 +1082,5 @@ CF-1. [done] Discovery read-only: GET /pipeline-runs/{id} existente expoe run(st
 CF-2. [done] Testes RED com hub stubado: follow sucesso apos intermediario, falha com etapa+erro+cauda, --detach/--no-wait sem polling, 400 com detail+acao corretiva, --json objeto unico com status/error, Ctrl-C desanexa com run_id.
 CF-3. [done] Implementacao minima no CLI: polling do endpoint existente, progresso por stage (stderr fora do --json), erro PT-BR o-que-houve/onde/o-que-fazer com redacao, --detach, Ctrl-C desanexa.
 CF-4. [done] GREEN + suites: nrv_pipeline_run, nervature-cli unit, suites pertinentes verdes; fmt/diff --check nos hunks tocados.
-CF-5. [in progress] Review separado read-only (executor-2) por item de aceite.
-CF-6. [pending] Merge+push na develop (convencional, caminhos explicitos); sem deploy.
+CF-5. [done] Review separado read-only (executor-2) por item de aceite.
+CF-6. [done] Merge+push na develop: merge fb1b7b7 (--no-ff) + feat 01c2de8; suites no mergeado nrv_pipeline_run 18/0, bin cli 45/0, nerv_api 42/0; sem deploy. Merge+push na develop (convencional, caminhos explicitos); sem deploy.
