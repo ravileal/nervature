@@ -169,12 +169,8 @@ where
             .map(|legacy| legacy.manager.state() != crate::mdns::State::Active)
             .unwrap_or(false);
     if previous_mdns != config.mdns || has_manager != config.mdns.enabled || legacy_pending {
-        if apply_mdns(state, &config.mdns, &previous_mdns) {
+        if apply_mdns_block(state, &config.mdns) {
             report.applied.push("mdns".to_string());
-            // The route `/mdns/address` reads the domain from this slot: keep it in sync.
-            if let Ok(mut slot) = state.mdns_config.write() {
-                *slot = config.mdns.clone();
-            }
         } else {
             report.failed.push("mdns".to_string());
         }
@@ -231,6 +227,25 @@ where
     report
 }
 
+/// Applies `cfg` as the runtime `mdns` block and records it in `AppState.mdns_config` only on
+/// success. Single owner of the "apply, then expose to `/mdns/address`" pair, shared by the
+/// local reload and the mesh owner path.
+pub(crate) fn apply_mdns_block(state: &AppState, cfg: &MdnsConfig) -> bool {
+    let previous = state
+        .mdns_config
+        .read()
+        .map(|config| config.clone())
+        .unwrap_or_default();
+    if !apply_mdns(state, cfg, &previous) {
+        return false;
+    }
+    // The route `/mdns/address` reads the domain from this slot: keep it in sync.
+    if let Ok(mut slot) = state.mdns_config.write() {
+        *slot = cfg.clone();
+    }
+    true
+}
+
 /// Moves `section` to `failed` without listing it twice (it may already be in `applied`).
 fn mark_failed(report: &mut ReloadReport, section: &str) {
     report.applied.retain(|item| item != section);
@@ -249,7 +264,10 @@ fn mark_failed(report: &mut ReloadReport, section: &str) {
 /// `previous` is the last block that was successfully applied (the runtime copy that feeds
 /// `/mdns/address`). A transient reconcile failure republishes it before falling back to the
 /// legacy publisher: a failed reload must not leave every name offline until the next one.
-fn apply_mdns(state: &AppState, cfg: &MdnsConfig, previous: &MdnsConfig) -> bool {
+///
+/// Callers that only have the desired block use [`apply_mdns_block`], which reads `previous`
+/// from the runtime slot and records the new block on success.
+pub(crate) fn apply_mdns(state: &AppState, cfg: &MdnsConfig, previous: &MdnsConfig) -> bool {
     let legacy = state.legacy_mdns.read().ok().and_then(|slot| slot.clone());
 
     if !cfg.enabled {

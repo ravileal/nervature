@@ -1135,3 +1135,13 @@ MDNS-T2. [done] Task 2 do plano `docs/superpowers/plans/2026-12-13-mesh-mdns-rep
    - [x] Step 4 (done): GREEN 6/6 (`mesh_mdns_apply`); mesh existentes `api_mesh` 36/36, `mesh_group` 9/9, `mesh_mdns_manifest` 5/5; `--lib` 208/208; `git diff --check` e `rustfmt --check` limpos.
    - [x] Step 5 (done): commit com paths explícitos, sem push/merge/deploy.
    - BAN-LIST: push/merge/deploy, migration, token em log, subagents.
+
+# Frente mesh mDNS replication — Task 3 (branch `feat/mesh-mdns`, worktree `.worktrees/nervature-mesh-mdns`, base `c59767f`)
+
+MDNS-T3. [in progress] Task 3 do plano `docs/superpowers/plans/2026-12-13-mesh-mdns-replication.md`: apply no dono e falha travando o head.
+   - [x] Step 1 (done): RED em `tests/mesh_mdns_owner.rs` (3 testes: dono aplica/publica no propose com filho real; falha mantém head e DB provisionado; terceiro no namespace local não mexe no publisher) + negativos de `tests/mesh_mdns_apply.rs` reforçados (`seed_live_publisher` com manager ativo; propose agora exige apply; bloco inválido/terceiro medem mesmo Arc, `spawn_count` e nome publicado).
+   - [x] Step 2 (done): RED medido — `mesh_mdns_owner` 2 failed/1 passed (falhas: propose não criava manager; propose falho promovia head e devolvia 201); `mesh_mdns_apply` 1 failed/5 passed (propose sem apply).
+   - [x] Step 3 (done): `apply_mdns` `pub(crate)` + `apply_mdns_block` (dono único do par aplicar/registrar, usado também pelo reload); propose aplica na ordem validar→provisionar→mDNS→promover head e devolve 500 sem inserir revisão; `apply_revision_if_allowed` aplica só com autor local e erro vira revisão rejeitada com head parado.
+   - [x] Step 4 (done): GREEN focal 79/0 (`mesh_mdns_owner` 3/3, `mesh_mdns_apply` 6/6, `api_mesh` 36/36, `mesh_group` 9/9, `mesh_mdns_manifest` 5/5, `config_reload` 7/7, `config_reload_mdns` 11/11, `config_reload_state` 2/2); suíte completa serial 1209 passed/1 failed em 106 targets — única falha é a pré-existente `embedded_skill_served_and_listed_with_empty_skills_dir` (`tests/mcp_integration.rs:471`, alheia a mesh/mdns); `rustfmt --check` e `git diff --check` limpos.
+   - [x] Step 5 (done): commit com paths explícitos, sem push/merge/deploy.
+   - BAN-LIST: push/merge/deploy, migration, token em log, subagents, mesh_sync (fora dos Files da task).

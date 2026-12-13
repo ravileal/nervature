@@ -12,12 +12,13 @@ use axum::Router;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tower::ServiceExt;
 
 use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::db;
+use nervature::mdns::{Backend, BackendKind, MdnsError, MdnsManager, State};
 use nervature::mesh;
 use nervature::routes::{EventsConfig, MdnsConfig, TopicConfig};
 
@@ -64,6 +65,69 @@ fn enabled_mdns() -> MdnsConfig {
         address: "192.168.1.12".into(),
         refresh_secs: nervature::routes::MDNS_REFRESH_SECS_DEFAULT,
     }
+}
+
+/// Backend that counts publishes without spawning a child (`kind() == Avahi` so the manager
+/// also counts `spawn_count`). Consumer tests start from an enabled runtime block: the pin is
+/// "the publisher that was already live is the one that survives".
+#[derive(Clone, Default)]
+struct CountingBackend {
+    alive: Arc<Mutex<BTreeMap<String, bool>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl CountingBackend {
+    fn alive(&self, name: &str) -> bool {
+        lock(&self.alive).get(name).copied().unwrap_or(false)
+    }
+}
+
+impl Backend for CountingBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Avahi
+    }
+
+    fn announce(&self, _name: &str, _port: u16) -> Result<(), MdnsError> {
+        Ok(())
+    }
+
+    fn announce_address(&self, name: &str, _domain: &str, _address: &str) -> Result<(), MdnsError> {
+        lock(&self.alive).insert(name.to_string(), true);
+        Ok(())
+    }
+
+    fn withdraw_address(&self, name: &str) {
+        lock(&self.alive).insert(name.to_string(), false);
+    }
+
+    fn withdraw(&self) {
+        for alive in lock(&self.alive).values_mut() {
+            *alive = false;
+        }
+    }
+
+    fn cleanup(&self) {
+        self.withdraw();
+    }
+
+    fn signal_only(&self) {}
+}
+
+/// Installs a live publisher in `state` (the precondition the negative assertions start from).
+fn seed_live_publisher(state: &AppState, cfg: &MdnsConfig) -> (Arc<MdnsManager>, CountingBackend) {
+    let backend = CountingBackend::default();
+    let manager = Arc::new(MdnsManager::with_backend(Box::new(backend.clone())));
+    manager.announce_addresses(cfg).expect("seeded publisher");
+    *state.mdns.write().unwrap() = Some(manager.clone());
+    *state.mdns_config.write().unwrap() = cfg.clone();
+    assert_eq!(manager.state(), State::Active);
+    assert_eq!(manager.spawn_count(), cfg.names.len());
+    (manager, backend)
 }
 
 /// Routes config whose `mdns` block is whatever the test injected.
@@ -202,6 +266,13 @@ async fn propose_fills_the_mdns_block_when_the_local_config_enables_it() {
     state.routes = Arc::new(RwLock::new(Some(routes_with(enabled_mdns()))));
     let mdns_manager = state.mdns.clone();
     let mdns_config = state.mdns_config.clone();
+    // Owner-side apply (Task 3): `propose` reconciles the transported block in place. Start
+    // from a live publisher pointing elsewhere, so "applied" means a repoint, not a restart.
+    let started = MdnsConfig {
+        address: "192.168.1.13".into(),
+        ..enabled_mdns()
+    };
+    let (manager, backend) = seed_live_publisher(&state, &started);
     let app = api::router(state);
 
     let (status, body) = send(
@@ -220,16 +291,28 @@ async fn propose_fills_the_mdns_block_when_the_local_config_enables_it() {
     assert_eq!(block["domain"], "ravipc-cachy.local");
     assert_eq!(block["address"], "192.168.1.12");
 
-    // Proposing transports the block; it must not publish or store it locally (Task 3 owns
-    // the owner-side apply).
+    // Owner applies the transported block without a restart: same manager, one repoint, and
+    // the runtime copy that feeds `/mdns/address` follows the revision.
+    let after = mdns_manager
+        .read()
+        .unwrap()
+        .clone()
+        .expect("the managed publisher stays in the slot");
     assert!(
-        mdns_manager.read().unwrap().is_none(),
-        "propose must not create an mDNS manager"
+        Arc::ptr_eq(&manager, &after),
+        "propose must not rebuild the publisher"
     );
-    assert!(
-        !mdns_config.read().unwrap().enabled,
-        "propose must not touch AppState.mdns_config"
+    assert_eq!(
+        after.spawn_count(),
+        2,
+        "one republish for the changed address, never a restart"
     );
+    assert_eq!(after.address_of("plex").as_deref(), Some("192.168.1.12"));
+    assert!(backend.alive("plex"), "the publisher must stay live");
+    let runtime = mdns_config.read().unwrap().clone();
+    assert!(runtime.enabled);
+    assert_eq!(runtime.address, "192.168.1.12");
+    assert_eq!(runtime.domain, "ravipc-cachy.local");
 
     // The stored head carries the same block, so peers receive it on ingest.
     let (status, head) = send(&app, Method::GET, "/mesh/namespaces/lab/head", None, None).await;
@@ -290,6 +373,8 @@ async fn foreign_author_mdns_block_is_transported_but_never_stored_or_published(
     let state = base_state(pool.clone(), mesh_cfg());
     let mdns_manager = state.mdns.clone();
     let mdns_config = state.mdns_config.clone();
+    // Precondition: the consumer is already publishing its own names.
+    let (manager, backend) = seed_live_publisher(&state, &enabled_mdns());
     let app = api::router(state);
     put_apply_subscription(&app).await;
 
@@ -343,15 +428,29 @@ async fn foreign_author_mdns_block_is_transported_but_never_stored_or_published(
     let topic = db::topics::find_topic_por_name(&pool, "t2").await.unwrap();
     assert!(topic.is_some(), "topics of the revision still provision");
 
-    // Consumer invariant: no manager, no config swap, nothing published.
+    // Consumer invariant, measured against a live publisher: same manager instance, same
+    // spawn count, same published name — the foreign block never reaches the backend.
+    let after = mdns_manager
+        .read()
+        .unwrap()
+        .clone()
+        .expect("the local publisher must stay in the slot");
     assert!(
-        mdns_manager.read().unwrap().is_none(),
-        "a foreign author must never spin up the publisher"
+        Arc::ptr_eq(&manager, &after),
+        "a foreign author must not replace the local publisher"
     );
+    assert_eq!(after.spawn_count(), 1, "consumer spawn_count is stable");
+    assert_eq!(after.address_of("plex").as_deref(), Some("192.168.1.12"));
     assert!(
-        !mdns_config.read().unwrap().enabled,
-        "a foreign author must never rewrite AppState.mdns_config"
+        after.address_of("evil").is_none(),
+        "a foreign author must never publish its names"
     );
+    assert!(!backend.alive("evil"));
+    assert!(backend.alive("plex"));
+    let runtime = mdns_config.read().unwrap().clone();
+    assert!(runtime.enabled);
+    assert_eq!(runtime.names, vec!["plex".to_string()]);
+    assert_eq!(runtime.address, "192.168.1.12");
 
     // The block is only transported: head keeps it, the local config does not.
     let (status, head) = send(&app, Method::GET, "/mesh/namespaces/lab/head", None, None).await;
@@ -365,7 +464,12 @@ async fn foreign_author_mdns_block_is_transported_but_never_stored_or_published(
 async fn invalid_mdns_block_rejects_the_revision_without_mutating_anything() {
     let (pool, _dir) = pool_temporario().await;
     let identity = seed_identity(&pool).await;
-    let app = api::router(base_state(pool.clone(), mesh_cfg()));
+    let state = base_state(pool.clone(), mesh_cfg());
+    let mdns_manager = state.mdns.clone();
+    let mdns_config = state.mdns_config.clone();
+    // Precondition: a live publisher that the rejection must leave alone.
+    let (manager, backend) = seed_live_publisher(&state, &enabled_mdns());
+    let app = api::router(state);
     put_apply_subscription(&app).await;
 
     let rev1 = make_revision(
@@ -434,6 +538,23 @@ async fn invalid_mdns_block_rejects_the_revision_without_mutating_anything() {
         .await
         .unwrap()
         .is_none());
+
+    // The live publisher is untouched: validation rejected the revision before any mDNS call.
+    let after = mdns_manager
+        .read()
+        .unwrap()
+        .clone()
+        .expect("the local publisher must stay in the slot");
+    assert!(
+        Arc::ptr_eq(&manager, &after),
+        "an invalid block must not replace the publisher"
+    );
+    assert_eq!(after.spawn_count(), 1, "nothing was republished");
+    assert_eq!(after.address_of("plex").as_deref(), Some("192.168.1.12"));
+    assert!(backend.alive("plex"));
+    let runtime = mdns_config.read().unwrap().clone();
+    assert!(runtime.enabled);
+    assert_eq!(runtime.address, "192.168.1.12");
 }
 
 #[tokio::test]

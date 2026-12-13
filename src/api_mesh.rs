@@ -394,15 +394,12 @@ async fn apply_revision_if_allowed(
     }
     // Gate by author (not by namespace): only the node that authored the revision may apply
     // the transported mDNS block. The block of a third party is carried but never published.
-    // Task 3 runs `config_reload::apply_mdns` for `mdns_block_for_local_author(..).is_some()`.
-    if manifest.mdns.is_some()
-        && mdns_block_for_local_author(
-            &manifest,
-            &revision.author_node_id,
-            identity.as_ref().map(|n| n.node_id.as_str()),
-        )
-        .is_none()
-    {
+    let local_mdns = mdns_block_for_local_author(
+        &manifest,
+        &revision.author_node_id,
+        identity.as_ref().map(|n| n.node_id.as_str()),
+    );
+    if manifest.mdns.is_some() && local_mdns.is_none() {
         info!(
             namespace = namespace,
             revision_id = %revision.revision_id,
@@ -414,6 +411,19 @@ async fn apply_revision_if_allowed(
     provision::aplicar(&state.pool, &config, false, false)
         .await
         .map_err(|e| e.to_string())?;
+    // Owner-origin apply: after the DB commit and before the caller promotes the head, so a
+    // failed apply returns an error, the revision is marked rejected and the previous head
+    // stays (the provisioned topology remains, idempotent).
+    if let Some(block) = local_mdns {
+        if !crate::config_reload::apply_mdns_block(state, block) {
+            warn!(
+                namespace = namespace,
+                revision_id = %revision.revision_id,
+                "mesh apply: mdns apply failed; head not promoted"
+            );
+            return Err("mdns apply failed".to_string());
+        }
+    }
     info!(
         namespace = namespace,
         revision_id = %revision.revision_id,
@@ -1241,6 +1251,42 @@ async fn propose(
         }
         Err(e) => return internal(&e),
     };
+
+    // Owner-origin apply, in the spec order: validate (above) → provision → apply mDNS → promote
+    // the head. The authoring node applies its own block before the head moves, so a failed apply
+    // returns an error without publishing a revision this hub did not apply. The provisioned DB
+    // stays (idempotent); the revision is not stored, so the previous head keeps the namespace.
+    let local_mdns = mdns_block_for_local_author(
+        &manifest,
+        &identity.node_id,
+        Some(identity.node_id.as_str()),
+    );
+    if let Some(block) = local_mdns {
+        if let Err(e) = provision::aplicar(
+            &state.pool,
+            &manifest_to_events_config(&manifest),
+            false,
+            false,
+        )
+        .await
+        {
+            return internal(&e);
+        }
+        if !crate::config_reload::apply_mdns_block(&state, block) {
+            warn!(
+                namespace = %namespace,
+                "mesh propose: mdns apply failed; head not promoted"
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "mdns apply failed",
+                    "namespace": namespace,
+                    "promoted": false,
+                })),
+            );
+        }
+    }
 
     let head = match db::mesh::get_namespace_head(&state.pool, &namespace).await {
         Ok(v) => v,
