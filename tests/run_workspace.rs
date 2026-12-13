@@ -288,3 +288,24 @@ fn prepare_preserves_symlink_staying_inside_the_source() {
         .is_symlink());
     assert_eq!(fs::read_to_string(&copied).unwrap(), "schema: provision/v1\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn prepare_rejects_dangling_symlink_fail_closed() {
+    let source = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    source_tree(source.path());
+    // Dangling link: the target does not exist, so canonicalization of the
+    // link must fail and preparation must fail closed without recreating it.
+    std::os::unix::fs::symlink("does-not-exist.txt", source.path().join("dangling-link")).unwrap();
+
+    let err = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("dangling-link"), "error must name the link: {err}");
+    let copied = base.path().join("runs/media-stack-7/dangling-link");
+    assert!(
+        copied.symlink_metadata().is_err(),
+        "the dangling link must not be created in the workspace"
+    );
+}

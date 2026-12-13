@@ -158,17 +158,22 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     normalized
 }
 
-/// Read a symlink and prove it resolves (lexically, and through any
-/// existing chain via canonicalization) inside the source tree. A link
-/// that resolves outside the source fails closed: the workspace copy must
-/// never smuggle host paths into a run root.
+/// Read a symlink and prove it resolves (lexically, and through its full
+/// existing chain via canonicalization) inside the source tree. Fails
+/// closed whenever that proof cannot be made: a link resolving outside
+/// the source, a link whose parent is unknown, a failed `canonicalize`
+/// of the link or of the source root, and a dangling link whose target
+/// does not exist all abort the copy before anything is recreated — the
+/// workspace copy must never smuggle host paths into a run root.
 fn checked_symlink_target(link: &Path, source_root: &Path) -> Result<PathBuf> {
     let raw_target = std::fs::read_link(link)
         .with_context(|| format!("reading symlink {}", link.display()))?;
     let lexical = if raw_target.is_absolute() {
         normalize_lexical(&raw_target)
     } else {
-        let parent = link.parent().unwrap_or_else(|| Path::new("."));
+        let parent = link
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("symlink {} has no parent directory", link.display()))?;
         normalize_lexical(&parent.join(&raw_target))
     };
     if !lexical.starts_with(normalize_lexical(source_root)) {
@@ -178,16 +183,26 @@ fn checked_symlink_target(link: &Path, source_root: &Path) -> Result<PathBuf> {
             source_root.display()
         );
     }
-    if let (Ok(canonical_link), Ok(canonical_root)) =
-        (std::fs::canonicalize(link), std::fs::canonicalize(source_root))
-    {
-        if !canonical_link.starts_with(&canonical_root) {
-            bail!(
-                "symlink {} resolves outside the source root {}; refusing to copy it",
-                link.display(),
-                source_root.display()
-            );
-        }
+    let canonical_root = std::fs::canonicalize(source_root).with_context(|| {
+        format!(
+            "cannot prove symlink {} stays inside the source root {} (canonicalizing the source root failed)",
+            link.display(),
+            source_root.display()
+        )
+    })?;
+    let canonical_link = std::fs::canonicalize(link).with_context(|| {
+        format!(
+            "cannot prove symlink {} resolves inside the source root {} (canonicalizing the link failed; dangling or missing target)",
+            link.display(),
+            source_root.display()
+        )
+    })?;
+    if !canonical_link.starts_with(&canonical_root) {
+        bail!(
+            "symlink {} resolves outside the source root {}; refusing to copy it",
+            link.display(),
+            source_root.display()
+        );
     }
     Ok(raw_target)
 }

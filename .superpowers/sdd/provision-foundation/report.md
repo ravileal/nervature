@@ -184,3 +184,38 @@ comportamento real do `serde_yaml` sobre o fixture, `cargo test --lib`
 liberada (os mesmos da seção anterior): `cargo test --test provision_spec`,
 `cargo test --test run_workspace`, `cargo test --lib`, suíte completa e
 `rustfmt --check` nos tocados, pelo manager.
+
+## Fix round 2 (executor — somente escrita, sem compilar/testar)
+
+**Não verificado — aguardando liberação de CPU.** Nada foi compilado nem
+testado nesta rodada; única verificação executada: `git diff --check`.
+
+Finding corrigido por escrito: em `checked_symlink_target`
+(`src/run_workspace.rs`), o `if let (Ok, Ok)` sobre os dois
+`canonicalize` ignorava o erro e a cópia recriava o symlink mesmo sem
+prova de resolução. Agora a prova é obrigatória e fail-closed:
+`canonicalize` do link e da raiz da fonte são propagados com contexto
+nomeando o link (dangling/alvo inexistente → `prepare` retorna erro e o
+link nunca é criado no destino), a checagem lexical prévia continua
+barrando resolução fora da fonte, e a cadeia canônica completa precisa
+ficar sob a raiz canônica. Varredura do caminho da cópia: era o único
+`canonicalize` do módulo; o único fallback restante no mesmo caminho
+(`link.parent().unwrap_or_else(...)`) virou erro explícito — nenhum
+`let _ =`/`unwrap_or` ignorando falha restou em `copy_tree`/
+`checked_symlink_target`.
+
+Teste acrescentado: `prepare_rejects_dangling_symlink_fail_closed`
+(link para alvo inexistente faz `prepare` falhar nomeando o link, e o
+destino não ganha o link — conferido via `symlink_metadata().is_err()`).
+O teste preexistente `prepare_preserves_symlink_staying_inside_the_source`
+segue cobrindo o symlink interno válido, que continua copiado.
+
+Continua **não verificado**: compilação e execução dos testes (se o link
+dangling falha fechado como descrito e se o link interno válido continua
+sendo copiado) —
+comandos pendentes os mesmos das seções anteriores, quando a CPU for
+liberada.
+
+## Fix round 2 (re-review) — finding em aberto
+
+1. Important: symlink — `canonicalize` falhando é ignorado e a função ainda retorna o link (`src/run_workspace.rs:181-190`); sem resolução comprovada deve falhar fechado. Demais findings endereçados.
