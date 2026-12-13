@@ -1126,3 +1126,12 @@ BD-3. [done] Implementacao: resolve_bootstrap_dir canonico em executor_bootstrap
 BD-4. [done] GREEN com timeout por suite separada: executor_bootstrap, gateway_flags/agent_chat_binary_flags (boot), bin cli.
 BD-5. [done] Review separado read-only (executor-2) por item de aceite.
 BD-6. [done] Merge+push na develop: merge ab7a122 (--no-ff) + feat a4eac5d; suites separadas no mergeado verdes (executor_bootstrap 11/0, gateway_flags 6/0, agent_chat_binary_flags 5/0); sem deploy. Merge+push na develop; sem deploy. Parte media-stack (compose) e do executor-2 apos merge.
+
+# Frente mesh mDNS replication — Task 2 (branch `feat/mesh-mdns`, worktree `.worktrees/nervature-mesh-mdns`, base `7922a3f`)
+
+MDNS-T2. [done] Task 2 do plano `docs/superpowers/plans/2026-12-13-mesh-mdns-replication.md`: propose preenche o bloco e consumer transporta sem guardar/publicar.
+   - [x] Step 1/2 (done): `tests/mesh_mdns_apply.rs` RED medido — 2 falhas de comportamento (`propose` sem bloco; head promovido antes do apply) e 4 invariantes já verdes como pin.
+   - [x] Step 3 (done): `manifest_from_routes` preenche só com `enabled`; `manifest_to_events_config` preserva o bloco (dono único, compartilhado por `mesh_sync`); gate `mdns_block_for_local_author`; head só promovido depois do apply em revisões com bloco (ingest HTTP, sync e resolve).
+   - [x] Step 4 (done): GREEN 6/6 (`mesh_mdns_apply`); mesh existentes `api_mesh` 36/36, `mesh_group` 9/9, `mesh_mdns_manifest` 5/5; `--lib` 208/208; `git diff --check` e `rustfmt --check` limpos.
+   - [x] Step 5 (done): commit com paths explícitos, sem push/merge/deploy.
+   - BAN-LIST: push/merge/deploy, migration, token em log, subagents.
