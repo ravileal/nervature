@@ -1075,3 +1075,12 @@ SA-3. [done] Implementacao minima: distinguir nerv_sources ausente (Option None 
 SA-4. [done] GREEN + suites: nerv_api, nerv_sources_config, executor_bootstrap, travessia/ref verdes; fmt/diff --check.
 SA-5. [done] Review separado read-only (executor-2) por item de aceite; correcoes se houver.
 SA-6. [done] Merge+push na develop: merge 87133be (--no-ff) + feat cab7da3; suites no mergeado nerv_api 42/0, nerv_sources_config 20/0, executor_bootstrap 9/0, --lib 208/0; sem deploy/GHCR.
+
+# Frente CLI follow + erro detalhado (spec 3 do run source-autotrust-01, branch feat/cli-follow, worktree ~/projects/.worktrees/nervature-cli-follow)
+
+CF-1. [done] Discovery read-only: GET /pipeline-runs/{id} existente expoe run(status/error)+steps(status/exit_code/output/error)+attempts (api_pipelines.rs:33,135-186,254-271); CLI imprime e sai na hora (nervature-cli.rs:600-607); http_error_message descarta detail (:890-906); sem --detach nem Ctrl-C hoje.
+CF-2. [done] Testes RED com hub stubado: follow sucesso apos intermediario, falha com etapa+erro+cauda, --detach/--no-wait sem polling, 400 com detail+acao corretiva, --json objeto unico com status/error, Ctrl-C desanexa com run_id.
+CF-3. [done] Implementacao minima no CLI: polling do endpoint existente, progresso por stage (stderr fora do --json), erro PT-BR o-que-houve/onde/o-que-fazer com redacao, --detach, Ctrl-C desanexa.
+CF-4. [done] GREEN + suites: nrv_pipeline_run, nervature-cli unit, suites pertinentes verdes; fmt/diff --check nos hunks tocados.
+CF-5. [in progress] Review separado read-only (executor-2) por item de aceite.
+CF-6. [pending] Merge+push na develop (convencional, caminhos explicitos); sem deploy.
