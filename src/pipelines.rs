@@ -743,14 +743,22 @@ async fn execute_run(
                 Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Scripts {
                     scripts,
                     root,
+                    url,
                     git_ref,
                     commit,
                 })) => {
                     // Spec 12 (G1): the hub seeds the source artifact from the clone it
-                    // just produced, and the clone root becomes the run's writable root.
+                    // just produced (`ref` carries the source URL — the sync contract
+                    // clones from it; `git_ref` rides along as provenance), and the
+                    // clone root becomes the run's writable root.
                     seeded_artifact = Some(
-                        serde_json::json!({"kind": "source", "ref": git_ref, "commit": commit})
-                            .to_string(),
+                        serde_json::json!({
+                            "kind": "source",
+                            "ref": url,
+                            "commit": commit,
+                            "git_ref": git_ref,
+                        })
+                        .to_string(),
                     );
                     writable_override = Some(root.to_string_lossy().into_owned());
                     Some(scripts.to_string_lossy().into_owned())
@@ -1498,7 +1506,7 @@ mod tests {
             1,
             &BTreeMap::new(),
             None,
-            Some(r#"{"kind":"source","ref":"develop","commit":"abc"}"#),
+            Some(r#"{"kind":"source","ref":"https://github.com/example/stack","commit":"abc"}"#),
             &BTreeMap::new(),
             Some("/srv/clone"),
         );
@@ -1509,7 +1517,7 @@ mod tests {
         assert_eq!(env_value(&env, "EXECUTOR_WRITABLE_ROOT_HOST"), Some("/srv/clone"));
         assert_eq!(
             env_value(&env, "EVENT_HUB_ARTIFACT"),
-            Some(r#"{"kind":"source","ref":"develop","commit":"abc"}"#)
+            Some(r#"{"kind":"source","ref":"https://github.com/example/stack","commit":"abc"}"#)
         );
 
         // Non-docker stage on the host fs: no writable-root envs leak in.

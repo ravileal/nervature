@@ -550,6 +550,7 @@ fn bootstrap_outcome_carries_clone_root_ref_and_commit() {
     let BootstrapOutcome::Scripts {
         scripts,
         root: clone_root,
+        url,
         git_ref,
         commit,
     } = outcome
@@ -559,6 +560,8 @@ fn bootstrap_outcome_carries_clone_root_ref_and_commit() {
     assert!(clone_root.is_dir(), "raiz do clone existe: {}", clone_root.display());
     assert_eq!(scripts, clone_root.join("executor/scripts"));
     assert_eq!(git_ref, declared().git_ref.expect("ref declarado"));
+    // O contrato do artifact do sync le `ref` como URL do clone.
+    assert_eq!(url, declared().url);
     // FakeCloner nao cria .git: commit degrada p/ vazio, nunca inventa hash.
     assert_eq!(commit, "");
     let _ = std::fs::remove_dir_all(&root);

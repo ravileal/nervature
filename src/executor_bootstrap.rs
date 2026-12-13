@@ -30,11 +30,13 @@ pub enum BootstrapOutcome {
     /// Nothing declared and nothing derivable: keep the boot-configured `/scripts`.
     Legacy,
     /// The bootstrap produced a clone: HOST path of its scripts directory, the clone
-    /// root (the writable copy the stage works on, spec 12), the resolved ref and the
-    /// clone HEAD commit (empty when the clone carries no readable `.git`).
+    /// root (the writable copy the stage works on, spec 12), the resolved source URL
+    /// and ref name, and the clone HEAD commit (empty when the clone carries no
+    /// readable `.git`).
     Scripts {
         scripts: PathBuf,
         root: PathBuf,
+        url: String,
         git_ref: String,
         commit: String,
     },
@@ -163,11 +165,17 @@ pub fn resolve_bootstrap_dir(flag: &str, env: Option<&str>, db: &Path) -> Option
 }
 
 /// Builds the `Scripts` outcome for a validated clone, reading its HEAD commit.
-fn scripts_outcome(scripts: PathBuf, root: PathBuf, git_ref: String) -> BootstrapOutcome {
+fn scripts_outcome(
+    scripts: PathBuf,
+    root: PathBuf,
+    url: String,
+    git_ref: String,
+) -> BootstrapOutcome {
     BootstrapOutcome::Scripts {
         commit: clone_head_commit(&root),
         scripts,
         root,
+        url,
         git_ref,
     }
 }
@@ -229,7 +237,7 @@ pub fn ensure_executor_scripts(
     if dest.is_dir() {
         let scripts_dir = scripts_dir_in(&dest, &scripts_path, &url, &git_ref)?;
         check_commands(&scripts_dir, stage_commands, &url, &git_ref)?;
-        return Ok(scripts_outcome(scripts_dir, dest, git_ref));
+        return Ok(scripts_outcome(scripts_dir, dest, url, git_ref));
     }
 
     // Unique per clone attempt: pid distinguishes processes, the process-wide
@@ -255,12 +263,17 @@ pub fn ensure_executor_scripts(
     // Atomic publish: a concurrent run that won the rename keeps its clone. The
     // returned path is always under the cache destination, never the staging dir.
     match std::fs::rename(&staging, &dest) {
-        Ok(()) => Ok(scripts_outcome(dest.join(&scripts_path), dest, git_ref)),
+        Ok(()) => Ok(scripts_outcome(
+            dest.join(&scripts_path),
+            dest,
+            url,
+            git_ref,
+        )),
         Err(_) if dest.is_dir() => {
             let _ = std::fs::remove_dir_all(&staging);
             let scripts_dir = scripts_dir_in(&dest, &scripts_path, &url, &git_ref)?;
             check_commands(&scripts_dir, stage_commands, &url, &git_ref)?;
-            Ok(scripts_outcome(scripts_dir, dest, git_ref))
+            Ok(scripts_outcome(scripts_dir, dest, url, git_ref))
         }
         Err(err) => {
             let _ = std::fs::remove_dir_all(&staging);
