@@ -45,61 +45,175 @@ pub enum BootstrapOutcome {
 /// How a repo gets cloned. Production uses [`GitCloner`] (argv, never a shell); tests
 /// inject a fake so the production validation is never loosened to fit a local fixture.
 pub trait RepoCloner: Send + Sync {
-    fn clone_repo(&self, url: &str, git_ref: &str, dest: &Path) -> Result<(), String>;
+    /// Clone `url` into `dest`, checked out exactly at `resolved_sha` (the
+    /// commit `git_ref` resolved to via [`RepoCloner::resolve_ref`]).
+    fn clone_repo(
+        &self,
+        url: &str,
+        git_ref: &str,
+        resolved_sha: &str,
+        dest: &Path,
+    ) -> Result<(), String>;
+    /// Resolve `git_ref` to the commit SHA it currently points at. A full
+    /// 40-hex SHA resolves to itself; a mutable branch/tag name is resolved
+    /// against the remote on every call, so an advanced ref is never served
+    /// from a stale cache entry keyed by the ref name.
+    fn resolve_ref(&self, url: &str, git_ref: &str) -> Result<String, String>;
 }
 
-/// `git clone --depth 1 --branch <ref> <url> <dest>` with a wall-clock timeout.
+/// Timeout for `git ls-remote`: a single round trip against a public remote,
+/// far below the 300s clone timeout — a hung resolve must fail the run by
+/// name quickly instead of stalling it like a clone would.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Run one git argv (never a shell) under a wall-clock timeout, returning
+/// trimmed stdout. Error strings keep the historical `git <label>` naming
+/// (`cannot spawn git clone:`, `git clone exited`, `git clone timed out`)
+/// that callers and tests already match on.
+fn run_git_timed(
+    cmd: &mut std::process::Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("cannot spawn git {label}: {err}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child
+            .try_wait()
+            .map_err(|err| format!("git {label}: {err}"))?
+        {
+            Some(_) => {
+                let output = child
+                    .wait_with_output()
+                    .map_err(|err| format!("git {label}: {err}"))?;
+                if output.status.success() {
+                    return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(format!("git {label} exited {}: {stderr}", output.status));
+            }
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("git {label} timed out after {timeout:?}"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// `git clone --depth 1 [--branch <ref>] <url> <dest>`, then fetch + checkout
+/// of the resolved SHA, with wall-clock timeouts.
 pub struct GitCloner {
     pub timeout: Duration,
+    pub resolve_timeout: Duration,
 }
 
 impl Default for GitCloner {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(300),
+            resolve_timeout: RESOLVE_TIMEOUT,
         }
     }
 }
 
 impl RepoCloner for GitCloner {
-    fn clone_repo(&self, url: &str, git_ref: &str, dest: &Path) -> Result<(), String> {
+    fn clone_repo(
+        &self,
+        url: &str,
+        git_ref: &str,
+        resolved_sha: &str,
+        dest: &Path,
+    ) -> Result<(), String> {
         let mut cmd = std::process::Command::new("git");
-        cmd.args([
-            "clone", "--quiet", "--depth", "1", "--branch", git_ref, "--", url,
-        ])
-        .arg(dest)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("cannot spawn git clone: {err}"))?;
-        let deadline = std::time::Instant::now() + self.timeout;
-        loop {
-            match child
-                .try_wait()
-                .map_err(|err| format!("git clone: {err}"))?
-            {
-                Some(status) => {
-                    if status.success() {
-                        return Ok(());
-                    }
-                    let stderr = child
-                        .wait_with_output()
-                        .map(|out| String::from_utf8_lossy(&out.stderr).trim().to_string())
-                        .unwrap_or_default();
-                    return Err(format!("git clone exited {status}: {stderr}"));
-                }
-                None => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("git clone timed out after {:?}", self.timeout));
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+        cmd.args(["clone", "--quiet", "--depth", "1"]);
+        // --branch cannot name a full SHA (git: "Remote branch <sha> not
+        // found"), and HEAD needs no branch either; the fetch below pulls
+        // the exact resolved commit in both cases.
+        if !is_full_sha(git_ref) && git_ref != "HEAD" {
+            cmd.args(["--branch", git_ref]);
+        }
+        cmd.args(["--", url]).arg(dest);
+        run_git_timed(&mut cmd, "clone", self.timeout)?;
+
+        // The shallow clone tip can lag the resolution (the ref moved
+        // between ls-remote and clone), and an ancestor SHA is not present
+        // in a depth-1 clone at all — fetch the exact commit, then check
+        // it out and verify HEAD is that commit and nothing else.
+        let dest_str = dest.to_str().unwrap_or_default();
+        let mut fetch = std::process::Command::new("git");
+        fetch.args([
+            "-C",
+            dest_str,
+            "fetch",
+            "--quiet",
+            "--depth",
+            "1",
+            "origin",
+            resolved_sha,
+        ]);
+        run_git_timed(&mut fetch, "fetch", self.timeout)?;
+        let mut checkout = std::process::Command::new("git");
+        checkout.args(["-C", dest_str, "checkout", "--quiet", "FETCH_HEAD"]);
+        run_git_timed(&mut checkout, "checkout", self.timeout)?;
+        let mut rev_parse = std::process::Command::new("git");
+        rev_parse.args(["-C", dest_str, "rev-parse", "HEAD"]);
+        let head = run_git_timed(&mut rev_parse, "rev-parse", self.timeout)?;
+        if !head.eq_ignore_ascii_case(resolved_sha) {
+            return Err(format!(
+                "git clone checked out {head} instead of resolved {resolved_sha} for {url}@{git_ref}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_ref(&self, url: &str, git_ref: &str) -> Result<String, String> {
+        if is_full_sha(git_ref) {
+            return Ok(git_ref.to_ascii_lowercase());
+        }
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["ls-remote", "--", url])
+            .arg(format!("refs/heads/{git_ref}"))
+            .arg(format!("refs/tags/{git_ref}"))
+            .arg(format!("refs/tags/{git_ref}^{{}}"))
+            .arg("HEAD")
+            // Verbatim last: also matches a ref already spelled in full
+            // (`refs/heads/develop`); parsing below keys on the full
+            // refname the remote answers with, so duplicates are harmless.
+            .arg(git_ref);
+        let out = run_git_timed(&mut cmd, "ls-remote", self.resolve_timeout)?;
+        let (mut heads, mut peeled, mut tags, mut head) = (None, None, None, None);
+        for line in out.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if name == format!("refs/heads/{git_ref}") {
+                heads = Some(sha.to_string());
+            } else if name == format!("refs/tags/{git_ref}^{{}}") {
+                peeled = Some(sha.to_string());
+            } else if name == format!("refs/tags/{git_ref}") {
+                tags = Some(sha.to_string());
+            } else if name == "HEAD" {
+                head = Some(sha.to_string());
             }
         }
+        // Branch wins over a same-named tag; an annotated tag resolves to
+        // its peeled commit (`^{}`), never the tag object. `HEAD` as a ref
+        // name resolves to the remote's default-branch tip.
+        let chosen = heads
+            .or(peeled)
+            .or(tags)
+            .or_else(|| if git_ref == "HEAD" { head } else { None });
+        chosen.ok_or_else(|| format!("git ls-remote found no ref {git_ref} at {url}"))
     }
 }
 
@@ -199,6 +313,12 @@ fn clone_head_commit(dest: &Path) -> String {
 /// manifest source for this pipeline (fallback). `bootstrap_dir` is the shared
 /// hub/host cache directory. Returns the HOST scripts path, `Legacy` when there is
 /// nothing to bootstrap, or a named error that aborts the run before any stage.
+///
+/// The ref is resolved to its current commit SHA on every call and the cache
+/// destination is keyed by that SHA, never by the ref name: a mutable branch
+/// that advanced since the clone was cached resolves to a new destination
+/// (the old one stays intact for any run still using it), while a full-SHA
+/// ref resolves to itself and reuses its immutable destination.
 pub fn ensure_executor_scripts(
     declared: Option<&ExecutorSourceConfig>,
     persisted: Option<&NervSource>,
@@ -231,7 +351,10 @@ pub fn ensure_executor_scripts(
             bootstrap_dir.display()
         )
     })?;
-    let key = cache_key(&url, &git_ref);
+    let resolved_sha = cloner
+        .resolve_ref(&url, &git_ref)
+        .map_err(|err| format!("executor bootstrap: clone failed for {url}@{git_ref}: {err}"))?;
+    let key = cache_key(&url, &resolved_sha);
     let dest = bootstrap_dir.join(&key);
 
     if dest.is_dir() {
@@ -247,7 +370,7 @@ pub fn ensure_executor_scripts(
     let attempt = CLONE_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let staging = bootstrap_dir.join(format!(".cloning-{key}-{}-{attempt}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
-    let clone_result = cloner.clone_repo(&url, &git_ref, &staging);
+    let clone_result = cloner.clone_repo(&url, &git_ref, &resolved_sha, &staging);
     if let Err(err) = clone_result {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!(
@@ -385,6 +508,13 @@ fn check_commands(
         names.join(", "),
         scripts_dir.display()
     ))
+}
+
+/// True iff `value` is a full 40-hex commit SHA — the only ref shape that is
+/// immutable by construction (a branch/tag name, however tag-like, can move
+/// and must be re-resolved per run).
+pub fn is_full_sha(value: &str) -> bool {
+    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn cache_key(url: &str, git_ref: &str) -> String {
