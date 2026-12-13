@@ -169,15 +169,21 @@ pub struct BuiltinCtx {
     pub env: BTreeMap<String, String>,
 }
 
+/// The full default scaffolding every action runs through:
+/// preflight → plan → act → verify. Callers that assemble a context from
+/// the action alone use this instead of inventing their own labels.
+pub fn default_sections(_action: BuiltinAction) -> Vec<String> {
+    ["preflight", "plan", "act", "verify"]
+        .iter()
+        .map(|label| (*label).to_string())
+        .collect()
+}
+
 fn section_labels(action: BuiltinAction, provided: &[String]) -> Vec<String> {
     if !provided.is_empty() {
         return provided.to_vec();
     }
-    let labels: &[&str] = match action {
-        BuiltinAction::ProvisionStack => &["preflight", "plan", "act", "verify"],
-        BuiltinAction::SyncStack | BuiltinAction::VerifyStack => &["preflight", "act", "verify"],
-    };
-    labels.iter().map(|label| (*label).to_string()).collect()
+    default_sections(action)
 }
 
 fn emit(ctx: &BuiltinCtx, parts: &mut Vec<String>, line: String) {

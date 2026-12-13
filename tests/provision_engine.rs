@@ -284,3 +284,75 @@ fn tail_keeps_last_40_lines_and_redacts() {
     assert!(tail.contains("last ***"), "last line redacted: {tail}");
     assert!(!tail.contains("first-secret-line"), "old lines must be cut: {tail}");
 }
+
+#[test]
+fn default_scaffolding_contains_plan_for_every_action() {
+    for action in [
+        BuiltinAction::ProvisionStack,
+        BuiltinAction::SyncStack,
+        BuiltinAction::VerifyStack,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeTransport {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            behavior: Behavior::Succeed {
+                stdout: String::new(),
+            },
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+        let mut ctx = make_ctx(
+            root.path().to_path_buf(),
+            fake as Arc<dyn ComposeTransport>,
+            Some(tx),
+        );
+        // No caller-provided sections: the per-action default scaffolding
+        // must still run the full preflight -> plan -> act -> verify.
+        ctx.sections.clear();
+        let outcome = execute_builtin(action, &ctx).unwrap();
+        assert_eq!(outcome.code, Some(0), "action {action:?}");
+        assert_eq!(
+            drain(&mut rx),
+            [
+                "PROGRESS 1/4 preflight",
+                "PROGRESS 2/4 plan",
+                "PROGRESS 3/4 act",
+                "PROGRESS 4/4 verify"
+            ],
+            "action {action:?} must include the plan phase"
+        );
+    }
+}
+
+#[test]
+fn two_runs_same_source_get_distinct_roots_and_no_summary_leak() {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("provision.yaml"), "schema: provision/v1\n").unwrap();
+    let base = tempfile::tempdir().unwrap();
+
+    // Run 7 fails and persists its summary inside its own workspace.
+    let first = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7").unwrap();
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        behavior: Behavior::Fail {
+            message: "boom".to_string(),
+        },
+    });
+    let mut ctx = make_ctx(
+        first.host_root.clone(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.run_id = 7;
+    ctx.project_name = "media-stack-7".to_string();
+    assert!(execute_builtin(BuiltinAction::ProvisionStack, &ctx).is_err());
+    assert!(first.host_root.join(".provision-failure.json").exists());
+
+    // Run 8 over the same source and base: distinct root, and the first
+    // run's summary must not be visible there (positive + negative).
+    let second = RunWorkspace::prepare(source.path(), base.path(), 8, "media-stack-8").unwrap();
+    assert_ne!(first.host_root, second.host_root);
+    assert!(second.host_root.join("provision.yaml").exists());
+    assert!(!second.host_root.join(".provision-failure.json").exists());
+    // And the immutable source never gained the summary either.
+    assert!(!source.path().join(".provision-failure.json").exists());
+}

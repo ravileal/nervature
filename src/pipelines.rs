@@ -1024,49 +1024,93 @@ async fn attempt_stage(
         // the legacy execution below untouched.
         let result = match crate::provision_engine::builtin_action_for_command(&stage.command) {
             Ok(Some(action)) => {
-                let host_root = writable_override
+                let source_root = writable_override
                     .map(std::path::PathBuf::from)
                     .filter(|dir| !dir.as_os_str().is_empty())
                     .or_else(|| {
                         let configured = ctx.config.writable_root.trim();
                         (!configured.is_empty()).then(|| std::path::PathBuf::from(configured))
                     });
-                match host_root {
-                    Some(host_root) => {
+                match source_root {
+                    Some(source_root) => {
+                        // Per-run base: the bootstrap dir when configured, else the source
+                        // root's parent, else the source root. prepare() lands the workspace
+                        // at <base>/runs/<project_name>, unique per run.
+                        let base_dir = {
+                            let bootstrap = ctx.config.bootstrap_dir.trim();
+                            if !bootstrap.is_empty() {
+                                std::path::PathBuf::from(bootstrap)
+                            } else {
+                                source_root
+                                    .parent()
+                                    .filter(|parent| !parent.as_os_str().is_empty())
+                                    .map(|parent| parent.to_path_buf())
+                                    .unwrap_or_else(|| source_root.clone())
+                            }
+                        };
                         let mut ports = crate::docker_adapter::PortAllocator::new();
                         match (ports.allocate(80), ports.allocate(32560)) {
                             (Ok(http_port), Ok(alt_port)) => {
                                 let project_name =
                                     crate::run_workspace::project_name_for(None, run.id);
-                                let builtin_ctx = crate::provision_engine::BuiltinCtx {
-                                    run_id: run.id,
-                                    workspace: crate::run_workspace::RunWorkspace {
-                                        host_root,
-                                        container_root: std::path::PathBuf::from(
-                                            crate::run_workspace::CONTAINER_ROOT,
-                                        ),
-                                        project_name: project_name.clone(),
-                                    },
-                                    project_name,
-                                    transport: std::sync::Arc::new(
-                                        crate::docker_adapter::DockerComposeTransport::new(
-                                            ctx.config.socket.clone(),
-                                        ),
+                                let project_for_error = project_name.clone();
+                                let run_id = run.id;
+                                let transport: std::sync::Arc<
+                                    dyn crate::docker_adapter::ComposeTransport,
+                                > = std::sync::Arc::new(
+                                    crate::docker_adapter::DockerComposeTransport::new(
+                                        ctx.config.socket.clone(),
                                     ),
-                                    live: Some(live_tx.clone()),
-                                    redactions: redactions.to_vec(),
-                                    http_port,
-                                    alt_port,
-                                    sections: Vec::new(),
-                                    compose_files: Vec::new(),
-                                    env: env_overrides.clone(),
-                                };
-                                let joined = tokio::task::spawn_blocking(move || {
-                                    crate::provision_engine::execute_builtin(action, &builtin_ctx)
-                                })
+                                );
+                                let live = Some(live_tx.clone());
+                                let builtin_redactions = redactions.to_vec();
+                                let builtin_env = env_overrides.clone();
+                                let sections =
+                                    crate::provision_engine::default_sections(action);
+                                // The stage timeout wraps the whole blocking unit (workspace
+                                // prepare + execute). Limitation: a blocking task cannot be
+                                // aborted — on timeout we stop waiting and report the stage
+                                // error while the detached thread runs on in the background.
+                                let joined = tokio::time::timeout(
+                                    timeout,
+                                    tokio::task::spawn_blocking(
+                                        move || -> Result<crate::provision_engine::ActionOutcome> {
+                                            let workspace =
+                                                crate::run_workspace::RunWorkspace::prepare(
+                                                    &source_root,
+                                                    &base_dir,
+                                                    run_id,
+                                                    &project_name,
+                                                )
+                                                .with_context(|| {
+                                                    format!(
+                                                        "preparing run workspace for project {project_name}"
+                                                    )
+                                                })?;
+                                            let builtin_ctx =
+                                                crate::provision_engine::BuiltinCtx {
+                                                    run_id,
+                                                    workspace,
+                                                    project_name,
+                                                    transport,
+                                                    live,
+                                                    redactions: builtin_redactions,
+                                                    http_port,
+                                                    alt_port,
+                                                    sections,
+                                                    compose_files: Vec::new(),
+                                                    env: builtin_env,
+                                                };
+                                            crate::provision_engine::execute_builtin(
+                                                action,
+                                                &builtin_ctx,
+                                            )
+                                        },
+                                    ),
+                                )
                                 .await;
                                 match joined {
-                                    Ok(Ok(outcome)) => command::ExecRun {
+                                    Ok(Ok(Ok(outcome))) => command::ExecRun {
                                         code: outcome.code,
                                         stdout: outcome.output.clone(),
                                         stderr: String::new(),
@@ -1075,16 +1119,30 @@ async fn attempt_stage(
                                         error: None,
                                         ms: 0,
                                     },
-                                    Ok(Err(err)) => command::ExecRun {
+                                    Ok(Ok(Err(err))) => command::ExecRun {
                                         detail: redact_secrets(&err.to_string(), redactions),
                                         error: Some(redact_secrets(&err.to_string(), redactions)),
                                         ..Default::default()
                                     },
-                                    Err(err) => command::ExecRun {
+                                    Ok(Err(err)) => command::ExecRun {
                                         detail: format!("builtin provision task failed: {err}"),
                                         error: Some(format!(
                                             "builtin provision task failed: {err}"
                                         )),
+                                        ..Default::default()
+                                    },
+                                    Err(_) => command::ExecRun {
+                                        detail: format!(
+                                            "builtin action {} for project {project_for_error} timed out after {}ms",
+                                            action.as_str(),
+                                            timeout.as_millis()
+                                        ),
+                                        error: Some(format!(
+                                            "builtin action {} for project {project_for_error} timed out after {}ms",
+                                            action.as_str(),
+                                            timeout.as_millis()
+                                        )),
+                                        timed_out: true,
                                         ..Default::default()
                                     },
                                 }

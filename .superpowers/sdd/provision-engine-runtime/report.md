@@ -123,3 +123,55 @@ Sem compilar/testar/docker; sem push/merge/deploy; sem tocar media-stack,
 nenhum `Command::new("sh")` nem string de shell nos módulos novos
 (verificado por busca); paths explícitos no commit (nada de `git add -A`);
 um escritor nesta worktree; nenhum subagent despachado.
+
+## Fix round 1 (review, somente leitura — sem compilar/testar)
+
+1. Important: timeout do stage não aplicado ao `spawn_blocking` (`src/pipelines.rs:1063-1067`) — execução builtin pode bloquear indefinidamente.
+2. Important: scaffolds de `SyncStack`/`VerifyStack` omitem a fase `plan` (`src/provision_engine.rs:172-180`); a costura passa `sections: Vec::new()` (`src/pipelines.rs:1059-1062`).
+3. Important: isolamento do run não garantido na costura — `host_root` deriva do writable root recebido e o resumo pode colidir entre runs (`src/pipelines.rs:1026-1048`).
+4. Minor (dívida de rollout, sem código nesta rodada): `command` como nome da ação é costura aceitável; adotar campo `action` explícito antes do rollout (Task 7).
+
+## Fix round 1 (executor — somente escrita, sem compilar/testar)
+
+**Não verificado — aguardando liberação de CPU.** Nada foi compilado nem
+testado nesta rodada; única verificação executada: `git diff --check`.
+
+Correções **escritas**, uma por finding:
+
+1. **Timeout preservado:** o `spawn_blocking` da costura em
+   `attempt_stage` (`src/pipelines.rs`) agora é envolvido por
+   `tokio::time::timeout(timeout, ...)` com o timeout já calculado do
+   stage; ao estourar, o `ExecRun` de erro nomeia ação e projeto
+   (`builtin action <ação> for project <projeto> timed out after <ms>ms`,
+   `timed_out: true`). **Limitação documentada:** a task bloqueante em si
+   não é abortável — no timeout paramos de esperar e reportamos o erro do
+   stage, mas a thread destacada (prepare + execução, incluindo a thread
+   do transporte) continua até terminar em background; um resumo de falha
+   pode, em tese, ser gravado depois do timeout.
+2. **Fase `plan` nas três ações:** nova `default_sections(action)` pública
+   em `src/provision_engine.rs` devolve o scaffolding completo
+   preflight→plan→act→verify para as três ações, e é a fonte única do
+   fallback de `section_labels`. A costura não passa mais
+   `sections: Vec::new()`: deriva as seções de `default_sections(action)`.
+   Teste novo: com `sections` vazia, sync e verify (e provision) emitem
+   `PROGRESS 2/4 plan`.
+3. **Isolamento por run na costura:** a costura não encapsula mais o
+   writable root como `host_root`. Ela usa esse root apenas como **fonte**
+   e chama `RunWorkspace::prepare(source, base, run_id, project_name)`
+   (dentro do bloco bloqueante, com o nome resolvido por
+   `project_name_for`), onde `base` é o bootstrap dir configurado ou,
+   na falta, o pai da fonte. Cada run ganha `<base>/runs/media-stack-<id>`
+   próprio: `.provision-failure.json` de dois runs nunca compartilham
+   diretório. Teste novo: run 7 falha e grava o resumo; run 8 sobre a
+   mesma fonte recebe root distinto, sem o resumo do run 7 (e a fonte
+   continua sem o arquivo).
+
+Minor 4 registrado sem código: linha em `TODO.md` na seção da frente —
+adotar campo `action` explícito no `StageConfig` antes do rollout
+(Task 7); `routes.rs` intocado nesta rodada.
+
+Continua **não verificado**: compilação da costura (timeout +
+`spawn_blocking` com `BuiltinCtx` montado dentro do closure, `Send` dos
+campos capturados) e execução dos testes novos e preexistentes —
+comandos pendentes são os mesmos da seção anterior quando a CPU for
+liberada.

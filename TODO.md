@@ -1233,4 +1233,6 @@ PER1. [done] Spec `docs/superpowers/specs/2026-12-13-provision-engine-runtime.md
    - [x] Step 1 (done): adapter Docker (portas + compose tipado via bollard) escrito com testes (não compilados/testados nesta rodada).
    - [x] Step 2 (done): dispatch builtin + `PROGRESS` + resumo de falha persistido (escritos, não compilados/testados nesta rodada).
    - [x] Step 3 (done): `git diff --check` limpo, commit explícito, report em `.superpowers/sdd/provision-engine-runtime/report.md` — "não verificado — aguardando liberação de CPU" (nada compilado/testado nesta rodada).
+   - [x] Fix round 1 (done): timeout do stage no `spawn_blocking` (limitação: task bloqueante não abortável, registrada no report), fase `plan` nas três ações via `default_sections`, workspace por run via `RunWorkspace::prepare` na costura; testes novos escritos — não compilados/testados nesta rodada ("não verificado — aguardando liberação de CPU"), `git diff --check` limpo, commit único de fix com paths explícitos (este commit).
+   - [ ] Minor (dívida Task 7, sem código): adotar campo `action` explícito no `StageConfig` antes do rollout (`routes.rs` intocado nesta rodada).
    - BAN-LIST: compilar/testar/docker agora, `Command::new("sh")`, push/merge/deploy, media-stack, `/opt/stacks`, imagens `hub-executor:*`, subagents.
