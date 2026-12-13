@@ -356,3 +356,165 @@ fn hash_changes_when_effective_conf_changes() {
         "conf diferente = hash diferente"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Paridade com o render Python: nome explícito no template vence.
+//
+// O render deriva `<nome>2.<dominio>` de cada `.localhost`. Quando o template base
+// já declara esse nome explícito (blocos `plex2`/`transmission2` migrados do Plex),
+// gerar de novo põe o mesmo `server_name` em dois blocos e o nginx passa a rotear
+// pelo bloco errado. Regra do `scripts/lan-domain-render.py`: alias explícito no
+// arquivo nunca é gerado outra vez.
+// ---------------------------------------------------------------------------
+
+const BASE_CONF_WITH_EXPLICIT_SANDBOX_ALIASES: &str = r#"events {
+    worker_connections 1024;
+}
+
+http {
+    server {
+        listen 80 default_server;
+        server_name plex.localhost;
+
+        location / {
+            set $plex_upstream plex:32400;
+            proxy_pass http://$plex_upstream;
+        }
+    }
+
+    server {
+        listen 80;
+        server_name transmission.localhost;
+
+        location / {
+            set $tr_upstream transmission:9091;
+            proxy_pass http://$tr_upstream;
+        }
+    }
+
+    server {
+        listen 80;
+        server_name bar.localhost;
+
+        location / {
+            set $bar_upstream bar:1;
+            proxy_pass http://$bar_upstream;
+        }
+    }
+
+    server {
+        listen 80;
+        server_name plex2.localhost plex2.home.lan plex2.internal;
+
+        location / {
+            set $plex2_upstream 192.168.1.12:8497;
+            proxy_pass http://$plex2_upstream;
+        }
+    }
+
+    server {
+        listen 80;
+        server_name transmission2.localhost transmission2.home.lan transmission2.internal;
+
+        location / {
+            set $tr2_upstream 192.168.1.12:8491;
+            proxy_pass http://$tr2_upstream;
+        }
+    }
+
+    server {
+        listen 80;
+        server_name bar2.home.lan;
+
+        location / {
+            set $bar2_upstream 192.168.1.12:8498;
+            proxy_pass http://$bar2_upstream;
+        }
+    }
+}
+"#;
+
+/// Todos os `server_name` declarados no conf, como multiconjunto de tokens.
+fn all_server_name_tokens(conf: &str) -> Vec<&str> {
+    conf.lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix("server_name")?;
+            let body = rest.split(';').next()?;
+            Some(body.split_whitespace().collect::<Vec<_>>())
+        })
+        .flatten()
+        .collect()
+}
+
+fn server_name_line(block: &str) -> &str {
+    block
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("server_name"))
+        .expect("bloco com server_name")
+}
+
+#[test]
+fn explicit_server_names_win_over_generated_suffix_aliases() {
+    let stack = stack_with(BASE_CONF_WITH_EXPLICIT_SANDBOX_ALIASES);
+    let config = render_config(stack.path().to_path_buf());
+    let rendered = render(&config).expect("render");
+
+    // O bloco base do plex não pode roubar `plex2.<dominio>` do bloco explícito.
+    let plex_block = server_block_containing(&rendered, "plex:32400");
+    assert_eq!(
+        server_name_line(&plex_block),
+        "server_name plex.localhost;",
+        "bloco base do plex não ganha alias já declarado: {plex_block}"
+    );
+    // netns=`vpn` reescreve o upstream do transmission antes da comparação.
+    let tr_block = server_block_containing(&rendered, "vpn:9091");
+    assert_eq!(
+        server_name_line(&tr_block),
+        "server_name transmission.localhost;",
+        "bloco base do transmission não ganha alias já declarado: {tr_block}"
+    );
+
+    // Os destinos sandbox continuam nos blocos explícitos.
+    let plex2_block = server_block_containing(&rendered, "192.168.1.12:8497");
+    assert!(
+        plex2_block.contains("set $plex2_upstream 192.168.1.12:8497;"),
+        "destino sandbox do plex2 intacto: {plex2_block}"
+    );
+    assert_eq!(
+        rendered.matches(" plex2.home.lan").count(),
+        1,
+        "plex2.home.lan pertence só ao bloco explícito: {rendered}"
+    );
+    assert_eq!(
+        rendered.matches(" transmission2.internal").count(),
+        1,
+        "transmission2.internal pertence só ao bloco explícito: {rendered}"
+    );
+    let tr2_block = server_block_containing(&rendered, "$tr2_upstream");
+    assert!(
+        tr2_block.contains("set $tr2_upstream 192.168.1.12:8491;"),
+        "destino sandbox do transmission2 intacto: {tr2_block}"
+    );
+
+    // Regra geral: só o alias explicitamente declarado é poupado, domínio a domínio.
+    let bar_block = server_block_containing(&rendered, "bar:1");
+    assert_eq!(
+        server_name_line(&bar_block),
+        "server_name bar.localhost bar2.internal;",
+        "nome explícito é pulado só no domínio em que já existe: {bar_block}"
+    );
+
+    // Invariante final: nenhum `server_name` aparece duas vezes no conf gerado.
+    let tokens = all_server_name_tokens(&rendered);
+    let mut dupes: Vec<&str> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if tokens[..index].contains(token) && !dupes.contains(token) {
+            dupes.push(token);
+        }
+    }
+    assert!(
+        dupes.is_empty(),
+        "server_name duplicado no render: {dupes:?}\n{rendered}"
+    );
+}
