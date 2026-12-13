@@ -1248,3 +1248,11 @@ PEA1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-engine-ani
    - [x] Fix round 2 (done): testes de sanitização de env nos requests de `SyncStack`/`VerifyStack` escritos (ctx com `GITHUB_TOKEN` + outro segredo, capturando requests; branch do `.env` gerado coberta); vazamento real encontrado e corrigido na escrita (branch do `.env` agora também filtra chaves secretas; filtro por contenção `TOKEN`/`SECRET`/`PASSWORD`) — não compilados/testados nesta rodada ("não verificado — aguardando liberação de CPU"), `git diff --check` limpo, commit único de fix com paths explícitos (este commit).
    - [x] Whole-branch fix round 2 (done): raiz `runs/<run_id>-<project_name>` (runs distintos com mesmo nome isolados, mesmo run idempotente via marcador), portas publicadas fail-closed via `apply_published_ports`, teardown só no verify verde / falha `containers_only`, marcador de sync só após validação do Compose; testes escritos — não compilados/testados nesta rodada ("não verificado — aguardando liberação de CPU"), `git diff --check` limpo, commit único de fix com paths explícitos (este commit).
    - BAN-LIST: compilar/testar/docker agora, shell/heredoc, push/merge/deploy, media-stack (leitura apenas), `/opt/stacks`, imagens `hub-executor:*`, subagents.
+
+# Frente provision-task7-prep (mesma worktree/branch) — Task 7 documental, CODAR SEM COMPILAR/TESTAR
+
+PT71. [in progress] Tabela de paridade suite-a-suite + checklist de rollout (Step 1 da Task 7 do plano).
+   - [x] Step 1 (done): mapear as 15 suites provision/sync/verify do media-stack para testes Rust ou justificativa keep-shell — `docs/superpowers/provision-parity.md` escrito (nenhuma suíte executada nesta rodada).
+   - [x] Step 2 (done): checklist de rollout gated (publicar imagem, flip por environment, run real, teardown, conferência de produção) — `docs/superpowers/provision-rollout-checklist.md` escrito.
+   - [x] Step 3 (done): `git diff --check` limpo, commit explícito único, report em `.superpowers/sdd/provision-task7-prep/report.md` — "não verificado — aguardando liberação de CPU" (nada executado nesta rodada, nem Rust nem shell).
+   - BAN-LIST: compilar/testar/docker agora, push/merge/publish/deploy, media-stack (leitura apenas), `/opt/stacks`, imagens `hub-executor:*`, subagents.
