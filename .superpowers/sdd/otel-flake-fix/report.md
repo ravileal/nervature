@@ -119,3 +119,63 @@ docker run --rm -v "$PWD":/src -v ~/.cargo/registry:/usr/local/cargo/registry \
   -e CARGO_NET_OFFLINE=true -w /src rust:1-slim \
   cargo test --lib otel::tests -- --test-threads=2
 ```
+
+## Fix round 1 (review)
+Finding 1 Important: `wait_writer_started()` usa polling com sleep 1 ms e deadline; a descrição "espera por evento" não corresponde. Alinhar descrição/implementação e provar determinismo.
+Finding 2 Important: faltam repetição com 8 threads e asserções finais explícitas de dropped/ok/lost/early no teste.
+
+### Resolução da rodada 1 (medido)
+
+**Finding 1 — descrição divergente do helper.** `wait_writer_started()` é polling de
+condição com sleep de 1 ms e deadline de 10 s; o evento observado é o flag
+`spans_writer_active()` virar `true`, e o deadline só evita espera infinita. O docstring
+e o comentário do teste passaram a dizer isso, sem alegar "espera por evento".
+`Notify` foi descartado: exigiria mudar a assinatura de `spawn_sqlite_writer_with` e
+adicionar estado só para o teste, sem ganho de determinismo — o polling depende de
+condição + deadline, não de tempo exato.
+
+**Finding 2 — prova e asserções finais.** O teste agora fecha as contagens nos três
+estados, com o vocabulário do harness, e lê o `dropped` do writer próprio depois que o
+exporter foi para o provider (`Arc::clone(&exporter.dropped)`), mais `COUNT(*)` na tabela:
+
+- ANTES: `rows=0`, `dropped=0`.
+- DURANTE: `!spans_writer_active()`, linha enfileirada, `rows=0` → `early=0`,
+  `dropped=0` → nenhuma linha descartada.
+- DEPOIS: `rows=1` → `lost=0` e `ok=1`; `COUNT(*)=1` (nenhuma duplicata); `dropped=0`.
+
+Mutantes provam que as asserções novas pegam as duas regressões (código temporário,
+não commitado):
+
+```
+mutante A (shutdown inline + runtime current_thread):
+  FAILED  "depois: lost > 0 (shutdown não persistiu o lote pendente)"   (5.05s)
+mutante B (flush_partial_on_idle=true + 150 ms antes da asserção DURANTE):
+  FAILED  "durante: early > 0 (lote pendente já gravado antes do shutdown)"
+```
+
+Repetição com o protocolo das rodadas anteriores, agora incluindo 8 threads
+(`otel::tests`, 3 testes por execução):
+
+```
+threads=1  fails=0/20
+threads=2  fails=0/20
+threads=4  fails=0/20
+threads=8  fails=0/20        # 80 execuções, 240 testes, 0 falhas
+```
+
+Suíte focada:
+
+```
+cargo test --lib                 15 runs × 210 testes = 3150, 0 falhas
+cargo test --test otel --test spanstore --test spanstore_ingest \
+      --test spanstore_routes --test otel_configure_failure
+  28 testes, 0 falhas
+git diff --check                 limpo
+```
+
+**Drift externo no ambiente:** durante a matriz, uma rodada com `threads=4` falhou no
+*build* (`could not write output to /w/src/target/debug/build/nervature/.../out/...`), e o
+diretório `debug/build/nervature` do target compartilhado sumiu entre execuções — outro
+ator limpando `event-hub-gates-work`. Não é falha de teste: re-baseei a medição num target
+isolado (`CARGO_TARGET_DIR=/w/lane-otel-r1-target`) e a matriz completa acima saiu limpa
+nesse alvo.

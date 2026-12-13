@@ -585,7 +585,9 @@ mod tests {
         (dir, SpanStore::new(pool))
     }
 
-    /// Espera o writer escalar. Espera limitada por evento (não sincroniza por sleep).
+    /// Polling de condição com deadline: espera `spans_writer_active()` virar
+    /// `true`. Não depende de tempo exato nem sincroniza por sleep — o evento é
+    /// o flag mudar, o deadline só impede espera infinita se o task não escalar.
     async fn wait_writer_started() {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !spans_writer_active() {
@@ -600,10 +602,11 @@ mod tests {
     // Fix round 1 — I4: shutdown condicional por escalonamento perde o lote.
     //
     // Determinismo: lote parcial nunca é descarregado por ociosidade (seam de
-    // teste), a espera do writer é por evento com limite, o estado global é
-    // serializado pelo lock e o `shutdown` blocking roda fora do worker async —
-    // no worker ele segurava a thread do runtime e o writer ficava sem poll
-    // até o ack de 5s estourar, perdendo o lote.
+    // teste); a espera do writer é polling de condição com deadline (não
+    // depende de tempo exato); o estado global é serializado pelo lock; e o
+    // `shutdown` blocking roda fora do worker async — no worker ele segurava a
+    // thread do runtime e o writer ficava sem poll até o ack de 5s estourar,
+    // perdendo o lote.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guard_shutdown_flushes_even_if_writer_flag_is_false() {
         let _serial = OTEL_WRITER_TEST_LOCK.lock().await;
@@ -614,11 +617,22 @@ mod tests {
                 flush_partial_on_idle: false,
             },
         );
+        // Contador do writer próprio: lido depois que o exporter vai para o
+        // provider, para fechar a contagem no estado DEPOIS.
+        let dropped = Arc::clone(&exporter.dropped);
 
-        // ANTES: writer vivo e lote vazio.
+        // ANTES: writer vivo, lote vazio, nada descartado.
         wait_writer_started().await;
-        assert_eq!(store.by_trace_id(TRACE_ID).await.expect("leitura").len(), 0);
-        assert_eq!(exporter.dropped(), 0, "nada deveria ter sido descartado");
+        assert_eq!(
+            store.by_trace_id(TRACE_ID).await.expect("leitura").len(),
+            0,
+            "antes: DB não podia ter linha"
+        );
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "antes: dropped tinha que ser 0"
+        );
 
         // DURANTE: janela de escalonamento — writer vivo, flag ainda false.
         WRITER_ACTIVE.store(false, Ordering::Relaxed);
@@ -627,9 +641,13 @@ mod tests {
         assert_eq!(
             store.by_trace_id(TRACE_ID).await.expect("leitura").len(),
             0,
-            "lote pendente apareceu no DB antes do shutdown"
+            "durante: early > 0 (lote pendente já gravado antes do shutdown)"
         );
-        assert_eq!(exporter.dropped(), 0, "linha pendente foi descartada");
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "durante: dropped > 0 (linha pendente descartada)"
+        );
 
         let provider = SdkTracerProvider::builder()
             .with_batch_exporter(exporter)
@@ -644,11 +662,26 @@ mod tests {
             .await
             .expect("task de shutdown");
 
-        // DEPOIS: exatamente uma linha, nenhum descarte.
+        // DEPOIS: exatamente uma linha, nenhum descarte. Contagens fechadas:
+        // early=0 (nenhuma linha antes), lost=0 (a linha chegou), dropped=0,
+        // ok=1 (uma linha, uma única vez).
+        let rows_after = store.by_trace_id(TRACE_ID).await.expect("leitura").len();
+        let total_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spans")
+            .fetch_one(store.pool())
+            .await
+            .expect("contagem de spans");
         assert_eq!(
-            store.by_trace_id(TRACE_ID).await.expect("leitura").len(),
-            1,
-            "shutdown condicional descartou o lote pendente"
+            rows_after, 1,
+            "depois: lost > 0 (shutdown não persistiu o lote pendente)"
+        );
+        assert_eq!(
+            total_after, 1,
+            "depois: tabela com contagem diferente de 1 linha"
+        );
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "depois: dropped > 0 (linha contabilizada como perdida)"
         );
     }
 
