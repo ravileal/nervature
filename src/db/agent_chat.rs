@@ -207,6 +207,42 @@ impl AgentChatStore {
         Ok(result.rows_affected())
     }
 
+    /// Remove canais inteiros cuja última mensagem é anterior a `before_ts`
+    /// (RFC3339 UTC): apaga mensagens e cursores do canal, mas PRESERVA a
+    /// linha em `agent_chat_seq` — o high-water continua, então reutilizar o
+    /// nome do canal depois não reinicia os ids (invariante do proto2).
+    /// Devolve os nomes removidos, em ordem estável.
+    pub async fn delete_idle_channels(&self, before_ts: &str) -> Result<Vec<String>> {
+        let idle: Vec<String> = sqlx::query_scalar(
+            "SELECT channel FROM agent_chat_messages
+              GROUP BY channel HAVING MAX(ts) < ? ORDER BY channel",
+        )
+        .bind(before_ts)
+        .fetch_all(&self.pool)
+        .await?;
+        for channel in &idle {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .context("iniciando transação de limpeza de canal ocioso")?;
+            sqlx::query("DELETE FROM agent_chat_messages WHERE channel = ?")
+                .bind(channel)
+                .execute(&mut *tx)
+                .await
+                .context("removendo mensagens de canal ocioso")?;
+            sqlx::query("DELETE FROM agent_chat_cursors WHERE channel = ?")
+                .bind(channel)
+                .execute(&mut *tx)
+                .await
+                .context("removendo cursores de canal ocioso")?;
+            tx.commit()
+                .await
+                .context("commit da limpeza de canal ocioso")?;
+        }
+        Ok(idle)
+    }
+
     /// Mantém no máximo `max` mensagens recentes do canal; outros canais intactos.
     pub async fn delete_excess(&self, channel: &str, max: i64) -> Result<u64> {
         let max = max.max(0);
