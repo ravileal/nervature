@@ -344,8 +344,31 @@ impl opentelemetry_sdk::trace::SpanExporter for SqliteSpanExporter {
     }
 }
 
+/// Cadência do writer. `flush_partial_on_idle=false` é seam de teste: sem a
+/// descarga por ociosidade, um lote parcial fica pendente até `flush`/`shutdown`
+/// — o teste observa "pendente" sem depender de tempo. Produção usa o default.
+#[derive(Clone, Copy, Debug)]
+struct WriterConfig {
+    flush_partial_on_idle: bool,
+}
+
+impl Default for WriterConfig {
+    fn default() -> Self {
+        Self {
+            flush_partial_on_idle: true,
+        }
+    }
+}
+
 /// Cria o canal limitado e o único task que agrupa e grava lotes no SQLite.
 pub fn spawn_sqlite_writer(store: SpanStore) -> (SqliteSpanExporter, tokio::task::JoinHandle<()>) {
+    spawn_sqlite_writer_with(store, WriterConfig::default())
+}
+
+fn spawn_sqlite_writer_with(
+    store: SpanStore,
+    config: WriterConfig,
+) -> (SqliteSpanExporter, tokio::task::JoinHandle<()>) {
     let (row_tx, mut row_rx) = tokio::sync::mpsc::channel::<SpanRow>(QUEUE_CAPACITY);
     let (control_tx, control_rx) = std_mpsc::channel::<Control>();
     let dropped = Arc::new(AtomicU64::new(0));
@@ -390,7 +413,7 @@ pub fn spawn_sqlite_writer(store: SpanStore) -> (SqliteSpanExporter, tokio::task
                 }
                 Err(_) => {
                     // Tick sem chegada: descarrega lote parcial, sem esperar 256/shutdown.
-                    if !batch.is_empty() {
+                    if config.flush_partial_on_idle && !batch.is_empty() {
                         flush_batch(&store, &mut batch, &writer_dropped).await;
                     }
                 }
@@ -529,34 +552,17 @@ mod tests {
         );
     }
 
-    // Fix round 1 — I4: shutdown condicional por escalonamento perde o lote.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn guard_shutdown_flushes_even_if_writer_flag_is_false() {
-        const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
-        const SPAN: &str = "00f067aa0ba902b7";
+    /// `WRITER_ACTIVE` e os contadores globais de spans são estado de processo:
+    /// os testes deste módulo que os tocam rodam um por vez.
+    static OTEL_WRITER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let options = SqliteConnectOptions::new()
-            .filename(dir.path().join("guard.db"))
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(FLUSH_TIMEOUT);
-        let pool = SqlitePoolOptions::new().connect_lazy_with(options);
-        let store = SpanStore::new(pool.clone());
-        let (exporter, writer) = spawn_sqlite_writer(store.clone());
-        for _ in 0..200 {
-            if spans_writer_active() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        assert!(spans_writer_active(), "writer não escalou");
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const TRACE_SPAN_ID: &str = "00f067aa0ba902b7";
 
-        // Simula a janela de escalonamento: writer vivo, flag ainda false.
-        WRITER_ACTIVE.store(false, Ordering::Relaxed);
-        assert!(exporter.enqueue_row(SpanRow {
-            trace_id: TRACE.to_string(),
-            span_id: SPAN.to_string(),
+    fn span_row() -> SpanRow {
+        SpanRow {
+            trace_id: TRACE_ID.to_string(),
+            span_id: TRACE_SPAN_ID.to_string(),
             parent_span_id: None,
             name: "nervature.get_trace".to_string(),
             start_ns: 1_000,
@@ -565,8 +571,65 @@ mod tests {
             attributes_json: "{}".to_string(),
             service: SERVICE_NAME.to_string(),
             created_at: "2026-12-09T00:00:00Z".to_string(),
-        }));
-        assert_eq!(store.by_trace_id(TRACE).await.expect("leitura").len(), 0);
+        }
+    }
+
+    async fn temp_store(file: &str) -> (tempfile::TempDir, SpanStore) {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join(file))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(FLUSH_TIMEOUT);
+        let pool = SqlitePoolOptions::new().connect_lazy_with(options);
+        (dir, SpanStore::new(pool))
+    }
+
+    /// Espera o writer escalar. Espera limitada por evento (não sincroniza por sleep).
+    async fn wait_writer_started() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !spans_writer_active() {
+            assert!(
+                Instant::now() < deadline,
+                "writer não escalou dentro do limite"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    // Fix round 1 — I4: shutdown condicional por escalonamento perde o lote.
+    //
+    // Determinismo: lote parcial nunca é descarregado por ociosidade (seam de
+    // teste), a espera do writer é por evento com limite, o estado global é
+    // serializado pelo lock e o `shutdown` blocking roda fora do worker async —
+    // no worker ele segurava a thread do runtime e o writer ficava sem poll
+    // até o ack de 5s estourar, perdendo o lote.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guard_shutdown_flushes_even_if_writer_flag_is_false() {
+        let _serial = OTEL_WRITER_TEST_LOCK.lock().await;
+        let (_dir, store) = temp_store("guard.db").await;
+        let (exporter, writer) = spawn_sqlite_writer_with(
+            store.clone(),
+            WriterConfig {
+                flush_partial_on_idle: false,
+            },
+        );
+
+        // ANTES: writer vivo e lote vazio.
+        wait_writer_started().await;
+        assert_eq!(store.by_trace_id(TRACE_ID).await.expect("leitura").len(), 0);
+        assert_eq!(exporter.dropped(), 0, "nada deveria ter sido descartado");
+
+        // DURANTE: janela de escalonamento — writer vivo, flag ainda false.
+        WRITER_ACTIVE.store(false, Ordering::Relaxed);
+        assert!(!spans_writer_active(), "flag do writer voltou a true");
+        assert!(exporter.enqueue_row(span_row()), "linha recusada na fila");
+        assert_eq!(
+            store.by_trace_id(TRACE_ID).await.expect("leitura").len(),
+            0,
+            "lote pendente apareceu no DB antes do shutdown"
+        );
+        assert_eq!(exporter.dropped(), 0, "linha pendente foi descartada");
 
         let provider = SdkTracerProvider::builder()
             .with_batch_exporter(exporter)
@@ -575,10 +638,15 @@ mod tests {
             provider,
             writer: Some(writer),
         };
-        guard.shutdown();
 
+        // Shutdown blocking fora do worker: o task writer precisa continuar agendável.
+        tokio::task::spawn_blocking(move || guard.shutdown())
+            .await
+            .expect("task de shutdown");
+
+        // DEPOIS: exatamente uma linha, nenhum descarte.
         assert_eq!(
-            store.by_trace_id(TRACE).await.expect("leitura").len(),
+            store.by_trace_id(TRACE_ID).await.expect("leitura").len(),
             1,
             "shutdown condicional descartou o lote pendente"
         );
@@ -587,6 +655,7 @@ mod tests {
     // Review final: falha de DB no flush precisa alimentar o contador global.
     #[tokio::test]
     async fn flush_batch_failure_increases_global_drop_counter() {
+        let _serial = OTEL_WRITER_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tmpdir");
         let options = SqliteConnectOptions::new()
             .filename(dir.path().join("inexistente.db"))
@@ -595,18 +664,7 @@ mod tests {
         let store = SpanStore::new(pool);
         let before = crate::spanstore::spans_dropped_total();
         let local = AtomicU64::new(0);
-        let mut batch = vec![SpanRow {
-            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
-            span_id: "00f067aa0ba902b7".to_string(),
-            parent_span_id: None,
-            name: "nervature.get_trace".to_string(),
-            start_ns: 1_000,
-            duration_ns: 10_000,
-            status: "ok".to_string(),
-            attributes_json: "{}".to_string(),
-            service: SERVICE_NAME.to_string(),
-            created_at: "2026-12-09T00:00:00Z".to_string(),
-        }];
+        let mut batch = vec![span_row()];
 
         super::flush_batch(&store, &mut batch, &local).await;
 
