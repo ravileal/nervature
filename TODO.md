@@ -1168,5 +1168,5 @@ LP-1. [done] Discovery (id140): SSE /stream existe mas producao e batch pos-stag
 LP-2. [done] RED: stub com stages lentos — saida do stage aparece ao concluir cada stage no stderr (nao-TTY, sem ANSI), transicoes por stage visiveis; spinner cliclack+elapsed provado por smoke pty.
 LP-3. [done] Implementacao em follow_run: ProgressBar cliclack (so TTY && !compact) por stage corrente com nome+elapsed, stop por stage; nao-TTY mantem linhas plain atuais; output tail por stage ao concluir (redigido); --json/--detach intactos; falha mantem follow_failure_message.
 LP-4. [done] GREEN suites separadas com timeout: nrv_pipeline_run, nrv_pipeline_inputs, bin cli; smoke pty com stages lentos.
-LP-5. [in progress] Review separado read-only (executor-2) por item de aceite.
-LP-6. [pending] Merge+push na develop; sem deploy.
+LP-5. [done] Review separado read-only (executor-2) por item de aceite.
+LP-6. [done] Merge+push na develop: merge 48d1558 (--no-ff) + feat 144c59e sobre 1ff8140; suites no mergeado verdes (run 20/0, bin 52/0, inputs 22/0); sem deploy. Merge+push na develop; sem deploy.
