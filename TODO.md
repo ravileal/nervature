@@ -1236,3 +1236,11 @@ PER1. [done] Spec `docs/superpowers/specs/2026-12-13-provision-engine-runtime.md
    - [x] Fix round 1 (done): timeout do stage no `spawn_blocking` (limitação: task bloqueante não abortável, registrada no report), fase `plan` nas três ações via `default_sections`, workspace por run via `RunWorkspace::prepare` na costura; testes novos escritos — não compilados/testados nesta rodada ("não verificado — aguardando liberação de CPU"), `git diff --check` limpo, commit único de fix com paths explícitos (este commit).
    - [ ] Minor (dívida Task 7, sem código): adotar campo `action` explícito no `StageConfig` antes do rollout (`routes.rs` intocado nesta rodada).
    - BAN-LIST: compilar/testar/docker agora, `Command::new("sh")`, push/merge/deploy, media-stack, `/opt/stacks`, imagens `hub-executor:*`, subagents.
+
+# Frente provision-engine-anideck (mesma worktree/branch) — Task 6, CODAR SEM COMPILAR/TESTAR
+
+PEA1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-engine-anideck.md`.
+   - [x] Step 1 (done): testes escritos (env sem opcionais, plex recusado, sync local, verify por .env gerado) — escritos, não executados nesta rodada.
+   - [x] Step 2 (done): semântica AniDeck (checkout no run, `.env` estruturado, VPN warp, whitelist via `/proc/net/route`, compose do perfil) — escrita, não compilada/testada nesta rodada.
+   - [x] Step 3 (done): `git diff --check` limpo, commit explícito, report em `.superpowers/sdd/provision-engine-anideck/report.md` — "não verificado — aguardando liberação de CPU" (nada compilado/testado nesta rodada).
+   - BAN-LIST: compilar/testar/docker agora, shell/heredoc, push/merge/deploy, media-stack (leitura apenas), `/opt/stacks`, imagens `hub-executor:*`, subagents.

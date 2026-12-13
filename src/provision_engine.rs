@@ -1,35 +1,58 @@
-//! Builtin provision actions (Task 4): typed skeleton dispatching the
-//! closed catalog from `provision_spec` through the docker adapter.
+//! Builtin provision actions (Tasks 4+6): typed execution of the closed
+//! catalog from `provision_spec` through the docker adapter, with the
+//! AniDeck profile semantics ported from the media-stack setup.
 //!
 //! Section scaffolding runs preflight → plan → act → verify hooks with
 //! `PROGRESS n/total label` lines emitted through the existing live
-//! output sink (`destinations::command::LiveSink`, the same channel the
-//! pipeline forwarder redacts and persists). The `act` hook is a typed
-//! stub calling [`ComposeTransport`] with a compose `config` validation
-//! request; real AniDeck semantics arrive in Task 6. On any act failure a
-//! [`FailureSummary`] (section, action, project, ports, redacted tail) is
-//! persisted at `<run_root>/.provision-failure.json` before the failure
-//! propagates, so the run artifact always shows what broke.
+//! output sink (`destinations::command::LiveSink`). AniDeck MVP:
+//! `ProvisionStack` checks the AniDeck repo out inside the run root
+//! (typed `git clone` argv, never shell; an existing checkout is never
+//! touched), writes the run `.env` as structured data (ordered map,
+//! atomic tmp+rename, absent optionals omitted — never an unbound
+//! variable), defaults the VPN to warp/gluetun while preserving a
+//! supplied `.conf`, derives the Transmission whitelist from the default
+//! route without assuming an `ip` binary, and validates the profile
+//! fileset through the compose transport. `SyncStack` writes only inside
+//! the run root (production destinations refused outside the production
+//! environment). `VerifyStack` reads project/ports from the generated
+//! `.env` and probes the ingress endpoints. Plex/Jellyfin validate and
+//! plan but refuse execution with a named "profile not yet migrated"
+//! error. On act/verify failure a [`FailureSummary`] is persisted at
+//! `<run_root>/.provision-failure.json` before the failure propagates.
 //!
 //! Dispatch: a pipeline stage whose command is exactly a builtin action
-//! name (`provision_stack`, `sync_stack`, `verify_stack`) is executed by
-//! this engine; a builtin-looking but unknown name fails before any
-//! transport call; anything else is legacy and untouched. The pipelines
-//! seam owns building the context (run id, workspace, live sink,
-//! redactions) — this module owns the catalog decision and execution.
+//! name is executed by this engine; a builtin-looking but unknown name
+//! fails before any transport call; anything else is legacy and
+//! untouched. The pipelines seam owns building the context (run id,
+//! workspace, live sink, redactions) — this module owns the catalog
+//! decision, the AniDeck semantics and execution.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 
 use crate::destinations::command::LiveSink;
-use crate::docker_adapter::{ComposeRequest, ComposeTransport};
+use crate::docker_adapter::{ComposeRequest, ComposeTransport, PortAllocator};
 use crate::pipelines::redact_secrets;
 use crate::provision_spec::{is_builtin_action, BUILTIN_ACTIONS};
-use crate::run_workspace::RunWorkspace;
+use crate::run_workspace::{assert_destination_allowed, RunWorkspace};
+
+/// Default AniDeck repository (mirrors the setup's `ANIME_REPO` default).
+pub const ANIDECK_REPO_DEFAULT: &str = "https://github.com/ravileal/AniDeck.git";
+/// Checkout directory name inside the run root.
+pub const ANIDECK_DIR_NAME: &str = "anideck";
+/// Default WireGuard config path inside the run root (warp).
+pub const VPN_CONF_DEFAULT: &str = "vpn/warp.conf";
+/// Fallback Transmission RPC whitelist when no default route/LAN address
+/// can be proven (mirrors the setup's undetected-interface branch).
+pub const WHITELIST_FALLBACK: &str = "127.0.0.1,::1,172.*";
 
 /// One builtin provision action, parsed from a stage `action` name.
 /// Unknown names are already rejected by `ProvisionSpec` validation; this
@@ -135,8 +158,7 @@ impl FailureSummary {
         std::fs::create_dir_all(run_root)
             .with_context(|| format!("creating run root {}", run_root.display()))?;
         let path = run_root.join(".provision-failure.json");
-        let text = serde_json::to_string_pretty(self)
-            .context("serializing failure summary")?;
+        let text = serde_json::to_string_pretty(self).context("serializing failure summary")?;
         std::fs::write(&path, text)
             .with_context(|| format!("writing failure summary {}", path.display()))?;
         Ok(path)
@@ -151,7 +173,10 @@ pub struct ActionOutcome {
 }
 
 /// Everything a builtin execution needs. Built by the pipelines seam from
-/// the run/stage context; the engine itself reads no globals.
+/// the run/stage context; the engine itself reads no globals. Profile
+/// inputs that have no dedicated field yet (product, repo, VPN choice,
+/// sync target) travel in `env`, the same map the seam already passes.
+#[derive(Clone)]
 pub struct BuiltinCtx {
     pub run_id: i64,
     pub project_name: String,
@@ -193,6 +218,544 @@ fn emit(ctx: &BuiltinCtx, parts: &mut Vec<String>, line: String) {
     parts.push(line);
 }
 
+// ---------------------------------------------------------------------------
+// AniDeck semantics (Task 6)
+// ---------------------------------------------------------------------------
+
+/// Typed AniDeck clone seam. Implementations receive the credential env
+/// (`GIT_CONFIG_*` extraheader entries) separately from argv; the token
+/// must never appear in argv, logs or errors.
+pub trait AniDeckCloner: Send + Sync {
+    fn clone(&self, repo: &str, dest: &Path, credential_env: &BTreeMap<String, String>) -> Result<()>;
+}
+
+/// Production cloner: `git clone --depth 1 --branch main` as argv, never
+/// a shell. Credentials travel only via the `GIT_CONFIG_*` environment.
+pub struct GitAniDeckCloner;
+
+impl AniDeckCloner for GitAniDeckCloner {
+    fn clone(
+        &self,
+        repo: &str,
+        dest: &Path,
+        credential_env: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let output = std::process::Command::new("git")
+            .args(["clone", "--quiet", "--depth", "1", "--branch", "main"])
+            .arg("--")
+            .arg(repo)
+            .arg(dest)
+            .envs(credential_env.iter())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("spawning git clone of {repo} into {}", dest.display()))?;
+        if !output.status.success() {
+            bail!(
+                "git clone of {repo} into {} failed: {}",
+                dest.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Credential env for the clone: the token, when present, only as a
+/// `GIT_CONFIG_*` extraheader entry. Terminal prompts are always off so
+/// a missing credential fails fast instead of hanging a headless run.
+fn git_credential_env(ctx: &BuiltinCtx) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    if let Some(token) = ctx
+        .env
+        .get("GITHUB_TOKEN")
+        .map(|token| token.trim())
+        .filter(|token| !token.is_empty())
+    {
+        env.insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
+        env.insert("GIT_CONFIG_KEY_0".to_string(), "http.extraHeader".to_string());
+        env.insert(
+            "GIT_CONFIG_VALUE_0".to_string(),
+            format!("Authorization: Bearer {token}"),
+        );
+    }
+    env
+}
+
+/// Ensure the AniDeck checkout inside the run root. An existing checkout
+/// (`.git` present) is preserved untouched — it is a working tree, never
+/// reset. A missing checkout is cloned fresh; a non-empty directory
+/// without `.git` is a named refusal (never overwritten).
+pub fn checkout_anideck(
+    cloner: &dyn AniDeckCloner,
+    workspace: &Path,
+    repo: &str,
+    credential_env: &BTreeMap<String, String>,
+) -> Result<PathBuf> {
+    let dest = workspace.join(ANIDECK_DIR_NAME);
+    if dest.join(".git").exists() {
+        return Ok(dest);
+    }
+    if dest.exists() {
+        let empty = dest.is_dir()
+            && std::fs::read_dir(&dest)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+        if empty {
+            std::fs::remove_dir(&dest)
+                .with_context(|| format!("removing empty checkout dir {}", dest.display()))?;
+        } else {
+            bail!(
+                "anideck checkout dir {} exists, is not empty and has no .git; refusing to overwrite it",
+                dest.display()
+            );
+        }
+    }
+    std::fs::create_dir_all(workspace)
+        .with_context(|| format!("creating run workspace {}", workspace.display()))?;
+    cloner.clone(repo, &dest, credential_env)?;
+    Ok(dest)
+}
+
+/// Pure whitelist derivation from `/proc/net/route` content plus the LAN
+/// address: the `a.b.c.*` LAN prefix is included only when a default
+/// route exists and a LAN address was proven; otherwise the documented
+/// fallback applies.
+pub fn derive_whitelist(route_table: &str, lan_ip: Option<Ipv4Addr>) -> String {
+    let has_default_route = route_table.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let _iface = fields.next();
+        fields.next() == Some("00000000")
+    });
+    match (has_default_route, lan_ip) {
+        (true, Some(ip)) => {
+            let octets = ip.octets();
+            format!("127.0.0.1,::1,172.*,{}.{}.{}.*", octets[0], octets[1], octets[2])
+        }
+        _ => WHITELIST_FALLBACK.to_string(),
+    }
+}
+
+/// Whitelist for this run: explicit `WHITELIST` env override wins;
+/// otherwise derive from `/proc/net/route` and the UDP-probed LAN
+/// address (no `ip` binary assumed). Any failure degrades to the
+/// documented fallback.
+fn whitelist_for(ctx: &BuiltinCtx) -> String {
+    if let Some(override_value) = ctx
+        .env
+        .get("WHITELIST")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return override_value.to_string();
+    }
+    let route_table = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let lan_ip = UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("1.1.1.1:80")?;
+            socket.local_addr()
+        })
+        .ok()
+        .and_then(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        });
+    derive_whitelist(&route_table, lan_ip)
+}
+
+/// The AniDeck compose fileset, mirroring the setup's flavor chain for
+/// the headless AniDeck profile: base is the media-stack compose, the
+/// headless overlay parks plex/jellyfin/sonarr/seerr behind `media`
+/// profile, hub and anime overlays follow, and the gluetun VPN overlays
+/// close the chain when the VPN is enabled.
+pub fn anideck_compose_files(vpn_enabled: bool) -> Vec<PathBuf> {
+    let mut files = vec![
+        PathBuf::from("docker-compose.yml"),
+        PathBuf::from("docker-compose.headless.yml"),
+        PathBuf::from("docker-compose.hub.yml"),
+        PathBuf::from("docker-compose.anime.yml"),
+    ];
+    if vpn_enabled {
+        files.push(PathBuf::from("docker-compose.vpn-gluetun.yml"));
+        files.push(PathBuf::from("docker-compose.vpn-netns.yml"));
+    }
+    files
+}
+
+/// Resolved AniDeck execution plan (pure apart from the whitelist input).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AniDeckPlan {
+    pub project_name: String,
+    pub http_port: u16,
+    pub alt_port: u16,
+    pub compose_files: Vec<PathBuf>,
+    pub vpn_enabled: bool,
+    pub vpn_conf: String,
+    pub whitelist: String,
+    pub checkout_dir: PathBuf,
+}
+
+fn env_value<'a>(ctx: &'a BuiltinCtx, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| ctx.env.get(*key).map(|value| value.trim()).filter(|value| !value.is_empty()))
+}
+
+/// The product this execution targets: explicit env wins, the canonical
+/// manifest default is `anideck`.
+fn requested_product(ctx: &BuiltinCtx) -> String {
+    env_value(ctx, &["PRODUCT", "product", "EVENT_HUB_INPUT_PRODUCT"])
+        .unwrap_or("anideck")
+        .to_ascii_lowercase()
+}
+
+/// Only the AniDeck profile is migrated. Plex/Jellyfin validate and plan
+/// upstream, but execution refuses them here by name, before any side
+/// effect (no checkout, no `.env`, no transport).
+fn ensure_profile_migrated(ctx: &BuiltinCtx) -> Result<()> {
+    match requested_product(ctx).as_str() {
+        "anideck" => Ok(()),
+        "plex" | "jellyfin" => bail!(
+            "profile not yet migrated: {} (only anideck runs in the engine)",
+            requested_product(ctx)
+        ),
+        other => bail!("unknown product {other:?} (expected anideck, plex or jellyfin)"),
+    }
+}
+
+/// Build the AniDeck plan from the context. Ports come from the seam's
+/// allocation when present; zero ports are allocated here against the
+/// canonical preferences (80 / 32560, next-free via the allocator).
+pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> {
+    let mut allocator = PortAllocator::new();
+    let http_port = if ctx.http_port != 0 {
+        let _ = allocator.taken.insert(ctx.http_port);
+        ctx.http_port
+    } else {
+        allocator.allocate(80)?
+    };
+    let alt_port = if ctx.alt_port != 0 {
+        if ctx.alt_port == http_port {
+            bail!("http and alt ports must be distinct, both are {http_port}");
+        }
+        ctx.alt_port
+    } else {
+        allocator.allocate(32560)?
+    };
+
+    let vpn_setting = env_value(ctx, &["VPN"]).unwrap_or("gluetun").to_ascii_lowercase();
+    let vpn_enabled = match vpn_setting.as_str() {
+        "gluetun" => true,
+        "none" => false,
+        other => bail!("VPN must be gluetun or none (got {other:?})"),
+    };
+    let vpn_conf = env_value(ctx, &["VPN_CONF"])
+        .unwrap_or(VPN_CONF_DEFAULT)
+        .to_string();
+
+    let compose_files = if ctx.compose_files.is_empty() {
+        anideck_compose_files(vpn_enabled)
+    } else {
+        ctx.compose_files.clone()
+    };
+
+    Ok(AniDeckPlan {
+        project_name: ctx.project_name.clone(),
+        http_port,
+        alt_port,
+        compose_files,
+        vpn_enabled,
+        vpn_conf,
+        whitelist,
+        checkout_dir: ctx.workspace.host_root.join(ANIDECK_DIR_NAME),
+    })
+}
+
+/// Build the structured `.env` values for an AniDeck run. Optional values
+/// are omitted when absent (never written unbound); secrets are never
+/// inserted. Keys are returned in a `BTreeMap`, so rendering is ordered.
+pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMap<String, String>> {
+    let import_mode = env_value(ctx, &["ANIME_IMPORT_MODE"]).unwrap_or("copy");
+    if !matches!(import_mode, "copy" | "hardlink" | "auto") {
+        bail!("ANIME_IMPORT_MODE must be copy, hardlink or auto (got {import_mode:?})");
+    }
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut insert = |key: &str, value: String| {
+        values.insert(key.to_string(), value);
+    };
+    insert("COMPOSE_PROJECT_NAME", plan.project_name.clone());
+    insert("NGINX_HTTP_PORT", plan.http_port.to_string());
+    insert("NGINX_ALT_PORT", plan.alt_port.to_string());
+    insert("SONARR_BASE", format!("http://127.0.0.1:{}", plan.alt_port));
+    insert(
+        "TRANSMISSION_HOST",
+        env_value(ctx, &["TRANSMISSION_HOST"])
+            .map(str::to_string)
+            .unwrap_or_else(|| if plan.vpn_enabled { "vpn".to_string() } else { "transmission".to_string() }),
+    );
+    insert(
+        "TRANSMISSION_URL",
+        env_value(ctx, &["TRANSMISSION_URL"])
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if plan.vpn_enabled {
+                    "http://vpn:9091/transmission/rpc".to_string()
+                } else {
+                    "http://transmission:9091/transmission/rpc".to_string()
+                }
+            }),
+    );
+    insert("WHITELIST", plan.whitelist.clone());
+    insert("ANIME", "1".to_string());
+    insert(
+        "ANIME_IMAGE",
+        env_value(ctx, &["ANIME_IMAGE"]).unwrap_or("anideck-api:local").to_string(),
+    );
+    insert("ANIME_DIR", plan.checkout_dir.to_string_lossy().into_owned());
+    insert(
+        "ANIME_REPO",
+        env_value(ctx, &["ANIME_REPO"]).unwrap_or(ANIDECK_REPO_DEFAULT).to_string(),
+    );
+    insert(
+        "ANIME_DATA",
+        env_value(ctx, &["ANIME_DATA"]).unwrap_or("./anime-data").to_string(),
+    );
+    insert("ANIME_IMPORT_MODE", import_mode.to_string());
+    if let Some(indexers) = env_value(ctx, &["ANIME_INDEXERS"]) {
+        insert("ANIME_INDEXERS", indexers.to_string());
+    }
+    insert(
+        "COMPOSE_FILE",
+        plan.compose_files
+            .iter()
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":"),
+    );
+    insert(
+        "HUB_EXECUTOR_NETWORK",
+        format!("{}_media_net", plan.project_name),
+    );
+    insert("NAME_PREFIX", format!("{}-", plan.project_name));
+    insert(
+        "VPN",
+        if plan.vpn_enabled { "gluetun".to_string() } else { "none".to_string() },
+    );
+    insert("VPN_CONF", plan.vpn_conf.clone());
+    if let Some(media_dir) = env_value(ctx, &["MEDIA_DIR"]) {
+        insert("MEDIA_DIR", media_dir.to_string());
+    }
+    if let Some(lan_domain) = env_value(ctx, &["LAN_DOMAIN"]) {
+        insert("LAN_DOMAIN", lan_domain.to_string());
+    }
+    for key in ["PUID", "PGID", "TZ"] {
+        if let Some(value) = env_value(ctx, &[key]) {
+            insert(key, value.to_string());
+        }
+    }
+    Ok(values)
+}
+
+/// Write the run `.env` as structured data: `KEY=VALUE` lines from the
+/// ordered map, written to a tmp file and renamed into place (atomic on
+/// POSIX). Values containing newlines are refused, keys must be plain.
+pub fn write_run_env(run_root: &Path, values: &BTreeMap<String, String>) -> Result<PathBuf> {
+    let mut rendered = String::new();
+    for (key, value) in values {
+        if key.is_empty() || key.contains('=') || key.contains('\n') {
+            bail!("invalid .env key {key:?}");
+        }
+        if value.contains('\n') || value.contains('\r') {
+            bail!(".env value for {key} contains a newline");
+        }
+        rendered.push_str(&format!("{key}={value}\n"));
+    }
+    std::fs::create_dir_all(run_root)
+        .with_context(|| format!("creating run root {}", run_root.display()))?;
+    let tmp = run_root.join(".env.tmp");
+    let dest = run_root.join(".env");
+    std::fs::write(&tmp, rendered)
+        .with_context(|| format!("writing temporary env file {}", tmp.display()))?;
+    std::fs::rename(&tmp, &dest)
+        .with_context(|| format!("renaming {} into {}", tmp.display(), dest.display()))?;
+    Ok(dest)
+}
+
+/// Parse a generated `.env` back into an ordered map (comments and blank
+/// lines skipped; later keys win, matching shell sourcing order).
+pub fn read_run_env(path: &Path) -> Result<BTreeMap<String, String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading generated env file {}", path.display()))?;
+    let mut values = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+    Ok(values)
+}
+
+/// Health probe seam for `VerifyStack` (injectable in tests).
+pub trait HealthProber: Send + Sync {
+    fn healthy(&self, url: &str) -> bool;
+}
+
+/// Production prober: plain HTTP/1.0 GET over a TCP socket with timeouts,
+/// succeeding on a 200 response line. No `curl` binary assumed.
+#[derive(Debug, Clone)]
+pub struct TcpHealthProber {
+    pub timeout: Duration,
+}
+
+impl Default for TcpHealthProber {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl HealthProber for TcpHealthProber {
+    fn healthy(&self, url: &str) -> bool {
+        probe_http(url, self.timeout).unwrap_or(false)
+    }
+}
+
+fn probe_http(url: &str, timeout: Duration) -> Result<bool> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("only http:// health URLs are supported: {url}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let addr = authority
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow!("cannot resolve health endpoint {url}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let host = authority.rsplit(':').nth(1).unwrap_or(authority);
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes())?;
+    let mut response = [0u8; 256];
+    let read = stream.read(&mut response)?;
+    let text = String::from_utf8_lossy(&response[..read]);
+    Ok(text.starts_with("HTTP/") && text.contains(" 200 "))
+}
+
+/// `VerifyStack` semantics: read project/ports from the generated `.env`
+/// (never fixed defaults), probe the ingress endpoints through the
+/// injected prober, and persist a failure summary on any unhealthy
+/// endpoint. A missing/unreadable `.env` is a named error before probing.
+pub fn verify_stack_with(ctx: &BuiltinCtx, prober: &dyn HealthProber) -> Result<ActionOutcome> {
+    let env_path = ctx.workspace.host_root.join(".env");
+    if !env_path.is_file() {
+        bail!(
+            "verify_stack requires the generated .env at {} (run provision_stack first)",
+            env_path.display()
+        );
+    }
+    let values = read_run_env(&env_path)?;
+    let project = values
+        .get("COMPOSE_PROJECT_NAME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ctx.project_name.clone());
+    let parse_port = |key: &str| -> Result<u16> {
+        let raw = values
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("generated .env is missing {key}"))?;
+        raw.parse::<u16>()
+            .map_err(|_| anyhow!("generated .env {key}={raw:?} is not a port number"))
+    };
+    let http_port = parse_port("NGINX_HTTP_PORT")?;
+    let alt_port = parse_port("NGINX_ALT_PORT")?;
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut all_healthy = true;
+    for port in [http_port, alt_port] {
+        let url = format!("http://127.0.0.1:{port}/");
+        let healthy = prober.healthy(&url);
+        if !healthy {
+            all_healthy = false;
+        }
+        lines.push(format!("{} {url}", if healthy { "ok" } else { "FAIL" }));
+    }
+    let output = redact_secrets(&lines.join("\n"), &ctx.redactions);
+    if all_healthy {
+        return Ok(ActionOutcome {
+            code: Some(0),
+            output,
+            summary_path: None,
+        });
+    }
+    let summary = FailureSummary::new(
+        ctx.run_id,
+        "verify",
+        BuiltinAction::VerifyStack,
+        &project,
+        http_port,
+        alt_port,
+        &lines.join("\n"),
+        &ctx.redactions,
+    );
+    let path = summary.write_to(&ctx.workspace.host_root)?;
+    Ok(ActionOutcome {
+        code: Some(1),
+        output,
+        summary_path: Some(path),
+    })
+}
+
+/// Local sync may only write inside the run workspace. An explicit
+/// `STACK_DIR` in the env is treated as the requested target and must
+/// pass the Task 2 destination policy for a local run; anything pointing
+/// outside the workspace is refused by name.
+fn ensure_sync_destination(ctx: &BuiltinCtx) -> Result<()> {
+    let requested = env_value(ctx, &["STACK_DIR"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.workspace.host_root.clone());
+    let environment_stack_dir = env_value(ctx, &["ENVIRONMENT_STACK_DIR"]).map(str::to_string);
+    assert_destination_allowed(&requested, environment_stack_dir.as_deref())?;
+    if requested != ctx.workspace.host_root {
+        bail!(
+            "local sync target {} is outside the run workspace {}; refusing to write outside the run root",
+            requested.display(),
+            ctx.workspace.host_root.display()
+        );
+    }
+    Ok(())
+}
+
+fn persist_failure(
+    ctx: &BuiltinCtx,
+    action: BuiltinAction,
+    section: &str,
+    output: &str,
+) -> Result<PathBuf> {
+    FailureSummary::new(
+        ctx.run_id,
+        section,
+        action,
+        &ctx.project_name,
+        ctx.http_port,
+        ctx.alt_port,
+        output,
+        &ctx.redactions,
+    )
+    .write_to(&ctx.workspace.host_root)
+}
+
 /// The typed `act` stub: one compose transport call. Success continues
 /// the scaffolding; failure persists the summary and ends the action
 /// (non-zero exit as an outcome, transport error as an `Err` after the
@@ -214,17 +777,7 @@ fn run_act(
             }
             if output.exit_code != 0 {
                 let combined = parts.join("\n");
-                let summary = FailureSummary::new(
-                    ctx.run_id,
-                    section,
-                    action,
-                    &ctx.project_name,
-                    ctx.http_port,
-                    ctx.alt_port,
-                    &combined,
-                    &ctx.redactions,
-                );
-                let path = summary.write_to(&ctx.workspace.host_root)?;
+                let path = persist_failure(ctx, action, section, &combined)?;
                 return Ok(Some(ActionOutcome {
                     code: Some(output.exit_code as i32),
                     output: redact_secrets(&combined, &ctx.redactions),
@@ -236,46 +789,151 @@ fn run_act(
         Err(err) => {
             parts.push(err.to_string());
             let combined = parts.join("\n");
-            let summary = FailureSummary::new(
-                ctx.run_id,
-                section,
-                action,
-                &ctx.project_name,
-                ctx.http_port,
-                ctx.alt_port,
-                &combined,
-                &ctx.redactions,
-            );
-            summary.write_to(&ctx.workspace.host_root)?;
+            persist_failure(ctx, action, section, &combined)?;
             Err(anyhow!(redact_secrets(&err.to_string(), &ctx.redactions)))
         }
     }
 }
 
-/// Execute one builtin action through its section scaffolding.
-pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
+/// Provision act: checkout (preserved when present) → VPN dir/default →
+/// structured `.env` → compose config validation of the profile fileset.
+fn provision_act(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    parts: &mut Vec<String>,
+) -> Result<Option<ActionOutcome>> {
+    let repo = env_value(ctx, &["ANIME_REPO"])
+        .unwrap_or(ANIDECK_REPO_DEFAULT)
+        .to_string();
+    let credential_env = git_credential_env(ctx);
+    let checkout = checkout_anideck(&GitAniDeckCloner, &ctx.workspace.host_root, &repo, &credential_env)?;
+    parts.push(format!("anideck checkout ready at {}", checkout.display()));
+
+    // VPN default warp: a supplied .conf in the run is preserved untouched;
+    // when absent the generated env records the default (registration of a
+    // fresh warp identity stays the operator/script step, never prompted).
+    let vpn_dir = ctx.workspace.host_root.join("vpn");
+    std::fs::create_dir_all(&vpn_dir)
+        .with_context(|| format!("creating vpn dir {}", vpn_dir.display()))?;
+
+    let values = build_anideck_env(ctx, plan)?;
+    write_run_env(&ctx.workspace.host_root, &values)?;
+    parts.push(format!(
+        "run env written (project {}, http {}, alt {})",
+        plan.project_name, plan.http_port, plan.alt_port
+    ));
+
     let req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
         project_name: ctx.project_name.clone(),
-        files: ctx.compose_files.clone(),
+        files: plan.compose_files.clone(),
         args: vec!["config".to_string(), "--quiet".to_string()],
         env: ctx.env.clone(),
     };
+    run_act(BuiltinAction::ProvisionStack, ctx, &req, "act", parts)
+}
+
+/// Execute one builtin action through its section scaffolding.
+pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
+    // The git token, when present, joins the local redactions so no
+    // output, summary or error from this execution can leak it.
+    let mut owned_ctx;
+    let token = ctx
+        .env
+        .get("GITHUB_TOKEN")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let ctx = match &token {
+        Some(token) => {
+            owned_ctx = ctx.clone();
+            owned_ctx.redactions.push(token.clone());
+            &owned_ctx
+        }
+        None => ctx,
+    };
+
+    ensure_profile_migrated(ctx)?;
+    if action == BuiltinAction::SyncStack {
+        ensure_sync_destination(ctx)?;
+    }
+
     let sections = section_labels(action, &ctx.sections);
     let total = sections.len();
     let mut parts: Vec<String> = Vec::new();
+    let mut plan: Option<AniDeckPlan> = None;
     let mut acted = false;
     for (index, label) in sections.iter().enumerate() {
         emit(ctx, &mut parts, format!("PROGRESS {}/{total} {label}", index + 1));
-        if label == "act" && !acted {
-            acted = true;
-            if let Some(outcome) = run_act(action, ctx, &req, label, &mut parts)? {
-                return Ok(outcome);
+        match label.as_str() {
+            "plan" if action == BuiltinAction::ProvisionStack && plan.is_none() => {
+                plan = Some(plan_anideck(ctx, whitelist_for(ctx))?);
             }
+            "act" if !acted => {
+                acted = true;
+                let terminal = match action {
+                    BuiltinAction::ProvisionStack => {
+                        // Sections without a `plan` label (caller-provided) still get a
+                        // plan derived here, at the act hook.
+                        let plan_owned;
+                        let plan = match &plan {
+                            Some(plan) => plan,
+                            None => {
+                                plan_owned = plan_anideck(ctx, whitelist_for(ctx))?;
+                                &plan_owned
+                            }
+                        };
+                        match provision_act(ctx, plan, &mut parts) {
+                            Ok(terminal) => terminal,
+                            Err(err) => {
+                                parts.push(err.to_string());
+                                let combined = parts.join("\n");
+                                persist_failure(ctx, action, label, &combined)?;
+                                return Err(anyhow!(redact_secrets(
+                                    &err.to_string(),
+                                    &ctx.redactions
+                                )));
+                            }
+                        }
+                    }
+                    BuiltinAction::SyncStack | BuiltinAction::VerifyStack => {
+                        let req = ComposeRequest {
+                            workspace_host: ctx.workspace.host_root.clone(),
+                            project_name: ctx.project_name.clone(),
+                            files: ctx.compose_files.clone(),
+                            args: vec!["config".to_string(), "--quiet".to_string()],
+                            env: ctx.env.clone(),
+                        };
+                        run_act(action, ctx, &req, label, &mut parts)?
+                    }
+                };
+                if let Some(outcome) = terminal {
+                    return Ok(outcome);
+                }
+            }
+            "verify" if action == BuiltinAction::VerifyStack => {
+                let outcome = verify_stack_with(ctx, &TcpHealthProber::default())?;
+                if !outcome.output.is_empty() {
+                    parts.push(outcome.output.clone());
+                }
+                if outcome.code != Some(0) {
+                    return Ok(outcome);
+                }
+            }
+            _ => {}
         }
     }
     if !acted {
+        // Caller-provided sections without an `act` label still run the
+        // transport hook once, under the last section's name.
         let section = sections.last().map(String::as_str).unwrap_or("act");
+        let req = ComposeRequest {
+            workspace_host: ctx.workspace.host_root.clone(),
+            project_name: ctx.project_name.clone(),
+            files: ctx.compose_files.clone(),
+            args: vec!["config".to_string(), "--quiet".to_string()],
+            env: ctx.env.clone(),
+        };
         if let Some(outcome) = run_act(action, ctx, &req, section, &mut parts)? {
             return Ok(outcome);
         }
