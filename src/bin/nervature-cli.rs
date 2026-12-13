@@ -530,6 +530,7 @@ async fn pipeline_run(
     name: Option<String>,
     input_flags: Vec<String>,
     values_file: Option<String>,
+    detach: bool,
     compact: bool,
 ) -> Result<(), CliError> {
     let Some(secret) = token.map(str::trim).filter(|token| !token.is_empty()) else {
@@ -604,8 +605,176 @@ async fn pipeline_run(
             message: "protocol error: response has no run_id".to_string(),
         });
     }
-    print_json(&value, compact);
-    Ok(())
+    if detach {
+        print_json(&value, compact);
+        return Ok(());
+    }
+    // Values the user supplied as inputs must never come back in an error message.
+    let redactions: Vec<String> = inputs.values().cloned().collect();
+    follow_run(base, secret, &value, &redactions, compact).await
+}
+
+/// Polls `GET /pipeline-runs/{run_id}` until the run reaches a terminal status.
+///
+/// Progress goes to stderr (suppressed under `--json`, where stdout carries a single final
+/// object). Success prints the dispatched body plus `status`/`error`; failure is a detailed
+/// PT-BR `CliError` (exit 1); Ctrl-C detaches with the run_id instruction and exit 0.
+async fn follow_run(
+    base: &str,
+    token: &str,
+    dispatched: &serde_json::Value,
+    redactions: &[String],
+    compact: bool,
+) -> Result<(), CliError> {
+    let run_id = dispatched
+        .get("run_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or_default();
+    let poll_ms: u64 = std::env::var("NERV_PIPELINE_POLL_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .filter(|ms| *ms >= 10)
+        .unwrap_or(1000);
+    let mut last_progress = String::new();
+    loop {
+        let path = format!("/pipeline-runs/{run_id}");
+        let (status, text) = request_raw(base, &path, None, Some(token)).await?;
+        if !status.is_success() {
+            return Err(CliError {
+                code: 1,
+                message: http_error_message(status, &text, Some(token)),
+            });
+        }
+        let detail: serde_json::Value = serde_json::from_str(&text).map_err(|err| CliError {
+            code: 1,
+            message: format!("invalid JSON response: {err}"),
+        })?;
+        let run_status = detail
+            .get("run")
+            .and_then(|run| run.get("status"))
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if !compact {
+            let signature = detail
+                .get("steps")
+                .and_then(|s| s.as_array())
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .map(|step| {
+                            format!(
+                                "{}={}",
+                                step.get("name").and_then(|n| n.as_str()).unwrap_or("?"),
+                                step.get("status").and_then(|s| s.as_str()).unwrap_or("?")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            if !signature.is_empty() && signature != last_progress {
+                eprintln!("[run {run_id}] {signature}");
+                last_progress = signature;
+            }
+        }
+        match run_status.as_str() {
+            "succeeded" => {
+                let mut final_value = dispatched.clone();
+                final_value["status"] = serde_json::json!("succeeded");
+                final_value["error"] = serde_json::Value::Null;
+                if !compact {
+                    eprintln!("[run {run_id}] concluido com sucesso");
+                }
+                print_json(&final_value, compact);
+                return Ok(());
+            }
+            "failed" => {
+                return Err(CliError {
+                    code: 1,
+                    message: follow_failure_message(run_id, &detail, token, redactions),
+                });
+            }
+            _ => {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(poll_ms)) => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        eprintln!(
+                            "[run {run_id}] acompanhamento interrompido; o run continua no hub. \
+                             Consulte o estado com GET /pipeline-runs/{run_id}."
+                        );
+                        let mut final_value = dispatched.clone();
+                        final_value["status"] = serde_json::json!("detached");
+                        final_value["error"] = serde_json::Value::Null;
+                        print_json(&final_value, compact);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// PT-BR failure report from a `GET /pipeline-runs/{id}` body: what happened, where, last
+/// lines of the failed step output, and what to do. Token/secret values are redacted.
+fn follow_failure_message(
+    run_id: i64,
+    detail: &serde_json::Value,
+    token: &str,
+    redactions: &[String],
+) -> String {
+    let run_error = detail
+        .get("run")
+        .and_then(|run| run.get("error"))
+        .and_then(|e| e.as_str())
+        .unwrap_or("sem detalhe");
+    let steps = detail
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let failed_step = steps
+        .iter()
+        .find(|step| step.get("status").and_then(|s| s.as_str()) == Some("failed"))
+        .or_else(|| steps.last());
+    let mut message = format!("o que houve: o run {run_id} falhou (erro do run: {run_error})");
+    if let Some(step) = failed_step {
+        let name = step.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+        let exit_code = step
+            .get("exit_code")
+            .and_then(|c| c.as_i64())
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let step_error = step.get("error").and_then(|e| e.as_str()).unwrap_or("");
+        message.push_str(&format!(
+            "\n onde: etapa {name:?} falhou (exit_code {exit_code}; erro: {})",
+            if step_error.is_empty() {
+                "sem detalhe"
+            } else {
+                step_error
+            }
+        ));
+        let output = step.get("output").and_then(|o| o.as_str()).unwrap_or("");
+        if !output.trim().is_empty() {
+            let lines: Vec<&str> = output.lines().collect();
+            let tail = &lines[lines.len().saturating_sub(10)..];
+            message.push_str(&format!(
+                "\n saida da etapa (ultimas linhas):\n{}",
+                tail.join("\n")
+            ));
+        }
+    }
+    message.push_str("\n o que fazer: corrija a causa indicada acima e rode o comando de novo");
+    let mut redacted = message;
+    for value in redactions {
+        if !value.is_empty() {
+            redacted = redacted.replace(value.as_str(), REDACTED);
+        }
+    }
+    if !token.is_empty() {
+        redacted = redacted.replace(token, REDACTED);
+    }
+    redact_text(&redacted)
 }
 
 /// GET ou POST JSON com timeout; falha de rede/HTTP vira código 4. Token nunca entra na mensagem.
@@ -886,23 +1055,42 @@ fn plan_output(
     }
 }
 
-/// M10: mensagem de erro HTTP expõe só o campo `error`, sanitizado.
+/// HTTP error text: status + hub `error` code + `detail` when the hub sends one, sanitized,
+/// plus a PT-BR corrective action for codes the user can act on (spec 3 / id 15).
 fn http_error_message(status: reqwest::StatusCode, text: &str, token: Option<&str>) -> String {
-    let mut reason = match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(value) => value
-            .get("error")
-            .and_then(|error| error.as_str())
-            .unwrap_or("request failed")
-            .to_string(),
-        Err(_) => "non-JSON response".to_string(),
+    let (error, detail) = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => (
+            value
+                .get("error")
+                .and_then(|error| error.as_str())
+                .unwrap_or("request failed")
+                .to_string(),
+            value
+                .get("detail")
+                .and_then(|d| d.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        ),
+        Err(_) => ("non-JSON response".to_string(), String::new()),
     };
-    reason = redact_text(&reason);
+    let mut reason = format!("HTTP {status}: {error}");
+    if !detail.is_empty() && detail != error {
+        reason.push_str(&format!(" — {detail}"));
+    }
+    if error == "source_not_allowed" {
+        reason.push_str(
+            " | o que fazer: libere a fonte na allowlist nerv_sources do hub — adicione o \
+             repositorio dela em `nerv_sources.allowed` no config do hub e reaplique; ou rode \
+             num hub sem a secao nerv_sources, que aceita fontes de operadores autenticados",
+        );
+    }
+    let mut reason = redact_text(&reason);
     if let Some(secret) = token {
         if !secret.is_empty() {
             reason = reason.replace(secret, REDACTED);
         }
     }
-    format!("HTTP {status}: {reason}")
+    reason
 }
 
 fn print_json(value: &serde_json::Value, compact: bool) {
@@ -1193,6 +1381,9 @@ enum PipelineCommand {
         /// Arquivo JSON plano `{NOME: valor}` com os campos declarados
         #[arg(long, value_name = "FILE")]
         values: Option<String>,
+        /// Retorna apos disparar o run, sem acompanhar ate o fim (comportamento antigo)
+        #[arg(long, alias = "no-wait")]
+        detach: bool,
     },
 }
 
@@ -1900,6 +2091,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 name,
                 input,
                 values,
+                detach,
             } => {
                 pipeline_run(
                     &base,
@@ -1909,6 +2101,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     name,
                     input,
                     values,
+                    detach,
                     compact,
                 )
                 .await
