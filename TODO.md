@@ -1099,5 +1099,5 @@ SL-1. [done] Discovery: usages de .options em routes.rs (validate), nervature-cl
 SL-2. [done] RED: opcao objeto {value,label} parseia/valida/roundtrip, default resolve por value (label como default rejeitado), prompt devolve value, hub aceita value e rejeita label.
 SL-3. [done] Implementacao: enum SelectOption untagged (Labeled|Legacy) com value()/display_label() canonicos; DialoguerPrompter lista labels, default por value, retorna value; string intacta.
 SL-4. [done] GREEN com timeout por suite separada: pipeline_inputs_config, pipeline_inputs, nrv_pipeline_inputs, bin nervature-cli, nerv_api, nrv_pipeline_run.
-SL-5. [in progress] Review separado read-only (executor-2) por item de aceite.
-SL-6. [pending] Merge+push na develop; sem deploy. Parte media-stack (nerv.json AniDeck) e do executor-2 apos merge.
+SL-5. [done] Review separado read-only (executor-2) por item de aceite.
+SL-6. [done] Merge+push na develop: merge 05877d9 (--no-ff) + feat 1ad976e; suites separadas no mergeado verdes (config 16/0, bin 49/0, nerv_api 44/0, inputs 18/0, run 19/0, setup_manifest 8/0); sem deploy. Merge+push na develop; sem deploy. Parte media-stack (nerv.json AniDeck) e do executor-2 apos merge.
