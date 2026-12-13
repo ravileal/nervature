@@ -1118,3 +1118,11 @@ CK-2. [done] Troca contida: DialoguerPrompter -> CliclackPrompter atras da mesma
 CK-3. [done] Smoke pty final nos 4 prompts + Ctrl-C limpo (CliError, sem panic), suítes separadas com timeout (bin cli, nrv_pipeline_inputs, nrv_pipeline_run, pipeline_inputs_config, nerv_api).
 CK-4. [done] Review separado read-only (executor-2) por item de aceite.
 CK-5. [done] Merge+push na develop: merge bee64cc (--no-ff) + feat a04b540; suites separadas no mergeado verdes (bin 51/0, inputs 19/0, run 19/0, config 16/0, nerv_api 44/0); sem deploy. Merge+push na develop; sem deploy.
+# Frente bootstrap dir derivado do --db (spec 8 motor do run source-autotrust-01, branch feat/bootstrap-default, worktree ~/projects/.worktrees/nervature-bootstrap-default, base develop fa0ced9)
+
+BD-1. [done] Discovery: resolucao flag>env em main.rs:263-273 (vazio reinaria recusa em executor_bootstrap.rs:156), --db em main.rs:29-30, worker consome bootstrap_dir vazio como None (pipelines.rs:726-728), doc do arg main.rs:105-111; nenhum template do repo ensina a env na mao (grep limpo).
+BD-2. [done] RED: unit do resolver (flag>env>derivado, derivado de --db absoluto/relativo, vazio->None) + boot sem flag/env sobe logando o derivado (hoje nem loga nem deriva).
+BD-3. [done] Implementacao: resolve_bootstrap_dir canonico em executor_bootstrap.rs, boot em main.rs com INFO do caminho efetivo, doc do arg atualizada, mensagem de recusa nomeando a derivacao (teste T3 ajustado).
+BD-4. [done] GREEN com timeout por suite separada: executor_bootstrap, gateway_flags/agent_chat_binary_flags (boot), bin cli.
+BD-5. [in progress] Review separado read-only (executor-2) por item de aceite.
+BD-6. [pending] Merge+push na develop; sem deploy. Parte media-stack (compose) e do executor-2 apos merge.

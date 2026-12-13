@@ -211,6 +211,11 @@ fn t3_declared_without_bootstrap_dir_is_named_error() {
     )
     .expect_err("declarado sem diretorio deve falhar antes de qualquer stage");
     assert!(err.contains("bootstrap"), "erro sem nome: {err}");
+    // New semantics (spec 8): the refusal now names the derivation path too.
+    assert!(
+        err.contains("--db"),
+        "erro deve nomear a derivacao do --db: {err}"
+    );
     assert_eq!(
         cloner.calls.load(Ordering::SeqCst),
         0,
@@ -404,4 +409,123 @@ fn schema_executor_source_rejects_traversal_and_bad_ref_and_non_https() {
             "deveria rejeitar: {bad}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spec 8: resolucao automatica do bootstrap dir no boot (flag > env > derivado do --db).
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn bootstrap_dir_resolution_flag_env_then_derived_from_db() {
+    use nervature::executor_bootstrap::resolve_bootstrap_dir;
+    use std::path::PathBuf;
+
+    // Flag wins over env and derivation.
+    assert_eq!(
+        resolve_bootstrap_dir(
+            "/flag/dir",
+            Some("/env/dir"),
+            Path::new("/data/nervature.db")
+        ),
+        Some(PathBuf::from("/flag/dir"))
+    );
+    // Env wins over derivation.
+    assert_eq!(
+        resolve_bootstrap_dir("", Some("/env/dir"), Path::new("/data/nervature.db")),
+        Some(PathBuf::from("/env/dir"))
+    );
+    assert_eq!(
+        resolve_bootstrap_dir("  ", Some(" /env/dir "), Path::new("/data/nervature.db")),
+        Some(PathBuf::from("/env/dir"))
+    );
+    // Derived: sibling `executor-bootstrap` of the db file.
+    assert_eq!(
+        resolve_bootstrap_dir("", None, Path::new("/data/nervature.db")),
+        Some(PathBuf::from("/data/executor-bootstrap"))
+    );
+    assert_eq!(
+        resolve_bootstrap_dir(
+            "",
+            Some(""),
+            Path::new("/home/x/.local/state/nervature/nervature.db")
+        ),
+        Some(PathBuf::from(
+            "/home/x/.local/state/nervature/executor-bootstrap"
+        ))
+    );
+    assert_eq!(
+        resolve_bootstrap_dir("", None, Path::new("./event-hub.db")),
+        Some(PathBuf::from("./executor-bootstrap"))
+    );
+    assert_eq!(
+        resolve_bootstrap_dir("", None, Path::new("hub.db")),
+        Some(PathBuf::from("executor-bootstrap"))
+    );
+    // Nothing derivable: empty db path keeps the named refusal upstream.
+    assert_eq!(resolve_bootstrap_dir("", None, Path::new("")), None);
+    assert_eq!(resolve_bootstrap_dir("", None, Path::new("/")), None);
+}
+
+/// Boot sem flag/env: o hub sobe logando o bootstrap dir derivado do --db e segue vivo.
+#[test]
+fn boot_without_flag_or_env_derives_bootstrap_dir_from_db() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let root = tmpdir("boot-derived");
+    let db = root.join("nervature.db");
+    let log_path = root.join("hub.log");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind porta livre");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+
+    let log_file = std::fs::File::create(&log_path).expect("log file");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nervature"))
+        .env_remove("HUB_EXECUTOR_BOOTSTRAP_DIR")
+        .args([
+            "--db",
+            db.to_str().expect("db path"),
+            "--port",
+            &port.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file.try_clone().expect("stdout clone")))
+        .stderr(Stdio::from(log_file))
+        .current_dir(&root)
+        .spawn()
+        .expect("spawn hub");
+
+    let expected = root.join("executor-bootstrap");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut seen = String::new();
+    let alive_when_logged = loop {
+        let mut content = String::new();
+        if let Ok(mut file) = std::fs::File::open(&log_path) {
+            let _ = file.read_to_string(&mut content);
+        }
+        seen = content;
+        if seen.contains(&expected.to_string_lossy().into_owned()) {
+            break child.try_wait().expect("try_wait").is_none();
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        if child.try_wait().expect("try_wait").is_some() {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+
+    let _ = Command::new("kill")
+        .arg("-TERM")
+        .arg(child.id().to_string())
+        .status();
+    let _ = child.wait();
+
+    assert!(
+        alive_when_logged,
+        "hub nao logou o derivado (esperado {}) nem seguiu vivo; log: {seen}",
+        expected.display()
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
