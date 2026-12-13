@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nervature::db::nerv_sources::NervSource;
 use nervature::executor_bootstrap::{
-    command_resolves, ensure_executor_scripts, BootstrapOutcome, RepoCloner,
+    command_resolves, ensure_executor_scripts, is_full_sha, BootstrapOutcome, GitCloner, RepoCloner,
 };
 use nervature::routes::ExecutorSourceConfig;
 
@@ -50,16 +50,32 @@ fn fixture_repo(root: &Path) -> PathBuf {
     root.to_path_buf()
 }
 
+const RESOLVED_SHA_V1: &str = "1111111111111111111111111111111111111111";
+const RESOLVED_SHA_V2: &str = "2222222222222222222222222222222222222222";
+
 /// Cloner fake: copia a fixture para o destino como um `git clone` faria.
 struct FakeCloner {
     source: PathBuf,
     calls: AtomicUsize,
+    /// SHA que `resolve_ref` devolve para a ref mutavel; o teste avanca junto
+    /// com o conteudo da fixture para simular a branch movendo no remoto.
+    resolved_sha: std::sync::Mutex<String>,
 }
 
 impl RepoCloner for FakeCloner {
-    fn clone_repo(&self, _url: &str, _git_ref: &str, dest: &Path) -> Result<(), String> {
+    fn clone_repo(
+        &self,
+        _url: &str,
+        _git_ref: &str,
+        _resolved_sha: &str,
+        dest: &Path,
+    ) -> Result<(), String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         copy_dir(&self.source, dest).map_err(|e| e.to_string())
+    }
+
+    fn resolve_ref(&self, _url: &str, _git_ref: &str) -> Result<String, String> {
+        Ok(self.resolved_sha.lock().unwrap().clone())
     }
 }
 
@@ -79,8 +95,18 @@ fn copy_dir(src: &Path, dest: &Path) -> std::io::Result<()> {
 
 struct FailingCloner;
 impl RepoCloner for FailingCloner {
-    fn clone_repo(&self, _url: &str, _git_ref: &str, _dest: &Path) -> Result<(), String> {
+    fn clone_repo(
+        &self,
+        _url: &str,
+        _git_ref: &str,
+        _resolved_sha: &str,
+        _dest: &Path,
+    ) -> Result<(), String> {
         Err("network unreachable (fixture)".to_string())
+    }
+
+    fn resolve_ref(&self, _url: &str, _git_ref: &str) -> Result<String, String> {
+        Ok(RESOLVED_SHA_V1.to_string())
     }
 }
 
@@ -123,6 +149,7 @@ fn t1_empty_mount_resolves_nothing_and_bootstrap_resolves_all_three() {
     let cloner = FakeCloner {
         source: fixture.clone(),
         calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
     };
     let outcome = ensure_executor_scripts(
         Some(&declared()),
@@ -133,7 +160,11 @@ fn t1_empty_mount_resolves_nothing_and_bootstrap_resolves_all_three() {
     )
     .expect("bootstrap resolve a partir da fonte declarada");
 
-    let BootstrapOutcome::Scripts { scripts: scripts_dir, .. } = outcome else {
+    let BootstrapOutcome::Scripts {
+        scripts: scripts_dir,
+        ..
+    } = outcome
+    else {
         panic!("esperado Scripts{{..}}, veio outro outcome");
     };
     // GREEN: os 3 comandos resolvem para arquivos do clone.
@@ -172,6 +203,122 @@ fn t1_empty_mount_resolves_nothing_and_bootstrap_resolves_all_three() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Reescreve os stubs da fixture com um marcador de versao na primeira linha,
+/// para o teste distinguir conteudo v1/v2 pelo arquivo servido pelo clone.
+fn stamp_fixture_version(fixture: &Path, marker: &str) {
+    for cmd in COMMANDS {
+        std::fs::write(
+            fixture.join("executor/scripts").join(format!("{cmd}.sh")),
+            format!(
+                "# {marker}\n#!/bin/bash\ntouch \"{}\"\n",
+                fixture.join(format!("{cmd}.ran")).display()
+            ),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn mutable_ref_advance_serves_new_clone_not_cached_old_scripts() {
+    let root = tmpdir("mutable-advance");
+    let fixture = fixture_repo(&root.join("fixture-src"));
+    stamp_fixture_version(&fixture, "v1");
+    let bootstrap_dir = root.join("bootstrap-cache");
+    let cloner = FakeCloner {
+        source: fixture.clone(),
+        calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
+    };
+    let declared_main = declared();
+
+    // Antes: ref resolve para V1, clone serve os scripts v1.
+    let outcome1 = ensure_executor_scripts(
+        Some(&declared_main),
+        None,
+        &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+        Some(&bootstrap_dir),
+        &cloner,
+    )
+    .expect("primeira resolucao serve o clone v1");
+    let BootstrapOutcome::Scripts {
+        scripts: scripts1,
+        root: clone_root1,
+        ..
+    } = outcome1
+    else {
+        panic!("esperado Scripts{{..}}, veio outro outcome");
+    };
+    let content1 = std::fs::read_to_string(scripts1.join("pipeline-provision-stack.sh")).unwrap();
+    assert!(content1.contains("# v1"), "clonado v1 esperado: {content1}");
+    assert!(
+        !content1.contains("# v2"),
+        "v2 nao pode existir ainda: {content1}"
+    );
+    // Negativo antes do avanco: comando novo nao resolve no clone v1.
+    assert!(!command_resolves(&scripts1, "pipeline-newcmd"));
+
+    // Upstream avanca: fixture v2 ganha marcador novo + command novo, e a
+    // resolucao da ref mutavel passa ao SHA v2.
+    stamp_fixture_version(&fixture, "v2");
+    std::fs::write(
+        fixture.join("executor/scripts/pipeline-newcmd.sh"),
+        format!(
+            "# v2\n#!/bin/bash\ntouch \"{}\"\n",
+            fixture.join("pipeline-newcmd.ran").display()
+        ),
+    )
+    .unwrap();
+    *cloner.resolved_sha.lock().unwrap() = RESOLVED_SHA_V2.to_string();
+
+    let mut commands2: Vec<String> = COMMANDS.iter().map(|c| c.to_string()).collect();
+    commands2.push("pipeline-newcmd".to_string());
+    let outcome2 = ensure_executor_scripts(
+        Some(&declared_main),
+        None,
+        &commands2,
+        Some(&bootstrap_dir),
+        &cloner,
+    )
+    .expect("ref avancada deve servir o clone novo, nao o cache velho");
+    let BootstrapOutcome::Scripts {
+        scripts: scripts2,
+        root: clone_root2,
+        ..
+    } = outcome2
+    else {
+        panic!("esperado Scripts{{..}}, veio outro outcome");
+    };
+    let content2 = std::fs::read_to_string(scripts2.join("pipeline-provision-stack.sh")).unwrap();
+    assert!(
+        content2.contains("# v2"),
+        "clone novo v2 esperado: {content2}"
+    );
+    assert!(
+        !content2.contains("# v1"),
+        "script velho nao pode ser servido: {content2}"
+    );
+    assert!(
+        command_resolves(&scripts2, "pipeline-newcmd"),
+        "command novo da v2 deve resolver no clone novo"
+    );
+    assert_ne!(clone_root2, clone_root1, "avanco de SHA deve mudar o dest");
+    // O dest antigo continua intacto para uma run que ja resolveu o v1.
+    let old_content =
+        std::fs::read_to_string(clone_root1.join("executor/scripts/pipeline-provision-stack.sh"))
+            .unwrap();
+    assert!(
+        old_content.contains("# v1"),
+        "clone v1 antigo alterado: {old_content}"
+    );
+    assert_eq!(
+        cloner.calls.load(Ordering::SeqCst),
+        2,
+        "avanco da ref deve reclonar uma vez"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn t2_fallback_derives_url_and_ref_from_persisted_source() {
     let root = tmpdir("t2");
@@ -180,6 +327,7 @@ fn t2_fallback_derives_url_and_ref_from_persisted_source() {
     let cloner = FakeCloner {
         source: fixture,
         calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
     };
 
     let outcome = ensure_executor_scripts(
@@ -201,6 +349,7 @@ fn t3_declared_without_bootstrap_dir_is_named_error() {
     let cloner = FakeCloner {
         source: root.clone(),
         calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
     };
     let err = ensure_executor_scripts(
         Some(&declared()),
@@ -233,6 +382,7 @@ fn t3_clone_without_scripts_is_named_error_and_no_stage_file_appears() {
     let cloner = FakeCloner {
         source: empty_repo,
         calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
     };
 
     let err = ensure_executor_scripts(
@@ -270,6 +420,7 @@ fn t3_no_source_anywhere_keeps_legacy_behaviour() {
     let cloner = FakeCloner {
         source: root.clone(),
         calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
     };
     let outcome = ensure_executor_scripts(
         None,
@@ -293,10 +444,22 @@ struct BarrierCloner {
 }
 
 impl RepoCloner for BarrierCloner {
-    fn clone_repo(&self, _url: &str, _git_ref: &str, dest: &Path) -> Result<(), String> {
+    fn clone_repo(
+        &self,
+        _url: &str,
+        _git_ref: &str,
+        _resolved_sha: &str,
+        dest: &Path,
+    ) -> Result<(), String> {
         self.dests.lock().unwrap().push(dest.to_path_buf());
         let _ = self.barrier.wait();
         copy_dir(&self.source, dest).map_err(|e| e.to_string())
+    }
+
+    fn resolve_ref(&self, _url: &str, _git_ref: &str) -> Result<String, String> {
+        // Ambas as threads resolvem o mesmo SHA: dest unico por commit,
+        // staging continua unico por chamada (invariante do t4).
+        Ok(RESOLVED_SHA_V1.to_string())
     }
 }
 
@@ -538,6 +701,7 @@ fn bootstrap_outcome_carries_clone_root_ref_and_commit() {
     let cloner = FakeCloner {
         source: fixture,
         calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
     };
     let outcome = ensure_executor_scripts(
         Some(&declared()),
@@ -557,12 +721,286 @@ fn bootstrap_outcome_carries_clone_root_ref_and_commit() {
     else {
         panic!("esperado Scripts{{..}}");
     };
-    assert!(clone_root.is_dir(), "raiz do clone existe: {}", clone_root.display());
+    assert!(
+        clone_root.is_dir(),
+        "raiz do clone existe: {}",
+        clone_root.display()
+    );
     assert_eq!(scripts, clone_root.join("executor/scripts"));
     assert_eq!(git_ref, declared().git_ref.expect("ref declarado"));
     // O contrato do artifact do sync le `ref` como URL do clone.
     assert_eq!(url, declared().url);
     // FakeCloner nao cria .git: commit degrada p/ vazio, nunca inventa hash.
     assert_eq!(commit, "");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Impl 1 cache-fix: ref fixa por SHA completo reusa; mutavel resolve por run.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn full_sha_ref_reuses_cache_without_reclone() {
+    let root = tmpdir("full-sha-reuse");
+    let fixture = fixture_repo(&root.join("fixture-src"));
+    let bootstrap_dir = root.join("bootstrap-cache");
+    let cloner = FakeCloner {
+        source: fixture,
+        calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
+    };
+    let declared_sha = ExecutorSourceConfig {
+        url: "https://github.com/example/stack".to_string(),
+        git_ref: Some(RESOLVED_SHA_V1.to_string()),
+        scripts_path: None,
+    };
+    let commands: Vec<String> = COMMANDS.iter().map(|c| c.to_string()).collect();
+    let first = ensure_executor_scripts(
+        Some(&declared_sha),
+        None,
+        &commands,
+        Some(&bootstrap_dir),
+        &cloner,
+    )
+    .expect("primeira chamada clona por SHA");
+    let second = ensure_executor_scripts(
+        Some(&declared_sha),
+        None,
+        &commands,
+        Some(&bootstrap_dir),
+        &cloner,
+    )
+    .expect("segunda chamada reusa o dest imutavel do SHA");
+    let root_of = |outcome: &BootstrapOutcome| match outcome {
+        BootstrapOutcome::Scripts { root, .. } => root.clone(),
+        BootstrapOutcome::Legacy => panic!("esperado Scripts"),
+    };
+    assert_eq!(root_of(&first), root_of(&second), "mesmo dest por SHA");
+    assert_eq!(
+        cloner.calls.load(Ordering::SeqCst),
+        1,
+        "ref SHA fixo nao pode reclonar"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn is_full_sha_classifies_only_40hex_as_fixed() {
+    assert!(is_full_sha(RESOLVED_SHA_V1));
+    assert!(is_full_sha(&RESOLVED_SHA_V1.to_uppercase()));
+    assert!(
+        !is_full_sha(&RESOLVED_SHA_V1[..39]),
+        "39hex nao e SHA completo"
+    );
+    assert!(
+        !is_full_sha(&format!("{}g", &RESOLVED_SHA_V1[..39])),
+        "40 chars com nao-hex nao e SHA"
+    );
+    assert!(!is_full_sha("main"));
+    assert!(!is_full_sha(""));
+}
+
+#[test]
+fn git_cloner_resolve_full_sha_short_circuits_without_network() {
+    let cloner = GitCloner::default();
+    // URL invalida de proposito: se houvesse ls-remote, falharia; o atalho
+    // por SHA completo resolve localmente e normaliza p/ minusculas.
+    let resolved = cloner
+        .resolve_ref(
+            "https://invalid.invalid/repo.git",
+            &RESOLVED_SHA_V1.to_uppercase(),
+        )
+        .expect("SHA completo resolve sem rede");
+    assert_eq!(resolved, RESOLVED_SHA_V1);
+}
+
+/// Roda git (argv) esperando sucesso; devolve stdout trimmed.
+fn run_git_ok(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} falhou em {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Escreve os scripts da fixture git com o marcador da versao, commita e
+/// devolve o HEAD novo (o avanco do upstream simulado).
+fn advance_git_repo(src: &Path, marker: &str, with_newcmd: bool) -> String {
+    let scripts = src.join("executor/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    for cmd in COMMANDS {
+        std::fs::write(
+            scripts.join(format!("{cmd}.sh")),
+            format!("# {marker}\n#!/bin/sh\necho {marker}\n"),
+        )
+        .unwrap();
+    }
+    if with_newcmd {
+        std::fs::write(
+            scripts.join("pipeline-newcmd.sh"),
+            format!("# {marker}\n#!/bin/sh\necho {marker}\n"),
+        )
+        .unwrap();
+    }
+    run_git_ok(src, &["add", "-A"]);
+    run_git_ok(src, &["commit", "-q", "-m", marker]);
+    run_git_ok(src, &["rev-parse", "HEAD"])
+}
+
+/// Repo git real (branch develop) iniciado em `root/src-repo` no estado v1.
+fn build_git_repo(root: &Path) -> PathBuf {
+    let src = root.join("src-repo");
+    run_git_ok(
+        root,
+        &["init", "-q", "-b", "develop", src.to_str().unwrap()],
+    );
+    run_git_ok(&src, &["config", "user.email", "t@t"]);
+    run_git_ok(&src, &["config", "user.name", "t"]);
+    advance_git_repo(&src, "v1", false);
+    src
+}
+
+#[test]
+fn git_cloner_file_url_resolves_branch_tag_and_clones_by_sha() {
+    let root = tmpdir("gitcloner-file");
+    let src = build_git_repo(&root);
+    let sha1 = run_git_ok(&src, &["rev-parse", "HEAD"]);
+    run_git_ok(&src, &["tag", "-a", "-m", "v1 tag", "atag1", &sha1]);
+    let tag_object = run_git_ok(&src, &["rev-parse", "atag1"]);
+    assert_ne!(tag_object, sha1, "tag anotada aponta p/ objeto proprio");
+    let url = format!("file://{}", src.display());
+    let cloner = GitCloner::default();
+
+    assert_eq!(
+        cloner.resolve_ref(&url, "develop").unwrap(),
+        sha1,
+        "branch resolve p/ o HEAD atual"
+    );
+    assert_eq!(
+        cloner.resolve_ref(&url, "atag1").unwrap(),
+        sha1,
+        "tag anotada resolve p/ o commit peelado, nao o objeto da tag"
+    );
+
+    let sha2 = advance_git_repo(&src, "v2", true);
+    assert_eq!(
+        cloner.resolve_ref(&url, "develop").unwrap(),
+        sha2,
+        "branch avancada resolve p/ o SHA novo"
+    );
+
+    // Clone pela branch pos-avanco: HEAD conferido == resolvido, conteudo v2.
+    let dest2 = root.join("clone-branch");
+    cloner.clone_repo(&url, "develop", &sha2, &dest2).unwrap();
+    assert_eq!(run_git_ok(&dest2, &["rev-parse", "HEAD"]), sha2);
+    let content2 =
+        std::fs::read_to_string(dest2.join("executor/scripts/pipeline-provision-stack.sh"))
+            .unwrap();
+    assert!(
+        content2.contains("# v2"),
+        "clone da branch deve ser v2: {content2}"
+    );
+
+    // Clone por SHA ancestral (nao e tip de nada): fetch do SHA + checkout.
+    let dest1 = root.join("clone-sha1");
+    cloner.clone_repo(&url, &sha1, &sha1, &dest1).unwrap();
+    assert_eq!(run_git_ok(&dest1, &["rev-parse", "HEAD"]), sha1);
+    let content1 =
+        std::fs::read_to_string(dest1.join("executor/scripts/pipeline-provision-stack.sh"))
+            .unwrap();
+    assert!(
+        content1.contains("# v1"),
+        "clone por SHA deve ser v1: {content1}"
+    );
+    assert!(
+        !content1.contains("# v2"),
+        "clone por SHA nao pode ser v2: {content1}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_with_real_git_cloner_serves_advanced_ref() {
+    let root = tmpdir("ensure-real-git");
+    let src = build_git_repo(&root);
+    let sha1 = run_git_ok(&src, &["rev-parse", "HEAD"]);
+    let url = format!("file://{}", src.display());
+    let declared_develop = ExecutorSourceConfig {
+        url: url.clone(),
+        git_ref: Some("develop".to_string()),
+        scripts_path: None,
+    };
+    let bootstrap_dir = root.join("bootstrap-cache");
+    let cloner = GitCloner::default();
+    let commands: Vec<String> = COMMANDS.iter().map(|c| c.to_string()).collect();
+
+    let outcome1 = ensure_executor_scripts(
+        Some(&declared_develop),
+        None,
+        &commands,
+        Some(&bootstrap_dir),
+        &cloner,
+    )
+    .expect("bootstrap real resolve v1");
+    let BootstrapOutcome::Scripts {
+        scripts: scripts1,
+        root: clone_root1,
+        commit: commit1,
+        ..
+    } = outcome1
+    else {
+        panic!("esperado Scripts{{..}}");
+    };
+    assert_eq!(commit1, sha1, "outcome carrega o SHA resolvido v1");
+    let content1 = std::fs::read_to_string(scripts1.join("pipeline-provision-stack.sh")).unwrap();
+    assert!(content1.contains("# v1"), "v1 esperado: {content1}");
+    assert!(!command_resolves(&scripts1, "pipeline-newcmd"));
+
+    // Upstream avanca a develop: ensure deve servir o clone novo do SHA v2.
+    let sha2 = advance_git_repo(&src, "v2", true);
+    let mut commands2 = commands.clone();
+    commands2.push("pipeline-newcmd".to_string());
+    let outcome2 = ensure_executor_scripts(
+        Some(&declared_develop),
+        None,
+        &commands2,
+        Some(&bootstrap_dir),
+        &cloner,
+    )
+    .expect("ref avancada serve o clone novo");
+    let BootstrapOutcome::Scripts {
+        scripts: scripts2,
+        root: clone_root2,
+        commit: commit2,
+        ..
+    } = outcome2
+    else {
+        panic!("esperado Scripts{{..}}");
+    };
+    assert_eq!(commit2, sha2, "outcome carrega o SHA resolvido v2");
+    let content2 = std::fs::read_to_string(scripts2.join("pipeline-provision-stack.sh")).unwrap();
+    assert!(content2.contains("# v2"), "v2 esperado: {content2}");
+    assert!(
+        !content2.contains("# v1"),
+        "script velho nao pode ser servido: {content2}"
+    );
+    assert!(command_resolves(&scripts2, "pipeline-newcmd"));
+    assert_ne!(clone_root2, clone_root1, "dest novo por SHA");
+    let old_content =
+        std::fs::read_to_string(clone_root1.join("executor/scripts/pipeline-provision-stack.sh"))
+            .unwrap();
+    assert!(
+        old_content.contains("# v1"),
+        "dest v1 antigo deve ficar intacto"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }
