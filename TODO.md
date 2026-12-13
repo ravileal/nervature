@@ -1073,5 +1073,5 @@ SA-1. [done] Discovery read-only: call sites de allows()/None-vs-vazio com arqui
 SA-2. [done] Testes RED: hub sem secao nerv_sources aceita fonte do manifesto (hoje 400 source_not_allowed); negativos presentes desde ja: allowlist explicita sem o repo e explicita vazia seguem 400.
 SA-3. [done] Implementacao minima: distinguir nerv_sources ausente (Option None -> aceita + WARN nomeando a fonte) de presente-vazia (Some -> semantica atual). Ponto de decisao unico; sem hardcode de repo no motor.
 SA-4. [done] GREEN + suites: nerv_api, nerv_sources_config, executor_bootstrap, travessia/ref verdes; fmt/diff --check.
-SA-5. [in progress] Review separado read-only (executor-2) por item de aceite; correcoes se houver.
-SA-6. [pending] Merge+push na develop (commits convencionais, caminhos explicitos, nunca -A/merge:); sem deploy/GHCR.
+SA-5. [done] Review separado read-only (executor-2) por item de aceite; correcoes se houver.
+SA-6. [done] Merge+push na develop: merge 87133be (--no-ff) + feat cab7da3; suites no mergeado nerv_api 42/0, nerv_sources_config 20/0, executor_bootstrap 9/0, --lib 208/0; sem deploy/GHCR.
