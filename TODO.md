@@ -1090,5 +1090,5 @@ CI-1. [done] Discovery: InputField routes.rs:1081 (sem condicao), PipelineConfig
 CI-2. [done] RED: schema preserva `when` e rejeita referencia futura/self/desconhecida/malformada; FakePrompter nao pergunta segredo quando condicao nao bate, pergunta quando bate, valor fornecido nao pergunta; hub: STACK=headless sem claim aceita (hoje 400), STACK=plex sem claim segue 400.
 CI-3. [done] Implementacao: `when: Option<String>` "NAME=value" + parser canonico em routes.rs, validacao de referencia anterior, salto no CLI, required condicional no hub. Sem hardcode de dominio.
 CI-4. [done] GREEN + suites: pipeline_inputs*, nrv_pipeline_inputs, nerv_api, bin nervature-cli verdes.
-CI-5. [in progress] Review separado read-only (executor-2) por item de aceite.
-CI-6. [pending] Merge+push na develop; sem deploy. Parte media-stack (nerv.json PLEX_CLAIM) e do executor-2 apos merge.
+CI-5. [done] Review separado read-only (executor-2) por item de aceite.
+CI-6. [done] Merge+push na develop: merge 5977dd0 (--no-ff 56814e9+6533c8d sobre 4a91df2) + docs; suites no mergeado verdes (inputs 18/0, pipeline_run 19/0, bin 48/0, nerv_api 43/0, config 14/0, pipeline_inputs 12/0); sem deploy. Merge+push na develop; sem deploy. Parte media-stack (nerv.json PLEX_CLAIM) e do executor-2 apos merge.
