@@ -132,6 +132,29 @@ pub fn command_resolves(scripts_dir: &Path, command: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Canonical boot-time resolution of the bootstrap directory, in precedence order:
+/// explicit `--executor-bootstrap-dir` flag, then `HUB_EXECUTOR_BOOTSTRAP_DIR`, then
+/// derived as `<db parent>/executor-bootstrap` (e.g. `--db /data/nervature.db` ->
+/// `/data/executor-bootstrap`). Blank flag/env values count as absent. `None` only when
+/// no path is derivable (empty db path, or a db path with no file name) — the named
+/// refusal in [`ensure_executor_scripts`] stays for that case.
+pub fn resolve_bootstrap_dir(flag: &str, env: Option<&str>, db: &Path) -> Option<PathBuf> {
+    let flag = flag.trim();
+    if !flag.is_empty() {
+        return Some(PathBuf::from(flag));
+    }
+    if let Some(env) = env.map(str::trim).filter(|env| !env.is_empty()) {
+        return Some(PathBuf::from(env));
+    }
+    if db.file_name().is_none() {
+        return None;
+    }
+    match db.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(parent) => Some(parent.join("executor-bootstrap")),
+        None => Some(PathBuf::from("executor-bootstrap")),
+    }
+}
+
 /// Resolve the executor scripts source for one run and make sure it is cloned.
 ///
 /// `declared` is the manifest's `executor_source`; `persisted` is the hub's stored
@@ -153,8 +176,9 @@ pub fn ensure_executor_scripts(
         .filter(|dir| !dir.as_os_str().is_empty())
         .ok_or_else(|| {
             "executor bootstrap: pipeline declares an executor source but no bootstrap \
-             directory is configured (HUB_EXECUTOR_BOOTSTRAP_DIR); refusing to run stages \
-             without their commands"
+             directory is available (set --executor-bootstrap-dir or \
+             HUB_EXECUTOR_BOOTSTRAP_DIR, or a --db path to derive one from); refusing to \
+             run stages without their commands"
                 .to_string()
         })?;
     let ResolvedSource {

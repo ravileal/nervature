@@ -105,8 +105,9 @@ struct Args {
     /// Cache directory holding executor clones (see `executor_bootstrap`), a path that is
     /// IDENTICAL inside the hub container and on the host (shared volume wired by the
     /// deployment): the hub clones there and the daemon bind-mounts the clone's scripts
-    /// directory read-only at /scripts. Empty = no bootstrap; a pipeline declaring an
-    /// executor source then fails by name before any stage.
+    /// directory read-only at /scripts. Empty falls back to HUB_EXECUTOR_BOOTSTRAP_DIR,
+    /// then to `<parent of --db>/executor-bootstrap`; a pipeline declaring an executor
+    /// source fails by name before any stage only when nothing is derivable.
     #[arg(long, default_value = "")]
     executor_bootstrap_dir: String,
 
@@ -258,17 +259,27 @@ async fn main() -> Result<()> {
             from_flag.to_string()
         }
     };
-    // Same flag-wins-over-env convention as the scripts dir above: an old hub image
-    // ignores the unknown env var, an unknown flag would refuse the boot.
-    let executor_bootstrap_dir = {
-        let from_flag = args.executor_bootstrap_dir.trim();
-        if from_flag.is_empty() {
-            std::env::var("HUB_EXECUTOR_BOOTSTRAP_DIR")
-                .unwrap_or_default()
-                .trim()
-                .to_string()
-        } else {
-            from_flag.to_string()
+    // Resolution (single owner: `executor_bootstrap::resolve_bootstrap_dir`): explicit flag
+    // wins, then HUB_EXECUTOR_BOOTSTRAP_DIR, then derived from the --db parent directory so a
+    // clean install needs no pre-configuration. Same flag-wins-over-env convention as the
+    // scripts dir above: an old hub image ignores the unknown env var, an unknown flag would
+    // refuse the boot.
+    let executor_bootstrap_dir = match nervature::executor_bootstrap::resolve_bootstrap_dir(
+        &args.executor_bootstrap_dir,
+        std::env::var("HUB_EXECUTOR_BOOTSTRAP_DIR").ok().as_deref(),
+        std::path::Path::new(&args.db),
+    ) {
+        Some(path) => {
+            info!("executor bootstrap dir: {}", path.display());
+            path.to_string_lossy().into_owned()
+        }
+        None => {
+            warn!(
+                "executor bootstrap dir: none derivable from --db {:?}; pipelines declaring \
+                 an executor source will be refused by name",
+                args.db
+            );
+            String::new()
         }
     };
 
