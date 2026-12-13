@@ -1135,3 +1135,12 @@ TA-3. [done] Implementacao: resolve_token_from canonico (flag>env>arquivo so loo
 TA-4. [done] GREEN suites separadas com timeout: bin cli, nrv_pipeline_inputs, nrv_pipeline_run, agent_chat_* (consomem resolve_token).
 TA-5. [done] Review separado read-only (executor-2) por item de aceite.
 TA-6. [done] Merge+push na develop: merge 92e75a5 (--no-ff) + feat ab9f2f9; suites separadas no mergeado verdes (bin 52/0, inputs 22/0, run 19/0, config 16/0, nerv_api 44/0); sem deploy. Merge+push na develop; sem deploy.
+
+# Frente B progresso ao vivo no follow (spec 11 opcao (i) do run source-autotrust-01, branch feat/live-progress, worktree ~/projects/.worktrees/nervature-live-progress, base develop 6d5f74d)
+
+LP-1. [done] Discovery (id140): SSE /stream existe mas producao e batch pos-stage; decisao operador id147 = (i) granularidade-stage no CLI via polling existente, sem mexer no runner.
+LP-2. [done] RED: stub com stages lentos — saida do stage aparece ao concluir cada stage no stderr (nao-TTY, sem ANSI), transicoes por stage visiveis; spinner cliclack+elapsed provado por smoke pty.
+LP-3. [done] Implementacao em follow_run: ProgressBar cliclack (so TTY && !compact) por stage corrente com nome+elapsed, stop por stage; nao-TTY mantem linhas plain atuais; output tail por stage ao concluir (redigido); --json/--detach intactos; falha mantem follow_failure_message.
+LP-4. [done] GREEN suites separadas com timeout: nrv_pipeline_run, nrv_pipeline_inputs, bin cli; smoke pty com stages lentos.
+LP-5. [in progress] Review separado read-only (executor-2) por item de aceite.
+LP-6. [pending] Merge+push na develop; sem deploy.

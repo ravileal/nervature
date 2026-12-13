@@ -667,3 +667,27 @@ fn follow_unknown_status_is_protocol_error_not_hang() {
     );
     assert_no_token_leak(&output);
 }
+
+// 20. Stage concluido no meio do run: a saida do stage aparece no stderr ao concluir (nao-TTY, sem ANSI).
+#[test]
+fn follow_surfaces_finished_stage_output_before_run_ends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_manifest(dir.path(), MANIFEST);
+    const RUNNING_DONE: &str = r#"{"run":{"id":7,"status":"running","error":null},"steps":[{"name":"capture","status":"succeeded","output":"saida-do-stage\nultima-linha-do-stage","error":null},{"name":"sync","status":"running","output":"","error":null}]}"#;
+    const RUNNING_SYNC: &str = r#"{"run":{"id":7,"status":"running","error":null},"steps":[{"name":"capture","status":"running","output":"","error":null}]}"#;
+    let hub = sequence_hub(vec![RUNNING_SYNC, RUNNING_DONE, RUN_SUCCEEDED_JSON]);
+
+    let output = cli_in(dir.path(), &hub, &["pipeline", "run"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("capture"), "transicao do stage visivel: {err}");
+    assert!(
+        err.contains("ultima-linha-do-stage"),
+        "saida do stage ao concluir ausente: {err}"
+    );
+    assert!(
+        !err.contains("\u{1b}["),
+        "nao-TTY nao pode ter ANSI: {err:?}"
+    );
+    assert_no_token_leak(&output);
+}
