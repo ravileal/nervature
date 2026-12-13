@@ -146,3 +146,93 @@ fn follow_failure_preserves_detail_marker_and_redacts() {
         "token vazou em alguma superficie do follow"
     );
 }
+
+/// Polls com output comum (sem nenhum marcador `PROGRESS`), como os stages da
+/// pipeline `event-hub`. A porcentagem deve vir do status do stage.
+fn no_marker_bodies() -> Vec<String> {
+    vec![
+        r#"{"run_id": 7}"#.to_string(),
+        running("compilando\n"),
+        running("compilando\nmais um passo\n"),
+        succeeded("concluido\n"),
+    ]
+}
+
+#[test]
+fn follow_pipe_shows_status_fallback_and_live_lines_without_markers() {
+    let out = run_cli(no_marker_bodies(), false);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "exit={:?} stderr={stderr}", out.status.code());
+
+    // DEPOIS: stdout segue um unico objeto JSON final, sem progresso/detalhe.
+    let value: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout e um unico objeto JSON final");
+    assert_eq!(value["status"], "succeeded");
+    assert!(!stdout.contains("[1/1]"), "stdout nao pode conter progresso: {stdout}");
+    assert!(!stdout.contains("provision │"), "stdout nao pode conter detalhe: {stdout}");
+
+    // DURANTE: as linhas so existiam nos polls `running` (antes do `succeeded`).
+    assert!(
+        stderr.contains("[run 7] [1/1]"),
+        "fallback por status deve renderizar [i/n] no pipe: {stderr}"
+    );
+    assert!(
+        stderr.contains("0%"),
+        "sem marcador, done=0/total=1 deve renderizar 0%: {stderr}"
+    );
+    assert!(
+        stderr.contains("provision │ compilando"),
+        "linha nova de output ao vivo: {stderr}"
+    );
+    assert!(
+        stderr.contains("provision │ mais um passo"),
+        "linha nova do segundo poll ao vivo: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("provision │ compilando").count(),
+        1,
+        "linha ja emitida nao pode repetir (dedup): {stderr}"
+    );
+
+    // Negativas: sem marcador inventado, sem ANSI em pipe.
+    assert!(!stderr.contains("PROGRESS"), "sem marcador nao pode aparecer PROGRESS: {stderr}");
+    assert!(!stderr.contains('\u{1b}'), "pipe nao-TTY sem ANSI: {stderr:?}");
+}
+
+#[test]
+fn follow_live_lines_are_redacted_and_capped_per_poll() {
+    let mut output = String::from("token=test-token\n");
+    for i in 1..=14 {
+        output.push_str(&format!("linha {i}\n"));
+    }
+    let out = run_cli(
+        vec![r#"{"run_id": 7}"#.to_string(), running(&output), succeeded("ok\n")],
+        false,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "exit={:?} stderr={stderr}", out.status.code());
+    // Redação: nem o token da CLI nem o valor vazam em nenhuma superfície.
+    assert!(!format!("{stdout}{stderr}").contains("test-token"), "token vazou: {stderr}");
+    assert!(stderr.contains("***REDACTED***"), "linha viva redigida: {stderr}");
+    // Limite: 15 linhas completas novas -> 10 impressas + aviso do restante.
+    assert!(stderr.contains("linha 9"), "nonata linha impressa (10a inclui o token): {stderr}");
+    assert!(!stderr.contains("linha 10"), "acima do limite nao imprime: {stderr}");
+    assert!(stderr.contains("+5 linhas neste poll"), "aviso de truncamento: {stderr}");
+}
+
+#[test]
+fn follow_json_without_markers_keeps_stdout_and_stderr_clean() {
+    let out = run_cli(no_marker_bodies(), true);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "exit={:?} stderr={stderr}", out.status.code());
+    let value: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout e um unico objeto JSON final");
+    assert_eq!(value["status"], "succeeded");
+    for needle in ["[1/1]", "provision │", "PROGRESS", "0%"] {
+        assert!(!stdout.contains(needle), "--json stdout limpo ({needle}): {stdout}");
+        assert!(!stderr.contains(needle), "--json stderr limpo ({needle}): {stderr}");
+    }
+}

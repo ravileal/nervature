@@ -655,6 +655,22 @@ async fn pipeline_run(
     follow_run(base, secret, &value, &redactions, compact).await
 }
 
+/// Redação única de texto de stage: token e valores de input primeiro, depois
+/// as chaves sensíveis tratadas por `redact_text`. Toda superfície do follow
+/// usa este ponto de decisão (cauda final e linhas ao vivo).
+fn redact_stage_text(text: &str, token: &str, redactions: &[String]) -> String {
+    let mut out = text.to_string();
+    for value in redactions {
+        if !value.is_empty() {
+            out = out.replace(value.as_str(), REDACTED);
+        }
+    }
+    if !token.is_empty() {
+        out = out.replace(token, REDACTED);
+    }
+    redact_text(&out)
+}
+
 /// Last lines of a finished step's output, redacted like every other user-facing text.
 fn stage_output_tail(
     step: &serde_json::Value,
@@ -667,16 +683,12 @@ fn stage_output_tail(
     }
     let lines: Vec<&str> = output.lines().collect();
     let tail = &lines[lines.len().saturating_sub(5)..];
-    let mut text = tail.join("\n");
-    for value in redactions {
-        if !value.is_empty() {
-            text = text.replace(value.as_str(), REDACTED);
-        }
+    let redacted = redact_stage_text(&tail.join("\n"), token, redactions);
+    if redacted.trim().is_empty() {
+        None
+    } else {
+        Some(redacted)
     }
-    if !token.is_empty() {
-        text = text.replace(token, REDACTED);
-    }
-    Some(redact_text(&text))
 }
 
 /// Last `PROGRESS <n>/<total> <label>` marker of a step output (already
@@ -716,6 +728,52 @@ fn progress_percent(n: u64, total: u64) -> u64 {
     } else {
         (n.saturating_mul(100) / total).min(100)
     }
+}
+
+/// Fallback de progresso quando o stage nao emite marcadores `PROGRESS`.
+/// Retorna `(done, total, current_idx, current_name)`: `done` conta
+/// `succeeded|failed|skipped`, `current_idx` e `idx+1` do primeiro `running`,
+/// e `current_name` o nome desse stage. Sem stages, tudo e zero/vazio.
+fn stage_progress(steps: &[serde_json::Value]) -> (u64, u64, u64, String) {
+    let total = steps.len() as u64;
+    if total == 0 {
+        return (0, 0, 0, String::new());
+    }
+    let mut done = 0u64;
+    let mut current_idx = total;
+    let mut current_name = String::new();
+    let mut found_running = false;
+    for step in steps {
+        let status = step.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        if matches!(status, "succeeded" | "failed" | "skipped") {
+            done += 1;
+        }
+        if !found_running && status == "running" {
+            found_running = true;
+            let idx = step.get("idx").and_then(|v| v.as_u64()).unwrap_or(0);
+            current_idx = idx + 1;
+            current_name = step
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("?")
+                .to_string();
+        }
+    }
+    (done, total, current_idx, current_name)
+}
+
+/// So linhas completas e ainda nao emitidas de `output` (a ultima linha sem
+/// `\n` final e parcial e ignorada). Atualiza `emitted` com o total de linhas
+/// completas; se `output` encolheu, reseta o contador e devolve tudo de novo.
+fn fresh_output_lines<'a>(output: &'a str, emitted: &mut usize) -> Vec<&'a str> {
+    let complete_end = output.rfind('\n').map_or(0, |pos| pos + 1);
+    let lines: Vec<&'a str> = output[..complete_end].lines().collect();
+    if lines.len() < *emitted {
+        *emitted = 0;
+    }
+    let fresh = lines[*emitted..].to_vec();
+    *emitted = lines.len();
+    fresh
 }
 
 fn format_progress_message(label: &str, n: u64, total: u64, elapsed_secs: u64) -> String {
@@ -790,6 +848,8 @@ async fn follow_run(
     let mut progress_tracker = ProgressTracker::new();
     let mut prev_status: BTreeMap<String, String> = BTreeMap::new();
     let mut stage_started: BTreeMap<String, std::time::Instant> = BTreeMap::new();
+    // Linhas completas já emitidas por stage (tail ao vivo, dedup entre polls).
+    let mut emitted_lines: BTreeMap<String, usize> = BTreeMap::new();
     loop {
         let path = format!("/pipeline-runs/{run_id}");
         let (status, text) = request_raw(base, &path, None, Some(token)).await?;
@@ -812,27 +872,33 @@ async fn follow_run(
             .and_then(|s| s.as_str())
             .unwrap_or_default()
             .to_string();
-        if !compact && !use_spinner {
-            let signature = detail
-                .get("steps")
-                .and_then(|s| s.as_array())
-                .map(|steps| {
-                    steps
-                        .iter()
-                        .map(|step| {
-                            format!(
-                                "{}={}",
-                                step.get("name").and_then(|n| n.as_str()).unwrap_or("?"),
-                                step.get("status").and_then(|s| s.as_str()).unwrap_or("?")
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default();
-            if !signature.is_empty() && signature != last_progress {
-                eprintln!("[run {run_id}] {signature}");
-                last_progress = signature;
+        let steps = detail.get("steps").and_then(|s| s.as_array());
+        let empty_steps: Vec<serde_json::Value> = Vec::new();
+        let steps = steps.unwrap_or(&empty_steps);
+        // Marcador `PROGRESS` é a fonte prioritária; o fallback por status só
+        // entra quando nenhum stage running tem marcador neste poll.
+        let has_marker = steps.iter().any(|step| {
+            step.get("status").and_then(|s| s.as_str()) == Some("running")
+                && step
+                    .get("output")
+                    .and_then(|o| o.as_str())
+                    .is_some_and(|output| parse_progress(output).is_some())
+        });
+        if !compact && !use_spinner && !has_marker {
+            let (done, total, current_idx, current_name) = stage_progress(steps);
+            if total > 0 && !current_name.is_empty() {
+                let elapsed = stage_started
+                    .get(&current_name)
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                let signature = format!(
+                    "[{current_idx}/{total}] {current_name} · {}% · {elapsed}s",
+                    progress_percent(done, total)
+                );
+                if signature != last_progress {
+                    eprintln!("[run {run_id}] {signature}");
+                    last_progress = signature;
+                }
             }
         }
         if !compact {
@@ -891,6 +957,35 @@ async fn follow_run(
                     prev_status.insert(name, step_status);
                 }
             }
+            // Tail ao vivo: só linhas completas novas, deduplicadas entre polls,
+            // redigidas e limitadas a 10 por poll. Marcadores já têm sua própria
+            // linha de progresso, então não são repetidos como detalhe.
+            for step in steps {
+                if step.get("status").and_then(|s| s.as_str()) != Some("running") {
+                    continue;
+                }
+                let Some(name) = step.get("name").and_then(|n| n.as_str()) else {
+                    continue;
+                };
+                let Some(output) = step.get("output").and_then(|o| o.as_str()) else {
+                    continue;
+                };
+                let counter = emitted_lines.entry(name.to_string()).or_insert(0);
+                let fresh = fresh_output_lines(output, counter);
+                let fresh_count = fresh.len();
+                for line in fresh.into_iter().take(10) {
+                    if line.trim_start().starts_with("PROGRESS ") {
+                        continue;
+                    }
+                    let clean = redact_stage_text(line, token, redactions);
+                    if !clean.trim().is_empty() {
+                        eprintln!("{name} │ {clean}");
+                    }
+                }
+                if fresh_count > 10 {
+                    eprintln!("{name} │ … (+{} linhas neste poll)", fresh_count - 10);
+                }
+            }
             let mut progress_message_set = false;
             if let Some(steps) = detail.get("steps").and_then(|s| s.as_array()) {
                 for step in steps {
@@ -925,16 +1020,39 @@ async fn follow_run(
                             }
                         } else {
                             eprintln!(
-                                "[run {run_id}] PROGRESS {}/{} {}",
-                                progress.n, progress.total, label
+                                "[run {run_id}] PROGRESS {}/{} {}% {}",
+                                progress.n,
+                                progress.total,
+                                progress_percent(progress.n, progress.total),
+                                label
                             );
                         }
                     }
                 }
             }
-            if use_spinner && !progress_message_set {
-                if let (Some(active), Some(started)) = (&bar, stage_started.get(&bar_step)) {
-                    active.set_message(format!("{bar_step} · {}s", started.elapsed().as_secs()));
+            if use_spinner && !progress_message_set && !has_marker {
+                if let Some(active) = &bar {
+                    let (done, total, current_idx, current_name) = stage_progress(steps);
+                    if total > 0 {
+                        if active.length() != Some(total) {
+                            active.set_length(total);
+                        }
+                        active.set_position(done.min(total));
+                    }
+                    let stage = if current_name.is_empty() {
+                        bar_step.as_str()
+                    } else {
+                        current_name.as_str()
+                    };
+                    let idx = if current_idx == 0 { done } else { current_idx };
+                    let elapsed = stage_started
+                        .get(stage)
+                        .map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0);
+                    active.set_message(format!(
+                        "[{idx}/{total}] {stage} · {}% · {elapsed}s",
+                        progress_percent(done, total)
+                    ));
                 }
             }
         }
@@ -3867,6 +3985,59 @@ mod tests {
         assert!(parse_progress("PROGRESS 3/0 rotulo\n").is_none(), "total zero nao e marcador valido");
         assert!(parse_progress("PROGRESS 3/17\n").is_none(), "sem rotulo nao renderiza");
         assert!(parse_progress("prefixo PROGRESS 3/17 rotulo\n").is_none(), "marcador so vale no inicio da linha");
+    }
+
+    #[test]
+    fn stage_progress_derives_done_total_and_current_from_statuses() {
+        // ANTES: quatro stages, nenhum marcador `PROGRESS` envolvido.
+        let steps = vec![
+            serde_json::json!({"idx": 0, "name": "checkout", "status": "succeeded"}),
+            serde_json::json!({"idx": 1, "name": "gates", "status": "running"}),
+            serde_json::json!({"idx": 2, "name": "build", "status": "skipped"}),
+            serde_json::json!({"idx": 3, "name": "restart", "status": "queued"}),
+        ];
+        // DURANTE: done=2 (succeeded+skipped), total=4, atual=idx+1=2, nome=gates.
+        let (done, total, current_idx, current_name) = stage_progress(&steps);
+        assert_eq!(
+            (done, total, current_idx, current_name.as_str()),
+            (2, 4, 2, "gates")
+        );
+        // Negativas: queued nao entra em done; indice e 1-based; nome e o do running.
+        assert_ne!(done, 3, "queued nao pode contar como done");
+        assert_ne!(current_idx, 1, "current_idx e idx+1, nao o idx 0-based");
+        assert_ne!(current_name, "restart", "nome atual e o running, nao o queued");
+        // DEPOIS: sem stages nao ha progresso nenhum.
+        let empty: Vec<serde_json::Value> = Vec::new();
+        let (d, t, i, n) = stage_progress(&empty);
+        assert!((d, t, i) == (0, 0, 0) && n.is_empty(), "total 0 nao inventa indice/nome");
+    }
+
+    #[test]
+    fn fresh_output_lines_emits_only_new_complete_lines() {
+        // ANTES: a linha final incompleta nao pode ser emitida.
+        let mut emitted = 0usize;
+        let fresh = fresh_output_lines("a\nb\npartial", &mut emitted);
+        assert_eq!(fresh, vec!["a", "b"]);
+        assert_eq!(emitted, 2);
+        assert!(!fresh.contains(&"partial"), "linha incompleta nao sai");
+
+        // DURANTE: so a linha realmente nova aparece; as antigas nao repetem.
+        let fresh = fresh_output_lines("a\nb\nc\npartial", &mut emitted);
+        assert_eq!(fresh, vec!["c"]);
+        assert_eq!(emitted, 3);
+        assert!(
+            !fresh.contains(&"a") && !fresh.contains(&"b"),
+            "nao reemite linhas ja vistas"
+        );
+
+        // DEPOIS: output encolheu -> contador reseta e so as linhas completas atuais voltam.
+        let fresh = fresh_output_lines("a\n", &mut emitted);
+        assert_eq!(fresh, vec!["a"]);
+        assert_eq!(emitted, 1);
+        assert!(
+            !fresh.contains(&"b") && !fresh.contains(&"c"),
+            "linhas antigas nao voltam apos shrink"
+        );
     }
 
     #[test]
