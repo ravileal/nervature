@@ -224,8 +224,41 @@ impl Prompter for FakePrompter {
     }
 }
 
-/// Answers one declared field through the injected prompter.
+/// Default-value token resolved by the CLI (never by the hub or the prompter impls) to the
+/// process working directory at resolution time.
+const CWD_DEFAULT_TOKEN: &str = "$cwd";
+
+/// Pure core of the token resolution: `$cwd` becomes `cwd`; any other default passes through.
+fn resolve_default_with_cwd(default: Option<&str>, cwd: &std::path::Path) -> Option<String> {
+    match default {
+        Some(CWD_DEFAULT_TOKEN) => Some(cwd.to_string_lossy().into_owned()),
+        Some(other) => Some(other.to_string()),
+        None => None,
+    }
+}
+
+/// The effective default of `field` with `$cwd` resolved against the process cwd.
+fn effective_default(field: &InputField) -> Result<Option<String>, CliError> {
+    match field.default.as_deref() {
+        Some(CWD_DEFAULT_TOKEN) => {
+            let cwd = std::env::current_dir().map_err(|err| {
+                config_error(format!(
+                    "cannot resolve $cwd default for {:?}: {err}",
+                    field.name
+                ))
+            })?;
+            Ok(resolve_default_with_cwd(field.default.as_deref(), &cwd))
+        }
+        other => Ok(other.map(|s| s.to_string())),
+    }
+}
+
+/// Answers one declared field through the injected prompter, with the effective default
+/// (token resolved) — every prompter impl therefore stays token-agnostic.
 fn prompt_input(field: &InputField, prompter: &mut dyn Prompter) -> Result<String, CliError> {
+    let mut effective = field.clone();
+    effective.default = effective_default(field)?;
+    let field = &effective;
     match field.kind {
         InputKind::Text => prompter.text(field),
         InputKind::Select => prompter.select(field),
@@ -301,8 +334,8 @@ fn resolve_pipeline_inputs(
         let value = match supplied {
             Some(value) => value,
             None if tty => prompt_input(field, prompter)?,
-            None => match field.default.as_deref() {
-                Some(default) => default.to_string(),
+            None => match effective_default(field)? {
+                Some(default) => default,
                 None if field.required => {
                     return Err(config_error(format!(
                         "input {:?} is required; pass --input {}=<value>, --values <file> or set NERVATURE_INPUT_{} (no TTY to prompt)",
@@ -3395,5 +3428,63 @@ mod tests {
 
         assert_eq!(resolved["STACK"], "headless");
         assert_eq!(prompter.asked, ["STACK"]);
+    }
+
+    #[test]
+    fn cwd_token_resolves_only_the_exact_token() {
+        let cwd = std::path::Path::new("/x/y");
+        assert_eq!(
+            resolve_default_with_cwd(Some("$cwd"), cwd).as_deref(),
+            Some("/x/y")
+        );
+        assert_eq!(
+            resolve_default_with_cwd(Some("/fixed"), cwd).as_deref(),
+            Some("/fixed")
+        );
+        assert_eq!(
+            resolve_default_with_cwd(Some("$cwd2"), cwd).as_deref(),
+            Some("$cwd2")
+        );
+        assert_eq!(resolve_default_with_cwd(None, cwd), None);
+    }
+
+    /// Prompter stub that records the effective default it was shown.
+    struct CapturePrompter {
+        seen_default: Option<Option<String>>,
+    }
+
+    impl Prompter for CapturePrompter {
+        fn text(&mut self, field: &InputField) -> Result<String, CliError> {
+            self.seen_default = Some(field.default.clone());
+            Ok(field.default.clone().unwrap_or_default())
+        }
+        fn select(&mut self, _field: &InputField) -> Result<String, CliError> {
+            Err(config_error("unused".to_string()))
+        }
+        fn confirm(&mut self, _field: &InputField) -> Result<bool, CliError> {
+            Err(config_error("unused".to_string()))
+        }
+        fn secret(&mut self, _field: &InputField) -> Result<String, CliError> {
+            Err(config_error("unused".to_string()))
+        }
+    }
+
+    #[test]
+    fn prompt_input_shows_resolved_cwd_default_to_the_prompter() {
+        let field: InputField = serde_json::from_value(serde_json::json!({
+            "name": "DIR", "label": "Directory", "kind": "text", "required": true, "default": "$cwd"
+        }))
+        .expect("field parses");
+        let mut prompter = CapturePrompter { seen_default: None };
+
+        let answered = prompt_input(&field, &mut prompter).expect("prompt resolve");
+
+        let cwd = std::env::current_dir()
+            .expect("cwd")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(prompter.seen_default, Some(Some(cwd.clone())));
+        assert_eq!(answered, cwd);
+        assert_ne!(answered, "$cwd");
     }
 }
