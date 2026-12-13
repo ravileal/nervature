@@ -93,29 +93,53 @@ fn prepare_isolates_each_run_and_never_writes_the_source() {
 }
 
 #[test]
-fn prepare_rejects_non_empty_destination_and_allows_empty_one() {
+fn prepare_reuses_same_run_root_and_refuses_unmarked_non_empty() {
     let source = tempfile::tempdir().unwrap();
     let base = tempfile::tempdir().unwrap();
     source_tree(source.path());
 
     let first = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7").unwrap();
+    fs::write(first.host_root.join(".env"), "NGINX_HTTP_PORT=80\n").unwrap();
     fs::write(first.host_root.join("sentinel.txt"), "keep me\n").unwrap();
 
-    // Forbidden transition: reusing a populated run root is an error, and
-    // the existing content survives untouched (positive + negative).
-    let err = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("media-stack-7"), "error names the run root: {err}");
+    // Idempotent per run: stages/retries of run 7 re-prepare the same root
+    // without copying over it — artifacts are preserved, not refused.
+    let again = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7").unwrap();
+    assert_eq!(again.host_root, first.host_root);
+    assert_eq!(
+        fs::read_to_string(first.host_root.join(".env")).unwrap(),
+        "NGINX_HTTP_PORT=80\n"
+    );
     assert_eq!(
         fs::read_to_string(first.host_root.join("sentinel.txt")).unwrap(),
         "keep me\n"
     );
 
-    // An existing but empty destination is the one allowed reuse.
-    let empty = base.path().join("runs/media-stack-9");
+    // Marker divergente = erro: outro run sobre o mesmo project_name não
+    // pode reusar a raiz alheia.
+    let err = RunWorkspace::prepare(source.path(), base.path(), 8, "media-stack-7")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("media-stack-7"), "error names the run root: {err}");
+
+    // Run diferente com project_name próprio continua isolado.
+    let other = RunWorkspace::prepare(source.path(), base.path(), 8, "media-stack-8").unwrap();
+    assert_ne!(other.host_root, first.host_root);
+    assert!(!other.host_root.join(".env").exists());
+
+    // Destino não-vazio SEM marcador continua recusado (não é um workspace).
+    let unmarked = base.path().join("runs/media-stack-9");
+    fs::create_dir_all(&unmarked).unwrap();
+    fs::write(unmarked.join("foreign.txt"), "not a workspace\n").unwrap();
+    let err = RunWorkspace::prepare(source.path(), base.path(), 9, "media-stack-9")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("media-stack-9"), "error names the run root: {err}");
+
+    // An existing but empty destination is allowed fresh preparation.
+    let empty = base.path().join("runs/media-stack-10");
     fs::create_dir_all(&empty).unwrap();
-    let ok = RunWorkspace::prepare(source.path(), base.path(), 9, "media-stack-9").unwrap();
+    let ok = RunWorkspace::prepare(source.path(), base.path(), 10, "media-stack-10").unwrap();
     assert!(ok.host_root.join("executor/scripts/setup.sh").exists());
 }
 

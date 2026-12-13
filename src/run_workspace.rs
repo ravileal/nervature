@@ -29,6 +29,12 @@ pub const CONTAINER_ROOT: &str = "/work";
 /// `stack_dir`; never a default and never a user input.
 pub const PRODUCTION_STACK_DIR: &str = "/opt/stacks/anime2";
 
+/// Marker written into every prepared workspace root, recording which
+/// run/project owns it. Re-preparing the same run+project reuses the
+/// root (idempotent across stages and retries of one run); a divergent
+/// marker, or a non-empty root without one, is refused.
+pub const RUN_WORKSPACE_MARKER: &str = ".run-workspace.json";
+
 /// Isolated-run project name: `media-stack-<run_id>`.
 pub fn local_project_name(run_id: i64) -> String {
     format!("media-stack-{run_id}")
@@ -72,16 +78,18 @@ pub enum PathKind {
 
 impl RunWorkspace {
     /// Copy the immutable source tree into `base_dir/runs/<project_name>`
-    /// and return the typed workspace. The destination must be absent or
-    /// an empty directory; an existing non-empty destination is an error
-    /// (a run root is never silently reused). `run_id` is part of the
-    /// interface for symmetry with [`project_name_for`]; the caller has
-    /// already folded it into `project_name`. The source tree is only
-    /// read, never written.
+    /// and return the typed workspace. Idempotent per run: a root already
+    /// prepared for the same `run_id`+`project_name` (proven by the
+    /// [`RUN_WORKSPACE_MARKER`] written at preparation) is reused as-is,
+    /// preserving `.env` and artifacts between stages and retries of the
+    /// same run. A divergent marker, or a non-empty destination with no
+    /// marker, is an error. The caller folds `run_id` into `project_name`
+    /// via [`project_name_for`]; both are recorded in the marker. The
+    /// source tree is only read, never written.
     pub fn prepare(
         source_root: &Path,
         base_dir: &Path,
-        _run_id: i64,
+        run_id: i64,
         project_name: &str,
     ) -> Result<Self> {
         validate_project_name(project_name)?;
@@ -93,20 +101,61 @@ impl RunWorkspace {
             if !host_root.is_dir() {
                 bail!("run workspace {} exists and is not a directory", host_root.display());
             }
+            let marker = host_root.join(RUN_WORKSPACE_MARKER);
+            if marker.is_file() {
+                let (marked_run, marked_project) = read_workspace_marker(&marker)?;
+                if marked_run == run_id && marked_project == project_name {
+                    return Ok(Self {
+                        host_root,
+                        container_root: PathBuf::from(CONTAINER_ROOT),
+                        project_name: project_name.to_string(),
+                    });
+                }
+                bail!(
+                    "run workspace {} is owned by run {marked_run} project {marked_project:?}; refusing to reuse it for run {run_id} project {project_name:?}",
+                    host_root.display()
+                );
+            }
             if std::fs::read_dir(&host_root)?.next().is_some() {
                 bail!(
-                    "run workspace {} already exists and is not empty; refusing to reuse it",
+                    "run workspace {} already exists, is not empty and carries no {RUN_WORKSPACE_MARKER} marker; refusing to reuse it",
                     host_root.display()
                 );
             }
         }
         copy_tree(source_root, source_root, &host_root)?;
+        write_workspace_marker(&host_root, run_id, project_name)?;
         Ok(Self {
             host_root,
             container_root: PathBuf::from(CONTAINER_ROOT),
             project_name: project_name.to_string(),
         })
     }
+}
+
+fn write_workspace_marker(host_root: &Path, run_id: i64, project_name: &str) -> Result<()> {
+    let marker = host_root.join(RUN_WORKSPACE_MARKER);
+    let text = serde_json::json!({"run_id": run_id, "project_name": project_name}).to_string();
+    std::fs::write(&marker, format!("{text}\n"))
+        .with_context(|| format!("writing run workspace marker {}", marker.display()))
+}
+
+fn read_workspace_marker(marker: &Path) -> Result<(i64, String)> {
+    let text = std::fs::read_to_string(marker)
+        .with_context(|| format!("reading run workspace marker {}", marker.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text).with_context(|| {
+        format!("run workspace marker {} is not valid JSON; refusing to reuse the workspace", marker.display())
+    })?;
+    let run_id = value
+        .get("run_id")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| anyhow::anyhow!("run workspace marker {} has no run_id; refusing to reuse the workspace", marker.display()))?;
+    let project_name = value
+        .get("project_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("run workspace marker {} has no project_name; refusing to reuse the workspace", marker.display()))?;
+    Ok((run_id, project_name))
 }
 
 fn validate_project_name(project_name: &str) -> Result<()> {

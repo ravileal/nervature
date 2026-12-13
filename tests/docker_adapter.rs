@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
-    build_sibling_config, host_port_free, ComposeOutput, ComposeRequest, ComposeTransport,
-    DockerComposeTransport, PortAllocator, DOCKER_SOCKET,
+    build_sibling_config, collect_host_ports, container_publishes_port, host_port_free,
+    ComposeOutput, ComposeRequest, ComposeTransport, DockerComposeTransport, PortAllocator,
+    DOCKER_SOCKET,
 };
 
 /// A definitely-free ephemeral port (probe-verified before use).
@@ -198,6 +199,50 @@ fn sibling_builder_rejects_container_paths_before_docker() {
     bad_file.files = vec![PathBuf::from("/work/docker-compose.yml")];
     assert!(build_sibling_config(&bad_file, Path::new(DOCKER_SOCKET)).is_err());
     assert!(transport.run_compose(&bad_file).is_err());
+}
+
+#[test]
+fn allocate_skips_docker_published_ports() {
+    let preferred = free_port();
+    let preferred = if host_port_free(preferred + 1) {
+        preferred
+    } else {
+        free_port()
+    };
+    let mut allocator = PortAllocator::new();
+    // The daemon says another stack already published our preference (and
+    // the next one): allocation must skip both even though the local
+    // probe in this namespace would call them free.
+    let published = BTreeSet::from([preferred, preferred + 1]);
+    assert_eq!(
+        allocator.allocate_with_published(preferred, &published).unwrap(),
+        preferred + 2
+    );
+    assert!(allocator.taken.contains(&(preferred + 2)));
+}
+
+#[test]
+fn collect_host_ports_parses_bindings() {
+    let collected = collect_host_ports([
+        Some("8080"),
+        None,
+        Some("not-a-port"),
+        Some(" 32560 "),
+        Some("8080"),
+    ]);
+    assert_eq!(collected, BTreeSet::from([8080, 32560]));
+}
+
+#[test]
+fn container_publishes_port_matches_project_running_and_port() {
+    let names = vec!["/media-stack-7-nginx-1".to_string()];
+    // Positive: right project, running, published port matches.
+    assert!(container_publishes_port(&names, "media-stack-7", true, &[8080], 8080));
+    // Negative: wrong port, stopped container, other project, no names.
+    assert!(!container_publishes_port(&names, "media-stack-7", true, &[8080], 9090));
+    assert!(!container_publishes_port(&names, "media-stack-7", false, &[8080], 8080));
+    assert!(!container_publishes_port(&names, "anime2", true, &[8080], 8080));
+    assert!(!container_publishes_port(&[], "media-stack-7", true, &[8080], 8080));
 }
 
 #[test]

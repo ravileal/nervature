@@ -1017,12 +1017,16 @@ async fn attempt_stage(
             redactions.to_vec(),
             live_rx,
         ));
-        // Provision-engine seam: a stage whose command is exactly a builtin
-        // action name runs in the engine (sync transport on a blocking
-        // thread, PROGRESS flowing through the same live sink); an unknown
-        // builtin-looking name fails before any spawn; anything else keeps
-        // the legacy execution below untouched.
-        let result = match crate::provision_engine::builtin_action_for_command(&stage.command) {
+        // Provision-engine seam: a stage declaring a builtin `action` (or,
+        // for compatibility, whose command is exactly a builtin action
+        // name) runs in the engine (sync transport on a blocking thread,
+        // PROGRESS flowing through the same live sink); an unknown builtin
+        // name fails before any spawn; anything else keeps the legacy
+        // execution below untouched.
+        let result = match crate::provision_engine::builtin_action_for_stage(
+            stage.action.as_deref(),
+            &stage.command,
+        ) {
             Ok(Some(action)) => {
                 let source_root = writable_override
                     .map(std::path::PathBuf::from)
@@ -1048,13 +1052,19 @@ async fn attempt_stage(
                                     .unwrap_or_else(|| source_root.clone())
                             }
                         };
-                        let mut ports = crate::docker_adapter::PortAllocator::new();
-                        match (ports.allocate(80), ports.allocate(32560)) {
-                            (Ok(http_port), Ok(alt_port)) => {
-                                let project_name =
-                                    crate::run_workspace::project_name_for(None, run.id);
+                        match crate::provision_engine::load_seam_plan(
+                            &source_root,
+                            environment_name,
+                            run.id,
+                            inputs,
+                        ) {
+                            Ok(seam_plan) => {
+                                let project_name = seam_plan.project_name.clone();
                                 let project_for_error = project_name.clone();
                                 let run_id = run.id;
+                                let http_preference = seam_plan.http_preference;
+                                let alt_preference = seam_plan.alt_preference;
+                                let teardown = seam_plan.teardown.clone();
                                 let transport: std::sync::Arc<
                                     dyn crate::docker_adapter::ComposeTransport,
                                 > = std::sync::Arc::new(
@@ -1062,55 +1072,94 @@ async fn attempt_stage(
                                         ctx.config.socket.clone(),
                                     ),
                                 );
+                                let socket_path = ctx.config.socket.clone();
                                 let live = Some(live_tx.clone());
                                 let builtin_redactions = redactions.to_vec();
-                                let builtin_env = env_overrides.clone();
+                                // Same environment the legacy stage would see (stage_env:
+                                // EVENT_HUB_INPUT_* already mounted, inputs last), overlaid
+                                // with the manifest-resolved canonical values.
+                                let mut builtin_env: std::collections::BTreeMap<String, String> =
+                                    env.iter().cloned().collect();
+                                builtin_env.insert(
+                                    "MEDIA_DIR".to_string(),
+                                    seam_plan.media_dir.to_string_lossy().into_owned(),
+                                );
+                                builtin_env.insert(
+                                    "PRODUCT".to_string(),
+                                    seam_plan.product.as_str().to_string(),
+                                );
+                                if let Some(lan_domain) = &seam_plan.lan_domain {
+                                    builtin_env
+                                        .insert("LAN_DOMAIN".to_string(), lan_domain.clone());
+                                }
                                 let sections =
                                     crate::provision_engine::default_sections(action);
                                 // The stage timeout wraps the whole blocking unit (workspace
-                                // prepare + execute). Limitation: a blocking task cannot be
+                                // prepare + port allocation + execute) via the engine's named
+                                // timeout helper. Limitation: a blocking task cannot be
                                 // aborted — on timeout we stop waiting and report the stage
                                 // error while the detached thread runs on in the background.
-                                let joined = tokio::time::timeout(
+                                let joined = crate::provision_engine::run_timed_blocking(
+                                    action,
+                                    &project_for_error,
                                     timeout,
-                                    tokio::task::spawn_blocking(
-                                        move || -> Result<crate::provision_engine::ActionOutcome> {
-                                            let workspace =
-                                                crate::run_workspace::RunWorkspace::prepare(
-                                                    &source_root,
-                                                    &base_dir,
-                                                    run_id,
-                                                    &project_name,
-                                                )
-                                                .with_context(|| {
-                                                    format!(
-                                                        "preparing run workspace for project {project_name}"
-                                                    )
-                                                })?;
-                                            let builtin_ctx =
-                                                crate::provision_engine::BuiltinCtx {
-                                                    run_id,
-                                                    workspace,
-                                                    project_name,
-                                                    transport,
-                                                    live,
-                                                    redactions: builtin_redactions,
-                                                    http_port,
-                                                    alt_port,
-                                                    sections,
-                                                    compose_files: Vec::new(),
-                                                    env: builtin_env,
-                                                };
-                                            crate::provision_engine::execute_builtin(
-                                                action,
-                                                &builtin_ctx,
+                                    move || -> Result<crate::provision_engine::ActionOutcome> {
+                                        use crate::docker_adapter::PublishedPortSource as _;
+                                        let workspace =
+                                            crate::run_workspace::RunWorkspace::prepare(
+                                                &source_root,
+                                                &base_dir,
+                                                run_id,
+                                                &project_name,
                                             )
-                                        },
-                                    ),
+                                            .with_context(|| {
+                                                format!(
+                                                    "preparing run workspace for project {project_name}"
+                                                )
+                                            })?;
+                                        let published_ports =
+                                            crate::docker_adapter::DockerPublishedPorts::new(
+                                                socket_path.clone(),
+                                            )
+                                            .published_ports()
+                                            .unwrap_or_default();
+                                        let mut ports =
+                                            crate::docker_adapter::PortAllocator::with_taken(
+                                                published_ports.clone(),
+                                            );
+                                        let http_port = ports.allocate(http_preference)?;
+                                        let alt_port = ports.allocate(alt_preference)?;
+                                        let builtin_ctx =
+                                            crate::provision_engine::BuiltinCtx {
+                                                run_id,
+                                                workspace,
+                                                project_name,
+                                                transport,
+                                                live,
+                                                redactions: builtin_redactions,
+                                                http_port,
+                                                alt_port,
+                                                sections,
+                                                compose_files: Vec::new(),
+                                                env: builtin_env,
+                                                published_ports,
+                                                stack_inspector: Some(std::sync::Arc::new(
+                                                    crate::docker_adapter::DockerStackInspector::new(
+                                                        socket_path,
+                                                    ),
+                                                )),
+                                                cloner: None,
+                                                teardown,
+                                            };
+                                        crate::provision_engine::execute_builtin(
+                                            action,
+                                            &builtin_ctx,
+                                        )
+                                    },
                                 )
                                 .await;
                                 match joined {
-                                    Ok(Ok(Ok(outcome))) => command::ExecRun {
+                                    Ok(outcome) => command::ExecRun {
                                         code: outcome.code,
                                         stdout: outcome.output.clone(),
                                         stderr: String::new(),
@@ -1119,37 +1168,16 @@ async fn attempt_stage(
                                         error: None,
                                         ms: 0,
                                     },
-                                    Ok(Ok(Err(err))) => command::ExecRun {
+                                    Err(err) => command::ExecRun {
                                         detail: redact_secrets(&err.to_string(), redactions),
                                         error: Some(redact_secrets(&err.to_string(), redactions)),
                                         ..Default::default()
                                     },
-                                    Ok(Err(err)) => command::ExecRun {
-                                        detail: format!("builtin provision task failed: {err}"),
-                                        error: Some(format!(
-                                            "builtin provision task failed: {err}"
-                                        )),
-                                        ..Default::default()
-                                    },
-                                    Err(_) => command::ExecRun {
-                                        detail: format!(
-                                            "builtin action {} for project {project_for_error} timed out after {}ms",
-                                            action.as_str(),
-                                            timeout.as_millis()
-                                        ),
-                                        error: Some(format!(
-                                            "builtin action {} for project {project_for_error} timed out after {}ms",
-                                            action.as_str(),
-                                            timeout.as_millis()
-                                        )),
-                                        timed_out: true,
-                                        ..Default::default()
-                                    },
                                 }
                             }
-                            (Err(err), _) | (_, Err(err)) => command::ExecRun {
-                                detail: format!("builtin port allocation failed: {err}"),
-                                error: Some(format!("builtin port allocation failed: {err}")),
+                            Err(err) => command::ExecRun {
+                                detail: format!("builtin seam plan failed: {err}"),
+                                error: Some(format!("builtin seam plan failed: {err}")),
                                 ..Default::default()
                             },
                         }

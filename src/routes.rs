@@ -1262,7 +1262,14 @@ impl PipelineConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StageConfig {
     pub name: String,
+    /// Legacy executor command name. Exactly one of `command`/`action`
+    /// must be declared (enforced in `EventsConfig` stage validation).
+    #[serde(default)]
     pub command: String,
+    /// Builtin provision-engine action (e.g. `provision_stack`). Takes
+    /// dispatch precedence over `command` when declared.
+    #[serde(default)]
+    pub action: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -1778,11 +1785,43 @@ impl EventsConfig {
                         pipeline.slug, name
                     ));
                 }
-                if !comando_valido(&stage.command) {
-                    return Err(format!(
-                        "pipeline '{}' stage '{}': command invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
-                        pipeline.slug, name
-                    ));
+                // Exactly one execution declaration per stage: a legacy
+                // `command` or a builtin `action`, never both, never neither.
+                let declared_command = stage.command.trim();
+                let declared_action = stage
+                    .action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|action| !action.is_empty());
+                match (declared_command.is_empty(), declared_action) {
+                    (false, Some(_)) => {
+                        return Err(format!(
+                            "pipeline '{}' stage '{}': declares both `command` and `action` (declare exactly one)",
+                            pipeline.slug, name
+                        ));
+                    }
+                    (true, None) => {
+                        return Err(format!(
+                            "pipeline '{}' stage '{}': declares neither `command` nor `action` (declare exactly one)",
+                            pipeline.slug, name
+                        ));
+                    }
+                    (false, None) => {
+                        if !comando_valido(declared_command) {
+                            return Err(format!(
+                                "pipeline '{}' stage '{}': command invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
+                                pipeline.slug, name
+                            ));
+                        }
+                    }
+                    (true, Some(action)) => {
+                        if !comando_valido(action) {
+                            return Err(format!(
+                                "pipeline '{}' stage '{}': action invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
+                                pipeline.slug, name
+                            ));
+                        }
+                    }
                 }
                 if let Some(data_dir) = stage.data_dir.as_deref() {
                     if !data_dir_valido(data_dir) {
@@ -1954,6 +1993,7 @@ mod tests {
             stages: vec![StageConfig {
                 name: "s1".to_string(),
                 command: "true".to_string(),
+                action: None,
                 timeout_ms: None,
                 docker: false,
                 env: Vec::new(),
@@ -1971,6 +2011,62 @@ mod tests {
         });
         let error = c.validate().expect_err("deveria recusar");
         assert!(error.contains("data_dir"), "mensagem: {error}");
+    }
+
+    fn config_with_one_stage(command: &str, action: Option<&str>) -> EventsConfig {
+        let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        c.pipelines.push(PipelineConfig {
+            slug: "pipe".to_string(),
+            name: "Pipe".to_string(),
+            description: None,
+            stages: vec![StageConfig {
+                name: "s1".to_string(),
+                command: command.to_string(),
+                action: action.map(str::to_string),
+                timeout_ms: None,
+                docker: false,
+                env: Vec::new(),
+                outputs: Vec::new(),
+                max_attempts: None,
+                backoff_ms: None,
+                depends_on: Vec::new(),
+                manual: false,
+                when: BTreeMap::new(),
+                data_dir: None,
+            }],
+            environments: BTreeMap::new(),
+            inputs: Vec::new(),
+            executor_source: None,
+        });
+        c
+    }
+
+    #[test]
+    fn validar_aceita_stage_so_com_action_e_so_com_command() {
+        // Builtin-only stage (the media manifest shape) loads and validates.
+        let only_action = config_with_one_stage("", Some("provision_stack"));
+        assert!(only_action.validate().is_ok(), "{:?}", only_action.validate().err());
+        // Legacy command-only stage keeps validating untouched.
+        let only_command = config_with_one_stage("pipeline-provision-stack", None);
+        assert!(only_command.validate().is_ok(), "{:?}", only_command.validate().err());
+    }
+
+    #[test]
+    fn validar_recusa_stage_com_command_e_action_ou_com_nenhum() {
+        let both = config_with_one_stage("true", Some("provision_stack"));
+        let err = both.validate().expect_err("both must be refused");
+        assert!(err.contains("both `command` and `action`"), "mensagem: {err}");
+
+        let neither = config_with_one_stage("", None);
+        let err = neither.validate().expect_err("neither must be refused");
+        assert!(err.contains("neither `command` nor `action`"), "mensagem: {err}");
+
+        // Blank action counts as undeclared: command-only still passes,
+        // blank-everything still refuses as neither.
+        let blank_action = config_with_one_stage("true", Some("   "));
+        assert!(blank_action.validate().is_ok(), "{:?}", blank_action.validate().err());
+        let blank_both = config_with_one_stage("", Some(""));
+        assert!(blank_both.validate().is_err());
     }
 
     #[test]

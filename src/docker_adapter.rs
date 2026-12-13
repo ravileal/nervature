@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
 use bollard::container::{
-    Config, CreateContainerOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions,
-    WaitContainerOptions,
+    Config, CreateContainerOptions, ListContainersOptions, LogsOptions, RemoveContainerOptions,
+    StartContainerOptions, WaitContainerOptions,
 };
 use bollard::errors::Error as DockerError;
 use bollard::models::{HostConfig, Mount, MountTypeEnum};
@@ -57,12 +57,28 @@ impl PortAllocator {
     /// taken, else the next higher free port below 65535. Errors when no
     /// port remains (exhaustion is a named failure, never a wrap-around).
     pub fn allocate(&mut self, preferred: u16) -> Result<u16> {
+        self.allocate_with_published(preferred, &BTreeSet::new())
+    }
+
+    /// Like [`Self::allocate`], but also skips every port in `published`
+    /// (host ports already published by other stacks, as reported by the
+    /// Docker daemon). The hub may run in a container whose own network
+    /// namespace cannot see those bindings, so the daemon is the second
+    /// source of truth next to the local bind probe.
+    pub fn allocate_with_published(
+        &mut self,
+        preferred: u16,
+        published: &BTreeSet<u16>,
+    ) -> Result<u16> {
         if preferred == 0 {
             bail!("port preference must be positive");
         }
         let mut candidate = preferred;
         while candidate < 65535 {
-            if !self.taken.contains(&candidate) && host_port_free(candidate) {
+            if !self.taken.contains(&candidate)
+                && !published.contains(&candidate)
+                && host_port_free(candidate)
+            {
                 self.taken.insert(candidate);
                 return Ok(candidate);
             }
@@ -70,6 +86,190 @@ impl PortAllocator {
         }
         bail!("no free port at or above {preferred} below 65535 (exhausted)")
     }
+}
+
+/// Extract numeric host ports from Docker binding records (`None` and
+/// unparseable entries are skipped).
+pub fn collect_host_ports<'a>(host_ports: impl IntoIterator<Item = Option<&'a str>>) -> BTreeSet<u16> {
+    host_ports
+        .into_iter()
+        .filter_map(|raw| raw.and_then(|raw| raw.trim().parse::<u16>().ok()))
+        .collect()
+}
+
+/// Pure matcher for stack inspection: a container belongs to the project
+/// when one of its names is `/<project>-…` (compose naming), is running,
+/// and publishes the given host port.
+pub fn container_publishes_port(
+    names: &[String],
+    project: &str,
+    running: bool,
+    host_ports: &[u16],
+    port: u16,
+) -> bool {
+    if !running {
+        return false;
+    }
+    let prefix = format!("/{project}-");
+    let belongs = names
+        .iter()
+        .any(|name| name == &format!("/{project}") || name.starts_with(&prefix));
+    belongs && host_ports.contains(&port)
+}
+
+/// Source of host ports already published by any stack on this Docker
+/// host. Injectable so allocation tests never need a daemon.
+pub trait PublishedPortSource: Send + Sync {
+    fn published_ports(&self) -> Result<BTreeSet<u16>>;
+}
+
+/// Real source: lists every container through bollard and collects the
+/// host ports of its published bindings.
+#[derive(Debug, Clone)]
+pub struct DockerPublishedPorts {
+    pub socket: PathBuf,
+}
+
+impl DockerPublishedPorts {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn with_default_socket() -> Self {
+        Self::new(PathBuf::from(DOCKER_SOCKET))
+    }
+}
+
+impl PublishedPortSource for DockerPublishedPorts {
+    fn published_ports(&self) -> Result<BTreeSet<u16>> {
+        let socket = self.socket.clone();
+        block_on_in_thread(move || async move {
+            let containers = list_all_containers(&socket).await?;
+            let mut raw: Vec<Option<&str>> = Vec::new();
+            let mut owned: Vec<String> = Vec::new();
+            for container in &containers {
+                if let Some(ports) = container
+                    .network_settings
+                    .as_ref()
+                    .and_then(|settings| settings.ports.as_ref())
+                {
+                    for bindings in ports.values() {
+                        for binding in bindings {
+                            if let Some(host_port) = &binding.host_port {
+                                owned.push(host_port.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            raw.extend(owned.iter().map(|value| Some(value.as_str())));
+            Ok(collect_host_ports(raw))
+        })
+    }
+}
+
+/// Inspect a real stack through Docker: is the project's container with
+/// the given published host port running?
+pub trait StackInspector: Send + Sync {
+    fn port_running(&self, project: &str, host_port: u16) -> bool;
+}
+
+/// Real inspector over bollard: lists containers and matches name,
+/// running state and published bindings via [`container_publishes_port`].
+#[derive(Debug, Clone)]
+pub struct DockerStackInspector {
+    pub socket: PathBuf,
+}
+
+impl DockerStackInspector {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn with_default_socket() -> Self {
+        Self::new(PathBuf::from(DOCKER_SOCKET))
+    }
+}
+
+impl StackInspector for DockerStackInspector {
+    fn port_running(&self, project: &str, host_port: u16) -> bool {
+        let socket = self.socket.clone();
+        let project = project.to_string();
+        let matched = block_on_in_thread(move || async move {
+            let containers = list_all_containers(&socket).await?;
+            for container in &containers {
+                let names = container.names.clone().unwrap_or_default();
+                let running = container.state.as_deref() == Some("running")
+                    || container
+                        .status
+                        .as_deref()
+                        .is_some_and(|status| status.starts_with("Up"));
+                let mut owned: Vec<String> = Vec::new();
+                if let Some(ports) = container
+                    .network_settings
+                    .as_ref()
+                    .and_then(|settings| settings.ports.as_ref())
+                {
+                    for bindings in ports.values() {
+                        for binding in bindings {
+                            if let Some(host_port) = &binding.host_port {
+                                owned.push(host_port.clone());
+                            }
+                        }
+                    }
+                }
+                let raw: Vec<Option<&str>> =
+                    owned.iter().map(|value| Some(value.as_str())).collect();
+                let host_ports: Vec<u16> = collect_host_ports(raw).into_iter().collect();
+                if container_publishes_port(&names, &project, running, &host_ports, host_port) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        });
+        matched.unwrap_or(false)
+    }
+}
+
+async fn list_all_containers(
+    socket: &Path,
+) -> Result<Vec<bollard::models::ContainerSummary>> {
+    let socket_str = socket
+        .to_str()
+        .ok_or_else(|| anyhow!("docker socket path is not valid UTF-8: {}", socket.display()))?;
+    let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
+        .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
+    docker
+        .list_containers(Some(ListContainersOptions::<String> {
+            all: true,
+            ..Default::default()
+        }))
+        .await
+        .map_err(|err| anyhow!("cannot list containers: {err}"))
+}
+
+/// Run a bollard future on a dedicated thread with its own runtime (the
+/// sync trait surface blocks their callers; a nested `block_on` on the
+/// caller's runtime would panic).
+fn block_on_in_thread<T, Fut>(make_future: impl FnOnce() -> Fut) -> Result<T>
+where
+    Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| anyhow!("cannot build docker runtime: {err}"))?;
+        runtime.block_on(make_future())
+    });
+    handle
+        .join()
+        .map_err(|_| anyhow!("docker inspection thread panicked"))?
 }
 
 /// Probe whether a host port can be bound right now.

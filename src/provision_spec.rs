@@ -443,8 +443,13 @@ impl ProvisionSpec {
             }
         }
         if let Some(scope) = &self.execution.teardown.scope {
-            if scope.trim() != "per-run" {
-                bail!("execution teardown scope must be per-run, got {scope:?}");
+            // `per-run`: teardown at the end of a successful builtin flow.
+            // `containers_only`: additionally drain the project containers
+            // when the flow fails.
+            if !matches!(scope.trim(), "per-run" | "containers_only") {
+                bail!(
+                    "execution teardown scope must be per-run or containers_only, got {scope:?}"
+                );
             }
         }
 

@@ -219,3 +219,98 @@ liberada.
 ## Fix round 2 (re-review) — finding em aberto
 
 1. Important: symlink — `canonicalize` falhando é ignorado e a função ainda retorna o link (`src/run_workspace.rs:181-190`); sem resolução comprovada deve falhar fechado. Demais findings endereçados.
+
+## Whole-branch review (reviewer fresco, somente leitura — sem compilar/testar)
+
+### Critical
+1. `nerv.json` declara `action`, mas `StageConfig` exige `command` (`routes.rs`): pipeline falha ao carregar. Adotar campo `action` explícito (dívida da Task 7 antecipada) com compatibilidade por nome em `command`.
+2. Inputs do run descartados na costura: `stage_env` monta `EVENT_HUB_INPUT_*`, mas o `BuiltinCtx` recebe `env_overrides`; `STACK=plex`/`MEDIA_DIR` não chegam ao motor.
+3. Workspace: `prepare` por tentativa recusa raiz não vazia — sync/retry do mesmo run inviáveis. `prepare` deve ser idempotente para o mesmo run/projeto (marcador), distinto entre runs.
+4. Primeiro run não sobe o stack: `ProvisionStack` só `config --quiet` (sem `up -d`); `SyncStack` só valida; `.env` sem `DOWNLOAD_DIR` garantido e `MEDIA_DIR` condicional.
+
+### Important
+5. Portas/healthcheck no namespace errado (hub em container sonda a si mesmo, não o host): alocador deve considerar portas publicadas via Docker e verify deve checar o stack real (containers do projeto/porta publicada), não `127.0.0.1` do hub.
+6. Costura ignora environment selecionado e preferências do manifesto: sempre `project_name_for(None, run_id)` e portas 80/32560 fixas.
+7. Token Git com escopo global no clone (`http.extraHeader` sem host): limitar ao host/repo esperado.
+8. `teardown.enabled` declarado e não executado: executar down do projeto ao fim (sucesso conforme manifesto; falha conforme política containers_only).
+
+### Testes faltantes
+Plano somente leitura, timeout com task rodando, falha de clone propagada ao summary no fluxo completo, falha de sync exercitada, retry do mesmo run.
+
+## Whole-branch fix (executor — somente escrita, sem compilar/testar)
+
+**Não verificado — aguardando liberação de CPU.** Nada compilado/testado
+nesta rodada; única verificação executada: `git diff --check`. Owners
+expandidos só para `src/routes.rs` (+ literais `action: None` em
+`src/mesh.rs`, indispensáveis para compilar com o campo novo);
+`src/api.rs` inspecionado e **não** tocado (sem template de stage lá).
+
+Correções **escritas**, uma por finding:
+
+1. **Campo `action`:** `StageConfig` ganhou `action: Option<String>`
+   (serde default) e `command` virou default `""`; a validação de stages
+   exige exatamente um dos dois (ambos/nenhum = erro nomeado em inglês do
+   arquivo, com testes em `routes.rs` para os três estados + fallback
+   legado). Dispatch em `builtin_action_for_stage`: `action` explícito
+   vence (desconhecido = erro nomeado, nunca legado silencioso), nome
+   exato em `command` segue como compatibilidade.
+2. **Inputs ao motor:** a costura monta `BuiltinCtx.env` do mesmo
+   `stage_env` do legado (`EVENT_HUB_INPUT_*` montados, inputs por
+   último) sobreposto pelos valores resolvidos do manifesto
+   (`MEDIA_DIR`, `PRODUCT`, `LAN_DOMAIN`) — não mais só `env_overrides`.
+   `STACK` (nome legado) resolve para o produto no plano da costura e no
+   `requested_product` do engine. Testes: `STACK=plex` bate no gate;
+   `MEDIA_DIR` de input consta do `.env` gerado.
+3. **Workspace idempotente:** `prepare` grava `.run-workspace.json`
+   (run_id+project_name); re-preparar o mesmo run/projeto reusa a raiz
+   preservando `.env`/artefatos (stages e retries do mesmo run), marcador
+   divergente ou destino não-vazio sem marcador continuam recusados.
+   Testes atualizados/novos cobrem os três casos.
+4. **Primeiro run sobe:** `act` do `ProvisionStack` roda `config --quiet`
+   e depois `up -d` pelo transporte; `.env` sempre grava `MEDIA_DIR`
+   resolvido e `DOWNLOAD_DIR=<media>/downloads` (fallback do engine:
+   `<run_root>/media` quando o chamador não fornece nenhum). `SyncStack`
+   valida `.env`/chaves geradas, grava `.provision-synced.json` e valida
+   o fileset gerado; destino de produção segue recusado (sync para
+   produção nomeadamente pendente do rollout gated). Testes: sequência
+   config→up capturada; ambas as chaves presentes sem input opcional.
+5. **Namespace Docker:** `PortAllocator::allocate_with_published` soma as
+   portas publicadas segundo o daemon (`DockerPublishedPorts` via
+   bollard, trait injetável) às sondagens locais — a costura busca as
+   publicadas dentro do bloco bloqueante e o plano as semeia no
+   alocador. `VerifyStack` com inspector injeta-do usa
+   `verify_stack_with_inspector` (container do projeto running com a
+   porta publicada alocada, via bollard); prober TCP segue como fallback
+   e para testes. Fakes dos dois lados testados (alocador, extração de
+   bindings, matcher puro, verify via inspector fake).
+6. **Environment/manifesto na costura:** `load_seam_plan`/
+   `resolve_seam_plan` leem o `provision.yaml` da raiz do clone e resolvem
+   projeto (`project_name_for` com o environment selecionado do run),
+   preferências de porta do manifesto e teardown — substituindo
+   `None` + 80/32560 fixos. Teste: environment com nome próprio e prefs
+   18080/18090 respeitados; sem environment, nome local + prefs do manifesto.
+7. **Token com escopo:** extraheader só para `github.com`, na chave
+   `http.<scheme>://github.com.extraheader`; host diverso clona sem
+   credencial (decisão registrada; o token continua nas redações locais).
+   Testes: github https/scp recebem a chave escopada, host estranho não
+   recebe nada.
+8. **Teardown executado:** `execute_builtin` envolve o fluxo interno e,
+   conforme `execution.teardown` (campo novo no contexto via seam),
+   roda `down --remove-orphans`: sucesso quando `enabled`; falha só com
+   escopo `containers_only` (validade do escopo aceita no parser). O
+   resultado entra no output (sucesso) ou em `warn` (erro) sem mascarar
+   o erro primário. Testes: verify verde via inspector dispara down;
+   falha com `containers_only` dispara down e preserva o erro primário.
+   **Gaps de teste do review, escritos:** plano read-only não escreve
+   nada; timeout com task rodando (`run_timed_blocking` nomeando
+   ação/projeto); falha de clone no fluxo completo persiste summary;
+   falha de sync exercitada persiste summary; retry/idempotência do
+   mesmo run (item 3).
+
+Continua **não verificado**: compilação de tudo (incl. literais com o
+campo novo fora dos arquivos tocados — varredura por leitura achou só
+`routes.rs`/`mesh.rs`/`pipelines.rs` via serde) e execução dos testes
+novos e preexistentes. Comandos pendentes quando a CPU for liberada:
+`cargo test --test provision_spec --test run_workspace --test
+docker_adapter --test provision_engine`, `cargo test --lib` (routes/
+pipelines/mesh) e suíte completa do manager.
