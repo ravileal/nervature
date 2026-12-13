@@ -707,3 +707,159 @@ async fn revision_without_mdns_keeps_the_legacy_apply_order() {
         .expect("second revision");
     assert_eq!(second["status"], "rejected");
 }
+
+#[tokio::test]
+async fn disabled_block_authored_locally_is_absence_and_never_withdraws() {
+    let (pool, _dir) = pool_temporario().await;
+    let identity = seed_identity(&pool).await;
+    let state = base_state(pool.clone(), mesh_cfg());
+    let mdns_manager = state.mdns.clone();
+    let mdns_config = state.mdns_config.clone();
+    let (manager, backend) = seed_live_publisher(&state, &enabled_mdns());
+    let app = api::router(state);
+    put_apply_subscription(&app).await;
+
+    let rev1 = make_revision(
+        "secret",
+        "lab",
+        &identity.node_id,
+        "",
+        "2026-06-06T12:00:00Z",
+        manifest_json("t1", None),
+    );
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/mesh/namespaces/lab/revisions",
+        Some(rev1.clone()),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["applied"], true);
+
+    // The authoring node replicates an explicit `enabled:false` block (artisanal body). It means
+    // "nothing to apply here", never "withdraw the publisher": disabling is a local action.
+    let rev2 = make_revision(
+        "secret",
+        "lab",
+        &identity.node_id,
+        rev1["body_hash"].as_str().unwrap(),
+        "2026-06-06T13:00:00Z",
+        manifest_json(
+            "t2",
+            Some(json!({
+                "enabled": false,
+                "names": ["ignored"],
+                "domain": "ravipc-cachy.local",
+                "address": "192.168.1.12",
+                "refresh_secs": 15
+            })),
+        ),
+    );
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/mesh/namespaces/lab/revisions",
+        Some(rev2),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["stored"], true);
+    assert_eq!(body["applied"], true, "the topology fields still apply");
+
+    let after = mdns_manager
+        .read()
+        .unwrap()
+        .clone()
+        .expect("a disabled replicated block must not withdraw the publisher");
+    assert!(Arc::ptr_eq(&manager, &after), "publisher was replaced");
+    assert_eq!(after.spawn_count(), 1, "nothing new was published");
+    assert_eq!(after.address_of("plex").as_deref(), Some("192.168.1.12"));
+    assert!(after.address_of("ignored").is_none());
+    assert!(backend.alive("plex"));
+    assert!(!backend.alive("ignored"));
+
+    let runtime = mdns_config.read().unwrap().clone();
+    assert!(runtime.enabled, "the runtime block must stay enabled");
+    assert_eq!(runtime.names, vec!["plex".to_string()]);
+}
+
+#[tokio::test]
+async fn shared_token_lets_a_peer_claim_the_author_and_publish_mdns() {
+    // DOCUMENTED LIMITATION (not a regression to fix in this branch): the mesh token is shared
+    // by every node, so `author_node_id` is a self-declared claim and the HMAC only proves
+    // "someone holding the shared token wrote this". The author gate is an operational
+    // convention, not a security boundary; the token already authorizes writing the namespace,
+    // so a peer claiming the local author gains no privilege it did not already have.
+    let (pool, _dir) = pool_temporario().await;
+    let identity = seed_identity(&pool).await;
+    let state = base_state(pool.clone(), mesh_cfg());
+    let mdns_manager = state.mdns.clone();
+    let (manager, backend) = seed_live_publisher(&state, &enabled_mdns());
+    let app = api::router(state);
+    put_apply_subscription(&app).await;
+
+    // A peer signs a revision that claims the local node as author (the token is the same).
+    let block = json!({
+        "enabled": true,
+        "names": ["spoofed"],
+        "domain": "ravipc-cachy.local",
+        "address": "10.0.0.66",
+        "refresh_secs": 15
+    });
+    let rev1 = make_revision(
+        "secret",
+        "lab",
+        &identity.node_id,
+        "",
+        "2026-06-06T12:00:00Z",
+        manifest_json("t1", None),
+    );
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/mesh/namespaces/lab/revisions",
+        Some(rev1.clone()),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let rev2 = make_revision(
+        "secret",
+        "lab",
+        &identity.node_id,
+        rev1["body_hash"].as_str().unwrap(),
+        "2026-06-06T13:00:00Z",
+        manifest_json("t2", Some(block)),
+    );
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/mesh/namespaces/lab/revisions",
+        Some(rev2),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["stored"], true);
+    assert_eq!(body["applied"], true);
+
+    // The claimed author is the local node, so the gate passes: the block applies.
+    let after = mdns_manager
+        .read()
+        .unwrap()
+        .clone()
+        .expect("consumer publisher stays in the slot");
+    assert!(
+        Arc::ptr_eq(&manager, &after),
+        "the existing manager reconciles in place"
+    );
+    assert_eq!(
+        after.address_of("spoofed").as_deref(),
+        Some("10.0.0.66"),
+        "holding the shared token is enough to claim the local author"
+    );
+    assert!(backend.alive("spoofed"));
+}

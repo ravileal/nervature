@@ -1138,7 +1138,15 @@ MDNS-T2. [done] Task 2 do plano `docs/superpowers/plans/2026-12-13-mesh-mdns-rep
 
 # Frente mesh mDNS replication — Task 3 (branch `feat/mesh-mdns`, worktree `.worktrees/nervature-mesh-mdns`, base `c59767f`)
 
-MDNS-T3. [in progress] Task 3 do plano `docs/superpowers/plans/2026-12-13-mesh-mdns-replication.md`: apply no dono e falha travando o head.
+MDNS-T4. [done] Onda final da revisão do branch `feat/mesh-mdns`: documentar o gate como convenção (não fronteira), registrar que pull não aplica mDNS e tratar `enabled:false` como ausência.
+   - [x] Step 1 (done): testes novos — `mesh_mdns_owner::propose_with_a_disabled_block_keeps_the_owner_publisher`, `mesh_mdns_apply::disabled_block_authored_locally_is_absence_and_never_withdraws`, `mesh_mdns_apply::shared_token_lets_a_peer_claim_the_author_and_publish_mdns` (limitação) e `tests/mesh_mdns_pull.rs::pull_finalize_provisions_the_topology_but_never_publishes_the_mdns_block`.
+   - [x] Step 2 (done): RED medido — `mesh_mdns_owner` 1 failed/3 passed e `mesh_mdns_apply` 1 failed/7 passed, ambos "a disabled replicated block must not withdraw the publisher"; os dois pins de comportamento (pull e token) já passavam por desenho.
+   - [x] Step 3 (done): `mdns_block_for_local_author` devolve `None` para bloco `enabled:false` (dono único da decisão); `propose` provisiona quando o bloco foi transportado e só aplica quando habilitado; docs de convenção/limite no código, spec e plano; logs de "não aplicado" passam a exigir bloco habilitado.
+   - [x] Step 4 (done): GREEN focal — `mesh_mdns_owner` 4/4, `mesh_mdns_apply` 8/8, `mesh_mdns_pull` 1/1; regressão `api_mesh` 36/36, `mesh_group` 9/9, `mesh_mdns_manifest` 5/5, `config_reload` 7/7, `config_reload_mdns` 11/11, `config_reload_state` 2/2, `--lib` 208/208; suíte completa serial 1213 passed/1 failed em 107 targets (única falha pré-existente `embedded_skill_served_and_listed_with_empty_skills_dir`); rustfmt nos arquivos alterados e `git diff --check` limpos.
+   - [x] Step 5 (done): commit único com paths explícitos; sem merge/push/deploy.
+   - BAN-LIST: push/merge/deploy, migration, token em log, assinatura por nó.
+
+MDNS-T3. [done] Task 3 do plano `docs/superpowers/plans/2026-12-13-mesh-mdns-replication.md`: apply no dono e falha travando o head.
    - [x] Step 1 (done): RED em `tests/mesh_mdns_owner.rs` (3 testes: dono aplica/publica no propose com filho real; falha mantém head e DB provisionado; terceiro no namespace local não mexe no publisher) + negativos de `tests/mesh_mdns_apply.rs` reforçados (`seed_live_publisher` com manager ativo; propose agora exige apply; bloco inválido/terceiro medem mesmo Arc, `spawn_count` e nome publicado).
    - [x] Step 2 (done): RED medido — `mesh_mdns_owner` 2 failed/1 passed (falhas: propose não criava manager; propose falho promovia head e devolvia 201); `mesh_mdns_apply` 1 failed/5 passed (propose sem apply).
    - [x] Step 3 (done): `apply_mdns` `pub(crate)` + `apply_mdns_block` (dono único do par aplicar/registrar, usado também pelo reload); propose aplica na ordem validar→provisionar→mDNS→promover head e devolve 500 sem inserir revisão; `apply_revision_if_allowed` aplica só com autor local e erro vira revisão rejeitada com head parado.

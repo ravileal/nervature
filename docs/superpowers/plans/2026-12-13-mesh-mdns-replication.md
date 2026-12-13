@@ -16,6 +16,9 @@
 - `skip_serializing_if` preserva hash das revisões sem bloco; `MESH_SCHEMA_VERSION` não muda.
 - Consumer não guarda nem publica o bloco; `AppState.mdns_config` local permanece intocável.
 - Gate por autor (`author_node_id == node_id`), não por namespace.
+- O gate por autor é **convenção operacional, não fronteira de segurança**: o token mesh é compartilhado, então um peer com o token pode alegar autor (sem privilégio novo). Assinatura por nó fora desta frente.
+- Pull (`mesh_sync`) provisiona e promove head, mas **não** aplica mDNS: dono aplica em `propose`/ingest; pull não é via de recuperação.
+- `enabled:false` no manifesto replicado é ausência: nunca retira o publisher do dono.
 - Falha no apply do dono: erro, head anterior preservado.
 - `propose` manual; sem job automático.
 - Reordenação do head só para revisões com `mdns`.
@@ -28,6 +31,8 @@
 - Peer de terceiro no namespace local não altera mDNS (T2).
 - Consumer recebe revisão sem subir `spawn_count` (T3).
 - Dono aplica e publica sem restart; falha não promove head (T3).
+- Peer com o token pode alegar autor e aplicar (limitação medida, não fronteira) (T4).
+- Pull provisiona sem publicar; `enabled:false` replicado não retira publisher (T4).
 
 ---
 

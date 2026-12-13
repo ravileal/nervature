@@ -366,7 +366,8 @@ pub(crate) async fn finalize_pending_owner_ack(
         return Ok(false);
     }
     // Apply before promotion: a failed apply keeps the revision pending so
-    // the next round retries (no head advance, no pending deletion).
+    // the next round retries (no head advance, no pending deletion). Pull provisions the
+    // topology only; mDNS is applied by the owner at propose/ingest, never by this path.
     let _ = apply_revision_if_allowed(ctx, namespace, &row).await?;
     db::mesh::mark_revision_status(&ctx.pool, revision_id, RevisionStatus::Active.as_str()).await?;
     db::mesh::supersede_active_heads(&ctx.pool, namespace, revision_id).await?;
@@ -519,9 +520,14 @@ async fn apply_revision_if_allowed(
         anyhow::bail!("manifest namespace mismatch");
     }
     // Gate by author (not by namespace): only the node that authored the revision may apply
-    // the transported mDNS block. A foreign block is carried but never published.
-    // Task 3 runs `config_reload::apply_mdns` for `mdns_block_for_local_author(..).is_some()`.
-    if manifest.mdns.is_some()
+    // the transported mDNS block. A foreign block is carried but never published. The gate is an
+    // operational convention (shared mesh token), not a security boundary.
+    //
+    // Pull deliberately does NOT apply mDNS, even when the local node authored the revision:
+    // `apply_revision_if_allowed` here only provisions the topology. The owner applies its block
+    // at `propose` (origin) and at the HTTP ingest; pull is a transport/head-promotion path, not
+    // a recovery or apply path for the owner's publisher. Consumers stay inert either way.
+    if manifest.mdns.as_ref().is_some_and(|b| b.enabled)
         && crate::api_mesh::mdns_block_for_local_author(
             &manifest,
             &revision.author_node_id,

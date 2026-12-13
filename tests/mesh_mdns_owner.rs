@@ -556,3 +556,73 @@ async fn foreign_author_in_the_local_namespace_keeps_the_local_publisher_untouch
     assert_eq!(head["author_node_id"], "node-b");
     assert_eq!(head["manifest"]["mdns"]["address"], "10.0.0.66");
 }
+
+#[tokio::test]
+async fn propose_with_a_disabled_block_keeps_the_owner_publisher() {
+    let (pool, _dbdir) = pool_temporario().await;
+    let _identity = seed_identity(&pool).await;
+    let state = base_state(pool.clone(), mesh_cfg());
+    let mdns_slot = state.mdns.clone();
+    let mdns_config = state.mdns_config.clone();
+
+    // ANTES: the owner is live on its own names.
+    let backend = CountingBackend::default();
+    let manager = Arc::new(MdnsManager::with_backend(Box::new(backend.clone())));
+    manager
+        .announce_addresses(&enabled_mdns())
+        .expect("local publisher");
+    *mdns_slot.write().unwrap() = Some(manager.clone());
+    *mdns_config.write().unwrap() = enabled_mdns();
+    let app = api::router(state);
+
+    // ARTESANAL: a client sends an explicit `enabled:false` block in the propose body. A
+    // replicated disabled block means "no mDNS desired here", not "stop publishing": disabling
+    // is a local action on the owner, so the block must be inert instead of withdrawing.
+    let disabled = json!({
+        "enabled": false,
+        "names": ["ignored"],
+        "domain": "ravipc-cachy.local",
+        "address": "192.168.1.12",
+        "refresh_secs": 15
+    });
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/mesh/namespaces/lab/propose",
+        Some(json!({"manifest": manifest_json("t2", Some(disabled))})),
+        Some("secret"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body={body}");
+
+    // DEPOIS: same publisher instance, same names, runtime block untouched.
+    let after = mdns_slot
+        .read()
+        .unwrap()
+        .clone()
+        .expect("a disabled replicated block must not withdraw the owner publisher");
+    assert!(
+        Arc::ptr_eq(&manager, &after),
+        "the owner publisher was replaced by a disabled block"
+    );
+    assert_eq!(after.spawn_count(), 1);
+    assert_eq!(after.address_of("plex").as_deref(), Some("192.168.1.12"));
+    assert!(
+        after.address_of("ignored").is_none(),
+        "a disabled block must never publish its names"
+    );
+    assert!(backend.alive("plex"));
+    assert!(!backend.alive("ignored"));
+
+    let runtime = mdns_config.read().unwrap().clone();
+    assert!(runtime.enabled, "the runtime block must stay enabled");
+    assert_eq!(runtime.names, vec!["plex".to_string()]);
+
+    // The revision itself is still stored, head active.
+    let (status, head) = send(&app, Method::GET, "/mesh/namespaces/lab/head", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(head["revision_id"], body["revision_id"]);
+    assert_eq!(head["status"], "active");
+
+    manager.withdraw();
+}

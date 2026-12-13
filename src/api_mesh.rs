@@ -319,12 +319,26 @@ pub(crate) fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConf
 /// Only the node that authored the revision applies it: a third party allowed to write to the
 /// local namespace must never rewrite the published names. The consumer keeps transporting the
 /// block in the revision without storing or publishing it.
+///
+/// This gate is an **operational convention, not a security boundary**. Mesh tokens are shared
+/// by every node of the mesh, so `author_node_id` is a self-declared claim and the HMAC only
+/// proves that the sender holds the mesh token. A peer that can write a revision (which the
+/// token already authorizes) can also claim the local author and have its block applied; no
+/// signature-per-node check backs this gate. What it does guarantee is that a legitimate third
+/// party writing the namespace does not accidentally overwrite the owner's published names.
+///
+/// A block with `enabled: false` means "no mDNS desired here", i.e. the same as an absent block:
+/// it is transported but never applied. Disabling mDNS is a local action on the owner (config
+/// reload), never a remote request, so a disabled block must not withdraw the owner publisher.
 pub(crate) fn mdns_block_for_local_author<'a>(
     manifest: &'a ConfigManifest,
     revision_author: &str,
     local_node_id: Option<&str>,
 ) -> Option<&'a crate::routes::MdnsConfig> {
     let block = manifest.mdns.as_ref()?;
+    if !block.enabled {
+        return None;
+    }
     local_node_id
         .is_some_and(|node_id| node_id == revision_author)
         .then_some(block)
@@ -394,12 +408,13 @@ async fn apply_revision_if_allowed(
     }
     // Gate by author (not by namespace): only the node that authored the revision may apply
     // the transported mDNS block. The block of a third party is carried but never published.
+    // Convention, not a security boundary: see `mdns_block_for_local_author`.
     let local_mdns = mdns_block_for_local_author(
         &manifest,
         &revision.author_node_id,
         identity.as_ref().map(|n| n.node_id.as_str()),
     );
-    if manifest.mdns.is_some() && local_mdns.is_none() {
+    if manifest.mdns.as_ref().is_some_and(|b| b.enabled) && local_mdns.is_none() {
         info!(
             namespace = namespace,
             revision_id = %revision.revision_id,
@@ -1253,15 +1268,17 @@ async fn propose(
     };
 
     // Owner-origin apply, in the spec order: validate (above) → provision → apply mDNS → promote
-    // the head. The authoring node applies its own block before the head moves, so a failed apply
-    // returns an error without publishing a revision this hub did not apply. The provisioned DB
-    // stays (idempotent); the revision is not stored, so the previous head keeps the namespace.
+    // the head. The authoring node applies its own enabled block before the head moves, so a
+    // failed apply returns an error without publishing a revision this hub did not apply. The
+    // provisioned DB stays (idempotent); the revision is not stored, so the previous head keeps
+    // the namespace. A transported block with `enabled:false` is treated as absent: topology is
+    // provisioned, the publisher is never withdrawn (disabling is a local action on the owner).
     let local_mdns = mdns_block_for_local_author(
         &manifest,
         &identity.node_id,
         Some(identity.node_id.as_str()),
     );
-    if let Some(block) = local_mdns {
+    if manifest.mdns.is_some() {
         if let Err(e) = provision::aplicar(
             &state.pool,
             &manifest_to_events_config(&manifest),
@@ -1272,6 +1289,8 @@ async fn propose(
         {
             return internal(&e);
         }
+    }
+    if let Some(block) = local_mdns {
         if !crate::config_reload::apply_mdns_block(&state, block) {
             warn!(
                 namespace = %namespace,
