@@ -6,6 +6,7 @@
 //! ler `.env` do stack, sem subprocesso e sem timestamp. Duas chamadas com a
 //! mesma config devolvem o mesmo texto e o mesmo [`render_hash`].
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -226,14 +227,14 @@ fn apply_player(mut lines: Vec<String>) -> Result<Vec<String>, RenderError> {
     Ok(lines)
 }
 
-fn apply_lan_domains(lines: Vec<String>, domains: &[String], suffix: &str) -> Vec<String> {
-    lines
-        .into_iter()
-        .map(|line| rewrite_server_name(&line, domains, suffix).unwrap_or(line))
-        .collect()
+/// Um `server_name ...;` de uma linha, recortado em spans para reescrita estável.
+struct ServerNameLine<'a> {
+    names_start: usize,
+    semicolon: usize,
+    names: Vec<&'a str>,
 }
 
-fn rewrite_server_name(line: &str, domains: &[String], suffix: &str) -> Option<String> {
+fn parse_server_name(line: &str) -> Option<ServerNameLine<'_>> {
     let keyword = line.find("server_name")?;
     if !line[..keyword].chars().all(char::is_whitespace) {
         return None;
@@ -252,6 +253,43 @@ fn rewrite_server_name(line: &str, domains: &[String], suffix: &str) -> Option<S
     if names.is_empty() {
         return None;
     }
+    Some(ServerNameLine {
+        names_start,
+        semicolon,
+        names,
+    })
+}
+
+fn apply_lan_domains(lines: Vec<String>, domains: &[String], suffix: &str) -> Vec<String> {
+    // Nome explícito vence (paridade com `scripts/lan-domain-render.py` do media-stack):
+    // o autor do template já declarou `plex2.<dominio>` no bloco explícito, então o
+    // render não gera o mesmo alias de novo a partir de `plex.localhost`.
+    let explicit_names: HashSet<String> = lines
+        .iter()
+        .filter_map(|line| parse_server_name(line))
+        .flat_map(|parsed| parsed.names.into_iter().map(str::to_string))
+        .collect();
+
+    lines
+        .into_iter()
+        .map(|line| {
+            rewrite_server_name(&line, domains, suffix, &explicit_names).unwrap_or(line)
+        })
+        .collect()
+}
+
+fn rewrite_server_name(
+    line: &str,
+    domains: &[String],
+    suffix: &str,
+    explicit_names: &HashSet<String>,
+) -> Option<String> {
+    let parsed = parse_server_name(line)?;
+    let ServerNameLine {
+        names_start,
+        semicolon,
+        names,
+    } = parsed;
 
     let mut extras: Vec<String> = Vec::new();
     for domain in domains {
@@ -261,7 +299,10 @@ fn rewrite_server_name(line: &str, domains: &[String], suffix: &str) -> Option<S
             }
             let label = name.split('.').next().unwrap_or(name);
             let extra = format!("{label}{suffix}.{domain}");
-            if !names.iter().any(|existing| *existing == extra) && !extras.contains(&extra) {
+            if !names.iter().any(|existing| *existing == extra)
+                && !explicit_names.contains(&extra)
+                && !extras.contains(&extra)
+            {
                 extras.push(extra);
             }
         }
