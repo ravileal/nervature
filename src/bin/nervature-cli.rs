@@ -818,6 +818,35 @@ impl ProgressTracker {
     }
 }
 
+/// Único ponto de decisão entre marcador e fallback: observa todos os stages
+/// `running` e devolve (avanços do poll, existe_marcador_valido). Quando
+/// `has_marker` é true, a fonte é o marcador e o fallback por status não entra.
+fn observe_progress(
+    tracker: &mut ProgressTracker,
+    steps: &[serde_json::Value],
+) -> (Vec<PipelineProgress>, bool) {
+    let mut events = Vec::new();
+    let mut has_marker = false;
+    for step in steps {
+        if step.get("status").and_then(|s| s.as_str()) != Some("running") {
+            continue;
+        }
+        let Some(name) = step.get("name").and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let Some(output) = step.get("output").and_then(|o| o.as_str()) else {
+            continue;
+        };
+        if parse_progress(output).is_some() {
+            has_marker = true;
+        }
+        if let Some(progress) = tracker.observe(name, output) {
+            events.push(progress);
+        }
+    }
+    (events, has_marker)
+}
+
 /// Polls `GET /pipeline-runs/{run_id}` until the run reaches a terminal status.
 ///
 /// Progress goes to stderr (suppressed under `--json`, where stdout carries a single final
@@ -875,15 +904,9 @@ async fn follow_run(
         let steps = detail.get("steps").and_then(|s| s.as_array());
         let empty_steps: Vec<serde_json::Value> = Vec::new();
         let steps = steps.unwrap_or(&empty_steps);
-        // Marcador `PROGRESS` é a fonte prioritária; o fallback por status só
-        // entra quando nenhum stage running tem marcador neste poll.
-        let has_marker = steps.iter().any(|step| {
-            step.get("status").and_then(|s| s.as_str()) == Some("running")
-                && step
-                    .get("output")
-                    .and_then(|o| o.as_str())
-                    .is_some_and(|output| parse_progress(output).is_some())
-        });
+        // Decisão única: o retorno do observer diz se há marcador válido e
+        // quais avanços emitir; o fallback só roda quando não há marcador.
+        let (progress_events, has_marker) = observe_progress(&mut progress_tracker, steps);
         if !compact && !use_spinner && !has_marker {
             let (done, total, current_idx, current_name) = stage_progress(steps);
             if total > 0 && !current_name.is_empty() {
@@ -957,9 +980,13 @@ async fn follow_run(
                     prev_status.insert(name, step_status);
                 }
             }
-            // Tail ao vivo: só linhas completas novas, deduplicadas entre polls,
-            // redigidas e limitadas a 10 por poll. Marcadores já têm sua própria
-            // linha de progresso, então não são repetidos como detalhe.
+            // Tail ao vivo: só linhas completas novas, deduplicadas entre polls e
+            // redigidas. O orçamento de 10 é do POLL inteiro — compartilhado por
+            // todos os stages running — e o excedente gera um único aviso.
+            // Marcadores já têm sua própria linha de progresso e não viram detalhe.
+            const LIVE_LINES_PER_POLL: usize = 10;
+            let mut line_budget = LIVE_LINES_PER_POLL;
+            let mut omitted = 0usize;
             for step in steps {
                 if step.get("status").and_then(|s| s.as_str()) != Some("running") {
                     continue;
@@ -971,63 +998,56 @@ async fn follow_run(
                     continue;
                 };
                 let counter = emitted_lines.entry(name.to_string()).or_insert(0);
-                let fresh = fresh_output_lines(output, counter);
-                let fresh_count = fresh.len();
-                for line in fresh.into_iter().take(10) {
+                for line in fresh_output_lines(output, counter) {
                     if line.trim_start().starts_with("PROGRESS ") {
                         continue;
                     }
                     let clean = redact_stage_text(line, token, redactions);
-                    if !clean.trim().is_empty() {
-                        eprintln!("{name} │ {clean}");
+                    if clean.trim().is_empty() {
+                        continue;
                     }
-                }
-                if fresh_count > 10 {
-                    eprintln!("{name} │ … (+{} linhas neste poll)", fresh_count - 10);
+                    if line_budget > 0 {
+                        eprintln!("{name} │ {clean}");
+                        line_budget -= 1;
+                    } else {
+                        omitted += 1;
+                    }
                 }
             }
+            if omitted > 0 {
+                eprintln!("[run {run_id}] … (+{omitted} linhas neste poll)");
+            }
             let mut progress_message_set = false;
-            if let Some(steps) = detail.get("steps").and_then(|s| s.as_array()) {
-                for step in steps {
-                    let name = step.get("name").and_then(|n| n.as_str()).unwrap_or("?");
-                    if step.get("status").and_then(|s| s.as_str()) != Some("running") {
-                        continue;
-                    }
-                    let Some(output) = step.get("output").and_then(|o| o.as_str()) else {
-                        continue;
-                    };
-                    if let Some(progress) = progress_tracker.observe(name, output) {
-                        let label = redact_text(&progress.label);
-                        let elapsed = stage_started
-                            .get(name)
-                            .map(|t| t.elapsed().as_secs())
-                            .unwrap_or(0);
-                        if use_spinner {
-                            if bar_step == progress.step {
-                                if let Some(active) = &bar {
-                                    if active.length() != Some(progress.total) {
-                                        active.set_length(progress.total);
-                                    }
-                                    active.set_position(progress.n.min(progress.total));
-                                    active.set_message(format_progress_message(
-                                        &label,
-                                        progress.n,
-                                        progress.total,
-                                        elapsed,
-                                    ));
-                                    progress_message_set = true;
-                                }
+            for progress in progress_events {
+                let label = redact_text(&progress.label);
+                let elapsed = stage_started
+                    .get(&progress.step)
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0);
+                if use_spinner {
+                    if bar_step == progress.step {
+                        if let Some(active) = &bar {
+                            if active.length() != Some(progress.total) {
+                                active.set_length(progress.total);
                             }
-                        } else {
-                            eprintln!(
-                                "[run {run_id}] PROGRESS {}/{} {}% {}",
+                            active.set_position(progress.n.min(progress.total));
+                            active.set_message(format_progress_message(
+                                &label,
                                 progress.n,
                                 progress.total,
-                                progress_percent(progress.n, progress.total),
-                                label
-                            );
+                                elapsed,
+                            ));
+                            progress_message_set = true;
                         }
                     }
+                } else {
+                    eprintln!(
+                        "[run {run_id}] PROGRESS {}/{} {}% {}",
+                        progress.n,
+                        progress.total,
+                        progress_percent(progress.n, progress.total),
+                        label
+                    );
                 }
             }
             if use_spinner && !progress_message_set && !has_marker {

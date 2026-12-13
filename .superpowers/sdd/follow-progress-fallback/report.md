@@ -16,8 +16,8 @@ cargo test --bin nervature-cli stage_progress -- --nocapture
 cargo test --bin nervature-cli fresh_output_lines -- --nocapture
 ```
 
-Medido: cada comando terminou com `EXIT=101` e `5` erros `error[E0425]: cannot find function`
-(`stage_progress` ×3, `fresh_output_lines` ×3 no total das duas saídas; 5 por execução, 10 somados),
+Medido: `5` erros `error[E0425]: cannot find function` **por execução**, em `2` execuções
+(uma por filter), totalizando `10` erros. Cada execução terminou com `EXIT=101` e
 `could not compile nervature (bin "nervature-cli" test) due to 5 previous errors`.
 Log bruto: `.superpowers/sdd/follow-progress-fallback/red.log`.
 
@@ -104,3 +104,79 @@ Veredito: a barra TTY mostra `%`, as linhas de detalhe surgem ao vivo sem corrom
 Sem push, merge, deploy, recreate de container; API/hub/manifests/`.env`/imagens
 `hub-executor:*` intocados; nenhum token registrado em log/relatório (stub usa `test-token`);
 nenhum subagent despachado; um único escritor; paths explícitos no commit.
+
+## Fix round 1 (review) — findings do reviewer
+
+1. Important: limite de 10 linhas é por stage; com 2 stages running pode imprimir 20. Compartilhar orçamento por poll.
+2. Important: teste de integração mede stderr agregado; faltam capturas ANTES/DURANTE/DEPOIS com asserção positiva e negativa em cada fase.
+3. Minor: TODO da frente nova tem fragmento `subagents.go clean` e conta 5/0 onde o report mede 6/0. (A linha N8 truncada no topo do TODO é preexistente na base — fora de escopo.)
+4. Minor: redação das contagens RED confuse (`×3 + ×3` vs `5 por execução`).
+5. Minor: arbitragem marcador-vs-fallback duplicada em `has_marker` (`:878-886`) e na observação (`:999-1032`); centralizar decisão.
+
+## Fix round 1 — execução e medições
+
+Todos os comandos rodados na worktree com `export PATH="$HOME/.cargo/bin:$PATH"`.
+
+### R1-1 — orçamento por poll (RED → GREEN)
+
+Teste novo: `follow_live_budget_is_shared_across_stages_per_poll`, dois stages `running`
+com 8 linhas novas cada (16 no total).
+
+Comando RED: `cargo test --test cli_follow_progress follow_live_budget_is_shared_across_stages_per_poll -- --nocapture`
+Medido: `test result: FAILED. 0 passed; 1 failed`, `EXIT=101`; a asserção capturou
+`checkout │ a1`…`a8` **e** `gates │ b1`…`b8` (16 linhas) e nenhum aviso de truncamento.
+Log bruto: `.superpowers/sdd/follow-progress-fallback/red-round1-budget.log`.
+
+Implementação: `LIVE_LINES_PER_POLL = 10` compartilhado; `line_budget` decrementado por
+linha impressa, `omitted` contabiliza o excedente e **um** aviso
+`[run N] … (+K linhas neste poll)` é emitido ao final do poll.
+
+Medido após o fix: `--test cli_follow_progress` `7 passed; 0 failed`, `EXIT=0`
+(a suíte ainda não tinha o teste de fases).
+
+### R1-2 — fases ANTES/DURANTE/DEPOIS
+
+Stub `serve_stepped` + `spawn_cli_stepped`: cada corpo só é servido quando o teste libera
+um `gate`, e stdout/stderr são lidos linha a linha por canais enquanto o processo vive.
+
+Teste: `follow_pipe_phases_antes_durante_depois_without_markers`.
+Comando: `cargo test --test cli_follow_progress follow_pipe_phases_antes_durante_depois_without_markers -- --nocapture`
+Medido: `test result: ok. 1 passed; 0 failed`, `EXIT=0`.
+
+- ANTES: dispatch aceito (`arrived`), nenhum poll servido — positiva: processo ativo;
+  negativas: sem `[1/1]`, sem `provision │`, sem `0%`, sem `PROGRESS`.
+- DURANTE (poll 1): positivas `[run 7] [1/1]`, `0%`, `provision │ compilando`,
+  `try_wait() == None` (hub ainda `running`); negativas: sem `concluido com sucesso`,
+  sem `PROGRESS`, sem `\x1b`, stdout ainda sem JSON.
+- DURANTE (poll 2): positiva `provision │ mais um passo`; negativa: `compilando` emitida
+  1 única vez (dedup); `try_wait() == None`.
+- DEPOIS: gate do terminal liberado — positivas `status: succeeded` no stdout e
+  `[run 7] concluido com sucesso` no stderr; negativas: stdout sem `[1/1]` e sem
+  `provision │`, stderr sem `PROGRESS` e sem `\x1b`.
+
+### R1-5 — precedência unificada
+
+Novo helper `observe_progress(tracker, steps) -> (Vec<PipelineProgress>, bool)` é o único
+ponto que decide marcador vs fallback. `has_marker` e os avanços vêm do mesmo retorno;
+o loop de renderização consome `progress_events`. Comportamento preservado: marcador
+válido vence, fallback por status só quando não há marcador.
+
+Comandos: `cargo test --bin nervature-cli` e `cargo test --test cli_follow_progress -- --nocapture`
+Medido: `--bin` `58 passed; 0 failed`, `EXIT=0`; `--test cli_follow_progress`
+`8 passed; 0 failed`, `EXIT=0` — incluindo `follow_pipe_prints_progress_during_run_and_dedupes`
+(marcadores) e os testes de `--json`.
+
+### R1-3 / R1-4 — documentação
+
+- TODO da frente nova: fragmento `subagents.go clean` substituído pela ban-list correta
+  (`não despachar subagents` + `cargo clean`); contagem `5/0` corrigida para `6/0`.
+  A linha N8 histórica do topo não foi tocada.
+- Contagens RED reescritas: 5 erros por execução × 2 execuções = 10 no total.
+
+### Checks e smoke da rodada
+
+- `git diff --check` → `DIFF_CHECK_EXIT=0`.
+- `cargo build --bin nervature-cli` + `python3 /tmp/opencode/fp_pty_smoke.py` →
+  `RAW_BYTES=1614 EXIT=0`, `HAS_PCT=True HAS_1_OF_1=True HAS_LIVE=True HAS_PROGRESS=False`.
+  A barra TTY segue mostrando `%`; o aviso de truncamento não aparece neste cenário (3 linhas).
+- `cargo clean` executado ao terminar: `Removed 4713 files, 5.9GiB total`, `EXIT=0`, sem `target/`.

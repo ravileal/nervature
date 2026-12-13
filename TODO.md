@@ -1203,6 +1203,15 @@ FP1. [done] Spec `docs/superpowers/specs/2026-12-13-follow-progress-fallback.md`
    - [x] Step 1 (done): testes unitarios RED de `stage_progress` e `fresh_output_lines` medidos (5x E0425, exit 101 por filter).
    - [x] Step 2 (done): helpers implementados e verdes (stage_progress 1/0, fresh_output_lines 1/0).
    - [x] Step 3 (done): teste de integracao stub RED medido (4 passed/1 failed, exit 101; linha "[run 7] provision=running" sem [1/1]/%).
-   - [x] Step 4 (done): integracao em `follow_run` e suite verde medida (bin 58/0, integracao 5/0; marcadores e --json intactos).
+   - [x] Step 4 (done): integracao em `follow_run` e suite verde medida (bin 58/0, integracao 6/0; marcadores e --json intactos).
    - [x] Step 5 (done): smoke pty medido (RAW_BYTES=1614 EXIT=0, % presente, sem PROGRESS), `git diff --check` exit 0, `cargo clean` (6.0GiB/4827 arquivos removidos), commit com paths explicitos e report escrito.
-   - BAN-LIST: push/merge/deploy, hub/API/manifest/.env, `hub-executor:*`, token em log, subagents.go clean da worktree ao fim (target de build nao versionado); imagens hub-executor:trace-95538a3/local intocadas (nenhum docker prune).
+   - BAN-LIST: sem push/merge/deploy; sem hub/API/manifest/.env; sem imagens `hub-executor:*`; nenhum token em log; nao despachar subagents (voce e o executor); `cargo clean` da worktree ao fim (target de build nao versionado); imagens `hub-executor:trace-95538a3`/`hub-executor:local` intocadas (nenhum docker prune).
+
+# Fix round 1 — findings do reviewer (5 itens, uma unica onda)
+
+R1-1. [done] Orcamento de 10 linhas compartilhado por poll entre todos os stages running, com aviso unico de truncamento (RED 0/1 exit 101 com 16 linhas; GREEN 7/0).
+R1-2. [done] Teste de integracao com captura por fases ANTES/DURANTE/DEPOIS, asserção positiva e negativa em cada uma (stub stepped com gate; 1/0 medido).
+R1-3. [done] TODO da frente nova corrigido (fragmento `subagents.go clean` e contagem `5/0` -> `6/0`); linha N8 historica intacta.
+R1-4. [done] Redação das contagens RED no report (5 erros por execucao x 2 execucoes = 10 no total).
+R1-5. [done] Precedencia marcador-vs-fallback unificada no helper `observe_progress`; suites verdes (bin 58/0, integracao 8/0, teste de marcador intacto).
+R1-6. [done] Verificacao final: `git diff --check` exit 0, re-run `--bin` 58/0 e `--test` 8/0, smoke pty EXIT=0 com %, `cargo clean` (4713 arquivos/5.9GiB), report com contagens medidas e commit com paths explicitos.
