@@ -118,3 +118,69 @@ Sem compilar/testar/docker; sem push/merge/deploy; sem tocar media-stack,
 `/opt/stacks`, `.env`, manifests de produção ou imagens `hub-executor:*`;
 paths explícitos no commit (nada de `git add -A`); um escritor nesta
 worktree; nenhum subagent despachado.
+
+## Fix round 1 (review, somente leitura — sem compilar/testar)
+
+1. Critical: `assert_destination_allowed` (`src/run_workspace.rs:211-229`) só compara o path exato de produção; descendentes (ex. `/opt/stacks/anime2/.env`) passam sem environment. Rejeitar produção e descendentes, com testes.
+2. Important: schema Rust incompatível com o `provision.yaml` irmão aprovado (inputs com `type`/`when`, perfis `media_server`/`anime`/`requires_secret`, `execution.ports` aninhado e `teardown` objeto, ações `provision_stack`/`sync_stack`/`verify_stack`). O manifesto do media-stack é o contrato canônico; ajustar structs/validação do parser para parseá-lo exatamente.
+3. Important: `translate_for_bind` (`src/run_workspace.rs:178-204`) não barra traversal absoluto com `..` dentro de `host_root`.
+4. Important: cópia preserva symlinks (`src/run_workspace.rs:140-148`) que podem apontar para fora; falhar fechado ou só preservar link resolvido dentro da fonte.
+5. Minor: `TODO.md` próximo a 1217 com texto histórico truncado/fragmento deslocado; restaurar da base `93213da` e reapendar a seção da frente.
+6. Minor: validar `schema` exatamente como `provision/v1`.
+
+## Fix round 1 (executor — somente escrita, sem compilar/testar)
+
+**Não verificado — aguardando liberação de CPU.** Nada foi compilado nem
+testado nesta rodada (sem `cargo`/`rustc`/`docker`/suíte); o que segue foi
+**escrito** e conferido por leitura. Única verificação executada:
+`git diff --check`.
+
+Correções escritas, uma por finding:
+
+1. **Produção/descendentes:** `assert_destination_allowed` normaliza
+   lexicalmente o alvo (`normalize_lexical`, componentes, sem FS) e
+   rejeita o `stack_dir` de produção **e qualquer descendente** salvo
+   quando o environment fornece exatamente esse `stack_dir`. Testes:
+   `/opt/stacks/anime2/.env` sem environment falha, com o environment de
+   produção passa, com outro environment falha; truque com `..`
+   normalizado também é barrado; irmão `anime2-other` continua permitido.
+2. **Schema canônico:** `src/provision_spec.rs` reescrito para parsear o
+   `provision.yaml` irmão aprovado exatamente — inputs com
+   `type`/`when` (catálogo `text|select|secret`, `when` validado como
+   `product=<produto>`), perfis `media_server`/`anime`/`requires_secret`
+   (o segredo nomeado precisa ser um input secreto declarado; a exigência
+   em `resolve_inputs` passou a vir do `requires_secret` do perfil),
+   `execution.ports.{http,alt}.{preferred,fallback}` (`next-free` único
+   fallback aceito) e `teardown.{enabled,scope}`, ações
+   `provision_stack`/`sync_stack`/`verify_stack`. `deny_unknown_fields`
+   mantido em todos os structs. O fixture de `tests/provision_spec.rs` é
+   o conteúdo do manifesto irmão copiado fielmente como constante inline
+   (não depende do outro worktree em CI), com testes de parse exato do
+   formato aprovado, tipo de input desconhecido, fallback inválido e
+   `requires_secret` desconhecido.
+3. **Traversal absoluto:** `translate_for_bind` normaliza lexicalmente;
+   path absoluto sob `host_root` cuja normalização escapa da raiz é
+   rejeitado, e o retorno passa a ser o path normalizado. Testes:
+   `host_root/../escape` e `sub/../../escape` rejeitados;
+   `sub/../executor/scripts` resolve limpo dentro da raiz.
+4. **Symlinks:** a cópia agora recebe a raiz da fonte e só preserva symlink
+   cuja resolução lexical **e** canônica (cadeia completa, quando o alvo
+   existe) fique dentro da fonte; fora dela, falha fechado antes de criar
+   o link no destino. Testes: link absoluto para arquivo fora da fonte e
+   link relativo `../` são rejeitados sem serem copiados; link interno é
+   preservado e legível no workspace.
+5. **TODO.md:** restaurado integralmente de `git show 93213da:TODO.md`
+   (sem derivar texto de truncamento) e só a seção
+   `# Frente provision-foundation ...` foi reapendada. Prova por leitura
+   de diff: `git diff 93213da --numstat -- TODO.md` = 10 inserções,
+   0 deleções — só a seção nova.
+6. **Schema exato:** `validate` exige `schema == "provision/v1"` literal
+   (constante `EXPECTED_SCHEMA`), sem trim. Teste cobre `provision/v2` e
+   schema vazio nomeando o valor esperado.
+
+Continua **não verificado**: compilação dos dois módulos e dos testes,
+comportamento real do `serde_yaml` sobre o fixture, `cargo test --lib`
+(vizinhança) e suíte completa. Comandos pendentes para quando a CPU for
+liberada (os mesmos da seção anterior): `cargo test --test provision_spec`,
+`cargo test --test run_workspace`, `cargo test --lib`, suíte completa e
+`rustfmt --check` nos tocados, pelo manager.

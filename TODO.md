@@ -1214,7 +1214,7 @@ R1-2. [done] Teste de integracao com captura por fases ANTES/DURANTE/DEPOIS, ass
 R1-3. [done] TODO da frente nova corrigido (fragmento `subagents.go clean` e contagem `5/0` -> `6/0`); linha N8 historica intacta.
 R1-4. [done] Redação das contagens RED no report (5 erros por execucao x 2 execucoes = 10 no total).
 R1-5. [done] Precedencia marcador-vs-fallback unificada no helper `observe_progress`; suites verdes (bin 58/0, integracao 8/0, teste de marcador intacto).
-R1-6. [done] Verificacao final: `git diff --check` exit 0, re-run `--bin` 58/0 e `--test` 8/0, smoke pty EXIT=0 com %, `cargo clean` (4713 arquivos/5.9GiB), report com contagens medidas e commit com p
+R1-6. [done] Verificacao final: `git diff --check` exit 0, re-run `--bin` 58/0 e `--test` 8/0, smoke pty EXIT=0 com %, `cargo clean` (4713 arquivos/5.9GiB), report com contagens medidas e commit com paths explicitos.
 
 # Frente provision-foundation (branch `feat/provision-foundation`, base `93213da`, worktree `.worktrees/nervature-provision-foundation`) — CODAR SEM COMPILAR/TESTAR por ordem do operador; verificar quando ele liberar CPU
 
@@ -1222,5 +1222,6 @@ PF1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-foundation.
    - [x] Step 1 (done): testes escritos de `provision_spec`/`run_workspace` (não executar; aguardando liberação de CPU).
    - [x] Step 2 (done): `ProvisionSpec` + `resolve_inputs` implementados (escritos, não compilados nesta rodada).
    - [x] Step 3 (done): `RunWorkspace`, `project_name_for`, paths tipados e política anti-prod (escritos, não compilados nesta rodada).
-   - [x] Step 4 (done): `git diff --check` limpo, commit único com paths explícitos (este commit), report "não verificado — aguardando liberação de CPU" em `.superpowers/sdd/provision-foundation/report.md`.
-   - BAN-LIST: compilar/testar/docker agora, push/merge/deploy, media-stack, `/opt/stacks`, segredo em log, imagens `hub-executor:*`, subagents.aths explicitos.
+   - [x] Step 4 (done): `git diff --check` limpo, commit único com paths explícitos, report "não verificado — aguardando liberação de CPU" em `.superpowers/sdd/provision-foundation/report.md`.
+   - [x] Fix round 1 (done): 6 findings do review corrigidos por escrito (política de produção com descendentes, schema canônico do `provision.yaml` irmão, traversal absoluto em `translate_for_bind`, symlinks fora da fonte falham fechado, `TODO.md` restaurado da base + seção reapendada, `schema == "provision/v1"` exato); não compilados/testados nesta rodada ("não verificado — aguardando liberação de CPU"), `git diff --check` limpo, commit único de fix com paths explícitos (este commit).
+   - BAN-LIST: compilar/testar/docker agora, push/merge/deploy, media-stack, `/opt/stacks`, segredo em log, imagens `hub-executor:*`, subagents.

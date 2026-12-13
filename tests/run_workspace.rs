@@ -178,6 +178,21 @@ fn translate_for_bind_accepts_host_and_run_relative_paths() {
     assert_eq!(classify_path(Path::new("executor/scripts"), &ws), PathKind::RunRoot);
     assert!(translate_for_bind(Path::new("../escape"), &ws).is_err());
     assert!(translate_for_bind(Path::new(""), &ws).is_err());
+
+    // Absolute traversal: a path literally under the run root whose `..`
+    // components escape it after lexical normalization is rejected.
+    let escape = host_root.join("../escape");
+    assert!(translate_for_bind(&escape, &ws).is_err());
+    let deep_escape = Path::new("/tmp/base/runs/media-stack-7/sub/../../escape");
+    assert!(translate_for_bind(deep_escape, &ws).is_err());
+
+    // Positive: `..` that stays inside the root resolves to the clean,
+    // normalized host path.
+    let inside_after_pop = Path::new("/tmp/base/runs/media-stack-7/sub/../executor/scripts");
+    assert_eq!(
+        translate_for_bind(inside_after_pop, &ws).unwrap(),
+        host_root.join("executor/scripts")
+    );
 }
 
 #[test]
@@ -194,6 +209,23 @@ fn destination_policy_rejects_production_path_without_its_environment() {
     // Non-production destinations (run roots) are allowed for local runs.
     let run_root = Path::new("/tmp/base/runs/media-stack-7");
     assert!(assert_destination_allowed(run_root, None).is_ok());
+
+    // Descendants of the production dir are production destinations too:
+    // `/opt/stacks/anime2/.env` without an environment must fail, the
+    // production environment (supplying exactly that stack_dir) passes,
+    // and a different environment is refused.
+    let env_file = Path::new("/opt/stacks/anime2/.env");
+    assert!(assert_destination_allowed(env_file, None).is_err());
+    assert!(assert_destination_allowed(env_file, Some(PRODUCTION_STACK_DIR)).is_ok());
+    assert!(assert_destination_allowed(env_file, Some("/opt/stacks/other")).is_err());
+
+    // Lexical normalization: `..` tricks cannot smuggle a descendant in.
+    let sneaky = Path::new("/opt/stacks/anime2/../anime2/.env");
+    assert!(assert_destination_allowed(sneaky, None).is_err());
+    assert!(assert_destination_allowed(sneaky, Some(PRODUCTION_STACK_DIR)).is_ok());
+
+    // Negative control: a sibling prefix is not a descendant.
+    assert!(assert_destination_allowed(Path::new("/opt/stacks/anime2-other"), None).is_ok());
 }
 
 #[test]
@@ -209,4 +241,50 @@ fn bootstrap_outcome_exposes_the_clone_root_for_copy_out() {
         commit: "abc123".to_string(),
     };
     assert_eq!(outcome.source_root(), Some(root));
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_rejects_symlink_escaping_the_source() {
+    let source = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    source_tree(source.path());
+    let secret = outside.path().join("secret.txt");
+    fs::write(&secret, "outside the source\n").unwrap();
+    std::os::unix::fs::symlink(&secret, source.path().join("escape-link")).unwrap();
+
+    // Fail closed: a symlink resolving outside the source aborts the copy
+    // instead of smuggling a host path into the workspace.
+    let err = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("escape-link"), "error must name the link: {err}");
+    let copied_link = base.path().join("runs/media-stack-7/escape-link");
+    assert!(!copied_link.exists(), "the escaping link must not be copied");
+
+    // Relative escape (`../` out of the source root) fails closed too.
+    let source2 = tempfile::tempdir().unwrap();
+    source_tree(source2.path());
+    std::os::unix::fs::symlink("../outside-secret", source2.path().join("rel-link")).unwrap();
+    assert!(RunWorkspace::prepare(source2.path(), base.path(), 8, "media-stack-8").is_err());
+    assert!(!base.path().join("runs/media-stack-8/rel-link").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_preserves_symlink_staying_inside_the_source() {
+    let source = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    source_tree(source.path());
+    std::os::unix::fs::symlink("provision.yaml", source.path().join("alias.yaml")).unwrap();
+
+    let ws = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7").unwrap();
+    let copied = ws.host_root.join("alias.yaml");
+    assert!(copied
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&copied).unwrap(), "schema: provision/v1\n");
 }

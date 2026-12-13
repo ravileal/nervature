@@ -1,6 +1,9 @@
 //! Task 1 contract: strict `ProvisionSpec` parsing, semantic validation and
-//! input resolution. Written in the no-compile round — executed only after
-//! the operator releases CPU (see `.superpowers/sdd/provision-foundation/report.md`).
+//! input resolution. The fixture below is the canonical media-stack
+//! `provision.yaml` shape (sibling front, approved), copied faithfully so
+//! the test compiles without depending on that worktree. Written in the
+//! no-compile round — executed only after the operator releases CPU
+//! (see `.superpowers/sdd/provision-foundation/report.md`).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,45 +13,64 @@ use nervature::provision_spec::{resolve_inputs, Product, ProvisionSpec};
 const VALID_YAML: &str = r#"schema: provision/v1
 inputs:
   media_dir:
+    type: text
     required: true
-    default: "$cwd"
+    default: $cwd
   product:
+    type: select
     required: true
     default: anideck
-    options: [anideck, plex, jellyfin]
+    options:
+      - anideck
+      - plex
+      - jellyfin
   lan_domain:
+    type: text
     required: false
   plex_claim:
+    type: secret
     required: false
-    secret: true
+    when: product=plex
 profiles:
   anideck:
-    compose_files: [docker-compose.yml]
-    services: [nginx]
+    media_server: anideck
+    anime: true
   plex:
-    compose_files: [docker-compose.yml]
+    media_server: plex
+    anime: false
+    requires_secret: plex_claim
   jellyfin:
-    compose_files: [docker-compose.yml]
+    media_server: jellyfin
+    anime: false
 execution:
   isolation: per-run
-  project_name: "media-stack-{run_id}"
-  http_port_preference: 80
-  alt_port_preference: 32560
-  teardown: true
+  project_name: media-stack-{run_id}
+  ports:
+    http:
+      preferred: 80
+      fallback: next-free
+    alt:
+      preferred: 32560
+      fallback: next-free
+  teardown:
+    enabled: true
+    scope: per-run
 environments:
-  local: {}
+  local:
+    stack_dir: null
+    project_name: null
   anime2:
-    project_name: anime2
     stack_dir: /opt/stacks/anime2
+    project_name: anime2
 stages:
   - name: provision
-    action: provision
+    action: provision_stack
     timeout_ms: 1800000
   - name: sync-stack
-    action: sync-stack
-    timeout_ms: 600000
+    action: sync_stack
+    timeout_ms: 900000
   - name: verify
-    action: verify
+    action: verify_stack
     timeout_ms: 300000
 "#;
 
@@ -64,9 +86,9 @@ fn cwd() -> PathBuf {
 }
 
 #[test]
-fn valid_minimal_yaml_parses_and_validates() {
-    let spec = ProvisionSpec::parse(VALID_YAML).expect("valid fixture must parse");
-    // Positive: every declared section survived the strict parse.
+fn approved_manifest_shape_parses_exactly() {
+    let spec = ProvisionSpec::parse(VALID_YAML).expect("canonical manifest must parse");
+    // Positive: every canonical section survived the strict parse.
     assert_eq!(spec.schema, "provision/v1");
     assert_eq!(spec.profiles.len(), 3);
     assert!(spec.profiles.contains_key(&Product::Anideck));
@@ -74,10 +96,71 @@ fn valid_minimal_yaml_parses_and_validates() {
     assert!(spec.profiles.contains_key(&Product::Jellyfin));
     assert_eq!(spec.stages.len(), 3);
     assert_eq!(spec.environments.len(), 2);
-    // Execution preferences are policy values, never user inputs.
-    assert_eq!(spec.execution.http_port_preference, Some(80));
-    assert_eq!(spec.execution.alt_port_preference, Some(32560));
+    // Inputs carry the canonical type/when declarations.
+    assert_eq!(spec.inputs.media_dir.input_type, "text");
+    assert_eq!(spec.inputs.product.input_type, "select");
+    assert_eq!(spec.inputs.product.options.len(), 3);
+    assert_eq!(spec.inputs.plex_claim.input_type, "secret");
+    assert!(spec.inputs.plex_claim.is_secret());
+    assert_eq!(spec.inputs.plex_claim.when.as_deref(), Some("product=plex"));
+    // Profiles carry media_server/anime/requires_secret.
+    let anideck = &spec.profiles[&Product::Anideck];
+    assert_eq!(anideck.media_server.as_deref(), Some("anideck"));
+    assert!(anideck.anime);
+    assert_eq!(anideck.requires_secret, None);
+    let plex = &spec.profiles[&Product::Plex];
+    assert_eq!(plex.media_server.as_deref(), Some("plex"));
+    assert!(!plex.anime);
+    assert_eq!(plex.requires_secret.as_deref(), Some("plex_claim"));
+    // Execution carries nested ports and the teardown object.
+    assert_eq!(spec.execution.ports.http.preferred, Some(80));
+    assert_eq!(spec.execution.ports.http.fallback.as_deref(), Some("next-free"));
+    assert_eq!(spec.execution.ports.alt.preferred, Some(32560));
     assert_eq!(spec.execution.isolation.as_deref(), Some("per-run"));
+    assert!(spec.execution.teardown.enabled);
+    assert_eq!(spec.execution.teardown.scope.as_deref(), Some("per-run"));
+    // Stages use the canonical builtin action names, in order.
+    let actions: Vec<&str> = spec.stages.iter().map(|stage| stage.action.as_str()).collect();
+    assert_eq!(actions, ["provision_stack", "sync_stack", "verify_stack"]);
+    // Environments: local declares nulls, anime2 its production values.
+    assert_eq!(spec.environments["local"].stack_dir, None);
+    assert_eq!(spec.environments["local"].project_name, None);
+    assert_eq!(
+        spec.environments["anime2"].stack_dir,
+        Some(PathBuf::from("/opt/stacks/anime2"))
+    );
+}
+
+#[test]
+fn wrong_schema_fails_exact_match() {
+    let v2 = VALID_YAML.replace("schema: provision/v1", "schema: provision/v2");
+    let err = ProvisionSpec::parse(&v2).unwrap_err().to_string();
+    assert!(err.contains("provision/v1"), "error must name the expected schema: {err}");
+
+    let blank = VALID_YAML.replace("schema: provision/v1", "schema: ''");
+    let err = ProvisionSpec::parse(&blank).unwrap_err().to_string();
+    assert!(err.contains("provision/v1"), "error must name the expected schema: {err}");
+}
+
+#[test]
+fn unknown_input_type_and_bad_port_fallback_fail() {
+    let bad_type = VALID_YAML.replace(
+        "    type: text\n    required: true\n    default: $cwd\n",
+        "    type: number\n    required: true\n    default: $cwd\n",
+    );
+    let err = ProvisionSpec::parse(&bad_type).unwrap_err().to_string();
+    assert!(err.contains("number"), "error must name the type: {err}");
+
+    let bad_fallback = VALID_YAML.replace("fallback: next-free", "fallback: random");
+    let err = ProvisionSpec::parse(&bad_fallback).unwrap_err().to_string();
+    assert!(err.contains("next-free"), "error must name next-free: {err}");
+}
+
+#[test]
+fn unknown_requires_secret_fails_validation() {
+    let yaml = VALID_YAML.replace("requires_secret: plex_claim", "requires_secret: nope_claim");
+    let err = ProvisionSpec::parse(&yaml).unwrap_err().to_string();
+    assert!(err.contains("nope_claim"), "error must name the secret: {err}");
 }
 
 #[test]
@@ -90,8 +173,8 @@ fn unknown_top_level_field_fails() {
 #[test]
 fn unknown_nested_field_fails() {
     let yaml = VALID_YAML.replace(
-        "  teardown: true\n",
-        "  teardown: true\n  bogus_field: 1\n",
+        "    scope: per-run\n",
+        "    scope: per-run\n    bogus_field: 1\n",
     );
     let err = ProvisionSpec::parse(&yaml).unwrap_err().to_string();
     assert!(err.contains("bogus_field"), "error must name the field: {err}");
@@ -99,7 +182,7 @@ fn unknown_nested_field_fails() {
 
 #[test]
 fn unknown_action_name_fails() {
-    let yaml = VALID_YAML.replace("action: provision\n", "action: destroy-everything\n");
+    let yaml = VALID_YAML.replace("action: provision_stack\n", "action: destroy-everything\n");
     let err = ProvisionSpec::parse(&yaml).unwrap_err().to_string();
     assert!(
         err.contains("destroy-everything"),
@@ -115,10 +198,7 @@ fn headless_as_profile_key_fails_parse() {
 
 #[test]
 fn headless_as_product_option_fails_validation() {
-    let yaml = VALID_YAML.replace(
-        "options: [anideck, plex, jellyfin]",
-        "options: [anideck, plex, jellyfin, headless]",
-    );
+    let yaml = VALID_YAML.replace("      - jellyfin\n", "      - jellyfin\n      - headless\n");
     let err = ProvisionSpec::parse(&yaml).unwrap_err().to_string();
     assert!(err.contains("headless"), "error must name headless: {err}");
 }
@@ -232,7 +312,10 @@ fn secret_never_appears_in_serialized_plan_or_debug() {
 
 #[test]
 fn profile_for_chosen_product_must_exist() {
-    let yaml = VALID_YAML.replace("  jellyfin:\n    compose_files: [docker-compose.yml]\n", "");
+    let yaml = VALID_YAML.replace(
+        "  jellyfin:\n    media_server: jellyfin\n    anime: false\n",
+        "",
+    );
     let spec = ProvisionSpec::parse(&yaml).expect("default profile exists, spec is valid");
     let err = resolve_inputs(&spec, &provided(&[("product", "jellyfin")]), &cwd())
         .unwrap_err()
@@ -249,7 +332,7 @@ fn zero_timeout_and_duplicate_stage_names_fail_validation() {
     let err = ProvisionSpec::parse(&zero).unwrap_err().to_string();
     assert!(err.contains("timeout"), "error must name timeout: {err}");
 
-    let duplicate = format!("{VALID_YAML}  - name: provision\n    action: verify\n    timeout_ms: 1000\n");
+    let duplicate = format!("{VALID_YAML}  - name: provision\n    action: verify_stack\n    timeout_ms: 1000\n");
     let err = ProvisionSpec::parse(&duplicate).unwrap_err().to_string();
     assert!(err.contains("duplicate"), "error must name duplication: {err}");
 }

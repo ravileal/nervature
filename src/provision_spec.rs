@@ -1,6 +1,13 @@
 //! Declarative provision manifest (`provision.yaml`): strict parsing,
 //! semantic validation and pure input resolution.
 //!
+//! The canonical shape is the media-stack `provision.yaml` approved in the
+//! sibling front: inputs with `type` (`text`/`select`/`secret`), optional
+//! `default`, `options` for selects and `when` conditions; profiles with
+//! `media_server`/`anime`/`requires_secret`; `execution` with nested
+//! `ports` preferences and a `teardown` object; builtin actions
+//! `provision_stack`/`sync_stack`/`verify_stack`.
+//!
 //! The YAML carries declarations only — no shell strings, no secret values,
 //! no free commands. Every nested struct denies unknown fields, so a typo
 //! or a legacy key (explicit ports, project names, stack dirs as user
@@ -20,10 +27,13 @@ use serde::{Deserialize, Serialize};
 
 const MAX_SPEC_BYTES: usize = 512 * 1024;
 
+/// The only accepted manifest schema, exactly.
+pub const EXPECTED_SCHEMA: &str = "provision/v1";
+
 /// Closed catalog of builtin stage actions. A stage naming anything else
 /// fails validation before any side effect; dispatch (Task 4) maps these
 /// names onto typed enum variants and never accepts a free command.
-pub const BUILTIN_ACTIONS: &[&str] = &["provision", "sync-stack", "verify"];
+pub const BUILTIN_ACTIONS: &[&str] = &["provision_stack", "sync_stack", "verify_stack"];
 
 pub fn is_builtin_action(action: &str) -> bool {
     BUILTIN_ACTIONS.contains(&action)
@@ -97,28 +107,44 @@ impl Serialize for SecretValue {
     }
 }
 
-/// One declared user input. `default: "$cwd"` on `media_dir` means "the
-/// run's working directory", resolved by [`resolve_inputs`].
+fn default_input_type() -> String {
+    "text".to_string()
+}
+
+/// One declared user input, in the canonical manifest shape: a `type`
+/// (`text`, `select` or `secret`), whether it is `required`, an optional
+/// `default` (`"$cwd"` on `media_dir` means "the run's working
+/// directory"), `options` for selects, and an optional `when` condition
+/// (`product=plex`) gating when the input applies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecInputsDecl {
+    #[serde(default = "default_input_type", rename = "type")]
+    pub input_type: String,
     #[serde(default)]
     pub required: bool,
     #[serde(default)]
     pub default: Option<String>,
     #[serde(default)]
-    pub secret: bool,
-    #[serde(default)]
     pub options: Vec<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+impl SpecInputsDecl {
+    pub fn is_secret(&self) -> bool {
+        self.input_type.trim() == "secret"
+    }
 }
 
 impl Default for SpecInputsDecl {
     fn default() -> Self {
         Self {
+            input_type: default_input_type(),
             required: false,
             default: None,
-            secret: false,
             options: Vec::new(),
+            when: None,
         }
     }
 }
@@ -142,46 +168,98 @@ impl Default for SpecInputs {
     fn default() -> Self {
         Self {
             media_dir: SpecInputsDecl {
+                input_type: "text".to_string(),
                 required: true,
                 default: Some("$cwd".to_string()),
-                secret: false,
                 options: Vec::new(),
+                when: None,
             },
             product: SpecInputsDecl {
+                input_type: "select".to_string(),
                 required: true,
                 default: Some("anideck".to_string()),
-                secret: false,
                 options: vec![
                     "anideck".to_string(),
                     "plex".to_string(),
                     "jellyfin".to_string(),
                 ],
+                when: None,
             },
             lan_domain: SpecInputsDecl::default(),
             plex_claim: SpecInputsDecl {
+                input_type: "secret".to_string(),
                 required: false,
                 default: None,
-                secret: true,
                 options: Vec::new(),
+                when: Some("product=plex".to_string()),
             },
         }
     }
 }
 
-/// Domain profile for one product: which compose files and services the
-/// product brings up. Lives in the media-stack manifest, not in the hub.
+/// Domain profile for one product, in the canonical manifest shape:
+/// which media server it runs (`media_server`), whether the anime stack
+/// comes up (`anime`), and which declared secret input it requires
+/// (`requires_secret`, e.g. `plex_claim` for Plex). Lives in the
+/// media-stack manifest, not in the hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     #[serde(default)]
-    pub compose_files: Vec<PathBuf>,
+    pub media_server: Option<String>,
     #[serde(default)]
-    pub services: Vec<String>,
+    pub anime: bool,
+    #[serde(default)]
+    pub requires_secret: Option<String>,
+}
+
+/// One port preference in the canonical manifest shape: the preferred
+/// port and how to fall back (`next-free` is the only accepted strategy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PortPreference {
+    #[serde(default)]
+    pub preferred: Option<u16>,
+    #[serde(default)]
+    pub fallback: Option<String>,
+}
+
+/// The two engine-allocated port preferences (`http`, `alt`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct PortPreferences {
+    #[serde(default)]
+    pub http: PortPreference,
+    #[serde(default)]
+    pub alt: PortPreference,
+}
+
+/// Teardown policy object from the canonical manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeardownPolicy {
+    #[serde(default = "default_teardown_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+fn default_teardown_enabled() -> bool {
+    true
+}
+
+impl Default for TeardownPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            scope: None,
+        }
+    }
 }
 
 /// Hub-side execution policy shape. `isolation: per-run` is the only
 /// accepted value; anything else would share mutable run state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionPolicy {
     #[serde(default)]
@@ -191,27 +269,9 @@ pub struct ExecutionPolicy {
     #[serde(default)]
     pub project_name: Option<String>,
     #[serde(default)]
-    pub http_port_preference: Option<u16>,
+    pub ports: PortPreferences,
     #[serde(default)]
-    pub alt_port_preference: Option<u16>,
-    #[serde(default = "default_teardown")]
-    pub teardown: bool,
-}
-
-fn default_teardown() -> bool {
-    true
-}
-
-impl Default for ExecutionPolicy {
-    fn default() -> Self {
-        Self {
-            isolation: None,
-            project_name: None,
-            http_port_preference: None,
-            alt_port_preference: None,
-            teardown: true,
-        }
-    }
+    pub teardown: TeardownPolicy,
 }
 
 /// One named deployment environment. Values only (production project name
@@ -281,11 +341,30 @@ impl ProvisionSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.schema.trim().is_empty() {
-            bail!("provision spec schema is required");
+        if self.schema != EXPECTED_SCHEMA {
+            bail!(
+                "unsupported provision schema {:?} (expected {EXPECTED_SCHEMA:?})",
+                self.schema
+            );
         }
 
-        // Product options/default must stay inside the closed vocabulary.
+        // Input declarations: closed type vocabulary, well-formed `when`
+        // conditions, and product options inside the product vocabulary.
+        for (name, decl) in self.declared_inputs() {
+            match decl.input_type.trim() {
+                "text" | "select" | "secret" => {}
+                other => bail!("input {name:?} has unknown type {other:?}"),
+            }
+            if let Some(when) = &decl.when {
+                let (key, value) = when
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("input {name:?} when condition {when:?} must be key=value"))?;
+                if key.trim() != "product" {
+                    bail!("input {name:?} when condition {when:?} must key on product");
+                }
+                Product::parse_name(value)?;
+            }
+        }
         let mut seen_options: BTreeSet<&str> = BTreeSet::new();
         for option in &self.inputs.product.options {
             Product::parse_name(option)?;
@@ -306,14 +385,30 @@ impl ProvisionSpec {
             );
         }
         for (product, profile) in &self.profiles {
-            for file in &profile.compose_files {
-                if file.as_os_str().is_empty() {
-                    bail!("profile {:?} declares an empty compose file", product.as_str());
+            if let Some(media_server) = &profile.media_server {
+                Product::parse_name(media_server).map_err(|_| {
+                    anyhow!(
+                        "profile {:?} media_server {media_server:?} is not a known product",
+                        product.as_str()
+                    )
+                })?;
+            }
+            if let Some(secret_name) = &profile.requires_secret {
+                let declared = self
+                    .declared_inputs()
+                    .iter()
+                    .any(|(name, decl)| *name == secret_name.trim() && decl.is_secret());
+                if !declared {
+                    bail!(
+                        "profile {:?} requires_secret {secret_name:?} does not name a declared secret input",
+                        product.as_str()
+                    );
                 }
             }
         }
 
-        // Execution policy: per-run isolation only, sane port preferences.
+        // Execution policy: per-run isolation only, sane port preferences
+        // with the next-free fallback, per-run teardown scope.
         if let Some(isolation) = &self.execution.isolation {
             if isolation.trim() != "per-run" {
                 bail!(
@@ -327,19 +422,29 @@ impl ProvisionSpec {
             }
         }
         for (label, preference) in [
-            ("http_port_preference", self.execution.http_port_preference),
-            ("alt_port_preference", self.execution.alt_port_preference),
+            ("ports.http", &self.execution.ports.http),
+            ("ports.alt", &self.execution.ports.alt),
         ] {
-            if preference == Some(0) {
-                bail!("execution {label} must be positive");
+            if preference.preferred == Some(0) {
+                bail!("execution {label} preferred port must be positive");
+            }
+            if let Some(fallback) = &preference.fallback {
+                if fallback.trim() != "next-free" {
+                    bail!("execution {label} fallback must be next-free, got {fallback:?}");
+                }
             }
         }
         if let (Some(http), Some(alt)) = (
-            self.execution.http_port_preference,
-            self.execution.alt_port_preference,
+            self.execution.ports.http.preferred,
+            self.execution.ports.alt.preferred,
         ) {
             if http == alt {
                 bail!("execution port preferences must be distinct, both are {http}");
+            }
+        }
+        if let Some(scope) = &self.execution.teardown.scope {
+            if scope.trim() != "per-run" {
+                bail!("execution teardown scope must be per-run, got {scope:?}");
             }
         }
 
@@ -391,6 +496,15 @@ impl ProvisionSpec {
         Ok(())
     }
 
+    fn declared_inputs(&self) -> [(&'static str, &SpecInputsDecl); 4] {
+        [
+            ("media_dir", &self.inputs.media_dir),
+            ("product", &self.inputs.product),
+            ("lan_domain", &self.inputs.lan_domain),
+            ("plex_claim", &self.inputs.plex_claim),
+        ]
+    }
+
     fn declared_default_product(&self) -> Result<Product> {
         match &self.inputs.product.default {
             Some(value) if !value.trim().is_empty() => Product::parse_name(value),
@@ -410,9 +524,11 @@ fn provided_value<'a>(provided: &'a BTreeMap<String, String>, keys: &[&str]) -> 
 /// `PRODUCT`, `LAN_DOMAIN`, `PLEX_CLAIM`); the lowercase name wins.
 ///
 /// Defaults: `media_dir` falls back to `cwd`, `product` to the manifest
-/// default (`anideck`), empty `LAN_DOMAIN` disables the domain. The Plex
-/// claim is required only for `plex` and is rejected for any other product
-/// (explicit forbidden transition, never silently stored in a plan).
+/// default (`anideck`), empty `LAN_DOMAIN` disables the domain. The
+/// secret a profile declares via `requires_secret` (canonically
+/// `plex_claim` for Plex) is required only for that profile and is
+/// rejected for any other product (explicit forbidden transition, never
+/// silently stored in a plan).
 pub fn resolve_inputs(
     spec: &ProvisionSpec,
     provided: &BTreeMap<String, String>,
@@ -434,9 +550,10 @@ pub fn resolve_inputs(
         Some(value) if !value.trim().is_empty() => Product::parse_name(value)?,
         _ => spec.declared_default_product()?,
     };
-    if !spec.profiles.contains_key(&product) {
-        bail!("no profile declared for product {:?}", product.as_str());
-    }
+    let profile = spec
+        .profiles
+        .get(&product)
+        .ok_or_else(|| anyhow!("no profile declared for product {:?}", product.as_str()))?;
 
     let lan_domain = provided_value(provided, &["lan_domain", "LAN_DOMAIN"])
         .map(str::trim)
@@ -446,7 +563,12 @@ pub fn resolve_inputs(
     let claim = provided_value(provided, &["plex_claim", "PLEX_CLAIM"])
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let plex_claim = if product == Product::Plex {
+    let claim_required = profile
+        .requires_secret
+        .as_deref()
+        .map(str::trim)
+        == Some("plex_claim");
+    let plex_claim = if claim_required {
         let value = claim.ok_or_else(|| anyhow!("plex_claim is required when product is plex"))?;
         Some(SecretValue::new(value))
     } else {

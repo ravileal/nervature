@@ -100,7 +100,7 @@ impl RunWorkspace {
                 );
             }
         }
-        copy_tree(source_root, &host_root)?;
+        copy_tree(source_root, source_root, &host_root)?;
         Ok(Self {
             host_root,
             container_root: PathBuf::from(CONTAINER_ROOT),
@@ -120,7 +120,79 @@ fn validate_project_name(project_name: &str) -> Result<()> {
     }
 }
 
-fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
+/// Lexically normalize a path (no filesystem access): resolve `.` and
+/// `..` components against preceding normal components. A leading `..` of
+/// a relative path is preserved (it still escapes); at the root of an
+/// absolute path `..` clamps, matching POSIX lexical resolution.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut absolute = false;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => absolute = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_normal = parts
+                    .last()
+                    .is_some_and(|last| last.as_os_str() != std::ffi::OsStr::new(".."));
+                if last_is_normal {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push(std::ffi::OsString::from(".."));
+                }
+            }
+            Component::Normal(name) => parts.push(name.to_os_string()),
+            Component::Prefix(prefix) => parts.push(prefix.as_os_str().to_os_string()),
+        }
+    }
+    let mut normalized = PathBuf::new();
+    if absolute {
+        normalized.push("/");
+    }
+    for part in parts {
+        normalized.push(part);
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
+}
+
+/// Read a symlink and prove it resolves (lexically, and through any
+/// existing chain via canonicalization) inside the source tree. A link
+/// that resolves outside the source fails closed: the workspace copy must
+/// never smuggle host paths into a run root.
+fn checked_symlink_target(link: &Path, source_root: &Path) -> Result<PathBuf> {
+    let raw_target = std::fs::read_link(link)
+        .with_context(|| format!("reading symlink {}", link.display()))?;
+    let lexical = if raw_target.is_absolute() {
+        normalize_lexical(&raw_target)
+    } else {
+        let parent = link.parent().unwrap_or_else(|| Path::new("."));
+        normalize_lexical(&parent.join(&raw_target))
+    };
+    if !lexical.starts_with(normalize_lexical(source_root)) {
+        bail!(
+            "symlink {} resolves outside the source root {}; refusing to copy it",
+            link.display(),
+            source_root.display()
+        );
+    }
+    if let (Ok(canonical_link), Ok(canonical_root)) =
+        (std::fs::canonicalize(link), std::fs::canonicalize(source_root))
+    {
+        if !canonical_link.starts_with(&canonical_root) {
+            bail!(
+                "symlink {} resolves outside the source root {}; refusing to copy it",
+                link.display(),
+                source_root.display()
+            );
+        }
+    }
+    Ok(raw_target)
+}
+
+fn copy_tree(source_root: &Path, source: &Path, dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest)
         .with_context(|| format!("creating run workspace {}", dest.display()))?;
     let mut entries: Vec<PathBuf> = Vec::new();
@@ -137,15 +209,14 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<()> {
         let target = dest.join(file_name);
         let file_type = std::fs::symlink_metadata(&entry_path)?.file_type();
         if file_type.is_symlink() {
-            let link_target = std::fs::read_link(&entry_path)
-                .with_context(|| format!("reading symlink {}", entry_path.display()))?;
+            let link_target = checked_symlink_target(&entry_path, source_root)?;
             #[cfg(unix)]
             std::os::unix::fs::symlink(&link_target, &target)
                 .with_context(|| format!("creating symlink {}", target.display()))?;
             #[cfg(not(unix))]
             bail!("symlink {} is not supported on this platform", entry_path.display());
         } else if file_type.is_dir() {
-            copy_tree(&entry_path, &target)?;
+            copy_tree(source_root, &entry_path, &target)?;
         } else if file_type.is_file() {
             std::fs::copy(&entry_path, &target)
                 .with_context(|| format!("copying {} into the run workspace", entry_path.display()))?;
@@ -178,6 +249,13 @@ pub fn translate_for_bind(path: &Path, ws: &RunWorkspace) -> Result<PathBuf> {
     if path.as_os_str().is_empty() {
         bail!("empty path cannot be used as a bind source");
     }
+    let normalized = normalize_lexical(path);
+    if normalized.starts_with(normalize_lexical(&ws.container_root)) {
+        bail!(
+            "container path {} cannot be used as a host bind source; use a run-relative path instead",
+            path.display()
+        );
+    }
     match classify_path(path, ws) {
         PathKind::Container => bail!(
             "container path {} cannot be used as a host bind source; use a run-relative path instead",
@@ -195,7 +273,20 @@ pub fn translate_for_bind(path: &Path, ws: &RunWorkspace) -> Result<PathBuf> {
             }
             Ok(ws.host_root.join(path))
         }
-        PathKind::RunRoot | PathKind::Host => Ok(path.to_path_buf()),
+        PathKind::RunRoot => {
+            // Absolute path claimed under the run root: after lexical
+            // normalization (`..` resolved without touching the FS) it
+            // must still be inside the root, or it escapes the workspace.
+            if !normalized.starts_with(normalize_lexical(&ws.host_root)) {
+                bail!(
+                    "path {} escapes the run root {} after normalization",
+                    path.display(),
+                    ws.host_root.display()
+                );
+            }
+            Ok(normalized)
+        }
+        PathKind::Host => Ok(normalized),
     }
 }
 
@@ -203,22 +294,24 @@ pub fn translate_for_bind(path: &Path, ws: &RunWorkspace) -> Result<PathBuf> {
 ///
 /// `environment_stack_dir` is the `stack_dir` supplied by the selected
 /// environment (`EnvironmentSpec::stack_dir`), or `None` for a local run.
-/// The production destination is allowed only when the selected
-/// environment supplies exactly that dir as its own; local runs target
-/// their run root and are refused the production path outright. Other
-/// (non-production) targets are run roots owned by the caller.
+/// The production destination — and any descendant of it, after lexical
+/// normalization — is allowed only when the selected environment supplies
+/// exactly that dir as its own; local runs target their run root and are
+/// refused the production path outright. Other (non-production) targets
+/// are run roots owned by the caller.
 pub fn assert_destination_allowed(
     target: &Path,
     environment_stack_dir: Option<&str>,
 ) -> Result<()> {
-    let production = Path::new(PRODUCTION_STACK_DIR);
-    if target != production {
+    let production = normalize_lexical(Path::new(PRODUCTION_STACK_DIR));
+    let normalized_target = normalize_lexical(target);
+    if normalized_target != production && !normalized_target.starts_with(&production) {
         return Ok(());
     }
     match environment_stack_dir {
-        Some(dir) if Path::new(dir) == production => Ok(()),
+        Some(dir) if normalize_lexical(Path::new(dir)) == production => Ok(()),
         Some(dir) => bail!(
-            "production destination {} is allowed only for its own stack_dir; the selected environment supplies {dir}",
+            "production destination {} is allowed only when the selected environment supplies exactly the production stack_dir; it supplies {dir}",
             target.display()
         ),
         None => bail!(
