@@ -701,7 +701,9 @@ async fn follow_run(
                     message: follow_failure_message(run_id, &detail, token, redactions),
                 });
             }
-            _ => {
+            // Unknown or missing status is a protocol error, never an endless poll: a hub
+            // (or stub) answering without `run.status` would otherwise hang the follow.
+            "queued" | "running" | "waiting" => {
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(poll_ms)) => {}
                     _ = tokio::signal::ctrl_c() => {
@@ -716,6 +718,14 @@ async fn follow_run(
                         return Ok(());
                     }
                 }
+            }
+            other => {
+                return Err(CliError {
+                    code: 1,
+                    message: format!(
+                        "protocol error: run {run_id} reported unknown status {other:?}"
+                    ),
+                });
             }
         }
     }

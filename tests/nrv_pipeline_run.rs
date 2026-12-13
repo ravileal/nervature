@@ -640,3 +640,21 @@ fn ctrl_c_detaches_with_run_id_instruction() {
     );
     assert!(!combined.contains(TOKEN), "token vazou: {combined}");
 }
+
+// 19. Status desconhecido/ausente no poll: erro de protocolo imediato, nunca poll infinito.
+#[test]
+fn follow_unknown_status_is_protocol_error_not_hang() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_manifest(dir.path(), MANIFEST);
+    const WEIRD: &str = r#"{"run":{"id":7,"status":"weird","error":null},"steps":[]}"#;
+    let hub = sequence_hub(vec![WEIRD]);
+
+    let output = cli_in(dir.path(), &hub, &["pipeline", "run"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("protocol error"),
+        "erro deve nomear o protocolo: {}",
+        stderr(&output)
+    );
+    assert_no_token_leak(&output);
+}

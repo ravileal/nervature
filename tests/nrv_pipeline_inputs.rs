@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 const TOKEN: &str = "pipeline-cli-token";
 const RUN_JSON: &str = r#"{"run_id":11,"applied":true,"hash":"abc"}"#;
 
+/// Terminal follow poll answer (spec 3): the CLI polls `GET /pipeline-runs/{id}` after the
+/// POST, so the stub must answer it with a terminal run or the CLI follows forever.
+const RUN_SUCCEEDED_JSON: &str = r#"{"run":{"id":11,"pipeline_slug":"anime-tracker","status":"succeeded","error":null},"steps":[{"name":"capture","status":"succeeded","exit_code":0,"output":"ok","error":null}]}"#;
+
 const MANIFEST: &str = r#"{
   "version": 1,
   "namespace": "anime2",
@@ -105,7 +109,12 @@ impl FakeHub {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let request = read_request(&mut stream);
-                let (status, body) = (202, RUN_JSON.to_string());
+                let path = request.path.split('?').next().unwrap_or(&request.path);
+                let (status, body) = if request.method == "GET" && path == "/pipeline-runs/11" {
+                    (200, RUN_SUCCEEDED_JSON.to_string())
+                } else {
+                    (202, RUN_JSON.to_string())
+                };
                 recorded.lock().expect("lock requests").push(request);
                 write_response(&mut stream, status, &body);
             }
@@ -268,8 +277,11 @@ fn input_flag_normalizes_values_into_inputs() {
     let output = cli(dir.path(), &hub, &["--input", "CLIP=anime-01"], &[]);
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
 
-    let requests = wait_requests(&hub, 1);
-    assert_eq!(requests.len(), 1);
+    // POST /nerv/run + the follow's terminal GET (output() returns only after the follow).
+    let requests = wait_requests(&hub, 2);
+    assert_eq!(requests.len(), 2, "requests: {:?}", requests);
+    assert_eq!(requests[1].method, "GET");
+    assert_eq!(requests[1].path, "/pipeline-runs/11");
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path, "/nerv/run");
     let body: serde_json::Value = serde_json::from_str(&requests[0].body).expect("body JSON");
