@@ -585,9 +585,10 @@ mod tests {
         (dir, SpanStore::new(pool))
     }
 
-    /// Polling de condição com deadline: espera `spans_writer_active()` virar
-    /// `true`. Não depende de tempo exato nem sincroniza por sleep — o evento é
-    /// o flag mudar, o deadline só impede espera infinita se o task não escalar.
+    /// Polling de condição com deadline: repete a leitura de
+    /// `spans_writer_active()` a cada 1 ms até virar `true`, com deadline de
+    /// 10 s para não esperar para sempre se o task não escalar. Não sincroniza
+    /// por tempo exato nem depende de um instante de entrega.
     async fn wait_writer_started() {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !spans_writer_active() {

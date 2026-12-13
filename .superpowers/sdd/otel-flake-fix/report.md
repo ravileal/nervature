@@ -73,7 +73,8 @@ contenção de CPU, por isso a flakiness não reproduzia no loop simples.
    não corrido.
 2. `OTEL_WRITER_TEST_LOCK` (`tokio::sync::Mutex`) serializa os testes do módulo que tocam
    `WRITER_ACTIVE`/contadores de processo.
-3. `wait_writer_started()`: espera por evento com deadline de 10 s no lugar de 200 sleeps de 1 ms.
+3. `wait_writer_started()`: polling da flag `spans_writer_active()` com deadline de 10 s no
+   lugar de 200 sleeps de 1 ms sem limite; a espera depende da condição, não de tempo exato.
 4. `tokio::task::spawn_blocking(|| guard.shutdown())`: o shutdown blocking sai do worker e o
    writer continua agendável (mata o timeout de 5 s).
 5. Helpers `span_row()`/`temp_store()` removem a duplicação literal da linha de span.
@@ -127,9 +128,9 @@ Finding 2 Important: faltam repetição com 8 threads e asserções finais expl�
 ### Resolução da rodada 1 (medido)
 
 **Finding 1 — descrição divergente do helper.** `wait_writer_started()` é polling de
-condição com sleep de 1 ms e deadline de 10 s; o evento observado é o flag
-`spans_writer_active()` virar `true`, e o deadline só evita espera infinita. O docstring
-e o comentário do teste passaram a dizer isso, sem alegar "espera por evento".
+condição: relê a flag `spans_writer_active()` a cada 1 ms com deadline de 10 s. O
+docstring e o comentário do teste passaram a descrever exatamente isso: polling da flag
+com deadline, sem tratar a espera como notificação.
 `Notify` foi descartado: exigiria mudar a assinatura de `spawn_sqlite_writer_with` e
 adicionar estado só para o teste, sem ganho de determinismo — o polling depende de
 condição + deadline, não de tempo exato.
@@ -179,3 +180,20 @@ diretório `debug/build/nervature` do target compartilhado sumiu entre execuçõ
 ator limpando `event-hub-gates-work`. Não é falha de teste: re-baseei a medição num target
 isolado (`CARGO_TARGET_DIR=/w/lane-otel-r1-target`) e a matriz completa acima saiu limpa
 nesse alvo.
+
+### Rodada 2 (re-review) — descrição do helper
+
+Correção literal, só texto: nenhum código de produção nem comportamento de teste mudou.
+`wait_writer_started()` agora está documentado como **polling de condição com deadline** —
+relê a flag `spans_writer_active()` a cada 1 ms com deadline de 10 s, sem tratar a espera
+como notificação. O item 3 da seção Fix e o parágrafo do Finding 1 também foram reescritos
+na mesma direção. A única ocorrência remanescente da palavra está na citação literal do
+finding do reviewer, mantida como registro da revisão.
+
+```
+otel::tests --test-threads=1  -> ok. 3 passed; 0 failed   (0.22s)
+otel::tests --test-threads=2  -> ok. 3 passed; 0 failed   (0.12s)
+otel::tests --test-threads=4  -> ok. 3 passed; 0 failed   (0.24s)
+otel::tests --test-threads=8  -> ok. 3 passed; 0 failed   (0.13s)
+git diff --check              -> limpo
+```
