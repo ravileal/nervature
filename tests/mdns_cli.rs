@@ -1,8 +1,9 @@
 //! Task 2 — flags mDNS e integração boot/shutdown no binário do hub.
 
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_nervature");
 
@@ -16,6 +17,55 @@ fn run(args: &[&str]) -> std::process::Output {
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.local_addr().expect("addr").port()
+}
+
+/// Sonda `/health` falando HTTP/1.1 direto no socket.
+///
+/// Os gates da pipeline rodam `cargo test` em `rust:1-slim`, que não traz
+/// cliente HTTP de linha de comando: qualquer `Command::new` de binário
+/// externo vira `NotFound` (código 2) e derruba o teste por motivo alheio ao
+/// hub. Aqui só existe a biblioteca padrão.
+fn wait_health(port: u16) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let last = match probe_health(port) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        if Instant::now() >= deadline {
+            return Err(last);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn probe_health(port: u16) -> Result<(), String> {
+    let timeout = Duration::from_secs(5);
+    let mut stream =
+        TcpStream::connect(("127.0.0.1", port)).map_err(|err| format!("connect: {err}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|err| format!("read timeout: {err}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|err| format!("write timeout: {err}"))?;
+
+    let request = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| format!("write: {err}"))?;
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("read: {err}"))?;
+    let response = String::from_utf8_lossy(&raw);
+    let status = response.lines().next().unwrap_or_default();
+    if status.starts_with("HTTP/1.1 200") {
+        Ok(())
+    } else {
+        Err(format!("status inesperado: {status:?}"))
+    }
 }
 
 #[test]
@@ -69,11 +119,7 @@ fn none_backend_boots_serves_health_and_shuts_down_cleanly() {
         .spawn()
         .expect("spawn hub");
     std::thread::sleep(Duration::from_millis(800));
-    let health = Command::new("curl")
-        .args(["-fsS", &format!("http://127.0.0.1:{port}/health")])
-        .output()
-        .expect("curl health");
-    assert!(health.status.success(), "/health não respondeu");
+    wait_health(port).expect("/health não respondeu");
 
     let _ = Command::new("kill")
         .arg("-TERM")
@@ -116,11 +162,7 @@ fn failed_announce_keeps_hub_serving_with_single_warning() {
         .spawn()
         .expect("spawn hub com fake falho");
     std::thread::sleep(Duration::from_millis(800));
-    let health = Command::new("curl")
-        .args(["-fsS", &format!("http://127.0.0.1:{port}/health")])
-        .output()
-        .expect("curl health");
-    assert!(health.status.success(), "hub abortou após announce falho");
+    wait_health(port).expect("hub abortou após announce falho");
 
     let _ = Command::new("kill")
         .arg("-TERM")
