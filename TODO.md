@@ -1126,3 +1126,12 @@ BD-3. [done] Implementacao: resolve_bootstrap_dir canonico em executor_bootstrap
 BD-4. [done] GREEN com timeout por suite separada: executor_bootstrap, gateway_flags/agent_chat_binary_flags (boot), bin cli.
 BD-5. [done] Review separado read-only (executor-2) por item de aceite.
 BD-6. [done] Merge+push na develop: merge ab7a122 (--no-ff) + feat a4eac5d; suites separadas no mergeado verdes (executor_bootstrap 11/0, gateway_flags 6/0, agent_chat_binary_flags 5/0); sem deploy. Merge+push na develop; sem deploy. Parte media-stack (compose) e do executor-2 apos merge.
+
+# Frente A token automatico no CLI (spec 10 do run source-autotrust-01, branch feat/token-auto, worktree ~/projects/.worktrees/nervature-token-auto, base develop 7fd6891)
+
+TA-1. [done] Discovery: resolve_base_url nervature-cli.rs:1566 (flag>NERVATURE_URL>default 127.0.0.1:8097 :430); resolve_token :1574 unico ponto (hoje env>flag, invertido vs spec); main resolve base+token :2041-2042; convencao host ~/.config/event-hub/mesh-token + MESH_TOKEN_FILE (gateway/rollout/rollout.sh:188); CLI nao tem --db/STATE (ancora STATE via env).
+TA-2. [done] RED integracao: HOME falso com fixture roda sem --token/env (loopback), nao-loopback nao le arquivo, sem arquivo erro claro, precedencia flag>env>arquivo, valor nunca na saida.
+TA-3. [done] Implementacao: resolve_token_from canonico (flag>env>arquivo so loopback; candidatos MESH_TOKEN_FILE > HOME/.config/event-hub/mesh-token > NERVATURE_STATE_DIR/mesh-token), sem logar valor.
+TA-4. [done] GREEN suites separadas com timeout: bin cli, nrv_pipeline_inputs, nrv_pipeline_run, agent_chat_* (consomem resolve_token).
+TA-5. [in progress] Review separado read-only (executor-2) por item de aceite.
+TA-6. [pending] Merge+push na develop; sem deploy.

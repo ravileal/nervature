@@ -193,6 +193,9 @@ fn cli(dir: &std::path::Path, hub: &FakeHub, args: &[&str], env: &[(&str, &str)]
         .env_remove("NERVATURE_INPUT_MODE")
         .env_remove("NERVATURE_INPUT_DRY")
         .env_remove("NERVATURE_INPUT_TOKEN")
+        .env_remove("MESH_TOKEN_FILE")
+        .env_remove("NERVATURE_STATE_DIR")
+        .env("HOME", dir)
         .current_dir(dir)
         .args(["--base-url", &hub.base_url, "pipeline", "run"])
         .args(args);
@@ -645,4 +648,96 @@ fn cwd_default_token_resolves_to_process_cwd_without_tty() {
     assert_eq!(sent, expected);
     assert_ne!(sent, "$cwd", "token literal vazou para o corpo");
     assert_no_token_leak(&output);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spec 10 (FRENTE A): token automatico por arquivo local, somente em base-url loopback.
+// ---------------------------------------------------------------------------------------------
+
+fn cli_home(dir: &std::path::Path, hub: &FakeHub, home: &std::path::Path, args: &[&str]) -> Output {
+    cli_home_at(dir, &hub.base_url, home, args)
+}
+
+fn cli_home_at(
+    dir: &std::path::Path,
+    base_url: &str,
+    home: &std::path::Path,
+    args: &[&str],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nervature-cli"))
+        .env_remove("NERVATURE_TOKEN")
+        .env_remove("MESH_TOKEN_FILE")
+        .env_remove("NERVATURE_STATE_DIR")
+        .env("HOME", home)
+        .current_dir(dir)
+        .args(["--base-url", base_url])
+        .args(args)
+        .output()
+        .expect("executar nrv")
+}
+
+fn write_home_token(home: &std::path::Path, value: &str) {
+    let dir = home.join(".config/event-hub");
+    std::fs::create_dir_all(&dir).expect("home config dir");
+    std::fs::write(dir.join("mesh-token"), value).expect("token fixture");
+}
+
+// 18. Sem --token/env, com base loopback: o token vem do arquivo em $HOME/.config/event-hub/.
+#[test]
+fn token_falls_back_to_home_file_on_loopback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = tempfile::tempdir().expect("home fake");
+    write_manifest(dir.path(), MANIFEST);
+    write_home_token(home.path(), "fixture-token-home\n");
+    let hub = FakeHub::healthy();
+
+    let output = cli_home(dir.path(), &hub, home.path(), &["pipeline", "run"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let requests = wait_requests(&hub, 1);
+    assert_eq!(requests[0].token.as_deref(), Some("fixture-token-home"));
+    assert!(
+        !stdout(&output).contains("fixture-token-home")
+            && !stderr(&output).contains("fixture-token-home"),
+        "valor do token vazou na saida"
+    );
+}
+
+// 19. Base nao-loopback: o arquivo local NAO e lido; sem flag/env o erro e o de token ausente.
+#[test]
+fn token_file_is_not_read_for_non_loopback_base() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = tempfile::tempdir().expect("home fake");
+    write_manifest(dir.path(), MANIFEST);
+    write_home_token(home.path(), "fixture-token-home\n");
+    let hub = FakeHub::healthy();
+
+    let output = cli_home_at(
+        dir.path(),
+        "http://203.0.113.10:8097",
+        home.path(),
+        &["pipeline", "run"],
+    );
+    assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("token"),
+        "erro deve nomear token: {}",
+        stderr(&output)
+    );
+    assert!(
+        hub.requests().is_empty(),
+        "hub real nao-loopback nao e o stub; nada deve sair daqui"
+    );
+}
+
+// 20. Loopback sem arquivo e sem flag/env: erro claro atual de token ausente.
+#[test]
+fn token_absent_everywhere_is_clear_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = tempfile::tempdir().expect("home fake vazio");
+    write_manifest(dir.path(), MANIFEST);
+    let hub = FakeHub::healthy();
+
+    let output = cli_home(dir.path(), &hub, home.path(), &["pipeline", "run"]);
+    assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+    assert!(hub.requests().is_empty());
 }
