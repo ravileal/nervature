@@ -1195,4 +1195,23 @@ N4. [done] Impl destinations/command.rs: LiveSink opcional em execute_with_acces
 N5. [done] Impl pipelines.rs: LiveBuffer (so linha completa, throttle 1s, cauda 64 linhas, drain 256KiB) + forward_live_output por attempt redigindo o snapshot inteiro antes de gravar (best-effort, warn sem falhar o stage); db/pipelines.rs update_step_live_output (UPDATE output WHERE status=running); attempts/finish_step/evidencia final intactos.
 N6. [done] Impl bin/nervature-cli.rs: parse_progress (ultimo marcador valido) + ProgressTracker por etapa + format_progress_message; TTY usa set_length/set_position do spike com mensagem rotulo+pct n/total+elapsed (stage_started), mensagem de progresso nao e sobrescrita pelo tick de elapsed; pipe imprime "[run id] PROGRESS n/total rotulo" a cada avanco sem ANSI; tudo sob !compact (guarda existente) — --json objeto unico e --detach intactos.
 N7. [done] GREEN medido por suite: --lib 213 passed/0 failed (incl. live_buffer x2, sink local DURANTE, redacao existente); --bin nervature-cli 56/0 (incl. parse/tracker/pct novos); --test executor_bootstrap 12/0 (arquivo da impl 1 intocado, regressao); --test pipelines_db 11/0 (incl. live output); --test cli_follow_progress 3/0 (binario real + stub HTTP: DURANTE no pipe com dedupe, --json limpo, falha exit 1 com cauda+redacao); --test pipeline_worker 20/0; --test nrv_pipeline_run 20/0; --test pipelines_api 4/0. Warnings novos de compilacao: 0 apos fixes.
-N8. [done] Commit local convencional com caminhos explicitos (TODO.md, command.rs, pipelines.rs, db/pipelines.rs, nervature-cli.rs, pipelines_db.rs, cli_follow_progress.rs); sem push/merge/deploy; cargo clean da worktree ao fim (target de build nao versionado); imagens hub-executor:trace-95538a3/local intocadas (nenhum docker prune).
+N8. [done] Commit local convencional com caminhos explicitos (TODO.md, command.rs, pipelines.rs, db/pipelines.rs, nervature-cli.rs, pipelines_db.rs, cli_follow_progress.rs); sem push/merge/deploy; car
+
+# Frente follow-progress-fallback (branch `feat/follow-progress-fallback`, base `8f83153`, worktree `.worktrees/nervature-follow-progress`)
+
+FP1. [done] Spec `docs/superpowers/specs/2026-12-13-follow-progress-fallback.md` + plano `docs/superpowers/plans/2026-12-13-nrv-follow-progress.md` recebidos e lidos pelo executor.
+   - [x] Step 1 (done): testes unitarios RED de `stage_progress` e `fresh_output_lines` medidos (5x E0425, exit 101 por filter).
+   - [x] Step 2 (done): helpers implementados e verdes (stage_progress 1/0, fresh_output_lines 1/0).
+   - [x] Step 3 (done): teste de integracao stub RED medido (4 passed/1 failed, exit 101; linha "[run 7] provision=running" sem [1/1]/%).
+   - [x] Step 4 (done): integracao em `follow_run` e suite verde medida (bin 58/0, integracao 6/0; marcadores e --json intactos).
+   - [x] Step 5 (done): smoke pty medido (RAW_BYTES=1614 EXIT=0, % presente, sem PROGRESS), `git diff --check` exit 0, `cargo clean` (6.0GiB/4827 arquivos removidos), commit com paths explicitos e report escrito.
+   - BAN-LIST: sem push/merge/deploy; sem hub/API/manifest/.env; sem imagens `hub-executor:*`; nenhum token em log; nao despachar subagents (voce e o executor); `cargo clean` da worktree ao fim (target de build nao versionado); imagens `hub-executor:trace-95538a3`/`hub-executor:local` intocadas (nenhum docker prune).
+
+# Fix round 1 — findings do reviewer (5 itens, uma unica onda)
+
+R1-1. [done] Orcamento de 10 linhas compartilhado por poll entre todos os stages running, com aviso unico de truncamento (RED 0/1 exit 101 com 16 linhas; GREEN 7/0).
+R1-2. [done] Teste de integracao com captura por fases ANTES/DURANTE/DEPOIS, asserção positiva e negativa em cada uma (stub stepped com gate; 1/0 medido).
+R1-3. [done] TODO da frente nova corrigido (fragmento `subagents.go clean` e contagem `5/0` -> `6/0`); linha N8 historica intacta.
+R1-4. [done] Redação das contagens RED no report (5 erros por execucao x 2 execucoes = 10 no total).
+R1-5. [done] Precedencia marcador-vs-fallback unificada no helper `observe_progress`; suites verdes (bin 58/0, integracao 8/0, teste de marcador intacto).
+R1-6. [done] Verificacao final: `git diff --check` exit 0, re-run `--bin` 58/0 e `--test` 8/0, smoke pty EXIT=0 com %, `cargo clean` (4713 arquivos/5.9GiB), report com contagens medidas e commit com paths explicitos.
