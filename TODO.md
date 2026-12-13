@@ -1092,3 +1092,12 @@ CI-3. [done] Implementacao: `when: Option<String>` "NAME=value" + parser canonic
 CI-4. [done] GREEN + suites: pipeline_inputs*, nrv_pipeline_inputs, nerv_api, bin nervature-cli verdes.
 CI-5. [done] Review separado read-only (executor-2) por item de aceite.
 CI-6. [done] Merge+push na develop: merge 5977dd0 (--no-ff 56814e9+6533c8d sobre 4a91df2) + docs; suites no mergeado verdes (inputs 18/0, pipeline_run 19/0, bin 48/0, nerv_api 43/0, config 14/0, pipeline_inputs 12/0); sem deploy. Merge+push na develop; sem deploy. Parte media-stack (nerv.json PLEX_CLAIM) e do executor-2 apos merge.
+
+# Frente select {value,label} (spec 5 do run source-autotrust-01, branch feat/select-label, worktree ~/projects/.worktrees/nervature-select-label, base develop 4de62b2)
+
+SL-1. [done] Discovery: usages de .options em routes.rs (validate), nervature-cli.rs:136-143 DialoguerPrompter::select + :243 validate_input_value, nerv_api.rs:393 prepare_run_inputs. String legada em todos os manifestos atuais.
+SL-2. [done] RED: opcao objeto {value,label} parseia/valida/roundtrip, default resolve por value (label como default rejeitado), prompt devolve value, hub aceita value e rejeita label.
+SL-3. [done] Implementacao: enum SelectOption untagged (Labeled|Legacy) com value()/display_label() canonicos; DialoguerPrompter lista labels, default por value, retorna value; string intacta.
+SL-4. [done] GREEN com timeout por suite separada: pipeline_inputs_config, pipeline_inputs, nrv_pipeline_inputs, bin nervature-cli, nerv_api, nrv_pipeline_run.
+SL-5. [in progress] Review separado read-only (executor-2) por item de aceite.
+SL-6. [pending] Merge+push na develop; sem deploy. Parte media-stack (nerv.json AniDeck) e do executor-2 apos merge.

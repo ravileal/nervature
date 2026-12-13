@@ -131,16 +131,16 @@ impl Prompter for DialoguerPrompter {
     }
 
     fn select(&mut self, field: &InputField) -> Result<String, CliError> {
+        // The prompt shows display labels; the chosen index maps back to the option value.
+        let items = field.select_items();
         let mut prompt = dialoguer::Select::new()
             .with_prompt(prompt_label(field))
-            .items(&field.options);
-        if let Some(default) = field.default.as_deref() {
-            if let Some(index) = field.options.iter().position(|option| option == default) {
-                prompt = prompt.default(index);
-            }
+            .items(&items);
+        if let Some(index) = field.select_default_index() {
+            prompt = prompt.default(index);
         }
         let index = prompt.interact().map_err(prompt_error)?;
-        Ok(field.options[index].clone())
+        Ok(field.options[index].value().to_string())
     }
 
     fn confirm(&mut self, field: &InputField) -> Result<bool, CliError> {
@@ -240,12 +240,10 @@ fn validate_input_value(field: &InputField, value: &str) -> Result<(), CliError>
         return Err(config_error(format!("input {:?} is required", field.name)));
     }
     match field.kind {
-        InputKind::Select if !field.options.iter().any(|option| option == value) => {
-            Err(config_error(format!(
-                "input {:?} must be one of the declared options",
-                field.name
-            )))
-        }
+        InputKind::Select if !field.allows_option_value(value) => Err(config_error(format!(
+            "input {:?} must be one of the declared options",
+            field.name
+        ))),
         InputKind::Confirm if !matches!(value, "true" | "false") => Err(config_error(format!(
             "input {:?} must be \"true\" or \"false\"",
             field.name
@@ -3372,5 +3370,30 @@ mod tests {
             "nada e perguntado: {:?}",
             prompter.asked
         );
+    }
+
+    #[test]
+    fn labeled_select_delivers_value_not_label() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"STACK","label":"Stack","kind":"select","required":true,"default":"headless","options":[{"value":"headless","label":"AniDeck"},"plex","jellyfin"]}
+            ]}"#,
+        );
+        // The dialoguer layer maps the chosen index back to the option value; the resolver
+        // must carry that value (never the display label) into the resolved inputs.
+        let mut prompter = fake_answers(vec![FakeAnswer::Select("headless".to_string())]);
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &|_| None,
+            true,
+            &mut prompter,
+        )
+        .expect("select rotulado resolve");
+
+        assert_eq!(resolved["STACK"], "headless");
+        assert_eq!(prompter.asked, ["STACK"]);
     }
 }
