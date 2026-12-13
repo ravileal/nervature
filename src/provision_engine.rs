@@ -841,19 +841,24 @@ fn is_secret_env_key(key: &str) -> bool {
             | "DEPLOY_REGISTRY_TOKEN"
             | "PLAYER_TOKEN"
             | "JELLYFIN_PASSWORD"
-    ) || key.ends_with("_TOKEN")
-        || key.ends_with("_SECRET")
+    ) || key.contains("TOKEN")
+        || key.contains("SECRET")
         || key.contains("PASSWORD")
 }
 
 /// Env handed to a compose invocation: the generated `.env` values when
-/// present (secret-free by construction), otherwise the context env with
-/// every secret-looking key stripped. Credentials such as `GITHUB_TOKEN`
-/// travel only to the git clone extraheader, never to compose.
+/// present, otherwise the context env — in both cases with every
+/// secret-looking key stripped (the generated file is secret-free by
+/// construction, but a hand-edited one must not smuggle a token through
+/// this path either). Credentials such as `GITHUB_TOKEN` travel only to
+/// the git clone extraheader, never to compose.
 fn compose_request_env(ctx: &BuiltinCtx) -> BTreeMap<String, String> {
     if let Ok(values) = read_run_env(&ctx.workspace.host_root.join(".env")) {
         if !values.is_empty() {
-            return values;
+            return values
+                .into_iter()
+                .filter(|(key, _)| !is_secret_env_key(key))
+                .collect();
         }
     }
     ctx.env

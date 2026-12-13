@@ -155,3 +155,35 @@ Continua **não verificado**: compilação e execução (inclusive o teste do
 cloner fake agora exercitando o caminho via staging, e os testes
 preexistentes de checkout que passam a promover o staging). Comandos
 pendentes são os mesmos da seção anterior quando a CPU for liberada.
+
+## Fix round 2 (re-review) — finding em aberto
+
+1. Important (teste): o código sanitiza sync/verify (`src/provision_engine.rs:836-865,965-1005`), mas o teste que captura o request cobre só `ProvisionStack` (`tests/provision_engine.rs:777-809`). Faltam asserções de sanitização nos requests de sync e verify.
+
+## Fix round 2 (executor — somente escrita, sem compilar/testar)
+
+**Não verificado — aguardando liberação de CPU.** Nada compilado/testado
+nesta rodada; única verificação executada: `git diff --check`.
+
+- **Testes escritos:** `sync_request_carries_no_credential` e
+  `verify_request_carries_no_credential` executam as ações com o
+  transporte fake capturador e um ctx com `GITHUB_TOKEN` + `OTHER_SECRET`
+  no env, assertando que o `ComposeRequest` capturado não contém nenhuma
+  das chaves nem dos valores dos segredos, enquanto a variável legítima
+  (`EXAMPLE`) continua presente. Terceiro teste
+  (`sync_and_verify_requests_from_generated_env_carry_no_secret`) cobre a
+  branch do `.env` gerado nos dois caminhos, com um token plantado no
+  próprio arquivo.
+- **Vazamento real encontrado ao escrever o terceiro teste e corrigido:**
+  `compose_request_env` devolvia os valores do `.env` sem filtrar — um
+  token escrito à mão no arquivo passaria ao compose. Agora a branch do
+  `.env` também filtra pelas chaves secretas. Aproveitado o mesmo
+  caminho: `is_secret_env_key` trocou sufixo (`_TOKEN`/`_SECRET`) por
+  contenção (`TOKEN`/`SECRET`/`PASSWORD`), fechando nomes como
+  `API_SECRET_KEY` que antes escapariam na branch de fallback do ctx.
+- O caminho do `ProvisionStack` segue intocado (valores gerados, teste
+  preexistente cobre).
+
+Continua **não verificado**: compilação e execução destes testes —
+comandos pendentes são os mesmos das seções anteriores quando a CPU for
+liberada.

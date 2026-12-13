@@ -808,3 +808,139 @@ fn compose_request_never_carries_the_git_credential() {
     assert_eq!(req.env.get("COMPOSE_PROJECT_NAME").map(String::as_str), Some("media-stack-42"));
     assert_eq!(req.env.get("NGINX_HTTP_PORT").map(String::as_str), Some("8080"));
 }
+
+fn capturing_fake() -> (Arc<FakeTransport>, Arc<Mutex<Vec<ComposeRequest>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: String::new(),
+        },
+    });
+    (fake, requests)
+}
+
+fn secret_ctx(
+    root: &std::path::Path,
+    transport: Arc<dyn ComposeTransport>,
+) -> BuiltinCtx {
+    let mut ctx = make_ctx(root.to_path_buf(), transport, None);
+    ctx.env.insert("GITHUB_TOKEN".to_string(), "tok-sync-verify-secret".to_string());
+    ctx.env.insert("OTHER_SECRET".to_string(), "other-secret-value".to_string());
+    ctx.env.insert("EXAMPLE".to_string(), "legit-1".to_string());
+    ctx
+}
+
+fn assert_request_sanitized(req: &ComposeRequest, secrets: &[&str]) {
+    assert!(!req.env.contains_key("GITHUB_TOKEN"), "GITHUB_TOKEN reached compose: {:?}", req.env.keys().collect::<Vec<_>>());
+    assert!(!req.env.contains_key("OTHER_SECRET"), "OTHER_SECRET reached compose");
+    for secret in secrets {
+        assert!(
+            !req.env.values().any(|value| value.contains(secret)),
+            "secret value leaked into compose env"
+        );
+    }
+}
+
+#[test]
+fn sync_request_carries_no_credential() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let ctx = secret_ctx(root.path(), fake as Arc<dyn ComposeTransport>);
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_request_sanitized(
+        &recorded[0],
+        &["tok-sync-verify-secret", "other-secret-value"],
+    );
+    // Legitimate variables still reach compose.
+    assert_eq!(recorded[0].env.get("EXAMPLE").map(String::as_str), Some("legit-1"));
+}
+
+#[test]
+fn verify_request_carries_no_credential() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let ctx = secret_ctx(root.path(), fake as Arc<dyn ComposeTransport>);
+
+    // No generated .env: the act transport call still happens (and is
+    // captured) before the verify hook fails naming the missing .env.
+    let err = execute_builtin(BuiltinAction::VerifyStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(".env"), "verify must name the missing env: {err}");
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_request_sanitized(
+        &recorded[0],
+        &["tok-sync-verify-secret", "other-secret-value"],
+    );
+    assert_eq!(recorded[0].env.get("EXAMPLE").map(String::as_str), Some("legit-1"));
+}
+
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+#[test]
+fn sync_and_verify_requests_from_generated_env_carry_no_secret() {
+    let root = tempfile::tempdir().unwrap();
+    let http_port = closed_port();
+    let mut alt_port = closed_port();
+    while alt_port == http_port {
+        alt_port = closed_port();
+    }
+    // Generated-file branch, with a token planted in the file itself:
+    // compose must still never see it.
+    let mut values = BTreeMap::new();
+    values.insert("COMPOSE_PROJECT_NAME".to_string(), "media-stack-42".to_string());
+    values.insert("NGINX_HTTP_PORT".to_string(), http_port.to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), alt_port.to_string());
+    values.insert("GITHUB_TOKEN".to_string(), "planted-in-env-file".to_string());
+    write_run_env(root.path(), &values).unwrap();
+
+    // Sync over the generated env.
+    let (fake, requests) = capturing_fake();
+    let ctx = secret_ctx(root.path(), fake as Arc<dyn ComposeTransport>);
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_request_sanitized(
+            &recorded[0],
+            &["tok-sync-verify-secret", "other-secret-value", "planted-in-env-file"],
+        );
+        assert_eq!(
+            recorded[0].env.get("COMPOSE_PROJECT_NAME").map(String::as_str),
+            Some("media-stack-42")
+        );
+        assert_eq!(
+            recorded[0].env.get("NGINX_HTTP_PORT").map(String::as_str),
+            Some(http_port.to_string().as_str())
+        );
+    }
+
+    // Verify over the generated env: closed ports -> unhealthy outcome 1,
+    // with the captured request sanitized the same way.
+    let (fake2, requests2) = capturing_fake();
+    let ctx2 = secret_ctx(root.path(), fake2 as Arc<dyn ComposeTransport>);
+    let outcome = execute_builtin(BuiltinAction::VerifyStack, &ctx2).unwrap();
+    assert_eq!(outcome.code, Some(1));
+    let recorded = requests2.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_request_sanitized(
+        &recorded[0],
+        &["tok-sync-verify-secret", "other-secret-value", "planted-in-env-file"],
+    );
+    assert_eq!(
+        recorded[0].env.get("NGINX_ALT_PORT").map(String::as_str),
+        Some(alt_port.to_string().as_str())
+    );
+}
