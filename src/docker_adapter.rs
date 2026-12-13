@@ -19,12 +19,12 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
-use bollard::container::{
-    Config, CreateContainerOptions, ListContainersOptions, LogsOptions, RemoveContainerOptions,
-    StartContainerOptions, WaitContainerOptions,
-};
 use bollard::errors::Error as DockerError;
-use bollard::models::{HostConfig, Mount, MountTypeEnum};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountTypeEnum};
+use bollard::query_parameters::{
+    CreateContainerOptions, ListContainersOptionsBuilder, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, StartContainerOptions, WaitContainerOptions,
+};
 use bollard::Docker;
 use futures_util::StreamExt;
 
@@ -147,25 +147,17 @@ impl PublishedPortSource for DockerPublishedPorts {
         let socket = self.socket.clone();
         block_on_in_thread(move || async move {
             let containers = list_all_containers(&socket).await?;
-            let mut raw: Vec<Option<&str>> = Vec::new();
-            let mut owned: Vec<String> = Vec::new();
+            let mut ports = BTreeSet::new();
             for container in &containers {
-                if let Some(ports) = container
-                    .network_settings
-                    .as_ref()
-                    .and_then(|settings| settings.ports.as_ref())
-                {
-                    for bindings in ports.values() {
-                        for binding in bindings {
-                            if let Some(host_port) = &binding.host_port {
-                                owned.push(host_port.clone());
-                            }
+                if let Some(summary_ports) = &container.ports {
+                    for entry in summary_ports {
+                        if let Some(public_port) = entry.public_port {
+                            ports.insert(public_port);
                         }
                     }
                 }
             }
-            raw.extend(owned.iter().map(|value| Some(value.as_str())));
-            Ok(collect_host_ports(raw))
+            Ok(ports)
         })
     }
 }
@@ -203,28 +195,23 @@ impl StackInspector for DockerStackInspector {
             let containers = list_all_containers(&socket).await?;
             for container in &containers {
                 let names = container.names.clone().unwrap_or_default();
-                let running = container.state.as_deref() == Some("running")
-                    || container
-                        .status
-                        .as_deref()
-                        .is_some_and(|status| status.starts_with("Up"));
-                let mut owned: Vec<String> = Vec::new();
-                if let Some(ports) = container
-                    .network_settings
+                let running = matches!(
+                    container.state,
+                    Some(bollard::models::ContainerSummaryStateEnum::RUNNING)
+                ) || container
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| status.starts_with("Up"));
+                let host_ports: Vec<u16> = container
+                    .ports
                     .as_ref()
-                    .and_then(|settings| settings.ports.as_ref())
-                {
-                    for bindings in ports.values() {
-                        for binding in bindings {
-                            if let Some(host_port) = &binding.host_port {
-                                owned.push(host_port.clone());
-                            }
-                        }
-                    }
-                }
-                let raw: Vec<Option<&str>> =
-                    owned.iter().map(|value| Some(value.as_str())).collect();
-                let host_ports: Vec<u16> = collect_host_ports(raw).into_iter().collect();
+                    .map(|summary_ports| {
+                        summary_ports
+                            .iter()
+                            .filter_map(|entry| entry.public_port)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if container_publishes_port(&names, &project, running, &host_ports, host_port) {
                     return Ok(true);
                 }
@@ -244,10 +231,9 @@ async fn list_all_containers(
     let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
         .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
     docker
-        .list_containers(Some(ListContainersOptions::<String> {
-            all: true,
-            ..Default::default()
-        }))
+        .list_containers(Some(
+            ListContainersOptionsBuilder::default().all(true).build(),
+        ))
         .await
         .map_err(|err| anyhow!("cannot list containers: {err}"))
 }
@@ -255,7 +241,7 @@ async fn list_all_containers(
 /// Run a bollard future on a dedicated thread with its own runtime (the
 /// sync trait surface blocks their callers; a nested `block_on` on the
 /// caller's runtime would panic).
-fn block_on_in_thread<T, Fut>(make_future: impl FnOnce() -> Fut) -> Result<T>
+fn block_on_in_thread<T, Fut>(make_future: impl FnOnce() -> Fut + Send + 'static) -> Result<T>
 where
     Fut: std::future::Future<Output = Result<T>> + Send + 'static,
     T: Send + 'static,
@@ -352,7 +338,10 @@ fn container_file_arg(file: &Path, ws: &RunWorkspace) -> Result<String> {
 /// no Docker contact, no filesystem access beyond pathname translation.
 /// The resulting cmd is argv (`docker compose ...`), the workspace bind
 /// source is the host path, and no mount source is a container path.
-pub fn build_sibling_config(req: &ComposeRequest, socket: &Path) -> Result<Config> {
+pub fn build_sibling_config(
+    req: &ComposeRequest,
+    socket: &Path,
+) -> Result<ContainerCreateBody> {
     let ws = workspace_for(req)?;
     let mut argv: Vec<String> = vec![
         "docker".to_string(),
@@ -396,7 +385,7 @@ pub fn build_sibling_config(req: &ComposeRequest, socket: &Path) -> Result<Confi
         ..Default::default()
     };
 
-    Ok(Config {
+    Ok(ContainerCreateBody {
         image: Some(SIBLING_IMAGE.to_string()),
         cmd: Some(argv),
         env: Some(env_strings),
@@ -453,14 +442,14 @@ impl ComposeTransport for DockerComposeTransport {
     }
 }
 
-async fn run_sibling(socket: PathBuf, config: Config) -> Result<ComposeOutput> {
+async fn run_sibling(socket: PathBuf, config: ContainerCreateBody) -> Result<ComposeOutput> {
     let socket_str = socket
         .to_str()
         .ok_or_else(|| anyhow!("docker socket path is not valid UTF-8: {}", socket.display()))?;
     let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
         .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
     let created = docker
-        .create_container(None::<CreateContainerOptions<String>>, config)
+        .create_container(None::<CreateContainerOptions>, config)
         .await
         .map_err(|err| anyhow!("cannot create sibling compose container: {err}"))?;
     let id = created.id;
@@ -468,10 +457,7 @@ async fn run_sibling(socket: PathBuf, config: Config) -> Result<ComposeOutput> {
     let _ = docker
         .remove_container(
             &id,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
+            Some(RemoveContainerOptionsBuilder::new().force(true).build()),
         )
         .await;
     result
@@ -479,11 +465,11 @@ async fn run_sibling(socket: PathBuf, config: Config) -> Result<ComposeOutput> {
 
 async fn run_sibling_inner(docker: &Docker, id: &str) -> Result<ComposeOutput> {
     docker
-        .start_container(id, None::<StartContainerOptions<String>>)
+        .start_container(id, None::<StartContainerOptions>)
         .await
         .map_err(|err| anyhow!("cannot start sibling compose container: {err}"))?;
     let exit_code = {
-        let mut stream = docker.wait_container(id, None::<WaitContainerOptions<String>>);
+        let mut stream = docker.wait_container(id, None::<WaitContainerOptions>);
         match stream.next().await {
             Some(Ok(response)) => response.status_code,
             Some(Err(DockerError::DockerContainerWaitError { code, .. })) => code,
@@ -494,12 +480,13 @@ async fn run_sibling_inner(docker: &Docker, id: &str) -> Result<ComposeOutput> {
     let mut combined = String::new();
     let mut stream = docker.logs(
         id,
-        Some(LogsOptions {
-            stdout: true,
-            stderr: true,
-            tail: "all".to_string(),
-            ..Default::default()
-        }),
+        Some(
+            LogsOptionsBuilder::new()
+                .stdout(true)
+                .stderr(true)
+                .tail("all")
+                .build(),
+        ),
     );
     while let Some(item) = stream.next().await {
         match item {

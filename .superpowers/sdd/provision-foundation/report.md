@@ -367,3 +367,48 @@ Continua **não verificado**: compilação e execução de tudo (incl. o novo
 caminho de alocação dentro do closure da costura e os testes de
 sequência de argv). Comandos pendentes quando a CPU for liberada: os
 mesmos da seção anterior.
+
+## First compile (CPU liberada pelo operador, teto de 2 núcleos via systemd-run)
+
+`cargo check --tests` com `CPUQuota=200%` + `CARGO_BUILD_JOBS=2`: RC 101, 7 erros —
+`bollard::container::Config` sem generics (docker_adapter.rs:355,456); `mismatched types`
+(provision_engine.rs:1363); campo `ports` inexistente em ContainerSummaryNetworkSettings
+(docker_adapter.rs:156,215); `as_deref` em ContainerSummaryStateEnum (docker_adapter.rs:206);
+closure `FnOnce` não-Send (docker_adapter.rs:263). Warnings de depreciação do Config também presentes.
+
+## First compile — resultado (executor, somente `cargo check`, sem rodar testes)
+
+Comando executado na raiz da worktree, exatamente o capado do operador
+(`systemd-run --user --scope -p CPUQuota=200% --setenv=CARGO_BUILD_JOBS=2
+--setenv=HOME=/home/ravi /home/ravi/.cargo/bin/cargo check --tests`),
+três iterações até zerar:
+
+1. **7 erros** (reproduzido o estado appendado acima).
+2. **1 erro** — bound `'static` faltando no closure de `block_on_in_thread`.
+3. **0 erros — `cargo check --tests` EXIT=0** (Finished em 32,2s na última iteração incremental);
+
+Correções, uma por classe de erro (API real do bollard 0.19.4 lida no
+registry local):
+
+- `bollard::container::Config` (genérico/deprecado) → `bollard::models::ContainerCreateBody`
+  em `build_sibling_config`/`run_sibling`. Junto, as options migraram para
+  `bollard::query_parameters::*` (tipos novos e builders
+  `ListContainersOptionsBuilder`/`LogsOptionsBuilder`/`RemoveContainerOptionsBuilder`),
+  eliminando todos os warnings de depreciação do módulo novo.
+- Portas publicadas e estado do container vêm do campo próprio do
+  summary: `ContainerSummary.ports[].public_port` e
+  `ContainerSummaryStateEnum::RUNNING` (sem `network_settings.ports`, sem
+  `as_deref` sobre o enum).
+- `block_on_in_thread`: bounds `FnOnce() -> Fut + Send + 'static`.
+- `run_timed_blocking`: o `Ok(joined)` envolvia `Result<Result<…>>` —
+  flatten com `?` no `map_err` do `JoinHandle`.
+
+Warnings restantes no check final: **20 linhas de warning, todas
+pré-existentes de outros módulos** (imports não usados em
+`ephemeral`/`mesh_sync`, variáveis em testes legados, warning de manifest
+de binário duplicado) — **nenhum warning referencia
+`docker_adapter`/`provision_engine`/`provision_spec`/`run_workspace`**.
+
+Não rodado (por instrução desta rodada): suíte de testes — o gestor a
+roda em seguida, também capada. Nada de docker foi executado; nenhum
+teste foi rodado pelo executor.

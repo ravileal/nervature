@@ -1360,7 +1360,7 @@ where
 {
     let project = project_name.to_string();
     match tokio::time::timeout(timeout, tokio::task::spawn_blocking(work)).await {
-        Ok(joined) => joined.map_err(|err| anyhow!("builtin provision task failed: {err}")),
+        Ok(joined) => joined.map_err(|err| anyhow!("builtin provision task failed: {err}"))?,
         Err(_) => bail!(
             "builtin action {} for project {project} timed out after {}ms",
             action.as_str(),
