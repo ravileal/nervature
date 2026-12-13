@@ -1110,3 +1110,11 @@ CD-3. [done] Implementacao: helper resolve_default_with_cwd + effective_default 
 CD-4. [done] GREEN com timeout por suite separada: nrv_pipeline_inputs, bin nervature-cli, pipeline_inputs_config, nerv_api, nrv_pipeline_run.
 CD-5. [done] Review separado read-only (executor-2) por item de aceite.
 CD-6. [done] Merge+push na develop: merge 6139400 (--no-ff) + feat fb034d3; suites separadas no mergeado verdes (inputs 19/0, bin 51/0, config 16/0, nerv_api 44/0, pipeline_run 19/0); sem deploy. Merge+push na develop; sem deploy. Parte media-stack (nerv.json MEDIA_DIR $cwd + provision deriva DOWNLOAD_DIR) e do executor-2 apos merge.
+
+# Frente troca dialoguer -> cliclack (spec 9 do run source-autotrust-01, branch feat/cliclack-prompt, worktree ~/projects/.worktrees/nervature-cliclack-prompt, base develop fa0ced9)
+
+CK-1. [done] Baseline dialoguer em pty (driver /tmp/opencode-cliclack-smoke.py): 4 prompts via Enter -> rc=0, corpo {NAME:def-name, STACK:headless, AGREE:true} sem TOKEN; Ctrl-C -> morto por sinal rc=-2 (sem erro limpo). API cliclack 0.5.8 conferida no fonte do crate (input.default_input/required, password.allow_empty, select.items+initial_value por value, confirm.initial_value; cancel -> io::Error Interrupted).
+CK-2. [done] Troca contida: DialoguerPrompter -> CliclackPrompter atras da mesma trait Prompter (FakePrompter intacto), dialoguer fora do Cargo.toml, spinner do follow FORA desta frente.
+CK-3. [done] Smoke pty final nos 4 prompts + Ctrl-C limpo (CliError, sem panic), suítes separadas com timeout (bin cli, nrv_pipeline_inputs, nrv_pipeline_run, pipeline_inputs_config, nerv_api).
+CK-4. [in progress] Review separado read-only (executor-2) por item de aceite.
+CK-5. [pending] Merge+push na develop; sem deploy.

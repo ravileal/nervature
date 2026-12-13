@@ -92,7 +92,7 @@ fn config_error(message: String) -> CliError {
 }
 
 /// One declared run input, answered interactively. The fake keeps the prompt path deterministic
-/// in tests; the real impl is the only place that touches `dialoguer`.
+/// in tests; the real impl is the only place that touches `cliclack`.
 trait Prompter {
     fn text(&mut self, field: &InputField) -> Result<String, CliError>;
     fn select(&mut self, field: &InputField) -> Result<String, CliError>;
@@ -100,7 +100,7 @@ trait Prompter {
     fn secret(&mut self, field: &InputField) -> Result<String, CliError>;
 }
 
-fn prompt_error(err: dialoguer::Error) -> CliError {
+fn prompt_error(err: std::io::Error) -> CliError {
     config_error(format!("prompt failed: {err}"))
 }
 
@@ -117,46 +117,50 @@ fn prompt_label(field: &InputField) -> String {
     }
 }
 
-struct DialoguerPrompter;
+struct CliclackPrompter;
 
-impl Prompter for DialoguerPrompter {
+impl Prompter for CliclackPrompter {
     fn text(&mut self, field: &InputField) -> Result<String, CliError> {
-        let mut prompt = dialoguer::Input::<String>::new()
-            .with_prompt(prompt_label(field))
-            .allow_empty(!field.required);
+        let mut prompt = cliclack::input(prompt_label(field)).required(field.required);
         if let Some(default) = field.default.as_deref() {
-            prompt = prompt.default(default.to_string());
+            prompt = prompt.default_input(default);
         }
-        prompt.interact_text().map_err(prompt_error)
+        prompt.interact().map_err(prompt_error)
     }
 
     fn select(&mut self, field: &InputField) -> Result<String, CliError> {
-        // The prompt shows display labels; the chosen index maps back to the option value.
-        let items = field.select_items();
-        let mut prompt = dialoguer::Select::new()
-            .with_prompt(prompt_label(field))
-            .items(&items);
-        if let Some(index) = field.select_default_index() {
-            prompt = prompt.default(index);
+        // Items carry (value, label, hint): the prompt shows labels, interact returns the
+        // chosen value, and the initial value resolves the declared default by value.
+        let items: Vec<(String, String, String)> = field
+            .options
+            .iter()
+            .map(|option| {
+                (
+                    option.value().to_string(),
+                    option.display_label().to_string(),
+                    String::new(),
+                )
+            })
+            .collect();
+        let mut prompt = cliclack::select(prompt_label(field)).items(&items);
+        if let Some(default) = field.default.as_deref() {
+            prompt = prompt.initial_value(default.to_string());
         }
-        let index = prompt.interact().map_err(prompt_error)?;
-        Ok(field.options[index].value().to_string())
+        prompt.interact().map_err(prompt_error)
     }
 
     fn confirm(&mut self, field: &InputField) -> Result<bool, CliError> {
-        dialoguer::Confirm::new()
-            .with_prompt(prompt_label(field))
-            .default(field.default.as_deref() == Some("true"))
-            .interact()
-            .map_err(prompt_error)
+        let mut prompt = cliclack::confirm(prompt_label(field))
+            .initial_value(field.default.as_deref() == Some("true"));
+        prompt.interact().map_err(prompt_error)
     }
 
     fn secret(&mut self, field: &InputField) -> Result<String, CliError> {
-        dialoguer::Password::new()
-            .with_prompt(prompt_label(field))
-            .allow_empty_password(!field.required)
-            .interact()
-            .map_err(prompt_error)
+        let mut prompt = cliclack::password(prompt_label(field));
+        if !field.required {
+            prompt = prompt.allow_empty();
+        }
+        prompt.interact().map_err(prompt_error)
     }
 }
 
@@ -613,7 +617,7 @@ async fn pipeline_run(
     let inputs = match cfg.pipelines.iter().find(|pipeline| pipeline.slug == slug) {
         Some(pipeline) => {
             let tty = std::io::stdin().is_terminal();
-            let mut prompter = DialoguerPrompter;
+            let mut prompter = CliclackPrompter;
             resolve_pipeline_inputs(
                 pipeline,
                 &cli_inputs,
@@ -3412,7 +3416,7 @@ mod tests {
                 {"name":"STACK","label":"Stack","kind":"select","required":true,"default":"headless","options":[{"value":"headless","label":"AniDeck"},"plex","jellyfin"]}
             ]}"#,
         );
-        // The dialoguer layer maps the chosen index back to the option value; the resolver
+        // The prompt layer maps the chosen item back to the option value; the resolver
         // must carry that value (never the display label) into the resolved inputs.
         let mut prompter = fake_answers(vec![FakeAnswer::Select("headless".to_string())]);
 
