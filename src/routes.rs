@@ -46,10 +46,12 @@ pub struct EventsConfig {
     pub nginx: NginxConfig,
     /// Allowlist of external manifest sources (section `nerv_sources`).
     ///
-    /// `#[serde(default)]` keeps every file written before this section existed valid — absent
-    /// means "no external source is trusted", i.e. only a local `nerv.json` can be applied.
+    /// `#[serde(default)]` keeps every file written before this section existed valid. Absent
+    /// (`None`) is NOT the same as present-but-empty: with no section the hub trusts the source
+    /// an authenticated operator applied (see `nerv_source_access`); only a present section
+    /// enforces its list.
     #[serde(default)]
-    pub nerv_sources: NervSourcesConfig,
+    pub nerv_sources: Option<NervSourcesConfig>,
     /// Tray launcher menu (section `tray`): the labels the desktop client renders.
     ///
     /// `#[serde(default)]` keeps every file written before this section existed valid — absent
@@ -75,7 +77,7 @@ impl Default for EventsConfig {
                 refresh_secs: MDNS_REFRESH_SECS_DEFAULT,
             },
             nginx: NginxConfig::default(),
-            nerv_sources: NervSourcesConfig::default(),
+            nerv_sources: None,
             tray: TrayConfig::default(),
         }
     }
@@ -140,7 +142,7 @@ impl TrayConfig {
 /// Allowlist of external manifest sources (section `nerv_sources`).
 ///
 /// The hub never fetches a URL it was not declared to trust: each rule pins one HTTPS domain and
-/// the repos under it. An empty `allowed` list is inert (no external source is accepted).
+/// the repos under it. An empty `allowed` list inside a PRESENT section trusts nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct NervSourcesConfig {
@@ -256,6 +258,32 @@ impl NervSourcesConfig {
             }
         }
         Ok(())
+    }
+}
+
+/// Outcome of gating one manifest source URL against the hub allowlist (single canonical
+/// decision; callers must not reimplement the absent-vs-present distinction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NervSourceAccess {
+    /// A present section lists this repo: accepted by the allowlist itself.
+    Listed,
+    /// No `nerv_sources` section is configured at all: accepted because the applying operator
+    /// is authenticated and no allowlist was ever declared (callers log WARN naming the source).
+    NoAllowlist,
+    /// A present section does not list this repo (present-but-empty included): refused.
+    Denied,
+}
+
+/// Canonical absent-vs-present gate for `url`.
+///
+/// `None` (section absent from the hub config) accepts any well-formed HTTPS repo URL as
+/// `NoAllowlist`; `Some` delegates to `NervSourcesConfig::allows`, so a present-but-empty list
+/// denies everything exactly as a list without the repo does.
+pub fn nerv_source_access(config: Option<&NervSourcesConfig>, url: &str) -> NervSourceAccess {
+    match config {
+        None => NervSourceAccess::NoAllowlist,
+        Some(block) if block.allows(url) => NervSourceAccess::Listed,
+        Some(_) => NervSourceAccess::Denied,
     }
 }
 
@@ -1420,7 +1448,9 @@ impl EventsConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.mdns.validate()?;
         self.nginx.validate()?;
-        self.nerv_sources.validate()?;
+        if let Some(nerv_sources) = &self.nerv_sources {
+            nerv_sources.validate()?;
+        }
         self.tray.validate()?;
         for (topic_name, topic) in &self.topics {
             for subscriber in &topic.subscribers {
@@ -1833,6 +1863,7 @@ mod tests {
             }],
             environments: BTreeMap::new(),
             inputs: Vec::new(),
+            executor_source: None,
         });
         let error = c.validate().expect_err("deveria recusar");
         assert!(error.contains("data_dir"), "mensagem: {error}");
