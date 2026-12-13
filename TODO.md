@@ -1101,3 +1101,12 @@ SL-3. [done] Implementacao: enum SelectOption untagged (Labeled|Legacy) com valu
 SL-4. [done] GREEN com timeout por suite separada: pipeline_inputs_config, pipeline_inputs, nrv_pipeline_inputs, bin nervature-cli, nerv_api, nrv_pipeline_run.
 SL-5. [done] Review separado read-only (executor-2) por item de aceite.
 SL-6. [done] Merge+push na develop: merge 05877d9 (--no-ff) + feat 1ad976e; suites separadas no mergeado verdes (config 16/0, bin 49/0, nerv_api 44/0, inputs 18/0, run 19/0, setup_manifest 8/0); sem deploy. Merge+push na develop; sem deploy. Parte media-stack (nerv.json AniDeck) e do executor-2 apos merge.
+
+# Frente token $cwd em default de input (spec 6 do run source-autotrust-01, branch feat/cwd-default, worktree ~/projects/.worktrees/nervature-cwd-default, base develop c9ce2f7)
+
+CD-1. [done] Discovery (id85 ao manager): default resolvido so no CLI (resolve_pipeline_inputs ramo nao-TTY + prompt_input/DialoguerPrompter::text com .default pre-preenchido); hub nao aplica default; fine unico acima da trait Prompter (dialoguer e cliclack-spec9 agnosticos).
+CD-2. [done] RED: integracao com binario real em tempdir (default "$cwd" sem TTY vai no corpo como o cwd resolvido, hoje vai o literal); unitario do helper puro com cwd injetado.
+CD-3. [done] Implementacao: helper resolve_default_with_cwd + effective_default (current_dir) usados em prompt_input (clone do field) e no ramo nao-TTY. Token generico "$cwd", sem hardcode de dominio.
+CD-4. [done] GREEN com timeout por suite separada: nrv_pipeline_inputs, bin nervature-cli, pipeline_inputs_config, nerv_api, nrv_pipeline_run.
+CD-5. [in progress] Review separado read-only (executor-2) por item de aceite.
+CD-6. [pending] Merge+push na develop; sem deploy. Parte media-stack (nerv.json MEDIA_DIR $cwd + provision deriva DOWNLOAD_DIR) e do executor-2 apos merge.

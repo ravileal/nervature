@@ -609,3 +609,40 @@ fn secret_from_values_file_is_rejected_before_post() {
     );
     assert!(hub.requests().is_empty(), "nada vai ao hub");
 }
+
+// 17. Default token `$cwd`: resolvido para o diretorio de execucao do processo (tempdir),
+// nunca enviado como literal ao hub.
+#[test]
+fn cwd_default_token_resolves_to_process_cwd_without_tty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_manifest(
+        dir.path(),
+        r#"{
+  "version": 1,
+  "namespace": "anime2",
+  "pipelines": [{
+    "slug": "anime-tracker",
+    "name": "Anime tracker",
+    "stages": [{"name": "capture", "command": "pipeline-capture"}],
+    "inputs": [{"name": "DIR", "label": "Directory", "required": true, "default": "$cwd"}]
+  }]
+}"#,
+    );
+    let hub = FakeHub::healthy();
+
+    let output = cli(dir.path(), &hub, &[], &[]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let expected = dir
+        .path()
+        .canonicalize()
+        .expect("tempdir canonico")
+        .to_string_lossy()
+        .into_owned();
+    let sent = body_inputs(&wait_requests(&hub, 1)[0])["DIR"]
+        .as_str()
+        .expect("DIR string")
+        .to_string();
+    assert_eq!(sent, expected);
+    assert_ne!(sent, "$cwd", "token literal vazou para o corpo");
+    assert_no_token_leak(&output);
+}
