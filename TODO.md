@@ -1133,5 +1133,5 @@ TA-1. [done] Discovery: resolve_base_url nervature-cli.rs:1566 (flag>NERVATURE_U
 TA-2. [done] RED integracao: HOME falso com fixture roda sem --token/env (loopback), nao-loopback nao le arquivo, sem arquivo erro claro, precedencia flag>env>arquivo, valor nunca na saida.
 TA-3. [done] Implementacao: resolve_token_from canonico (flag>env>arquivo so loopback; candidatos MESH_TOKEN_FILE > HOME/.config/event-hub/mesh-token > NERVATURE_STATE_DIR/mesh-token), sem logar valor.
 TA-4. [done] GREEN suites separadas com timeout: bin cli, nrv_pipeline_inputs, nrv_pipeline_run, agent_chat_* (consomem resolve_token).
-TA-5. [in progress] Review separado read-only (executor-2) por item de aceite.
-TA-6. [pending] Merge+push na develop; sem deploy.
+TA-5. [done] Review separado read-only (executor-2) por item de aceite.
+TA-6. [done] Merge+push na develop: merge 92e75a5 (--no-ff) + feat ab9f2f9; suites separadas no mergeado verdes (bin 52/0, inputs 22/0, run 19/0, config 16/0, nerv_api 44/0); sem deploy. Merge+push na develop; sem deploy.
