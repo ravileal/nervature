@@ -1170,3 +1170,11 @@ LP-3. [done] Implementacao em follow_run: ProgressBar cliclack (so TTY && !compa
 LP-4. [done] GREEN suites separadas com timeout: nrv_pipeline_run, nrv_pipeline_inputs, bin cli; smoke pty com stages lentos.
 LP-5. [done] Review separado read-only (executor-2) por item de aceite.
 LP-6. [done] Merge+push na develop: merge 48d1558 (--no-ff) + feat 144c59e sobre 1ff8140; suites no mergeado verdes (run 20/0, bin 52/0, inputs 22/0); sem deploy. Merge+push na develop; sem deploy.
+# Frente C motor: artifact semeado + raiz gravavel do clone (spec 12 decisao G1, branch feat/writable-root, worktree ~/projects/.worktrees/nervature-writable-root, base develop 6d5f74d)
+
+WR-1. [done] Discovery: bootstrap outcome Scripts(path) executor_bootstrap.rs:202/228/233 consumido em pipelines.rs:741 (scripts_override); artifact entre stages via last_artifact/EVENT_HUB_ARTIFACT (pipelines.rs:764,1238); mounts em destinations/command.rs scripts_mount:287/executor_mounts:313 (stack RO /stack so docker, data_dir RW por ultimo); ExecutorConfig destinations/mod.rs:80.
+WR-2. [done] RED: outcome carrega root+ref+commit do clone; executor_mounts com writable_root monta RW em /work so em docker (vazio/false = legado byte-identico); stage_env expoe EXECUTOR_WRITABLE_ROOT=/work + _HOST so em stage docker com raiz; artifact semeado {kind:source,ref,commit} chega ao primeiro stage.
+WR-3. [done] Implementacao minima: BootstrapOutcome::Scripts{scripts,root,git_ref,commit} (commit via git rev-parse no clone, degradando p/ ""), ExecutorConfig.writable_root, mount RW /work antes do data_dir, envs no stage_env docker, last_artifact semeado no execute_run.
+WR-4. [done] GREEN suites separadas com timeout: executor_bootstrap, pipelines (lib), destinations/command (lib), pipeline_worker, nerv_api.
+WR-5. [in progress] Review separado read-only (executor-2) por item de aceite + interface EXECUTOR_WRITABLE_ROOT(_HOST) registrada p/ lane media.
+WR-6. [pending] Merge+push na develop apos B mergeada e veredito; sem deploy.

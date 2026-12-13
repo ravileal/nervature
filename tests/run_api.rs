@@ -46,6 +46,7 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
             scripts: String::new(),
             bootstrap_dir: String::new(),
             stack_dir: String::new(),
+            writable_root: String::new(),
             run_timeout_max_ms,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
                 nervature::destinations::ExecutorLimits::default(),
