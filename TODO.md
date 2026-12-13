@@ -1066,3 +1066,12 @@ EB-4. [done] Config `HUB_EXECUTOR_BOOTSTRAP_DIR`/`--executor-bootstrap-dir` (pad
 EB-5. [done] Testes T2 fallback, T3 negativos (travessia, sem scripts, declarado sem diretorio), T4 regressao pipeline/nerv_api/schema verdes; df antes/depois; cargo clean.
 EB-6. [done] Commit convencional com caminhos explicitos (testes junto), sem push/merge; relatorio ao manager com SHAs, diff --stat, numeros e ressalvas.
 EB-7. [done] Fix pos-review (spec 6): staging unico por tentativa de clone (pid + contador atomico) com teste T4 de concorrencia (barreira, destinos distintos, 5 repeticoes verdes) — prova: cargo test --test executor_bootstrap 9 passed.
+
+# Frente source-autotrust (spec 1 do run source-autotrust-01, branch feat/source-autotrust, worktree ~/projects/.worktrees/nervature-autotrust)
+
+SA-1. [done] Discovery read-only: call sites de allows()/None-vs-vazio com arquivo:linha (routes.rs, repo_config.rs, nerv_api.rs).
+SA-2. [done] Testes RED: hub sem secao nerv_sources aceita fonte do manifesto (hoje 400 source_not_allowed); negativos presentes desde ja: allowlist explicita sem o repo e explicita vazia seguem 400.
+SA-3. [done] Implementacao minima: distinguir nerv_sources ausente (Option None -> aceita + WARN nomeando a fonte) de presente-vazia (Some -> semantica atual). Ponto de decisao unico; sem hardcode de repo no motor.
+SA-4. [done] GREEN + suites: nerv_api, nerv_sources_config, executor_bootstrap, travessia/ref verdes; fmt/diff --check.
+SA-5. [in progress] Review separado read-only (executor-2) por item de aceite; correcoes se houver.
+SA-6. [pending] Merge+push na develop (commits convencionais, caminhos explicitos, nunca -A/merge:); sem deploy/GHCR.

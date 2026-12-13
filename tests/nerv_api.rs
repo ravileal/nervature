@@ -472,6 +472,13 @@ const MANIFEST: &str = r#"{
 const GITHUB_SOURCE: &str = "https://github.com/ravileal/nervature@v1:nerv.json";
 const CANONICAL_SOURCE: &str = "https://raw.githubusercontent.com/ravileal/nervature/v1/nerv.json";
 
+/// Active hub config with NO `nerv_sources` section at all (clean install).
+fn hub_routes_without_section() -> Arc<EventsConfig> {
+    let cfg: EventsConfig =
+        serde_json::from_value(json!({})).expect("routes config without section");
+    Arc::new(cfg)
+}
+
 /// Active hub config with the canonical raw host allowlisted for the sample repo.
 fn hub_routes() -> Arc<EventsConfig> {
     hub_routes_with(json!([
@@ -634,6 +641,85 @@ async fn nerv_run_source_outside_allowlist_is_rejected() {
         pipeline_slugs(&app).await.is_empty(),
         "config must not be applied"
     );
+    let (status, _) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// 3b. Hub WITHOUT a `nerv_sources` section (clean install): an authenticated operator's
+// manifest source is accepted (no allowlist configured), never 400 source_not_allowed.
+#[tokio::test]
+async fn nerv_run_source_without_allowlist_section_is_accepted() {
+    let pool = pool_test("nerv-no-allowlist-section").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes_without_section()),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": SLUG,
+            "input": {"url": "episode-1"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body: {body}");
+    assert!(
+        body["error"].is_null(),
+        "no error without allowlist: {body}"
+    );
+    assert!(body["run_id"].as_i64().is_some(), "body: {body}");
+    assert_eq!(runs_count(&pool).await, 1);
+
+    // Positive: the source landed in canonical form; negative: nothing under another name.
+    let (status, record) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::OK, "record: {record}");
+    assert_eq!(record["source"], json!(CANONICAL_SOURCE));
+    let (status, _) = source_record(&app, "outro").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+// 3c. A PRESENT but empty `nerv_sources` section still enforces the (empty) allowlist: 400.
+#[tokio::test]
+async fn nerv_run_source_with_present_empty_allowlist_is_rejected() {
+    let pool = pool_test("nerv-empty-allowlist").await;
+    let app = app_with_hub(
+        pool.clone(),
+        Some("secret"),
+        Some(inert_worker(&pool)),
+        Some(hub_routes_with(json!([]))),
+    )
+    .await;
+
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        Some("secret"),
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE,
+            "pipeline": SLUG
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(body["error"], json!("source_not_allowed"));
+
+    assert_eq!(runs_count(&pool).await, 0);
+    assert!(pipeline_slugs(&app).await.is_empty());
     let (status, _) = source_record(&app, "anime2").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
@@ -1516,7 +1602,10 @@ async fn nerv_run_missing_required_input_is_400_before_apply() {
 
     // Absent key, empty and whitespace-only secret all count as missing required values.
     let mut without = declared_inputs();
-    without["inputs"].as_object_mut().expect("object").remove("TOKEN");
+    without["inputs"]
+        .as_object_mut()
+        .expect("object")
+        .remove("TOKEN");
     for input in [
         without,
         json!({"inputs": {"TARGET": "anime2", "MODE": "a", "TOKEN": ""}}),

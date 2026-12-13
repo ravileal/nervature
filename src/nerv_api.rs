@@ -4,6 +4,8 @@
 //! configured `x-mesh-token` both routes are closed before the body is read. The allowlist that
 //! decides whether a `source` is trusted always comes from the **active hub config**
 //! (`state.routes`), never from the submitted manifest — fail closed when no config is loaded.
+//! A loaded config with NO `nerv_sources` section accepts the authenticated operator's source
+//! (WARN names it); only a present section enforces its list (`nerv_source_access`).
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -20,7 +22,9 @@ use crate::api::AppState;
 use crate::db::nerv_sources::{AgentNervSourcesStore, NervSource};
 use crate::pipelines::{INPUT_META_KEY, SECRET_MASK};
 use crate::repo_config;
-use crate::routes::{parse_nerv_source, InputKind, PipelineConfig};
+use crate::routes::{
+    nerv_source_access, parse_nerv_source, InputKind, NervSourceAccess, PipelineConfig,
+};
 
 /// `/nerv/*` routes; `api.rs` attaches the fail-closed token layer.
 pub fn router() -> Router<AppState> {
@@ -135,11 +139,25 @@ fn source_allowed(
     routes: &crate::routes::EventsConfig,
     spec: &crate::routes::NervSourceSpec,
 ) -> bool {
-    routes.nerv_sources.allows(&spec.canonical_url)
-        || spec
-            .github_logical_url()
-            .map(|logical| routes.nerv_sources.allows(&logical))
-            .unwrap_or(false)
+    let config = routes.nerv_sources.as_ref();
+    let mut access = nerv_source_access(config, &spec.canonical_url);
+    if access == NervSourceAccess::Denied {
+        if let Some(logical) = spec.github_logical_url() {
+            access = nerv_source_access(config, &logical);
+        }
+    }
+    match access {
+        NervSourceAccess::Listed => true,
+        NervSourceAccess::NoAllowlist => {
+            tracing::warn!(
+                source = %spec.canonical_url,
+                "accepting manifest source without a nerv_sources allowlist in the hub config; \
+                 declare nerv_sources to restrict trusted sources"
+            );
+            true
+        }
+        NervSourceAccess::Denied => false,
+    }
 }
 
 /// `POST /nerv/update` — re-fetch the stored source and apply it only when the hash pin allows.

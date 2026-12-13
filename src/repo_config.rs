@@ -34,9 +34,10 @@ pub struct RepoConfigFile {
     pub nginx: crate::routes::NginxConfig,
     /// Allowlist of external manifest sources (section `nerv_sources`).
     ///
-    /// Absent keeps every pre-existing file valid and trusts no external source.
+    /// Absent keeps every pre-existing file valid and means no allowlist was declared
+    /// (`None`, distinct from a present-but-empty section; see `nerv_source_access`).
     #[serde(default)]
-    pub nerv_sources: crate::routes::NervSourcesConfig,
+    pub nerv_sources: Option<crate::routes::NervSourcesConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -103,7 +104,9 @@ pub fn validate(cfg: &RepoConfigFile, expected_namespace: &str) -> Result<()> {
     // Same single-source rule as mDNS: `NginxConfig::validate` owns the nginx rules.
     events.nginx.validate().map_err(anyhow::Error::msg)?;
     // `NervSourcesConfig::validate` owns the allowlist rules (HTTPS-only, owner/repo, no dups).
-    events.nerv_sources.validate().map_err(anyhow::Error::msg)?;
+    if let Some(nerv_sources) = &events.nerv_sources {
+        nerv_sources.validate().map_err(anyhow::Error::msg)?;
+    }
     // `PipelineConfig::validate` owns the declared-input rules. `EventsConfig::validate` calls it
     // too, but this function is the entry point of `/nerv/run` and `/nerv/update`, so the block
     // must be refused here, before `apply_text` writes anything.

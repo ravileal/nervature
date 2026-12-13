@@ -39,16 +39,26 @@ fn legacy_config_without_nerv_sources_stays_valid() {
     let cfg = parse_ok(None);
     repo_config::validate(&cfg, "a").expect("legacy config must validate");
 
-    // Positive: the default block exists and is empty (nothing allowed yet).
+    // Positive: the section is ABSENT (`None`), not a present-but-empty block.
     assert!(
-        cfg.nerv_sources.allowed.is_empty(),
-        "absent block must default to an empty allowlist"
+        cfg.nerv_sources.is_none(),
+        "absent block must stay None (no allowlist declared)"
     );
-    // Negative: no rule sneaks in by default.
-    assert_eq!(cfg.nerv_sources.allowed.len(), 0);
 
     let events = repo_config::to_events_config(&cfg);
-    assert!(events.nerv_sources.allowed.is_empty());
+    assert!(
+        events.nerv_sources.is_none(),
+        "absence must propagate to EventsConfig"
+    );
+    // Negative: absent is not the present-empty case (which denies); the canonical
+    // gate accepts a well-formed source as NoAllowlist, never as Listed.
+    assert_eq!(
+        nervature::routes::nerv_source_access(
+            cfg.nerv_sources.as_ref(),
+            "https://github.com/ravileal/nervature"
+        ),
+        nervature::routes::NervSourceAccess::NoAllowlist
+    );
 }
 
 #[test]
@@ -57,30 +67,43 @@ fn valid_https_block_parses_and_propagates() {
     repo_config::validate(&cfg, "a").expect("valid allowlist must validate");
 
     // Positive: exactly one rule with the declared domain and repo.
-    assert_eq!(cfg.nerv_sources.allowed.len(), 1);
-    let rule = &cfg.nerv_sources.allowed[0];
+    assert_eq!(cfg.nerv_sources.as_ref().unwrap().allowed.len(), 1);
+    let rule = &cfg.nerv_sources.as_ref().unwrap().allowed[0];
     assert_eq!(rule.domain, "https://github.com");
     assert_eq!(rule.repos, vec!["ravileal/nervature".to_string()]);
 
     // Negative: the allowlist trusts exactly the declared pair, never anything else.
     assert!(cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com/ravileal/nervature"));
     assert!(
-        !cfg.nerv_sources.allows("https://github.com/outro/repo"),
+        !cfg.nerv_sources
+            .as_ref()
+            .unwrap()
+            .allows("https://github.com/outro/repo"),
         "repo outside the list must not be allowed"
     );
     assert!(
         !cfg.nerv_sources
+            .as_ref()
+            .unwrap()
             .allows("https://evil.example/ravileal/nervature"),
         "host outside the list must not be allowed"
     );
 
     // Propagation: the same block reaches `EventsConfig` (single source of validation).
     let events = repo_config::to_events_config(&cfg);
-    assert_eq!(events.nerv_sources.allowed.len(), 1);
-    assert_eq!(events.nerv_sources.allowed[0].domain, rule.domain);
-    assert_eq!(events.nerv_sources.allowed[0].repos, rule.repos);
+    assert_eq!(events.nerv_sources.as_ref().unwrap().allowed.len(), 1);
+    assert_eq!(
+        events.nerv_sources.as_ref().unwrap().allowed[0].domain,
+        rule.domain
+    );
+    assert_eq!(
+        events.nerv_sources.as_ref().unwrap().allowed[0].repos,
+        rule.repos
+    );
 }
 
 #[test]
@@ -88,13 +111,15 @@ fn empty_allowed_list_is_valid_and_inert() {
     let cfg = parse_ok(Some(r#"{"allowed":[]}"#));
     repo_config::validate(&cfg, "a").expect("empty allowlist is inert, not an error");
 
-    assert!(cfg.nerv_sources.allowed.is_empty());
+    assert!(cfg.nerv_sources.as_ref().unwrap().allowed.is_empty());
     let events = repo_config::to_events_config(&cfg);
-    assert!(events.nerv_sources.allowed.is_empty());
+    assert!(events.nerv_sources.as_ref().unwrap().allowed.is_empty());
 
     // Negative: an empty allowlist trusts nothing, not even a well-formed URL.
     assert!(
         !cfg.nerv_sources
+            .as_ref()
+            .unwrap()
             .allows("https://github.com/ravileal/nervature"),
         "empty allowlist must reject every URL"
     );
@@ -241,16 +266,20 @@ fn events_config_field_is_propagated_from_the_same_type() {
     let block: nervature::routes::NervSourcesConfig =
         serde_json::from_str(VALID_BLOCK).expect("block parses standalone");
     let events = EventsConfig {
-        nerv_sources: block.clone(),
+        nerv_sources: Some(block.clone()),
         ..Default::default()
     };
-    assert_eq!(events.nerv_sources, block);
+    assert_eq!(events.nerv_sources, Some(block.clone()));
     assert!(events
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com/ravileal/nervature"));
     assert!(
         !events
             .nerv_sources
+            .as_ref()
+            .unwrap()
             .allows("https://github.com/ravileal/outro"),
         "propagated block must keep rejecting undeclared repos"
     );
@@ -316,9 +345,13 @@ fn default_port_443_is_equivalent_to_no_port() {
     // `allows` accepts the same host with :443 and with case-folded host.
     assert!(cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com:443/ravileal/nervature"));
     assert!(cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://GitHub.COM/ravileal/nervature"));
 }
 
@@ -330,30 +363,56 @@ fn allows_requires_https_listed_host_and_listed_repo() {
     // Positive: any path/ref under the declared repo is trusted.
     assert!(cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com/ravileal/nervature/blob/main/nerv.json"));
     // Repo case-fold is insensitive (GitHub semantics).
     assert!(cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com/RAVILEAL/Nervature"));
 
     // Negative: scheme, host, repo and shape are each required.
     assert!(!cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("http://github.com/ravileal/nervature"));
     assert!(!cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("ftp://github.com/ravileal/nervature"));
     assert!(!cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://gitlab.com/ravileal/nervature"));
-    assert!(!cfg.nerv_sources.allows("https://github.com/ravileal/outro"));
-    assert!(!cfg.nerv_sources.allows("https://github.com/ravileal"));
-    assert!(!cfg.nerv_sources.allows("https://github.com"));
     assert!(!cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
+        .allows("https://github.com/ravileal/outro"));
+    assert!(!cfg
+        .nerv_sources
+        .as_ref()
+        .unwrap()
+        .allows("https://github.com/ravileal"));
+    assert!(!cfg
+        .nerv_sources
+        .as_ref()
+        .unwrap()
+        .allows("https://github.com"));
+    assert!(!cfg
+        .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://user@github.com/ravileal/nervature"));
     assert!(!cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com:8443/ravileal/nervature"));
 }
 
@@ -392,10 +451,14 @@ fn git_suffix_is_stripped_exactly_once() {
     // Positive: one `.git` suffix is ignored for matching.
     assert!(cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com/ravileal/nervature.git"));
     // Negative: only ONE suffix is stripped; a doubled suffix is a different repo.
     assert!(!cfg
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com/ravileal/nervature.git.git"));
 }
 
@@ -409,14 +472,54 @@ fn domain_wide_url_without_owner_repo_is_rejected() {
     repo_config::validate(&cfg, "a").expect("valid allowlist must validate");
 
     assert!(
-        !cfg.nerv_sources.allows("https://cdn.example.com/nerv.json"),
+        !cfg.nerv_sources
+            .as_ref()
+            .unwrap()
+            .allows("https://cdn.example.com/nerv.json"),
         "domain-wide raw URL must be rejected without owner/repo"
     );
-    assert!(!cfg.nerv_sources.allows("https://cdn.example.com/"));
+    assert!(!cfg
+        .nerv_sources
+        .as_ref()
+        .unwrap()
+        .allows("https://cdn.example.com/"));
 
     // Positive: a raw GitHub URL with the owner/repo segments is accepted.
     let github = parse_ok(Some(VALID_BLOCK));
     assert!(github
         .nerv_sources
+        .as_ref()
+        .unwrap()
         .allows("https://github.com/ravileal/nervature/raw/main/nerv.json"));
+}
+
+#[test]
+fn absent_vs_present_empty_vs_present_without_repo_decision() {
+    use nervature::routes::{nerv_source_access, NervSourceAccess};
+    let url = "https://github.com/ravileal/nervature";
+
+    // Absent (None): accepted as NoAllowlist — the authenticated-operator case.
+    assert_eq!(nerv_source_access(None, url), NervSourceAccess::NoAllowlist);
+
+    // Present-but-empty: denied, exactly like a list that omits the repo.
+    let empty = parse_ok(Some(r#"{"allowed":[]}"#));
+    assert!(
+        empty.nerv_sources.is_some(),
+        "present empty section stays Some"
+    );
+    assert_eq!(
+        nerv_source_access(empty.nerv_sources.as_ref(), url),
+        NervSourceAccess::Denied
+    );
+
+    // Present with the repo listed: Listed; same section, another repo: Denied.
+    let listed = parse_ok(Some(VALID_BLOCK));
+    assert_eq!(
+        nerv_source_access(listed.nerv_sources.as_ref(), url),
+        NervSourceAccess::Listed
+    );
+    assert_eq!(
+        nerv_source_access(listed.nerv_sources.as_ref(), "https://github.com/evil/repo"),
+        NervSourceAccess::Denied
+    );
 }

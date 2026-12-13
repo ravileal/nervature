@@ -646,6 +646,7 @@ mod tests {
             }],
             environments: std::collections::BTreeMap::new(),
             inputs: Vec::new(),
+            executor_source: None,
         });
         m.activities.push(crate::routes::ActivityConfig {
             slug: "tick".into(),
