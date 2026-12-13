@@ -42,6 +42,20 @@ pub enum BootstrapOutcome {
     },
 }
 
+impl BootstrapOutcome {
+    /// The immutable SHA-keyed clone root to copy a per-run workspace from
+    /// (see `run_workspace::RunWorkspace::prepare`). `None` for the legacy
+    /// outcome, where nothing was cloned. This only exposes the cached
+    /// clone the cache semantics already produced; it changes nothing
+    /// about how the clone is resolved or stored.
+    pub fn source_root(&self) -> Option<PathBuf> {
+        match self {
+            BootstrapOutcome::Legacy => None,
+            BootstrapOutcome::Scripts { root, .. } => Some(root.clone()),
+        }
+    }
+}
+
 /// How a repo gets cloned. Production uses [`GitCloner`] (argv, never a shell); tests
 /// inject a fake so the production validation is never loosened to fit a local fixture.
 pub trait RepoCloner: Send + Sync {

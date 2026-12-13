@@ -1,0 +1,120 @@
+# Report — frente `provision-foundation` (Tasks 1–2)
+
+Base `93213da`, branch `feat/provision-foundation`, worktree
+`/home/ravi/projects/.worktrees/nervature-provision-foundation`.
+
+## Estado
+
+**Não verificado — aguardando liberação de CPU.**
+
+Por ordem do operador nesta rodada: nada foi compilado nem testado. Não
+rodei `cargo`, `rustc`, `docker` nem suíte alguma. A única verificação
+executada foi `git diff --check` (resultado no fechamento do `TODO.md`).
+Nenhum verde é alegado: código e testes foram escritos completos e
+conferidos por leitura contra o plano, o desenho e o padrão existente
+(`src/repo_config.rs`), mas erro de tipo só aparece na primeira compilação.
+
+## Arquivos
+
+Criados:
+
+- `src/provision_spec.rs` — Task 1: `Product` (sem `headless`, default
+  `anideck`), `ProvisionSpec` com `deny_unknown_fields` em todos os structs
+  aninhados, `parse` (parse + `validate`), validação semântica (perfil do
+  produto default, catálogo fechado de ações, timeouts positivos,
+  estágios/environments únicos e íntegros, isolamento `per-run`),
+  `ResolvedInputs`, `SecretValue` com `Debug`/`Serialize` apenas
+  `[redacted]`, e `resolve_inputs` (defaults `MEDIA_DIR=$cwd` e
+  `product=anideck`, `LAN_DOMAIN` vazio vira `None`, `plex_claim` exigido
+  só para `plex` e rejeitado explicitamente para os demais produtos).
+- `src/run_workspace.rs` — Task 2: `local_project_name`,
+  `project_name_for`, `RunWorkspace::prepare` (cópia recursiva `std::fs`
+  para `base_dir/runs/<project_name>`; destino inexistente ou vazio;
+  não-vazio é erro; nunca escreve na fonte; `container_root=/work`),
+  `PathKind`/`classify_path`, `translate_for_bind` (rejeita path de
+  container como bind source, resolve relativo à raiz do run, rejeita
+  `..` e path vazio) e `assert_destination_allowed` (produção só com o
+  `stack_dir` do environment selecionado).
+- `tests/provision_spec.rs` — 16 testes: YAML mínimo válido, campo
+  desconhecido (topo e aninhado), ação desconhecida, `headless` (chave de
+  perfil, opção e input), `plex_claim` só para `plex`, claim para
+  não-`plex` rejeitado, `LAN_DOMAIN` vazio, defaults, precedência do
+  input, segredo fora do snapshot serializado e do `Debug`, perfil do
+  produto escolhido, timeout zero, estágio duplicado, isolamento não
+  `per-run`.
+- `tests/run_workspace.rs` — 9 testes: naming local/environment, isolamento
+  same-SHA com ANTES/DURANTE/DEPOIS e asserções negativas (`.env` e
+  `.provision-failure.json` do run 7 invisíveis no run 8 e na fonte),
+  destino não-vazio rejeitado e vazio permitido, traversal de
+  `project_name`, fonte ausente, `translate_for_bind` rejeitando
+  `/work/executor/scripts`, política anti-produção e o accessor de
+  `source_root` do bootstrap.
+- `.superpowers/sdd/provision-foundation/report.md` — este arquivo.
+
+Alterados:
+
+- `src/lib.rs` — só as declarações `pub mod provision_spec;` e
+  `pub mod run_workspace;`.
+- `src/executor_bootstrap.rs` — só o accessor
+  `BootstrapOutcome::source_root()` (expõe a raiz do clone imutável para o
+  copy-out). Comportamento de cache de `ensure_executor_scripts` intacto:
+  nenhum outro trecho tocado.
+- `TODO.md` — seção `PF1` atualizada no mesmo instante de cada mudança de
+  status; verificação de compilação/teste marcada como pendente desta
+  rodada por ordem do operador.
+
+Fora do commit (pré-existentes na worktree, trabalho do manager):
+`docs/superpowers/specs/2026-12-13-provision-foundation.md` (untracked) e o
+seed inicial da seção `PF1` no `TODO.md`.
+
+## Decisões dentro das lacunas do plano (para o reviewer/consumidores)
+
+O plano fixa as assinaturas públicas, mas não os nomes dos campos YAML
+aninhados. Escolhas feitas, todas documentadas no código:
+
+- Catálogo builtin = `provision`, `sync-stack`, `verify` (os nomes de
+  stage já usados nos manifestos atuais); a Task 4 mapeia o enum a partir
+  deles. Qualquer outro nome falha na validação.
+- `inputs` são quatro blocos (`media_dir`, `product`, `lan_domain`,
+  `plex_claim`) com `required`/`default`/`secret`/`options`;
+  `execution` é plano (`isolation`, `project_name`,
+  `http_port_preference`, `alt_port_preference`, `teardown`);
+  `Profile` tem `compose_files`/`services`; `EnvironmentSpec` tem
+  `project_name`/`stack_dir` opcionais. A frente do media-stack (Task 5)
+  deve declarar o `provision.yaml` exatamente neste formato — exemplo
+  completo está no fixture de `tests/provision_spec.rs`.
+- `resolve_inputs` aceita as chaves minúsculas do manifesto e as maiúsculas
+  de ambiente (`MEDIA_DIR`, `PRODUCT`, `LAN_DOMAIN`, `PLEX_CLAIM`); a
+  minúscula vence quando ambas vêm.
+- `plex_claim` fornecido para produto não-`plex` é rejeitado (transição
+  proibida explícita), nunca apenas ignorado/guarded no plano.
+- `translate_for_bind`: path `/work/...` é erro; relativo resolve sob a
+  raiz do run; absoluto de host passa inalterado.
+- `assert_destination_allowed(target, environment_stack_dir)`: o segundo
+  argumento é o `stack_dir` que o environment selecionado fornece
+  (`None` = run local). O path de produção só passa quando esse valor é
+  exatamente o `stack_dir` de produção.
+- `prepare(..., run_id, project_name)`: o `run_id` é recebido pela simetria
+  com `project_name_for`, mas quem chama já o dobrou em `project_name`;
+  o parâmetro é intencionalmente não usado no corpo.
+- Unicidade de nomes de environment: chaves de `BTreeMap` já são únicas
+  após o parse; a validação cobre nome vazio/com espaços e valores
+  inválidos. Duplicata literal no YAML depende do comportamento do
+  `serde_yaml` e só será confirmada na compilação.
+
+## Comandos que faltam rodar quando a CPU for liberada
+
+1. `/home/ravi/.cargo/bin/cargo test --test provision_spec`
+2. `/home/ravi/.cargo/bin/cargo test --test run_workspace`
+3. `/home/ravi/.cargo/bin/cargo test --lib` (vizinhança: `executor_bootstrap`
+   e o crate inteiro precisa continuar compilando com os dois módulos novos)
+4. Suíte completa do manager (`cargo test --no-fail-fast`) e
+   `rustfmt --edition 2021 --check` nos arquivos tocados — não executados
+   nesta rodada por ordem expressa do operador (só `git diff --check`).
+
+## Ban-list respeitada
+
+Sem compilar/testar/docker; sem push/merge/deploy; sem tocar media-stack,
+`/opt/stacks`, `.env`, manifests de produção ou imagens `hub-executor:*`;
+paths explícitos no commit (nada de `git add -A`); um escritor nesta
+worktree; nenhum subagent despachado.

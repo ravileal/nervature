@@ -1214,4 +1214,13 @@ R1-2. [done] Teste de integracao com captura por fases ANTES/DURANTE/DEPOIS, ass
 R1-3. [done] TODO da frente nova corrigido (fragmento `subagents.go clean` e contagem `5/0` -> `6/0`); linha N8 historica intacta.
 R1-4. [done] Redação das contagens RED no report (5 erros por execucao x 2 execucoes = 10 no total).
 R1-5. [done] Precedencia marcador-vs-fallback unificada no helper `observe_progress`; suites verdes (bin 58/0, integracao 8/0, teste de marcador intacto).
-R1-6. [done] Verificacao final: `git diff --check` exit 0, re-run `--bin` 58/0 e `--test` 8/0, smoke pty EXIT=0 com %, `cargo clean` (4713 arquivos/5.9GiB), report com contagens medidas e commit com paths explicitos.
+R1-6. [done] Verificacao final: `git diff --check` exit 0, re-run `--bin` 58/0 e `--test` 8/0, smoke pty EXIT=0 com %, `cargo clean` (4713 arquivos/5.9GiB), report com contagens medidas e commit com p
+
+# Frente provision-foundation (branch `feat/provision-foundation`, base `93213da`, worktree `.worktrees/nervature-provision-foundation`) — CODAR SEM COMPILAR/TESTAR por ordem do operador; verificar quando ele liberar CPU
+
+PF1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-foundation.md` (Tasks 1–2 do plano `2026-12-13-provision-engine.md`).
+   - [x] Step 1 (done): testes escritos de `provision_spec`/`run_workspace` (não executar; aguardando liberação de CPU).
+   - [x] Step 2 (done): `ProvisionSpec` + `resolve_inputs` implementados (escritos, não compilados nesta rodada).
+   - [x] Step 3 (done): `RunWorkspace`, `project_name_for`, paths tipados e política anti-prod (escritos, não compilados nesta rodada).
+   - [x] Step 4 (done): `git diff --check` limpo, commit único com paths explícitos (este commit), report "não verificado — aguardando liberação de CPU" em `.superpowers/sdd/provision-foundation/report.md`.
+   - BAN-LIST: compilar/testar/docker agora, push/merge/deploy, media-stack, `/opt/stacks`, segredo em log, imagens `hub-executor:*`, subagents.aths explicitos.

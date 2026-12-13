@@ -47,12 +47,14 @@ pub mod platform_linux;
 #[cfg(any(target_os = "macos", test))]
 pub mod platform_macos;
 pub mod provision;
+pub mod provision_spec;
 pub mod proxy;
 pub mod proxy_server;
 pub mod repo_config;
 pub mod repo_sync;
 pub mod retention;
 pub mod routes;
+pub mod run_workspace;
 pub mod schedule;
 pub mod scheduler;
 pub mod service;
