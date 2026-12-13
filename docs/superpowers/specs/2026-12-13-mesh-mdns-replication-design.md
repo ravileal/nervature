@@ -46,8 +46,17 @@ O operador quer que o nerv do host seja o dono da config de mDNS global e que os
 - **Ordem:** validar → `provision::aplicar` → guardar/aplicar mDNS → promover head (hoje o head vira ativo antes do fanout; ajustar para não anunciar config ainda não aplicada).
 - **Testes:** serialização/hash com e sem `mdns`; revisão com bloco inválido não muta nada; consumer recebe e guarda sem `spawn_count` subir; dono recebe e publica; RED/GREEN por frente.
 
+## Decisões do gestor (builder check, 2026-12-13)
+
+1. **Rollout lockstep:** revisões com `mdns` só são publicadas depois que host, anime2 e Plex rodam a versão nova. Não subir `MESH_SCHEMA_VERSION`; `skip_serializing_if` preserva o hash das revisões antigas. Custo: ordem de deploy rígida — um nó antigo rejeitaria a revisão nova como `BadHash`.
+2. **Consumer não guarda o bloco:** o `mdns` vazio/zeroado continua na cópia local do consumer (como hoje). Guardar o `address`/`names` do dono em `AppState.mdns_config` envenenaria o `previous` do próximo reload local e não seria observável. Custo: a config é transportada na revisão, mas não aplicada fora do dono — se o host cair, ninguém assume a publicação.
+3. **Gate por autor, não por namespace:** aplicar mDNS somente quando `author_node_id == node_id` do próprio nó. Comparar só `manifest.namespace` permitiria que um peer de terceiro com subscription `apply` reescrevesse os nomes publicados pelo host. Custo: testes adicionais de revisão de terceiro no namespace local.
+4. **Falha no apply do dono:** `propose` devolve erro e **não promove o head**; o DB já provisionado permanece (idempotente, best-effort). Custo: estado parcial no DB local, mas sem anunciar config não aplicada.
+5. **Gatilho do propose:** manual (MCP/CLI) nesta frente; sem job automático ligando `nrv config reload` a `propose`. Custo: mudar `mdns` no dono ainda exige um propose explícito para replicar.
+6. **Reordenação do head restrita a mDNS:** apenas revisões com bloco `mdns` promovem o head depois do apply; revisões sem bloco mantêm o caminho atual (head antes do fanout). Custo: dois caminhos no mesmo handler e testes separados.
+
 ## Deixado ao builder
 
-- Nome da função de guarda no consumer (`store_remote_mdns` preferido) e como identificar a origem da revisão (comparar `manifest.namespace` com o namespace do nó).
-- Se o consumer deve limpar o bloco quando uma revisão futura vier sem `mdns` (preferência: manter o último válido, fail-closed).
-- Mensagens de log/erro; nenhuma delas deve conter token.
+- Nome da função de guarda no consumer (`store_remote_mdns` preferido) e forma de identificar o autor da revisão.
+- Formato da mensagem de erro quando o apply do dono falha; nenhuma mensagem deve conter token.
+
