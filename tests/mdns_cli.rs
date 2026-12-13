@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_nervature");
@@ -68,6 +68,22 @@ fn probe_health(port: u16) -> Result<(), String> {
     }
 }
 
+/// Encerra o hub com SIGTERM sem depender de binário externo.
+///
+/// `rust:1-slim` não traz `kill` no disco (só o builtin do `sh`), e descartar o
+/// erro de `status()` deixa o teste pendurado no `wait_with_output` em vez de
+/// falhar. Aqui o sinal sai pelo builtin do shell e erro vira panic imediato.
+fn shutdown(child: Child) -> std::process::Output {
+    let pid = child.id();
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -TERM {pid}"))
+        .status()
+        .expect("enviar SIGTERM via sh");
+    assert!(status.success(), "SIGTERM falhou para o pid {pid}");
+    child.wait_with_output().expect("shutdown output")
+}
+
 #[test]
 fn health_probe_rejects_non_200_status() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -122,7 +138,7 @@ fn none_backend_boots_serves_health_and_shuts_down_cleanly() {
     let dir = tempfile::tempdir().expect("tmpdir");
     let db = dir.path().join("hub.db");
     let port = free_port();
-    let mut child = Command::new(BIN)
+    let child = Command::new(BIN)
         .args([
             "--db",
             db.to_str().expect("path"),
@@ -138,11 +154,7 @@ fn none_backend_boots_serves_health_and_shuts_down_cleanly() {
     std::thread::sleep(Duration::from_millis(800));
     wait_health(port).expect("/health não respondeu");
 
-    let _ = Command::new("kill")
-        .arg("-TERM")
-        .arg(child.id().to_string())
-        .status();
-    let output = child.wait_with_output().expect("shutdown output");
+    let output = shutdown(child);
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -164,7 +176,7 @@ fn failed_announce_keeps_hub_serving_with_single_warning() {
     let dir = tempfile::tempdir().expect("tmpdir");
     let db = dir.path().join("hub-fake.db");
     let port = free_port();
-    let mut child = Command::new(BIN)
+    let child = Command::new(BIN)
         .args([
             "--db",
             db.to_str().expect("path"),
@@ -181,11 +193,7 @@ fn failed_announce_keeps_hub_serving_with_single_warning() {
     std::thread::sleep(Duration::from_millis(800));
     wait_health(port).expect("hub abortou após announce falho");
 
-    let _ = Command::new("kill")
-        .arg("-TERM")
-        .arg(child.id().to_string())
-        .status();
-    let output = child.wait_with_output().expect("shutdown output");
+    let output = shutdown(child);
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
