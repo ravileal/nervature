@@ -69,6 +69,23 @@ fn probe_health(port: u16) -> Result<(), String> {
 }
 
 #[test]
+fn health_probe_rejects_non_200_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let err = probe_health(port).expect_err("503 não pode passar como health ok");
+    assert!(err.contains("503"), "erro deve citar o status: {err}");
+}
+
+#[test]
 fn help_documents_mdns_flags() {
     let output = Command::new(BIN)
         .arg("--help")
