@@ -331,12 +331,23 @@ fn prepare_run_inputs(
         }
     }
 
+    // String view of the provided inputs for the canonical `when` gate.
+    let provided_strings: BTreeMap<String, String> = provided
+        .map(|map| {
+            map.iter()
+                .filter_map(|(key, value)| value.as_str().map(|s| (key.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut secrets = BTreeMap::new();
     let mut declared = Vec::new();
     let mut secret_names = Vec::new();
     for field in &pipeline.inputs {
         let Some(value) = provided.and_then(|map| map.get(&field.name)) else {
-            if field.required {
+            // A conditional field the condition does not cover is not required here either;
+            // an explicitly supplied value (present above) is kept regardless.
+            if field.required && crate::routes::input_condition_met(field, &provided_strings) {
                 return Err((
                     "missing_input",
                     format!("pipeline {:?}: input {:?} is required", pipeline.slug, field.name),

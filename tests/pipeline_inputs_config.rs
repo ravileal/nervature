@@ -158,9 +158,8 @@ fn repo_config_validate_rejects_invalid_inputs_block() {
     // Regression for the T1 review finding: `/nerv/run` and `/nerv/update` go through
     // `repo_config::validate`, not `EventsConfig::validate`, so the declared block must be
     // validated here before `apply_text`.
-    let manifest = manifest_with(
-        r#"[{"name":"TOKEN","label":"Token","kind":"secret","default":"hunter2"}]"#,
-    );
+    let manifest =
+        manifest_with(r#"[{"name":"TOKEN","label":"Token","kind":"secret","default":"hunter2"}]"#);
     let cfg = repo_config::parse(&manifest).expect("manifest parses");
     let err = repo_config::validate(&cfg, "a").expect_err("invalid inputs must be refused");
     assert!(err.to_string().contains("secret"), "{err}");
@@ -225,4 +224,55 @@ fn unknown_kind_is_rejected_at_parse() {
     .expect_err("unknown kind must not parse");
 
     assert!(error.to_string().contains("unknown variant"), "{error}");
+}
+
+#[test]
+fn when_referencing_an_earlier_input_validates_and_roundtrips() {
+    let pipeline = parsed_pipeline(
+        r#"[
+          {"name":"STACK","label":"Stack","kind":"select","required":true,"options":["headless","plex"]},
+          {"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"STACK=plex"}
+        ]"#,
+    );
+    validate_ok(
+        r#"[
+          {"name":"STACK","label":"Stack","kind":"select","required":true,"options":["headless","plex"]},
+          {"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"STACK=plex"}
+        ]"#,
+    );
+    let value = serde_json::to_value(&pipeline).expect("serializa");
+    assert_eq!(value["inputs"][1]["when"], serde_json::json!("STACK=plex"));
+}
+
+#[test]
+fn when_referencing_future_self_unknown_or_malformed_is_rejected() {
+    // Future reference: STACK is declared after CLAIM.
+    let err = validation_error(
+        r#"[
+          {"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"STACK=plex"},
+          {"name":"STACK","label":"Stack","kind":"select","required":true,"options":["headless","plex"]}
+        ]"#,
+    );
+    assert!(err.contains("when"), "erro deve nomear o when: {err}");
+
+    // Self reference.
+    let err = validation_error(
+        r#"[{"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"CLAIM=x"}]"#,
+    );
+    assert!(err.contains("when"), "erro deve nomear o when: {err}");
+
+    // Unknown reference.
+    let err = validation_error(
+        r#"[{"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"NOPE=x"}]"#,
+    );
+    assert!(err.contains("when"), "erro deve nomear o when: {err}");
+
+    // Malformed: no '=' separating name and value.
+    let err = validation_error(
+        r#"[
+          {"name":"STACK","label":"Stack","kind":"text"},
+          {"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"STACK"}
+        ]"#,
+    );
+    assert!(err.contains("when"), "erro deve nomear o when: {err}");
 }

@@ -294,6 +294,12 @@ fn resolve_pipeline_inputs(
             .cloned()
             .or_else(|| values.get(&field.name).cloned())
             .or_else(|| env(&field.name));
+        // Conditional field (`when`): not supplied and the referenced earlier input did not
+        // resolve to the expected value — skip without prompting and without required errors.
+        // An explicitly supplied value always wins and is kept.
+        if supplied.is_none() && !nervature::routes::input_condition_met(field, &resolved) {
+            continue;
+        }
         let value = match supplied {
             Some(value) => value,
             None if tty => prompt_input(field, prompter)?,
@@ -695,7 +701,9 @@ async fn follow_run(
                     message: follow_failure_message(run_id, &detail, token, redactions),
                 });
             }
-            _ => {
+            // Unknown or missing status is a protocol error, never an endless poll: a hub
+            // (or stub) answering without `run.status` would otherwise hang the follow.
+            "queued" | "running" | "waiting" => {
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(poll_ms)) => {}
                     _ = tokio::signal::ctrl_c() => {
@@ -710,6 +718,14 @@ async fn follow_run(
                         return Ok(());
                     }
                 }
+            }
+            other => {
+                return Err(CliError {
+                    code: 1,
+                    message: format!(
+                        "protocol error: run {run_id} reported unknown status {other:?}"
+                    ),
+                });
             }
         }
     }
@@ -3264,6 +3280,97 @@ mod tests {
             unknown_err.message.contains("NOPE"),
             "{}",
             unknown_err.message
+        );
+    }
+
+    #[test]
+    fn conditional_input_skips_prompt_and_required_when_condition_misses() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"STACK","label":"Stack","kind":"select","required":true,"options":["headless","plex"]},
+                {"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"STACK=plex"}
+            ]}"#,
+        );
+        let cli = BTreeMap::from([("STACK".to_string(), "headless".to_string())]);
+        let mut prompter = fake_answers(Vec::new());
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &cli,
+            &BTreeMap::new(),
+            &|_| None,
+            true,
+            &mut prompter,
+        )
+        .expect("condicao nao batida nao exige o campo");
+
+        assert_eq!(resolved["STACK"], "headless");
+        assert!(
+            !resolved.contains_key("CLAIM"),
+            "campo pulado nao entra: {resolved:?}"
+        );
+        assert!(
+            prompter.asked.is_empty(),
+            "nada e perguntado: {:?}",
+            prompter.asked
+        );
+    }
+
+    #[test]
+    fn conditional_input_asks_when_condition_matches_prompted_value() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"STACK","label":"Stack","kind":"select","required":true,"options":["headless","plex"]},
+                {"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"STACK=plex"}
+            ]}"#,
+        );
+        let mut prompter = fake_answers(vec![
+            FakeAnswer::Select("plex".to_string()),
+            FakeAnswer::Secret("claim-1".to_string()),
+        ]);
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &|_| None,
+            true,
+            &mut prompter,
+        )
+        .expect("condicao batida coleta o campo");
+
+        assert_eq!(resolved["CLAIM"], "claim-1");
+        assert_eq!(prompter.asked, ["STACK", "CLAIM"]);
+    }
+
+    #[test]
+    fn conditional_input_supplied_value_never_prompts_even_when_condition_misses() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"STACK","label":"Stack","kind":"select","required":true,"options":["headless","plex"]},
+                {"name":"CLAIM","label":"Claim","kind":"secret","required":true,"when":"STACK=plex"}
+            ]}"#,
+        );
+        let cli = BTreeMap::from([("STACK".to_string(), "headless".to_string())]);
+        let env = BTreeMap::from([("CLAIM".to_string(), "via-env".to_string())]);
+        let env_lookup = |name: &str| env.get(name).map(|value| value.to_string());
+        let mut prompter = fake_answers(Vec::new());
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &cli,
+            &BTreeMap::new(),
+            &env_lookup,
+            true,
+            &mut prompter,
+        )
+        .expect("valor fornecido vale sem prompt");
+
+        assert_eq!(resolved["CLAIM"], "via-env");
+        assert!(
+            prompter.asked.is_empty(),
+            "nada e perguntado: {:?}",
+            prompter.asked
         );
     }
 }
