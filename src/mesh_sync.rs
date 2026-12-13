@@ -350,22 +350,6 @@ pub struct SyncContext {
     pub gate: Option<std::sync::Arc<crate::mesh_group::GroupGate>>,
 }
 
-fn manifest_to_events_config(manifest: &mesh::ConfigManifest) -> crate::routes::EventsConfig {
-    crate::routes::EventsConfig {
-        producers: manifest.producers.clone(),
-        default_topic: manifest.default_topic.clone(),
-        topics: manifest.topics.clone(),
-        activities: manifest.activities.clone(),
-        pipelines: manifest.pipelines.clone(),
-        ephemeral_services: manifest.ephemeral_services.clone(),
-        // Mesh manifests do not carry the hub-local mDNS/nginx blocks.
-        mdns: Default::default(),
-        nginx: Default::default(),
-        nerv_sources: Default::default(),
-        tray: Default::default(),
-    }
-}
-
 fn mode_allows_apply(mode: &str) -> bool {
     mode == "apply"
 }
@@ -382,7 +366,8 @@ pub(crate) async fn finalize_pending_owner_ack(
         return Ok(false);
     }
     // Apply before promotion: a failed apply keeps the revision pending so
-    // the next round retries (no head advance, no pending deletion).
+    // the next round retries (no head advance, no pending deletion). Pull provisions the
+    // topology only; mDNS is applied by the owner at propose/ingest, never by this path.
     let _ = apply_revision_if_allowed(ctx, namespace, &row).await?;
     db::mesh::mark_revision_status(&ctx.pool, revision_id, RevisionStatus::Active.as_str()).await?;
     db::mesh::supersede_active_heads(&ctx.pool, namespace, revision_id).await?;
@@ -517,9 +502,8 @@ async fn apply_revision_if_allowed(
         return Ok(false);
     }
 
-    let own_namespace = db::mesh::get_node_identity(&ctx.pool)
-        .await?
-        .map(|n| n.namespace);
+    let identity = db::mesh::get_node_identity(&ctx.pool).await?;
+    let own_namespace = identity.as_ref().map(|n| n.namespace.clone());
     let is_own = own_namespace.as_deref() == Some(namespace);
     if !is_own {
         info!(
@@ -535,7 +519,30 @@ async fn apply_revision_if_allowed(
     if manifest.namespace != namespace {
         anyhow::bail!("manifest namespace mismatch");
     }
-    let config = manifest_to_events_config(&manifest);
+    // Gate by author (not by namespace): only the node that authored the revision may apply
+    // the transported mDNS block. A foreign block is carried but never published. The gate is an
+    // operational convention (shared mesh token), not a security boundary.
+    //
+    // Pull deliberately does NOT apply mDNS, even when the local node authored the revision:
+    // `apply_revision_if_allowed` here only provisions the topology. The owner applies its block
+    // at `propose` (origin) and at the HTTP ingest; pull is a transport/head-promotion path, not
+    // a recovery or apply path for the owner's publisher. Consumers stay inert either way.
+    if manifest.mdns.as_ref().is_some_and(|b| b.enabled)
+        && crate::api_mesh::mdns_block_for_local_author(
+            &manifest,
+            &revision.author_node_id,
+            identity.as_ref().map(|n| n.node_id.as_str()),
+        )
+        .is_none()
+    {
+        info!(
+            namespace = namespace,
+            revision_id = %revision.revision_id,
+            author = %revision.author_node_id,
+            "mesh sync apply: mdns block transported but not applied (revision authored by another node)"
+        );
+    }
+    let config = crate::api_mesh::manifest_to_events_config(&manifest);
     crate::provision::aplicar(&ctx.pool, &config, false, false)
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -668,9 +675,36 @@ async fn ingest_revision_locally(
             effective_classification,
             RevisionClassification::AcceptedFastForward
         ) {
-            db::mesh::supersede_active_heads(&ctx.pool, &rev.namespace, &rev.revision_id).await?;
+            // Same order rule as the HTTP ingest: a revision carrying an mDNS block promotes
+            // the head only after a successful apply, so a failed apply keeps the previous
+            // head. On failure the revision is marked rejected (it would otherwise stay the
+            // newest active head); revisions without the block keep the legacy order.
+            let carries_mdns = serde_json::from_str::<mesh::ConfigManifest>(&body_json)
+                .map(|m| m.mdns.is_some())
+                .unwrap_or(false);
+            if !carries_mdns {
+                db::mesh::supersede_active_heads(&ctx.pool, &rev.namespace, &rev.revision_id)
+                    .await?;
+            }
             if let Some(row) = db::mesh::get_revision(&ctx.pool, &rev.revision_id).await? {
-                applied = apply_revision_if_allowed(ctx, &rev.namespace, &row).await?;
+                match apply_revision_if_allowed(ctx, &rev.namespace, &row).await {
+                    Ok(v) => applied = v,
+                    Err(e) => {
+                        if carries_mdns {
+                            db::mesh::mark_revision_status(
+                                &ctx.pool,
+                                &rev.revision_id,
+                                RevisionStatus::Rejected.as_str(),
+                            )
+                            .await?;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            if carries_mdns {
+                db::mesh::supersede_active_heads(&ctx.pool, &rev.namespace, &rev.revision_id)
+                    .await?;
             }
         } else if matches!(effective_classification, RevisionClassification::Conflict) {
             warn!(
