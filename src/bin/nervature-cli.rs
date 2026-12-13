@@ -679,6 +679,87 @@ fn stage_output_tail(
     Some(redact_text(&text))
 }
 
+/// Last `PROGRESS <n>/<total> <label>` marker of a step output (already
+/// redacted server-side), if any. Malformed lines are skipped, never fatal:
+/// progress is decoration over the step status machine, not a protocol gate.
+fn parse_progress(output: &str) -> Option<(u64, u64, String)> {
+    for line in output.lines().rev() {
+        let Some(rest) = line.strip_prefix("PROGRESS ") else {
+            continue;
+        };
+        let mut split = rest.splitn(2, ' ');
+        let (Some(spec), Some(label)) = (split.next(), split.next()) else {
+            continue;
+        };
+        let label = label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        let mut nums = spec.split('/');
+        let (Some(n), Some(total), None) = (nums.next(), nums.next(), nums.next()) else {
+            continue;
+        };
+        let (Ok(n), Ok(total)) = (n.parse::<u64>(), total.parse::<u64>()) else {
+            continue;
+        };
+        if total == 0 {
+            continue;
+        }
+        return Some((n, total, label.to_string()));
+    }
+    None
+}
+
+fn progress_percent(n: u64, total: u64) -> u64 {
+    if total == 0 {
+        0
+    } else {
+        (n.saturating_mul(100) / total).min(100)
+    }
+}
+
+fn format_progress_message(label: &str, n: u64, total: u64, elapsed_secs: u64) -> String {
+    format!(
+        "{label} · {}% ({n}/{total}) · {elapsed_secs}s",
+        progress_percent(n, total)
+    )
+}
+
+struct PipelineProgress {
+    step: String,
+    n: u64,
+    total: u64,
+    label: String,
+}
+
+/// Per-step high-water mark of emitted markers: the follow renderers only
+/// act when a running step's section advances past what was already shown.
+struct ProgressTracker {
+    seen: BTreeMap<String, u64>,
+}
+
+impl ProgressTracker {
+    fn new() -> Self {
+        Self {
+            seen: BTreeMap::new(),
+        }
+    }
+
+    fn observe(&mut self, step: &str, output: &str) -> Option<PipelineProgress> {
+        let (n, total, label) = parse_progress(output)?;
+        if self.seen.get(step).is_some_and(|&last| n <= last) {
+            return None;
+        }
+        self.seen.insert(step.to_string(), n);
+        Some(PipelineProgress {
+            step: step.to_string(),
+            n,
+            total,
+            label,
+        })
+    }
+}
+
 /// Polls `GET /pipeline-runs/{run_id}` until the run reaches a terminal status.
 ///
 /// Progress goes to stderr (suppressed under `--json`, where stdout carries a single final
@@ -706,6 +787,7 @@ async fn follow_run(
     let use_spinner = !compact && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut bar: Option<cliclack::ProgressBar> = None;
     let mut bar_step = String::new();
+    let mut progress_tracker = ProgressTracker::new();
     let mut prev_status: BTreeMap<String, String> = BTreeMap::new();
     let mut stage_started: BTreeMap<String, std::time::Instant> = BTreeMap::new();
     loop {
@@ -809,7 +891,48 @@ async fn follow_run(
                     prev_status.insert(name, step_status);
                 }
             }
-            if use_spinner {
+            let mut progress_message_set = false;
+            if let Some(steps) = detail.get("steps").and_then(|s| s.as_array()) {
+                for step in steps {
+                    let name = step.get("name").and_then(|n| n.as_str()).unwrap_or("?");
+                    if step.get("status").and_then(|s| s.as_str()) != Some("running") {
+                        continue;
+                    }
+                    let Some(output) = step.get("output").and_then(|o| o.as_str()) else {
+                        continue;
+                    };
+                    if let Some(progress) = progress_tracker.observe(name, output) {
+                        let label = redact_text(&progress.label);
+                        let elapsed = stage_started
+                            .get(name)
+                            .map(|t| t.elapsed().as_secs())
+                            .unwrap_or(0);
+                        if use_spinner {
+                            if bar_step == progress.step {
+                                if let Some(active) = &bar {
+                                    if active.length() != Some(progress.total) {
+                                        active.set_length(progress.total);
+                                    }
+                                    active.set_position(progress.n.min(progress.total));
+                                    active.set_message(format_progress_message(
+                                        &label,
+                                        progress.n,
+                                        progress.total,
+                                        elapsed,
+                                    ));
+                                    progress_message_set = true;
+                                }
+                            }
+                        } else {
+                            eprintln!(
+                                "[run {run_id}] PROGRESS {}/{} {}",
+                                progress.n, progress.total, label
+                            );
+                        }
+                    }
+                }
+            }
+            if use_spinner && !progress_message_set {
                 if let (Some(active), Some(started)) = (&bar, stage_started.get(&bar_step)) {
                     active.set_message(format!("{bar_step} · {}s", started.elapsed().as_secs()));
                 }
@@ -3723,5 +3846,60 @@ mod tests {
             resolve_token_from(None, None, loopback, None, None, Some(&state)).as_deref(),
             Some("from-state")
         );
+    }
+
+    #[test]
+    fn parse_progress_takes_the_last_marker_with_its_label() {
+        let out = "trabalho\nPROGRESS 4/17 paths de armazenamento\nmais ruiso\nPROGRESS 9/17 settings do transmission\n";
+        let (n, total, label) = parse_progress(out).expect("ultimo marcador");
+        assert_eq!(n, 9);
+        assert_eq!(total, 17);
+        assert_eq!(label, "settings do transmission");
+        let (n, total, label) = parse_progress("PROGRESS 17/17 verifica claim do Plex (pulada)\n").expect("pulada");
+        assert_eq!((n, total), (17, 17));
+        assert!(label.contains("(pulada)"), "rotulo pulada: {label}");
+    }
+
+    #[test]
+    fn parse_progress_ignores_absent_or_malformed_markers() {
+        assert!(parse_progress("sem marcador\n").is_none());
+        assert!(parse_progress("PROGRESS x/17 rotulo\n").is_none());
+        assert!(parse_progress("PROGRESS 3/0 rotulo\n").is_none(), "total zero nao e marcador valido");
+        assert!(parse_progress("PROGRESS 3/17\n").is_none(), "sem rotulo nao renderiza");
+        assert!(parse_progress("prefixo PROGRESS 3/17 rotulo\n").is_none(), "marcador so vale no inicio da linha");
+    }
+
+    #[test]
+    fn progress_tracker_dedupes_until_the_section_advances() {
+        let mut tracker = ProgressTracker::new();
+        let first = tracker
+            .observe("provision", "PROGRESS 4/17 paths de armazenamento\n")
+            .expect("primeiro avanco emite");
+        assert_eq!((first.step.as_str(), first.n, first.total), ("provision", 4, 17));
+        assert!(
+            tracker.observe("provision", "PROGRESS 4/17 paths de armazenamento\n").is_none(),
+            "mesmo n repetido nao emite de novo"
+        );
+        let advanced = tracker
+            .observe("provision", "ruido\nPROGRESS 9/17 settings do transmission\n")
+            .expect("avanco emite");
+        assert_eq!(advanced.n, 9);
+        assert!(
+            tracker.observe("capture", "PROGRESS 1/2 captura\n").is_some(),
+            "etapa distinta tem progresso independente"
+        );
+        assert!(tracker.observe("provision", "sem marcador\n").is_none());
+    }
+
+    #[test]
+    fn progress_message_carries_label_percent_and_elapsed() {
+        assert_eq!(progress_percent(9, 17), 52);
+        assert_eq!(progress_percent(17, 17), 100);
+        assert_eq!(progress_percent(1, 17), 5);
+        let msg = format_progress_message("settings do transmission", 9, 17, 3);
+        assert!(msg.contains("settings do transmission"), "rotulo: {msg}");
+        assert!(msg.contains("52%"), "pct: {msg}");
+        assert!(msg.contains("(9/17)"), "n/total: {msg}");
+        assert!(msg.contains("3s"), "elapsed: {msg}");
     }
 }
