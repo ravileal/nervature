@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
-    ComposeOutput, ComposeRequest, ComposeTransport, StackInspector,
+    ComposeOutput, ComposeRequest, ComposeTransport, PublishedPortSource, StackInspector,
 };
 use nervature::provision_engine::{
     builtin_action_for_command, execute_builtin, execute_for_command, redact_tail, BuiltinAction,
@@ -1340,4 +1340,116 @@ fn failure_with_containers_only_teardown_preserves_primary_error() {
             vec!["down".to_string(), "--remove-orphans".to_string()],
         ]
     );
+}
+
+#[test]
+fn provision_and_sync_success_do_not_teardown() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.teardown = Some(TeardownPolicy {
+        enabled: true,
+        scope: Some("per-run".to_string()),
+    });
+
+    // Provision success: config + up, and NO down (sync/verify still come).
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    {
+        let recorded = requests.lock().unwrap();
+        let arg_sets: Vec<Vec<String>> = recorded.iter().map(|req| req.args.clone()).collect();
+        assert_eq!(
+            arg_sets,
+            [
+                vec!["config".to_string(), "--quiet".to_string()],
+                vec!["up".to_string(), "-d".to_string()],
+            ]
+        );
+    }
+
+    // Sync success (over the .env provision just wrote): config only, NO down.
+    let (fake2, requests2) = capturing_fake();
+    let mut ctx2 = make_ctx(
+        root.path().to_path_buf(),
+        fake2 as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx2.teardown = Some(TeardownPolicy {
+        enabled: true,
+        scope: Some("per-run".to_string()),
+    });
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx2).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests2.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].args, ["config", "--quiet"]);
+    assert!(root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn sync_validation_failure_leaves_no_marker_but_writes_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    values.insert("COMPOSE_PROJECT_NAME".to_string(), "media-stack-42".to_string());
+    values.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
+    write_run_env(root.path(), &values).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Fail {
+            message: "compose validation boom".to_string(),
+        },
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("compose validation boom"), "primary error: {err}");
+    // The marker is recorded only after validation passes: none here.
+    assert!(!root.path().join(".provision-synced.json").exists());
+    // But the failure summary was persisted by the act.
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json"))
+        .expect("sync validation failure must persist a summary");
+    assert!(text.contains("sync_stack"), "summary action: {text}");
+    assert!(text.contains("compose validation boom"), "summary tail: {text}");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+struct FailingPublishedPorts;
+
+impl PublishedPortSource for FailingPublishedPorts {
+    fn published_ports(&self) -> anyhow::Result<std::collections::BTreeSet<u16>> {
+        Err(anyhow::anyhow!("daemon unavailable"))
+    }
+}
+
+#[test]
+fn published_ports_failure_fails_closed_before_any_compose_call() {
+    use nervature::provision_engine::apply_published_ports;
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let err = apply_published_ports(&mut ctx, &FailingPublishedPorts)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("published"), "error must name the source: {err}");
+    assert!(err.contains("failing closed"), "error must say fail-closed: {err}");
+    // Nothing was allocated or sent: the seam aborts before the transport.
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(ctx.published_ports.is_empty());
 }

@@ -2,7 +2,7 @@
 //!
 //! The SHA-keyed bootstrap clone produced by `ensure_executor_scripts` is
 //! immutable and shared between runs. Each run gets its own writable copy
-//! under `<base>/runs/<project_name>`; nothing ever writes back into the
+//! under `<base>/runs/<run_id>-<project_name>`; nothing ever writes back into the
 //! source clone, so a same-SHA rerun cannot see a previous run's `.env`,
 //! failure summary, network or containers.
 //!
@@ -77,8 +77,11 @@ pub enum PathKind {
 }
 
 impl RunWorkspace {
-    /// Copy the immutable source tree into `base_dir/runs/<project_name>`
-    /// and return the typed workspace. Idempotent per run: a root already
+    /// Copy the immutable source tree into
+    /// `base_dir/runs/<run_id>-<project_name>` and return the typed
+    /// workspace. The run id is part of the directory name so two runs
+    /// sharing one fixed environment project name still get distinct
+    /// roots. Idempotent per run: a root already
     /// prepared for the same `run_id`+`project_name` (proven by the
     /// [`RUN_WORKSPACE_MARKER`] written at preparation) is reused as-is,
     /// preserving `.env` and artifacts between stages and retries of the
@@ -96,7 +99,9 @@ impl RunWorkspace {
         if !source_root.is_dir() {
             bail!("source root {} is not a directory", source_root.display());
         }
-        let host_root = base_dir.join("runs").join(project_name);
+        let host_root = base_dir
+            .join("runs")
+            .join(format!("{run_id}-{project_name}"));
         if host_root.exists() {
             if !host_root.is_dir() {
                 bail!("run workspace {} exists and is not a directory", host_root.display());

@@ -1039,7 +1039,7 @@ async fn attempt_stage(
                     Some(source_root) => {
                         // Per-run base: the bootstrap dir when configured, else the source
                         // root's parent, else the source root. prepare() lands the workspace
-                        // at <base>/runs/<project_name>, unique per run.
+                        // at <base>/runs/<run_id>-<project_name>, unique per run.
                         let base_dir = {
                             let bootstrap = ctx.config.bootstrap_dir.trim();
                             if !bootstrap.is_empty() {
@@ -1104,7 +1104,6 @@ async fn attempt_stage(
                                     &project_for_error,
                                     timeout,
                                     move || -> Result<crate::provision_engine::ActionOutcome> {
-                                        use crate::docker_adapter::PublishedPortSource as _;
                                         let workspace =
                                             crate::run_workspace::RunWorkspace::prepare(
                                                 &source_root,
@@ -1117,19 +1116,7 @@ async fn attempt_stage(
                                                     "preparing run workspace for project {project_name}"
                                                 )
                                             })?;
-                                        let published_ports =
-                                            crate::docker_adapter::DockerPublishedPorts::new(
-                                                socket_path.clone(),
-                                            )
-                                            .published_ports()
-                                            .unwrap_or_default();
-                                        let mut ports =
-                                            crate::docker_adapter::PortAllocator::with_taken(
-                                                published_ports.clone(),
-                                            );
-                                        let http_port = ports.allocate(http_preference)?;
-                                        let alt_port = ports.allocate(alt_preference)?;
-                                        let builtin_ctx =
+                                        let mut builtin_ctx =
                                             crate::provision_engine::BuiltinCtx {
                                                 run_id,
                                                 workspace,
@@ -1137,20 +1124,36 @@ async fn attempt_stage(
                                                 transport,
                                                 live,
                                                 redactions: builtin_redactions,
-                                                http_port,
-                                                alt_port,
+                                                http_port: 0,
+                                                alt_port: 0,
                                                 sections,
                                                 compose_files: Vec::new(),
                                                 env: builtin_env,
-                                                published_ports,
+                                                published_ports: std::collections::BTreeSet::new(),
                                                 stack_inspector: Some(std::sync::Arc::new(
                                                     crate::docker_adapter::DockerStackInspector::new(
-                                                        socket_path,
+                                                        socket_path.clone(),
                                                     ),
                                                 )),
                                                 cloner: None,
                                                 teardown,
                                             };
+                                        // Fail closed: without the daemon's published-port
+                                        // view no port is allocated and no compose runs.
+                                        crate::provision_engine::apply_published_ports(
+                                            &mut builtin_ctx,
+                                            &crate::docker_adapter::DockerPublishedPorts::new(
+                                                socket_path,
+                                            ),
+                                        )?;
+                                        let mut ports =
+                                            crate::docker_adapter::PortAllocator::with_taken(
+                                                builtin_ctx.published_ports.clone(),
+                                            );
+                                        builtin_ctx.http_port =
+                                            ports.allocate(http_preference)?;
+                                        builtin_ctx.alt_port =
+                                            ports.allocate(alt_preference)?;
                                         crate::provision_engine::execute_builtin(
                                             action,
                                             &builtin_ctx,

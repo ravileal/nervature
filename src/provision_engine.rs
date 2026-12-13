@@ -39,7 +39,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 
 use crate::destinations::command::LiveSink;
-use crate::docker_adapter::{ComposeRequest, ComposeTransport, PortAllocator, StackInspector};
+use crate::docker_adapter::{
+    ComposeRequest, ComposeTransport, PortAllocator, PublishedPortSource, StackInspector,
+};
 use crate::pipelines::redact_secrets;
 use crate::provision_spec::{
     is_builtin_action, resolve_inputs, Product, ProvisionSpec, TeardownPolicy, BUILTIN_ACTIONS,
@@ -881,8 +883,9 @@ fn ensure_sync_destination(ctx: &BuiltinCtx) -> Result<()> {
 pub const SYNC_MARKER: &str = ".provision-synced.json";
 
 /// Local sync act: validate the artifacts `ProvisionStack` generated in
-/// the run root (`.env` with project/ports), record the sync marker
-/// there, and validate the generated fileset through the transport.
+/// the run root (`.env` with project/ports) and the generated fileset
+/// through the transport; only after that validation passes, record the
+/// sync marker there.
 /// Writes never leave the run root; syncing to a production destination
 /// stays refused here (named in `ensure_sync_destination`) until the
 /// gated production rollout.
@@ -904,17 +907,6 @@ fn sync_act(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<Option<ActionOu
             bail!("generated .env is missing {key}; refusing to sync incomplete artifacts");
         }
     }
-    let marker = ctx.workspace.host_root.join(SYNC_MARKER);
-    let text = serde_json::json!({
-        "run_id": ctx.run_id,
-        "project_name": values.get("COMPOSE_PROJECT_NAME").map(String::as_str).unwrap_or(ctx.project_name.as_str()),
-        "synced": true,
-    })
-    .to_string();
-    std::fs::write(&marker, format!("{text}\n"))
-        .with_context(|| format!("writing sync marker {}", marker.display()))?;
-    parts.push(format!("sync artifacts validated at {}", ctx.workspace.host_root.display()));
-
     let files = values
         .get("COMPOSE_FILE")
         .map(|raw| {
@@ -932,7 +924,26 @@ fn sync_act(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<Option<ActionOu
         args: vec!["config".to_string(), "--quiet".to_string()],
         env: compose_request_env(ctx),
     };
-    run_act(BuiltinAction::SyncStack, ctx, &req, "act", parts)
+    let terminal = run_act(BuiltinAction::SyncStack, ctx, &req, "act", parts)?;
+    if terminal.is_none() {
+        // The marker is written only after the compose validation passed:
+        // a failed validation or transport leaves no marker behind (the
+        // failure summary from run_act still records what happened).
+        let marker = ctx.workspace.host_root.join(SYNC_MARKER);
+        let text = serde_json::json!({
+            "run_id": ctx.run_id,
+            "project_name": values.get("COMPOSE_PROJECT_NAME").map(String::as_str).unwrap_or(ctx.project_name.as_str()),
+            "synced": true,
+        })
+        .to_string();
+        std::fs::write(&marker, format!("{text}\n"))
+            .with_context(|| format!("writing sync marker {}", marker.display()))?;
+        parts.push(format!(
+            "sync artifacts validated at {}",
+            ctx.workspace.host_root.display()
+        ));
+    }
+    Ok(terminal)
 }
 
 fn persist_failure(
@@ -1082,17 +1093,27 @@ fn provision_act(
     run_act(BuiltinAction::ProvisionStack, ctx, &up_req, "act", parts)
 }
 
-/// Whether the manifest teardown policy fires for this outcome:
-/// enabled policy tears down on success, and additionally on failure
-/// when the scope is `containers_only`.
-pub fn teardown_should_run(policy: Option<&TeardownPolicy>, succeeded: bool) -> bool {
+/// Whether the manifest teardown policy fires for this action/outcome.
+/// Teardown is the end of the flow, not of every action: on success only
+/// `VerifyStack` (the last stage) tears down, exactly once, when enabled;
+/// `ProvisionStack`/`SyncStack` success never tears down. On any failure
+/// the policy fires only when its scope is `containers_only`.
+pub fn teardown_should_run(
+    policy: Option<&TeardownPolicy>,
+    action: BuiltinAction,
+    succeeded: bool,
+) -> bool {
     let Some(policy) = policy else {
         return false;
     };
     if !policy.enabled {
         return false;
     }
-    succeeded || policy.scope.as_deref().map(str::trim) == Some("containers_only")
+    if succeeded {
+        action == BuiltinAction::VerifyStack
+    } else {
+        policy.scope.as_deref().map(str::trim) == Some("containers_only")
+    }
 }
 
 fn run_teardown(ctx: &BuiltinCtx, action: BuiltinAction, result: &mut Result<ActionOutcome>) {
@@ -1144,7 +1165,7 @@ fn run_teardown(ctx: &BuiltinCtx, action: BuiltinAction, result: &mut Result<Act
 pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
     let mut result = execute_builtin_inner(action, ctx);
     let succeeded = matches!(&result, Ok(outcome) if outcome.code == Some(0));
-    if teardown_should_run(ctx.teardown.as_ref(), succeeded) {
+    if teardown_should_run(ctx.teardown.as_ref(), action, succeeded) {
         run_teardown(ctx, action, &mut result);
     }
     result
@@ -1303,6 +1324,26 @@ pub fn builtin_action_for_stage(
         return BuiltinAction::parse(action).map(Some);
     }
     builtin_action_for_command(command)
+}
+
+/// Load the Docker-published host ports into the context, failing
+/// closed: a source error is a named failure before any port is
+/// allocated or any compose request is sent (never a silent empty set,
+/// which could hand out a port another stack already published).
+pub fn apply_published_ports(
+    ctx: &mut BuiltinCtx,
+    source: &dyn PublishedPortSource,
+) -> Result<()> {
+    match source.published_ports() {
+        Ok(ports) => {
+            ctx.published_ports = ports;
+            Ok(())
+        }
+        Err(err) => Err(anyhow!(
+            "listing Docker-published ports failed (failing closed, refusing to allocate without the daemon view): {}",
+            redact_secrets(&err.to_string(), &ctx.redactions)
+        )),
+    }
 }
 
 /// Run blocking builtin work under the stage timeout. On timeout the

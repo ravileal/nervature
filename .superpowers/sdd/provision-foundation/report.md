@@ -314,3 +314,56 @@ novos e preexistentes. Comandos pendentes quando a CPU for liberada:
 `cargo test --test provision_spec --test run_workspace --test
 docker_adapter --test provision_engine`, `cargo test --lib` (routes/
 pipelines/mesh) e suíte completa do manager.
+
+## Whole-branch fix round 2 (re-review, somente leitura — sem compilar/testar)
+
+1. Important: workspace usa só `project_name` na raiz (`src/run_workspace.rs:99`); environment com nome fixo colide entre runs e o marcador rejeita run novo. Raiz deve incorporar run_id além do projeto.
+2. Important: falha ao listar portas publicadas é ignorada (`unwrap_or_default()` em `src/pipelines.rs:1120-1125`); alocação deve falhar fechada sem a fonte Docker.
+3. Important: teardown roda ao fim de cada ação (`src/provision_engine.rs:1144-1149`); `ProvisionStack` derruba o stack antes de sync/verify. Down só após verify com sucesso ou em falha conforme política.
+4. Important (novo): sync grava `.provision-synced.json` antes de validar o Compose (`src/provision_engine.rs:907-935`); marcador só após validação.
+5. Teste: falha de sync hoje só cobre `.env` ausente; exercitar falha de transporte/validação do Compose.
+
+## Whole-branch fix round 2 (executor — somente escrita, sem compilar/testar)
+
+**Não verificado — aguardando liberação de CPU.** Nada compilado/testado
+nesta rodada; única verificação executada: `git diff --check`.
+
+Correções **escritas**, uma por finding:
+
+1. **Workspace por run de verdade:** a raiz do run passou a ser
+   `runs/<run_id>-<project_name>` (forma escolhida e documentada em
+   `RunWorkspace::prepare`). Dois runs com o mesmo `project_name` fixo de
+   environment ganham raízes distintas e isoladas; stages/retries do
+   mesmo run reusam a mesma raiz via marcador; marcador divergente
+   continua erro nomeado, e destino não-vazio sem marcador continua
+   recusado. Testes de workspace atualizados (fórmula nova, mesmo run
+   idempotente, mesmo nome em runs distintos isolados, marcador
+   adulterado recusado, sem marcador recusado).
+2. **Portas fail-closed:** a costura não usa mais `unwrap_or_default()`
+   sobre as portas publicadas. Novo `apply_published_ports` no engine
+   (fonte `PublishedPortSource` injetável) propaga erro nomeado
+   (“failing closed, refusing to allocate without the daemon view”)
+   antes de alocar qualquer porta ou chamar o transporte; a costura
+   aplica a helper sobre o contexto montado dentro do bloco bloqueante.
+   Teste com fonte fake em `Err`: ação falha nomeadamente com zero
+   requests de compose e conjunto vazio não instalado.
+3. **Teardown no lugar certo:** `teardown_should_run` passou a receber a
+   ação — sucesso só derruba no `VerifyStack` (uma vez, quando
+   `enabled`); `ProvisionStack`/`SyncStack` com sucesso nunca derrubam;
+   qualquer falha derruba uma vez só com escopo `containers_only`,
+   preservando o erro primário (o summary continua o da falha original).
+   Testes: provision+sync com sucesso sem down (sequências exatas de
+   argv capturadas); verify verde com exatamente um down (preexistente,
+   segue válido); falha no provision com `containers_only` exatamente
+   um down e erro primário preservado (preexistente, segue válido).
+4. **Marcador de sync após a validação:** `sync_act` passou a gravar
+   `.provision-synced.json` somente depois que `config` do transporte
+   passa (exit 0); falha de validação/transporte não deixa marcador.
+   Teste novo: transporte que falha na validação → sem marcador, com
+   summary persistido da falha de sync (cobre o gap do finding 5, além
+   do caso `.env` ausente preexistente).
+
+Continua **não verificado**: compilação e execução de tudo (incl. o novo
+caminho de alocação dentro do closure da costura e os testes de
+sequência de argv). Comandos pendentes quando a CPU for liberada: os
+mesmos da seção anterior.

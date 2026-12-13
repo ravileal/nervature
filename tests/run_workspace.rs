@@ -62,10 +62,10 @@ fn prepare_isolates_each_run_and_never_writes_the_source() {
 
     // ANTES: the source has no run artifacts and no workspace exists yet.
     assert!(!source.path().join(".env").exists());
-    assert!(!base.path().join("runs/media-stack-7").exists());
+    assert!(!base.path().join("runs/7-media-stack-7").exists());
 
     let first = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7").unwrap();
-    assert_eq!(first.host_root, base.path().join("runs/media-stack-7"));
+    assert_eq!(first.host_root, base.path().join("runs/7-media-stack-7"));
     assert_eq!(first.container_root, PathBuf::from("/work"));
     assert_eq!(first.project_name, "media-stack-7");
 
@@ -115,12 +115,28 @@ fn prepare_reuses_same_run_root_and_refuses_unmarked_non_empty() {
         "keep me\n"
     );
 
-    // Marker divergente = erro: outro run sobre o mesmo project_name não
-    // pode reusar a raiz alheia.
-    let err = RunWorkspace::prepare(source.path(), base.path(), 8, "media-stack-7")
+    // Mesmo project_name fixo, run diferente: a raiz incorpora o run_id,
+    // então o run 8 ganha root própria e isolada (não vê o .env do run 7).
+    let same_name_other_run =
+        RunWorkspace::prepare(source.path(), base.path(), 8, "media-stack-7").unwrap();
+    assert_ne!(same_name_other_run.host_root, first.host_root);
+    assert_eq!(
+        same_name_other_run.host_root,
+        base.path().join("runs/8-media-stack-7")
+    );
+    assert!(!same_name_other_run.host_root.join(".env").exists());
+
+    // Marcador divergente continua erro: adulterar o marcador da raiz do
+    // run 7 para outro run faz o re-prepare recusar a raiz.
+    fs::write(
+        first.host_root.join(".run-workspace.json"),
+        "{\"run_id\":999,\"project_name\":\"media-stack-7\"}\n",
+    )
+    .unwrap();
+    let err = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("media-stack-7"), "error names the run root: {err}");
+    assert!(err.contains("999"), "error names the owning run: {err}");
 
     // Run diferente com project_name próprio continua isolado.
     let other = RunWorkspace::prepare(source.path(), base.path(), 8, "media-stack-8").unwrap();
@@ -128,7 +144,7 @@ fn prepare_reuses_same_run_root_and_refuses_unmarked_non_empty() {
     assert!(!other.host_root.join(".env").exists());
 
     // Destino não-vazio SEM marcador continua recusado (não é um workspace).
-    let unmarked = base.path().join("runs/media-stack-9");
+    let unmarked = base.path().join("runs/9-media-stack-9");
     fs::create_dir_all(&unmarked).unwrap();
     fs::write(unmarked.join("foreign.txt"), "not a workspace\n").unwrap();
     let err = RunWorkspace::prepare(source.path(), base.path(), 9, "media-stack-9")
@@ -137,7 +153,7 @@ fn prepare_reuses_same_run_root_and_refuses_unmarked_non_empty() {
     assert!(err.contains("media-stack-9"), "error names the run root: {err}");
 
     // An existing but empty destination is allowed fresh preparation.
-    let empty = base.path().join("runs/media-stack-10");
+    let empty = base.path().join("runs/10-media-stack-10");
     fs::create_dir_all(&empty).unwrap();
     let ok = RunWorkspace::prepare(source.path(), base.path(), 10, "media-stack-10").unwrap();
     assert!(ok.host_root.join("executor/scripts/setup.sh").exists());
@@ -284,7 +300,7 @@ fn prepare_rejects_symlink_escaping_the_source() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("escape-link"), "error must name the link: {err}");
-    let copied_link = base.path().join("runs/media-stack-7/escape-link");
+    let copied_link = base.path().join("runs/7-media-stack-7/escape-link");
     assert!(!copied_link.exists(), "the escaping link must not be copied");
 
     // Relative escape (`../` out of the source root) fails closed too.
@@ -292,7 +308,7 @@ fn prepare_rejects_symlink_escaping_the_source() {
     source_tree(source2.path());
     std::os::unix::fs::symlink("../outside-secret", source2.path().join("rel-link")).unwrap();
     assert!(RunWorkspace::prepare(source2.path(), base.path(), 8, "media-stack-8").is_err());
-    assert!(!base.path().join("runs/media-stack-8/rel-link").exists());
+    assert!(!base.path().join("runs/8-media-stack-8/rel-link").exists());
 }
 
 #[cfg(unix)]
@@ -327,7 +343,7 @@ fn prepare_rejects_dangling_symlink_fail_closed() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("dangling-link"), "error must name the link: {err}");
-    let copied = base.path().join("runs/media-stack-7/dangling-link");
+    let copied = base.path().join("runs/7-media-stack-7/dangling-link");
     assert!(
         copied.symlink_metadata().is_err(),
         "the dangling link must not be created in the workspace"
