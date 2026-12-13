@@ -1124,5 +1124,5 @@ BD-1. [done] Discovery: resolucao flag>env em main.rs:263-273 (vazio reinaria re
 BD-2. [done] RED: unit do resolver (flag>env>derivado, derivado de --db absoluto/relativo, vazio->None) + boot sem flag/env sobe logando o derivado (hoje nem loga nem deriva).
 BD-3. [done] Implementacao: resolve_bootstrap_dir canonico em executor_bootstrap.rs, boot em main.rs com INFO do caminho efetivo, doc do arg atualizada, mensagem de recusa nomeando a derivacao (teste T3 ajustado).
 BD-4. [done] GREEN com timeout por suite separada: executor_bootstrap, gateway_flags/agent_chat_binary_flags (boot), bin cli.
-BD-5. [in progress] Review separado read-only (executor-2) por item de aceite.
-BD-6. [pending] Merge+push na develop; sem deploy. Parte media-stack (compose) e do executor-2 apos merge.
+BD-5. [done] Review separado read-only (executor-2) por item de aceite.
+BD-6. [done] Merge+push na develop: merge ab7a122 (--no-ff) + feat a4eac5d; suites separadas no mergeado verdes (executor_bootstrap 11/0, gateway_flags 6/0, agent_chat_binary_flags 5/0); sem deploy. Merge+push na develop; sem deploy. Parte media-stack (compose) e do executor-2 apos merge.
