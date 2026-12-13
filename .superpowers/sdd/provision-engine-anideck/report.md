@@ -111,3 +111,47 @@ lido (nenhuma edição lá); sem tocar `/opt/stacks`, `.env` de produção ou
 imagens `hub-executor:*`; sem shell/heredoc/expansão de variável — geração
 do `.env` é mapa estruturado em Rust, clone é argv tipado; segredo nunca
 em argv/log/plano; paths explícitos no commit; nenhum subagent.
+
+## Fix round 1 (review, somente leitura — sem compilar/testar)
+
+1. Important: fileset omite `docker-compose.nginx-conf.yml` (`src/provision_engine.rs:373-384`); setup inclui sempre por último.
+2. Important: precedência de produto invertida — `PRODUCT` vence `EVENT_HUB_INPUT_PRODUCT` (`src/provision_engine.rs:407-410`), contrário a `pipeline-provision-stack.sh:188-195`.
+3. Important: clone direto no destino (`src/provision_engine.rs:316-319`) deixa resíduo em falha; setup usa staging + limpeza.
+4. Important: `ctx.env.clone()` encaminha `GITHUB_TOKEN` também ao Compose (`src/provision_engine.rs:826-832`), além do extraheader do clone.
+
+## Fix round 1 (executor — somente escrita, sem compilar/testar)
+
+**Não verificado — aguardando liberação de CPU.** Nada compilado/testado
+nesta rodada; única verificação executada: `git diff --check`.
+
+Correções **escritas**, uma por finding:
+
+1. **Fileset completo:** `anideck_compose_files` agora termina sempre com
+   `docker-compose.nginx-conf.yml` (com e sem VPN), espelhando o overlay
+   final incondicional do setup. Teste novo asserta a lista/ordem completa
+   nos dois modos e que o nginx-conf é o último.
+2. **Precedência de produto:** `requested_product` consulta
+   `EVENT_HUB_INPUT_PRODUCT` **antes** de `PRODUCT`/`product`, como o
+   laço `EVENT_HUB_INPUT_<NOME>` do provision atual. Teste novo com ambos
+   setados nos dois sentidos: input `plex` recusa apesar de `PRODUCT=anideck`;
+   input `anideck` executa apesar de `PRODUCT=plex`.
+3. **Clone com staging:** `checkout_anideck` clona para o irmão
+   `anideck.cloning` (removido antes se restar de run anterior) e só
+   promove ao destino via rename em sucesso; qualquer falha (clone ou
+   rename) remove o staging e o destino parcial nunca aparece — espelha
+   o fluxo `.cloning` do setup. Teste novo: cloner fake que falha no
+   meio não deixa nem destino nem staging.
+4. **Credencial fora do Compose:** nenhum request ao compose usa mais
+   `ctx.env.clone()`. O `ProvisionStack` passa exatamente os valores do
+   `.env` gerado (sem segredos por construção); sync/verify passam
+   `compose_request_env` — valores do `.env` gerado quando presente, ou
+   o env do contexto com chaves secretas removidas
+   (`GITHUB_TOKEN`, `PLEX_CLAIM`, `*_TOKEN`, `*_SECRET`, `*PASSWORD*`).
+   O token segue só no extraheader `GIT_CONFIG_*` do clone. Teste novo:
+   o request capturado pelo transporte fake não contém `GITHUB_TOKEN`
+   nem o valor do token, e carrega os valores gerados.
+
+Continua **não verificado**: compilação e execução (inclusive o teste do
+cloner fake agora exercitando o caminho via staging, e os testes
+preexistentes de checkout que passam a promover o staging). Comandos
+pendentes são os mesmos da seção anterior quando a CPU for liberada.

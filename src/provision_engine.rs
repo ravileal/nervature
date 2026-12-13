@@ -286,8 +286,11 @@ fn git_credential_env(ctx: &BuiltinCtx) -> BTreeMap<String, String> {
 
 /// Ensure the AniDeck checkout inside the run root. An existing checkout
 /// (`.git` present) is preserved untouched — it is a working tree, never
-/// reset. A missing checkout is cloned fresh; a non-empty directory
-/// without `.git` is a named refusal (never overwritten).
+/// reset. A missing checkout is cloned into a sibling staging directory
+/// (`anideck.cloning`, mirroring the setup) and promoted by rename only
+/// on success; on any failure the staging tree is removed and no partial
+/// destination ever appears. A non-empty directory without `.git` is a
+/// named refusal (never overwritten).
 pub fn checkout_anideck(
     cloner: &dyn AniDeckCloner,
     workspace: &Path,
@@ -315,8 +318,38 @@ pub fn checkout_anideck(
     }
     std::fs::create_dir_all(workspace)
         .with_context(|| format!("creating run workspace {}", workspace.display()))?;
-    cloner.clone(repo, &dest, credential_env)?;
+    let staging = workspace.join(format!("{ANIDECK_DIR_NAME}.cloning"));
+    remove_path_if_exists(&staging)?;
+    if let Err(err) = cloner.clone(repo, &staging, credential_env) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(anyhow!(
+            "promoting anideck checkout staging {} into {} failed: {err}",
+            staging.display(),
+            dest.display()
+        ));
+    }
     Ok(dest)
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting stale staging path {}", path.display()));
+        }
+    };
+    if metadata.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+    .with_context(|| format!("removing stale staging path {}", path.display()))
 }
 
 /// Pure whitelist derivation from `/proc/net/route` content plus the LAN
@@ -368,8 +401,9 @@ fn whitelist_for(ctx: &BuiltinCtx) -> String {
 /// The AniDeck compose fileset, mirroring the setup's flavor chain for
 /// the headless AniDeck profile: base is the media-stack compose, the
 /// headless overlay parks plex/jellyfin/sonarr/seerr behind `media`
-/// profile, hub and anime overlays follow, and the gluetun VPN overlays
-/// close the chain when the VPN is enabled.
+/// profile, hub and anime overlays follow, the gluetun VPN overlays join
+/// when the VPN is enabled, and `docker-compose.nginx-conf.yml` is always
+/// the last overlay (the setup appends it unconditionally, last).
 pub fn anideck_compose_files(vpn_enabled: bool) -> Vec<PathBuf> {
     let mut files = vec![
         PathBuf::from("docker-compose.yml"),
@@ -381,6 +415,7 @@ pub fn anideck_compose_files(vpn_enabled: bool) -> Vec<PathBuf> {
         files.push(PathBuf::from("docker-compose.vpn-gluetun.yml"));
         files.push(PathBuf::from("docker-compose.vpn-netns.yml"));
     }
+    files.push(PathBuf::from("docker-compose.nginx-conf.yml"));
     files
 }
 
@@ -402,10 +437,12 @@ fn env_value<'a>(ctx: &'a BuiltinCtx, keys: &[&str]) -> Option<&'a str> {
         .find_map(|key| ctx.env.get(*key).map(|value| value.trim()).filter(|value| !value.is_empty()))
 }
 
-/// The product this execution targets: explicit env wins, the canonical
-/// manifest default is `anideck`.
+/// The product this execution targets. Precedence mirrors the pipeline
+/// setup: the pipeline input form `EVENT_HUB_INPUT_PRODUCT` wins over the
+/// direct `PRODUCT` (and over the lowercase manifest spelling); the
+/// canonical manifest default is `anideck`.
 fn requested_product(ctx: &BuiltinCtx) -> String {
-    env_value(ctx, &["PRODUCT", "product", "EVENT_HUB_INPUT_PRODUCT"])
+    env_value(ctx, &["EVENT_HUB_INPUT_PRODUCT", "PRODUCT", "product"])
         .unwrap_or("anideck")
         .to_ascii_lowercase()
 }
@@ -795,6 +832,37 @@ fn run_act(
     }
 }
 
+fn is_secret_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "GITHUB_TOKEN"
+            | "PLEX_CLAIM"
+            | "GIT_CONFIG_VALUE_0"
+            | "DEPLOY_REGISTRY_TOKEN"
+            | "PLAYER_TOKEN"
+            | "JELLYFIN_PASSWORD"
+    ) || key.ends_with("_TOKEN")
+        || key.ends_with("_SECRET")
+        || key.contains("PASSWORD")
+}
+
+/// Env handed to a compose invocation: the generated `.env` values when
+/// present (secret-free by construction), otherwise the context env with
+/// every secret-looking key stripped. Credentials such as `GITHUB_TOKEN`
+/// travel only to the git clone extraheader, never to compose.
+fn compose_request_env(ctx: &BuiltinCtx) -> BTreeMap<String, String> {
+    if let Ok(values) = read_run_env(&ctx.workspace.host_root.join(".env")) {
+        if !values.is_empty() {
+            return values;
+        }
+    }
+    ctx.env
+        .iter()
+        .filter(|(key, _)| !is_secret_env_key(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// Provision act: checkout (preserved when present) → VPN dir/default →
 /// structured `.env` → compose config validation of the profile fileset.
 fn provision_act(
@@ -828,7 +896,9 @@ fn provision_act(
         project_name: ctx.project_name.clone(),
         files: plan.compose_files.clone(),
         args: vec!["config".to_string(), "--quiet".to_string()],
-        env: ctx.env.clone(),
+        // Only the generated values reach compose — never the raw ctx env
+        // (which may carry the clone credential).
+        env: values,
     };
     run_act(BuiltinAction::ProvisionStack, ctx, &req, "act", parts)
 }
@@ -902,7 +972,7 @@ pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Action
                             project_name: ctx.project_name.clone(),
                             files: ctx.compose_files.clone(),
                             args: vec!["config".to_string(), "--quiet".to_string()],
-                            env: ctx.env.clone(),
+                            env: compose_request_env(ctx),
                         };
                         run_act(action, ctx, &req, label, &mut parts)?
                     }
@@ -932,7 +1002,7 @@ pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Action
             project_name: ctx.project_name.clone(),
             files: ctx.compose_files.clone(),
             args: vec!["config".to_string(), "--quiet".to_string()],
-            env: ctx.env.clone(),
+            env: compose_request_env(ctx),
         };
         if let Some(outcome) = run_act(action, ctx, &req, section, &mut parts)? {
             return Ok(outcome);

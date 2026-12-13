@@ -674,3 +674,137 @@ fn existing_vpn_conf_is_preserved_by_provision() {
         "private-key-material\n"
     );
 }
+
+#[test]
+fn anideck_fileset_ends_with_nginx_conf_overlay() {
+    use nervature::provision_engine::anideck_compose_files;
+    let expected = |names: &[&str]| -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    };
+    assert_eq!(
+        anideck_compose_files(true),
+        expected(&[
+            "docker-compose.yml",
+            "docker-compose.headless.yml",
+            "docker-compose.hub.yml",
+            "docker-compose.anime.yml",
+            "docker-compose.vpn-gluetun.yml",
+            "docker-compose.vpn-netns.yml",
+            "docker-compose.nginx-conf.yml",
+        ])
+    );
+    assert_eq!(
+        anideck_compose_files(false),
+        expected(&[
+            "docker-compose.yml",
+            "docker-compose.headless.yml",
+            "docker-compose.hub.yml",
+            "docker-compose.anime.yml",
+            "docker-compose.nginx-conf.yml",
+        ])
+    );
+    assert_eq!(
+        anideck_compose_files(true).last().unwrap(),
+        &PathBuf::from("docker-compose.nginx-conf.yml")
+    );
+}
+
+#[test]
+fn pipeline_input_product_wins_over_generic_product() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    // Both set: the pipeline input (plex) must win over the generic env.
+    ctx.env.insert("PRODUCT".to_string(), "anideck".to_string());
+    ctx.env.insert("EVENT_HUB_INPUT_PRODUCT".to_string(), "plex".to_string());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("profile not yet migrated"), "input must win: {err}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+
+    // Inverse: input anideck wins over a generic plex and execution runs.
+    let fake2 = succeed_transport();
+    let mut ctx2 = make_ctx(
+        root.path().to_path_buf(),
+        fake2.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx2.env.insert("PRODUCT".to_string(), "plex".to_string());
+    ctx2.env.insert("EVENT_HUB_INPUT_PRODUCT".to_string(), "anideck".to_string());
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(fake2.requests.lock().unwrap().len(), 1);
+}
+
+struct FailingCloner;
+
+impl AniDeckCloner for FailingCloner {
+    fn clone(
+        &self,
+        _repo: &str,
+        dest: &std::path::Path,
+        _credential_env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        std::fs::create_dir_all(dest)?;
+        std::fs::write(dest.join("partial.txt"), "half a clone\n")?;
+        Err(anyhow::anyhow!("clone boom"))
+    }
+}
+
+#[test]
+fn failed_clone_leaves_no_destination_and_no_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let creds = BTreeMap::new();
+    let err = checkout_anideck(&FailingCloner, root.path(), "https://example.invalid/AniDeck.git", &creds)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("clone boom"), "error must propagate: {err}");
+    assert!(
+        root.path().join("anideck").symlink_metadata().is_err(),
+        "partial destination must never appear"
+    );
+    assert!(
+        root.path().join("anideck.cloning").symlink_metadata().is_err(),
+        "staging dir must be cleaned on failure"
+    );
+}
+
+#[test]
+fn compose_request_never_carries_the_git_credential() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: String::new(),
+        },
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert("GITHUB_TOKEN".to_string(), "tok-for-compose".to_string());
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let req = &recorded[0];
+    assert!(!req.env.contains_key("GITHUB_TOKEN"));
+    assert!(
+        !req.env.values().any(|value| value.contains("tok-for-compose")),
+        "credential leaked into compose env: {:?}",
+        req.env.keys().collect::<Vec<_>>()
+    );
+    // The request carries the generated values instead.
+    assert_eq!(req.env.get("COMPOSE_PROJECT_NAME").map(String::as_str), Some("media-stack-42"));
+    assert_eq!(req.env.get("NGINX_HTTP_PORT").map(String::as_str), Some("8080"));
+}
