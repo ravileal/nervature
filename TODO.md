@@ -1215,3 +1215,14 @@ R1-3. [done] TODO da frente nova corrigido (fragmento `subagents.go clean` e con
 R1-4. [done] Redação das contagens RED no report (5 erros por execucao x 2 execucoes = 10 no total).
 R1-5. [done] Precedencia marcador-vs-fallback unificada no helper `observe_progress`; suites verdes (bin 58/0, integracao 8/0, teste de marcador intacto).
 R1-6. [done] Verificacao final: `git diff --check` exit 0, re-run `--bin` 58/0 e `--test` 8/0, smoke pty EXIT=0 com %, `cargo clean` (4713 arquivos/5.9GiB), report com contagens medidas e commit com paths explicitos.
+
+# Frente hub-smooth-deploy (branch `feat/hub-smooth-deploy`, base `93213da`, worktree `.worktrees/nervature-hub-smooth-deploy`)
+
+Spec: `docs/superpowers/specs/2026-12-14-hub-smooth-deploy-design.md`
+Plano: `docs/superpowers/plans/2026-12-14-hub-smooth-deploy.md`
+
+HD-N1. [in progress] Task 1 do plano — recovery de activity orfa no boot (`recover_orphaned_activity_runs`) + teste RED/GREEN. Prova pendente: executor escreve o teste, mas NAO compila/roda (operador mandou compilar so apos todas as tasks revisadas) — contagens medidas pelo gestor no gate final.
+HD-N2. [pending] Task 2 — `GET /ready` gate de prontidade real + teste.
+HD-N3. [pending] Task 3 — backup com sha256 ao lado (`<arquivo>.sha256`) + teste.
+HD-N4. [pending] Task 4 (parte nervature) — template `deploy/nervature.service` com `TimeoutStopUSec=90s`.
+HD-N5. [pending] Fechamento do repo: reviewer separado por task; suite completa + `cargo clean` so no gate final do gestor.
