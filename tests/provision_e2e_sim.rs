@@ -17,8 +17,8 @@ use nervature::docker_adapter::{
     ComposeOutput, ComposeRequest, ComposeTransport, PortAllocator, StackInspector,
 };
 use nervature::provision_engine::{
-    execute_builtin, load_seam_plan, read_run_env, AniDeckCloner, BuiltinAction, BuiltinCtx,
-    SeamPlan,
+    execute_builtin, load_seam_plan, read_run_env, write_run_env, AniDeckCloner, BuiltinAction,
+    BuiltinCtx, SeamPlan,
 };
 use nervature::provision_spec::{ProvisionSpec, TeardownPolicy};
 use nervature::run_workspace::RunWorkspace;
@@ -107,10 +107,21 @@ impl AniDeckCloner for SimCloner {
 struct SimTransport {
     requests: Arc<Mutex<Vec<ComposeRequest>>>,
     fail_on_up: bool,
+    /// Sync marker path observed at the instant of each compose call
+    /// (parallel to `requests`): proves the marker is absent while the
+    /// sync `config` validation is running, not just before/after.
+    marker_path: Option<PathBuf>,
+    marker_seen_at_call: Arc<Mutex<Vec<bool>>>,
 }
 
 impl ComposeTransport for SimTransport {
     fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        if let Some(marker) = &self.marker_path {
+            self.marker_seen_at_call
+                .lock()
+                .unwrap()
+                .push(marker.exists());
+        }
         self.requests.lock().unwrap().push(req.clone());
         if self.fail_on_up && req.args.iter().any(|arg| arg == "up") {
             return Err(anyhow::anyhow!("up boom token={SECRET}"));
@@ -209,6 +220,32 @@ fn assert_no_secret_in_requests(requests: &[ComposeRequest]) {
     }
 }
 
+fn assert_no_secret_in_run_files(root: &Path) {
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(&path, found);
+            } else if entry.file_type().unwrap().is_file() {
+                found.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, &mut files);
+    assert!(!files.is_empty(), "run root must contain generated files to scan");
+    for file in &files {
+        let bytes = std::fs::read(file).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(SECRET),
+            "secret leaked into run file {}",
+            file.display()
+        );
+    }
+}
+
 #[test]
 fn simulated_full_flow_provision_sync_verify_teardown() {
     let parent = tempfile::tempdir().unwrap();
@@ -223,9 +260,12 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     assert_eq!(root, base.join("runs/99-media-stack-99"));
 
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let marker_seen = Arc::new(Mutex::new(Vec::new()));
     let transport: Arc<dyn ComposeTransport> = Arc::new(SimTransport {
         requests: Arc::clone(&requests),
         fail_on_up: false,
+        marker_path: Some(root.join(".provision-synced.json")),
+        marker_seen_at_call: Arc::clone(&marker_seen),
     });
     let inspector_calls = Arc::new(Mutex::new(Vec::new()));
     let inspector: Arc<dyn StackInspector> = Arc::new(SimInspector {
@@ -317,12 +357,36 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     );
     let outcome = execute_builtin(BuiltinAction::SyncStack, &sync_ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
+    // At the instant of every compose call so far — provision config/up
+    // and, critically, the sync `config` validation (index 2) — the
+    // marker did not exist yet; it appears only after sync returns.
+    assert_eq!(
+        *marker_seen.lock().unwrap(),
+        [false, false, false],
+        "sync marker must not exist during compose validation"
+    );
     assert!(root.join(".provision-synced.json").exists(), "marker after validation");
     {
         let recorded = requests.lock().unwrap();
         assert_eq!(recorded.len(), 3, "sync adds exactly its config validation, no down yet");
         assert_no_secret_in_requests(&recorded);
     }
+
+    // Rewrite the generated ports to sentinels distinct from the allocated
+    // ones: verify must read them from the .env file, never from the ctx.
+    let sentinel_pool = [19080u16, 19081, 19082, 19083];
+    let sentinel_http = *sentinel_pool
+        .iter()
+        .find(|port| **port != http_port && **port != alt_port)
+        .unwrap();
+    let sentinel_alt = *sentinel_pool
+        .iter()
+        .find(|port| **port != http_port && **port != alt_port && **port != sentinel_http)
+        .unwrap();
+    let mut edited = read_run_env(&root.join(".env")).unwrap();
+    edited.insert("NGINX_HTTP_PORT".to_string(), sentinel_http.to_string());
+    edited.insert("NGINX_ALT_PORT".to_string(), sentinel_alt.to_string());
+    write_run_env(&root, &edited).unwrap();
 
     // VERIFY (inspector reads the generated project/ports) + teardown down once.
     let verify_ctx = sim_ctx(
@@ -342,9 +406,10 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     assert_eq!(
         *inspector_calls.lock().unwrap(),
         [
-            ("media-stack-99".to_string(), http_port),
-            ("media-stack-99".to_string(), alt_port),
-        ]
+            ("media-stack-99".to_string(), sentinel_http),
+            ("media-stack-99".to_string(), sentinel_alt),
+        ],
+        "verify must use the ports written in the .env, not the ctx ports"
     );
 
     // DEPOIS (global): exact argv sequence across the whole flow, secret-free.
@@ -361,6 +426,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     );
     assert_no_secret_in_requests(&recorded);
     assert!(!root.join(".provision-failure.json").exists());
+    assert_no_secret_in_run_files(&root);
     // The immutable source never gained run artifacts.
     assert!(!source.join(".env").exists());
     assert!(!source.join("anideck").exists());
@@ -377,9 +443,12 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
     let root = workspace.host_root.clone();
 
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let marker_seen = Arc::new(Mutex::new(Vec::new()));
     let transport: Arc<dyn ComposeTransport> = Arc::new(SimTransport {
         requests: Arc::clone(&requests),
         fail_on_up: true,
+        marker_path: Some(root.join(".provision-synced.json")),
+        marker_seen_at_call: Arc::clone(&marker_seen),
     });
     // Failure policy for this simulation: containers_only drains on failure.
     let teardown = Some(TeardownPolicy {
@@ -438,4 +507,9 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
         ]
     );
     assert_no_secret_in_requests(&recorded);
+    assert!(
+        marker_seen.lock().unwrap().iter().all(|seen| !seen),
+        "sync marker must never exist on the failure path"
+    );
+    assert_no_secret_in_run_files(&root);
 }

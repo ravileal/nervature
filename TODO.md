@@ -1265,5 +1265,4 @@ PES1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-e2e-sim.md
    - [x] Step 1 (done): `tests/provision_e2e_sim.rs` (caminho feliz provision→sync→verify→teardown) verde medido: 2 passed.
    - [x] Step 2 (done): caminho de falha (`up` falhando → summary + teardown containers_only) verde medido no mesmo arquivo.
    - [x] Step 3 (done): suítes focadas verdes, commit explícito, report em `.superpowers/sdd/provision-e2e-sim/report.md` com contagens medidas (83/0 nas 5 suítes) e limites da simulação vs run real.
-   - [ ] Step 3 (pending): suítes focadas verdes, commit explícito, report com contagens e limites da simulação.
    - BAN-LIST: docker real/rede, push/merge/publish/deploy, media-stack (leitura apenas), `/opt/stacks`, imagens `hub-executor:*`, subagents.
