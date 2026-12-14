@@ -742,6 +742,81 @@ fn lan_domain_and_access_label_shape_sonarr_base_and_lan_probe_line() {
 }
 
 #[test]
+fn input_lan_domain_and_access_label_shape_env_and_probe_lan_url() {
+    // Matrix: access_label + EVENT_HUB_INPUT_LAN_DOMAIN (preferred input
+    // form) drives both env and verify; a bare LAN_DOMAIN in context loses
+    // to the pipeline input when both are present.
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile.access_label = Some("anime".to_string());
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_LAN_DOMAIN".to_string(),
+        "input.lan".to_string(),
+    );
+    ctx.env
+        .insert("LAN_DOMAIN".to_string(), "env.lan".to_string());
+
+    let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    let values = build_anideck_env(&ctx, &plan).unwrap();
+    assert_eq!(values["SONARR_BASE"], "http://anime.input.lan:8081");
+    assert!(!values["SONARR_BASE"].contains("env.lan"));
+
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let serve_once = |listener: TcpListener| {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 512];
+            let read = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            request
+        })
+    };
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let alt_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let alt_port = alt_listener.local_addr().unwrap().port();
+    let http_thread = serve_once(http_listener);
+    let alt_thread = serve_once(alt_listener);
+
+    write_verify_env(root.path(), http_port, alt_port);
+    let prober = TcpHealthProber {
+        timeout: Duration::from_secs(2),
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    let http_request = http_thread.join().unwrap();
+    let alt_request = alt_thread.join().unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        outcome.output,
+        format!("ok http://anime.input.lan:{http_port}/\nok http://anime.input.lan:{alt_port}/")
+    );
+    assert!(
+        http_request.contains("Host: anime.input.lan\r\n"),
+        "http probe must send the input LAN Host header: {http_request:?}"
+    );
+    assert!(
+        alt_request.contains("Host: anime.input.lan\r\n"),
+        "alt probe must send the input LAN Host header: {alt_request:?}"
+    );
+    assert!(!outcome.output.contains("127.0.0.1"));
+    assert!(!outcome.output.contains("env.lan"));
+}
+
+#[test]
 fn access_label_without_lan_domain_stays_loopback() {
     let root = tempfile::tempdir().unwrap();
     let fake = succeed_transport();

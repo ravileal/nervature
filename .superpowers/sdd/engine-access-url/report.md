@@ -36,3 +36,12 @@ Resultado: **EXIT=0 — 137 passed, 0 failed**:
 
 - Override explícito de `SONARR_BASE` é exibido/sondado verbatim nas duas linhas do verify (o override carrega a própria porta); a checagem do inspector continua usando as portas geradas do `.env`.
 - Um `.env` com `SONARR_BASE` custom é honrado pelo verify mesmo ausente no ctx, mas um `SONARR_BASE` loopback defasado cede para o label+LAN atual do perfil (precedência do perfil preservada).
+
+## Fix round 1 (review)
+
+1. Cobertura: falta o caso `access_label` + `EVENT_HUB_INPUT_LAN_DOMAIN` (o único teste com essa chave não tem label) — adicionar caso nos dois lados (env gerado e verify) assertando a URL LAN resolvida e a sonda com Host correspondente.
+
+## Fix round 1 — resultado
+
+- Novo teste `input_lan_domain_and_access_label_shape_env_and_probe_lan_url` em `tests/provision_engine.rs`: `access_label=anime` + `EVENT_HUB_INPUT_LAN_DOMAIN=input.lan` (com `LAN_DOMAIN=env.lan` presente para provar que o input vence) gera `.env` com `SONARR_BASE=http://anime.input.lan:8081`, e o verify com `TcpHealthProber` contra listeners reais em `127.0.0.1` imprime/sonda `http://anime.input.lan:<http>/` e `http://anime.input.lan:<alt>/` enviando `Host: anime.input.lan` nas duas requisições; asserções negativas para `127.0.0.1` e `env.lan`. A via input+label não revelou precedência errada em `resolve_access_base` (código de produção inalterado).
+- Medido: cinco suítes focadas **EXIT=0 — 138 passed, 0 failed** (provision_engine 77, provision_spec 24, docker_adapter 15, run_workspace 12, provision_e2e_sim 10). `git diff --check` limpo; commit único com paths explícitos (`tests/provision_engine.rs`, `.superpowers/sdd/engine-access-url/report.md`), sem push.
