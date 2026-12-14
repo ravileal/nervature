@@ -1378,3 +1378,11 @@ PES2. [done] Spec `docs/superpowers/specs/2026-12-13-provision-executor-scripts.
 EAU-1. [done] Correção dos findings do review do patch LAN-aware (`912bd48`): helper único `resolve_access_base(ctx, values)` usado por `SONARR_BASE` no `.env` e pelo verify (override explícito > label do perfil + LAN_DOMAIN > loopback); verify exibe a URL efetivamente sondada e, no modo LAN, o prober TCP conecta em `127.0.0.1:<porta>` com `Host: <label>.<lan>` (inspector exibe a base resolvida); matriz de testes cobre LAN_DOMAIN, label sem LAN, LAN sem label, override nos dois lados e linha/probe LAN.
    - Prova: cinco suítes focadas EXIT=0 — provision_engine 76/0, provision_spec 24/0, docker_adapter 15/0, run_workspace 12/0, provision_e2e_sim 10/0 (total 137 passed, 0 failed); `git diff --check` limpo; commit único com paths explícitos, sem push.
    - BAN-LIST: push/merge, media-stack, subagents, checkout principal.
+
+# Frente provision-subnet-pool (branch `feat/provision-subnet-pool`, worktree `.worktrees/nervature-provision-subnet-pool`) — reuso de subnet no seam + pool expandido
+
+PSP1. [done] Spec `docs/superpowers/specs/2026-12-13-provision-subnet-pool.md`.
+   - [x] Step 1 (done): seam reusa MEDIA_NET_SUBNET do .env do run antes de alocar; teste com fonte falhando prova que não lista/aloca.
+   - [x] Step 2 (done): alocador cai para /16 livre de 10.0.0.0/8 ao esgotar 172.16/12 (overlap parcial e exaustão total testados).
+   - [x] Step 3 (done): suítes focadas verdes (docker_adapter 16/0, provision_e2e_sim 10/0, provision_engine 83/0, provision_spec 24/0, run_workspace 12/0; total 145 passed, 0 failed), commit explícito, report em `.superpowers/sdd/provision-subnet-pool/report.md`.
+   - BAN-LIST: push/merge/publish/deploy, media-stack, `/opt/stacks` real, imagens `hub-executor:*`, subagents.

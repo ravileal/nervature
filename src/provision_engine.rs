@@ -3404,14 +3404,33 @@ pub fn apply_published_ports(ctx: &mut BuiltinCtx, source: &dyn PublishedPortSou
     }
 }
 
-/// Allocate the per-run media network `/<prefix>` subnet before the plan,
-/// failing closed: a source error is a named failure before any plan or
-/// compose request (never a silent fallback that could collide with an
-/// existing Docker network).
+/// Resolve the per-run media network `/<prefix>` subnet before the plan.
+/// Reuse comes first: when the run `.env` already carries
+/// `MEDIA_NET_SUBNET` (provision stage ran earlier in this run), that
+/// subnet is kept without listing Docker networks or allocating another,
+/// so sync/verify/teardown share the provision's subnet. Absent in the
+/// `.env`, allocate from the daemon view, failing closed: a source error
+/// is a named failure before any plan or compose request (never a silent
+/// fallback that could collide with an existing Docker network).
 pub fn apply_media_net_subnet(
     ctx: &mut BuiltinCtx,
     source: &dyn NetworkSubnetSource,
 ) -> Result<()> {
+    let env_path = ctx.workspace.host_root.join(".env");
+    if env_path.is_file() {
+        let values = read_run_env(&env_path)?;
+        if let Some(raw) = values
+            .get("MEDIA_NET_SUBNET")
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            let reused = CidrV4::parse(raw).with_context(|| {
+                format!("generated .env MEDIA_NET_SUBNET {raw:?} is not a valid IPv4 CIDR")
+            })?;
+            ctx.media_net_subnet = Some(reused);
+            return Ok(());
+        }
+    }
     match source.existing_subnets() {
         Ok(subnets) => {
             let allocated = allocate_media_subnet(&subnets)?;

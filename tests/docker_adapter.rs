@@ -306,19 +306,54 @@ fn subnet_allocator_carves_free_slash_16_skipping_occupied() {
         "172.16.0.0/16"
     );
 
-    // Exhaustion only when all 16 /16s of 172.16.0.0/12 are taken.
-    let full: Vec<CidrV4> = (16..=31)
+    // Exhausting 172.16.0.0/12 falls back to 10.0.0.0/8, never fails yet.
+    let full_172: Vec<CidrV4> = (16..=31)
         .map(|second| CidrV4::parse(&format!("172.{second}.0.0/16")).unwrap())
+        .collect();
+    assert_eq!(
+        allocate_media_subnet(&full_172).unwrap().to_string(),
+        "10.0.0.0/16"
+    );
+    // Negative: one /16 short of 172 exhaustion still allocates inside 172.
+    let fifteen = &full_172[1..];
+    assert_eq!(
+        allocate_media_subnet(fifteen).unwrap().to_string(),
+        "172.16.0.0/16"
+    );
+    // Total exhaustion only when every /16 of both pools is occupied.
+    let full: Vec<CidrV4> = full_172
+        .into_iter()
+        .chain(
+            (0..=255u8).map(|second| CidrV4::parse(&format!("10.{second}.0.0/16")).unwrap()),
+        )
         .collect();
     let err = allocate_media_subnet(&full).unwrap_err().to_string();
     assert!(
-        err.contains("no free /16 subnet remains in the media network pool 172.16.0.0/12 (exhausted)"),
-        "exhaustion must be named: {err}"
+        err.contains("/16")
+            && err.contains("172.16.0.0/12")
+            && err.contains("10.0.0.0/8")
+            && err.contains("exhausted"),
+        "total exhaustion must name both pools: {err}"
     );
-    // Negative: one /16 short of exhaustion still allocates the missing one.
-    let fifteen = &full[1..];
+}
+
+#[test]
+fn subnet_allocator_falls_back_to_ten_pool_skipping_occupied_and_partial_overlap() {
+    // Every 172.x candidate taken; 10.0/16 taken whole and a /24 inside
+    // 10.1 makes that whole /16 unavailable too (partial overlap).
+    let mut occupied: Vec<CidrV4> = (16..=31)
+        .map(|second| CidrV4::parse(&format!("172.{second}.0.0/16")).unwrap())
+        .collect();
+    occupied.push(CidrV4::parse("10.0.0.0/16").unwrap());
+    occupied.push(CidrV4::parse("10.1.7.0/24").unwrap());
+    let allocated = allocate_media_subnet(&occupied).unwrap();
+    assert_eq!(allocated.to_string(), "10.2.0.0/16");
+    // Positive/negative: first free 10.* candidate, no overlap with any.
+    assert!(occupied.iter().all(|net| !net.overlaps(&allocated)));
+    // The previous 172 picks are not blocked by 10.* entries.
+    let with_ten = vec![CidrV4::parse("10.2.0.0/16").unwrap()];
     assert_eq!(
-        allocate_media_subnet(fifteen).unwrap().to_string(),
+        allocate_media_subnet(&with_ten).unwrap().to_string(),
         "172.16.0.0/16"
     );
 }
