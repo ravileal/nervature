@@ -3295,3 +3295,49 @@ fn production_sync_aborts_on_drift_named_by_file() {
     assert!(harness.build_calls.lock().unwrap().is_empty());
     assert!(harness.requests.lock().unwrap().is_empty());
 }
+
+#[test]
+fn production_sync_checks_destination_containment_before_reading() {
+    use std::os::unix::fs::PermissionsExt;
+    let outer = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    // The outside target behind the symlinked directory is UNREADABLE: if
+    // the snapshot read before checking containment, the error would be a
+    // permission failure instead of the named containment refusal.
+    let outside = outer.path().join("nginx.generated.conf");
+    write_fixture_file(&outside, "OUTSIDE-UNREADABLE\n");
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::remove_dir_all(stack.path().join("nginx")).unwrap();
+    std::os::unix::fs::symlink(outer.path(), stack.path().join("nginx")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the stack dir"),
+        "the containment refusal must come first: {err}"
+    );
+    assert!(
+        !err.to_lowercase().contains("permission denied"),
+        "the external target must never be opened: {err}"
+    );
+    // Nothing was written on either side: the snapshot gate runs before the
+    // first write, so no backup tree, no created files, untouched stack.
+    assert!(!root.path().join("backup").exists());
+    assert!(!stack.path().join("executor").exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+    // The outside file still holds its content (readable again for the
+    // assertion only after the run).
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "OUTSIDE-UNREADABLE\n"
+    );
+}

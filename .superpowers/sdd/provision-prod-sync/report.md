@@ -180,3 +180,42 @@ failed** (`provision_engine` 64, `provision_spec` 23,
 Sem mudança de contrato do manifesto; nenhum campo novo. Continua fora
 desta rodada: daemon/compose/build reais, sync em `/opt/stacks/anime2` e
 snapshot de drift de containers (só arquivos).
+
+## Fix round 2 (re-review)
+
+1. `snapshot_destinations` lê o alvo antes da contenção do ancestral (`src/provision_engine.rs:1481-1504`): com symlink de diretório para fora, há leitura externa antes da recusa. Contenção do pai primeiro, leitura só depois.
+2. Janela entre compare do hash e a escrita (`:1523-1574`): re-checar contenção+hash imediatamente antes do rename de cada arquivo e verificar o hash pós-rename; divergência = rollback + erro nomeado. Residual TOCTOU entre recheck e rename é documentado (sem openat2 na std) e detectado pós-escrita.
+
+## Fix round 2 (executor)
+
+Medido: cinco suítes focadas, um comando, EXIT=0 — **123 passed, 0
+failed** (`provision_engine` 65, `provision_spec` 23,
+`provision_e2e_sim` 10, `run_workspace` 12, `docker_adapter` 13).
+`git diff --check` limpo. Baseline 122 → delta +1.
+
+1. **Contenção antes de qualquer leitura:** `snapshot_destinations`
+   resolve o `stack_dir` canônico uma vez e, **para cada alvo**, chama
+   `ensure_parent_contained` (ancestral existente mais próximo do pai,
+   canonicalizado e exigido dentro do stack) antes de qualquer
+   `symlink_metadata`/`read`/hash. O `canonical_stack_dir` agora é
+   calculado em `apply_production_sync` antes do snapshot e antes mesmo de
+   criar o diretório de backup. Teste discriminante:
+   `production_sync_checks_destination_containment_before_reading` coloca
+   o alvo externo atrás do symlink com modo 0000 e assere que o erro é o
+   de contenção (`escapes the stack dir`), que a mensagem **não** contém
+   "permission denied", que nada foi escrito dos dois lados e que o
+   arquivo externo manteve o conteúdo.
+2. **Janela de drift minimizada e detectada:** `write_atomic` recebe um
+   gate `pre_rename`, executado depois de gravar o tmp (e aplicar as
+   permissões) e imediatamente antes do rename — `recheck_before_rename`
+   revalida a contenção do pai e o hash atual contra o snapshot (ausência
+   inesperada também é drift). Depois do rename o engine relê o destino e
+   compara com o sha256 da fonte (`drift detected for <rel> after
+   writing`); o `SyncWrite` é registrado antes dessa verificação, então
+   uma divergência pós-rename também rollback o próprio arquivo. O
+   **residual TOCTOU é inevitável sem `openat2`** (a std não expõe esse
+   open): resta a janela de um `rename`, e uma troca dentro dela é
+   detectada pela verificação pós-escrita, não "eliminada" — documentado
+   no comentário de `write_atomic` e aqui.
+3. O teste de drift existente continua sendo a prova do recheck (alias
+   `events.json` → `.env`, promovido antes); nada mudou de contrato.

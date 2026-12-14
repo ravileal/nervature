@@ -1235,6 +1235,7 @@ fn write_atomic(
     destination: &Path,
     bytes: &[u8],
     permissions: Option<&std::fs::Permissions>,
+    pre_rename: Option<&dyn Fn() -> Result<()>>,
 ) -> Result<()> {
     let parent = destination.parent().ok_or_else(|| {
         anyhow!(
@@ -1257,13 +1258,27 @@ fn write_atomic(
                 .with_context(|| format!("applying permissions to {}", tmp.display()));
         }
     }
-    std::fs::rename(&tmp, destination).with_context(|| {
-        format!(
-            "renaming {} into {}",
-            tmp.display(),
-            destination.display()
-        )
-    })
+    // Last gate before the rename: the only window left after it is the
+    // rename itself. std has no openat2, so that residual TOCTOU cannot be
+    // eliminated (documented in the report); a change inside it is caught
+    // by the post-rename hash verification the caller performs.
+    if let Some(check) = pre_rename {
+        if let Err(err) = check() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    if let Err(err) = std::fs::rename(&tmp, destination) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!(
+                "renaming {} into {}",
+                tmp.display(),
+                destination.display()
+            )
+        });
+    }
+    Ok(())
 }
 
 /// Canonical form of a sync source, required to stay inside `root`: a
@@ -1285,13 +1300,17 @@ fn canonical_source_inside(root: &Path, path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-/// Canonical `stack_dir` plus the nearest existing ancestor of one
-/// destination's parent, required to stay inside it: a pre-existing
-/// directory symlink cannot redirect a write outside the stack.
-fn ensure_destination_contained(stack_dir: &Path, destination: &Path) -> Result<()> {
-    let canonical_stack = std::fs::canonicalize(stack_dir).with_context(|| {
-        format!("canonicalizing sync destination {}", stack_dir.display())
-    })?;
+/// Canonical `stack_dir`, computed once per sync: the reference every
+/// destination parent must stay inside.
+fn canonical_stack_dir(stack_dir: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(stack_dir)
+        .with_context(|| format!("canonicalizing sync destination {}", stack_dir.display()))
+}
+
+/// Nearest existing ancestor of one destination's parent, required to stay
+/// inside the canonical stack dir: a pre-existing directory symlink cannot
+/// redirect a read or a write outside the stack.
+fn ensure_parent_contained(canonical_stack: &Path, destination: &Path) -> Result<()> {
     let parent = destination.parent().ok_or_else(|| {
         anyhow!(
             "destination {} has no parent directory",
@@ -1305,9 +1324,9 @@ fn ensure_destination_contained(stack_dir: &Path, destination: &Path) -> Result<
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if !ancestor.pop() {
                     bail!(
-                        "destination {} has no existing ancestor inside the stack dir {}; refusing to write it",
+                        "destination {} has no existing ancestor inside the stack dir {}; refusing it",
                         destination.display(),
-                        stack_dir.display()
+                        canonical_stack.display()
                     );
                 }
             }
@@ -1322,14 +1341,14 @@ fn ensure_destination_contained(stack_dir: &Path, destination: &Path) -> Result<
         format!(
             "canonicalizing destination ancestor {} (cannot prove it stays inside {})",
             ancestor.display(),
-            stack_dir.display()
+            canonical_stack.display()
         )
     })?;
-    if !canonical_ancestor.starts_with(&canonical_stack) {
+    if !canonical_ancestor.starts_with(canonical_stack) {
         bail!(
-            "destination {} escapes the stack dir {} through {} (canonical {}); refusing to write it",
+            "destination {} escapes the stack dir {} through {} (canonical {}); refusing to read or write it",
             destination.display(),
-            stack_dir.display(),
+            canonical_stack.display(),
             ancestor.display(),
             canonical_ancestor.display()
         );
@@ -1450,6 +1469,7 @@ fn rollback_sync_writes(writes: &[SyncWrite]) -> Vec<String> {
                         &write.destination,
                         &bytes,
                         write.permissions_before.as_ref(),
+                        None,
                     )
                 }),
             None => match std::fs::remove_file(&write.destination) {
@@ -1474,14 +1494,22 @@ fn rollback_note(failures: &[String]) -> String {
 }
 
 /// One destination as seen before the first write: its sha256 when the
-/// path exists, `None` when it does not. Compared again immediately before
-/// each write, so an external change aborts instead of being overwritten.
+/// path exists, `None` when it does not. Rechecked immediately before each
+/// rename, so an external change aborts instead of being overwritten.
 type DriftSnapshot = BTreeMap<PathBuf, Option<String>>;
 
-fn snapshot_destinations(stack_dir: &Path, rels: &[PathBuf]) -> Result<DriftSnapshot> {
+/// Snapshot every destination **after** proving its parent stays inside the
+/// stack: a directory symlink escaping the stack is refused by name before
+/// the target is read, so an external file is never opened.
+fn snapshot_destinations(
+    canonical_stack: &Path,
+    stack_dir: &Path,
+    rels: &[PathBuf],
+) -> Result<DriftSnapshot> {
     let mut snapshot = DriftSnapshot::new();
     for rel in rels {
         let destination = stack_dir.join(rel);
+        ensure_parent_contained(canonical_stack, &destination)?;
         match std::fs::symlink_metadata(&destination) {
             Ok(metadata) if metadata.is_dir() => bail!(
                 "sync destination {} is a directory; refusing to replace it",
@@ -1506,10 +1534,61 @@ fn snapshot_destinations(stack_dir: &Path, rels: &[PathBuf]) -> Result<DriftSnap
     Ok(snapshot)
 }
 
+/// Recheck one destination immediately before its rename: the parent must
+/// still canonicalize inside the stack and the current hash (or absence)
+/// must still match the snapshot.
+fn recheck_before_rename(
+    canonical_stack: &Path,
+    destination: &Path,
+    rel: &Path,
+    snapshot: &DriftSnapshot,
+) -> Result<()> {
+    ensure_parent_contained(canonical_stack, destination)?;
+    let expected = snapshot.get(rel).cloned().unwrap_or(None);
+    match std::fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_dir() => bail!(
+            "drift detected for {}: destination became a directory before its rename; refusing to overwrite it",
+            rel.display()
+        ),
+        Ok(_) => {
+            let current = sha256_hex(
+                &std::fs::read(destination).with_context(|| {
+                    format!("reading destination before rename {}", destination.display())
+                })?,
+            );
+            if expected.as_deref() != Some(current.as_str()) {
+                bail!(
+                    "drift detected for {}: destination changed externally between the sync snapshot and its rename (snapshot {:?}, current {}); refusing to overwrite it",
+                    rel.display(),
+                    expected,
+                    current
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if expected.is_some() {
+                bail!(
+                    "drift detected for {}: destination disappeared after the sync snapshot; refusing to write it",
+                    rel.display()
+                );
+            }
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("inspecting destination before rename {}", destination.display())
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Write one planned file after the containment, drift and backup gates.
-/// The caller owns the rollback list; this function only appends to it.
+/// The caller owns the rollback list; this function appends the entry as
+/// soon as the destination is renamed, so a post-rename mismatch is rolled
+/// back too.
 fn write_sync_file(
     run_root: &Path,
+    canonical_stack: &Path,
     stack_dir: &Path,
     backup_dir: &Path,
     rel: &Path,
@@ -1519,8 +1598,10 @@ fn write_sync_file(
     let source = run_root.join(rel);
     let bytes = std::fs::read(&source)
         .with_context(|| format!("reading sync source {}", source.display()))?;
+    let expected_after = sha256_hex(&bytes);
     let destination = stack_dir.join(rel);
-    ensure_destination_contained(stack_dir, &destination)?;
+    // Containment before inspecting (and before any read of the target).
+    ensure_parent_contained(canonical_stack, &destination)?;
 
     let metadata = match std::fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.is_dir() => bail!(
@@ -1557,7 +1638,7 @@ fn write_sync_file(
                     format!("reading permissions of {}", destination.display())
                 })?;
             let backup_path = backup_dir.join(rel);
-            write_atomic(&backup_path, &previous, Some(&permissions))?;
+            write_atomic(&backup_path, &previous, Some(&permissions), None)?;
             (Some(backup_path), Some(permissions), Some(current))
         }
         None => (None, None, None),
@@ -1571,15 +1652,36 @@ fn write_sync_file(
             .map(|meta| meta.permissions())
             .with_context(|| format!("reading permissions of {}", source.display()))?,
     };
-    write_atomic(&destination, &bytes, Some(&permissions))?;
+    let pre_rename = || recheck_before_rename(canonical_stack, &destination, rel, snapshot);
+    write_atomic(
+        &destination,
+        &bytes,
+        Some(&permissions),
+        Some(&pre_rename as &dyn Fn() -> Result<()>),
+    )?;
+    // From here on the destination IS modified: record it before the
+    // post-rename verification so any error rolls this file back as well.
     writes.push(SyncWrite {
         rel: rel.to_path_buf(),
-        destination,
+        destination: destination.clone(),
         backup,
         permissions_before,
         sha256_before,
-        sha256_after: sha256_hex(&bytes),
+        sha256_after: expected_after.clone(),
     });
+    let written = sha256_hex(
+        &std::fs::read(&destination).with_context(|| {
+            format!("reading back written destination {}", destination.display())
+        })?,
+    );
+    if written != expected_after {
+        bail!(
+            "drift detected for {} after writing: destination hash {} differs from the source hash {} (residual rename window); refusing to accept it",
+            rel.display(),
+            written,
+            expected_after
+        );
+    }
     Ok(())
 }
 
@@ -1596,16 +1698,26 @@ fn apply_production_sync(
     let backup_dir = run_root
         .join(SYNC_BACKUP_DIR)
         .join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+    let canonical_stack = canonical_stack_dir(stack_dir)?;
+    // Snapshot before anything else touches the destination (and before the
+    // backup dir exists): containment + hash of every target.
+    let snapshot = snapshot_destinations(&canonical_stack, stack_dir, rels)?;
     // Created even when nothing is replaced, so the manifest's backup_dir
     // always names an existing directory of this attempt.
     std::fs::create_dir_all(&backup_dir)
         .with_context(|| format!("creating sync backup dir {}", backup_dir.display()))?;
-    // Snapshot before the first write: every later recheck compares to it.
-    let snapshot = snapshot_destinations(stack_dir, rels)?;
     let mut writes: Vec<SyncWrite> = Vec::new();
 
     for rel in rels {
-        if let Err(err) = write_sync_file(run_root, stack_dir, &backup_dir, rel, &snapshot, &mut writes)
+        if let Err(err) = write_sync_file(
+            run_root,
+            &canonical_stack,
+            stack_dir,
+            &backup_dir,
+            rel,
+            &snapshot,
+            &mut writes,
+        )
         {
             let failures = rollback_sync_writes(&writes);
             return Err(anyhow!(
@@ -1635,6 +1747,7 @@ fn apply_production_sync(
     if let Err(err) = write_atomic(
         &manifest_path,
         format!("{manifest}\n").as_bytes(),
+        None,
         None,
     ) {
         let failures = rollback_sync_writes(&writes);
