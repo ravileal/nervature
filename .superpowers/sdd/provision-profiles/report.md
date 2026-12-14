@@ -117,3 +117,49 @@ histórica do anideck.
   manifesto.
 - `docs/superpowers/specs/2026-12-13-provision-profiles.md` (contrato),
   `TODO.md` (PP1 por etapa).
+
+## Fix round 1 (review)
+
+1. `resolve_profile_execution` só é chamado no plano do `ProvisionStack` (`src/provision_engine.rs:595-639,746-748`); `VerifyStack`/teardown contornam e o pipeline prepara o workspace antes (`src/pipelines.rs:1136-1147`). Perfis incompletos devem falhar nomeadamente antes de qualquer efeito, em todas as ações.
+2. `effective_compose_files` usa a lista crua do perfil sem fallback histórico (`src/provision_engine.rs:726-731`): AniDeck legado (manifesto sem `compose_files`) pode executar verify/teardown só com overlays. Fallback histórico só para anideck, numa única função usada por provision/verify/teardown.
+
+## Fix round 1 (executor)
+
+Medido após as correções: cinco suítes focadas, um comando, EXIT=0 —
+**110 passed, 0 failed** (`provision_engine` 53, `provision_spec` 23,
+`provision_e2e_sim` 10, `run_workspace` 12, `docker_adapter` 12).
+`git diff --check` limpo.
+
+1. **Completude antes de qualquer efeito, em todas as ações.**
+   `execution_profile(ctx)` (`src/provision_engine.rs`) é o único ponto
+   que traduz `PRODUCT` + `Profile` declarado em `ProfileExecution`
+   (produto desconhecido e campo ausente viram erro nomeado). Ele roda em
+   `execute_builtin` ANTES do `execute_builtin_inner` e do cálculo de
+   teardown, então `ProvisionStack`, `SyncStack` e `VerifyStack` recusam
+   perfil incompleto sem transporte e sem gravar `.env`, summary,
+   `events.json` ou checkout — mesmo com teardown `containers_only`, o
+   `down` nunca é disparado (`incomplete_profile_fails_every_builtin_action_before_effects`,
+   laço nas três ações, asserções negativas por ação). Na costura,
+   `resolve_seam_plan` chama `resolve_profile_execution` antes de devolver
+   o plano; como `load_seam_plan` roda em `src/pipelines.rs:1080` e
+   `RunWorkspace::prepare` fica dentro da closure em `:1136`, o workspace
+   não chega a ser criado (`seam_plan_refuses_an_incomplete_profile_before_any_workspace`,
+   que também prova que o mesmo manifesto resolve anideck pelo fallback).
+   `ensure_profile_migrated` foi absorvido por `execution_profile` (mesma
+   decisão, um dono só).
+2. **Fallback histórico numa função só.** `resolved_compose_files(ctx,
+   vpn_enabled)` é o único resolvedor: override explícito do caller
+   (lista completa, como veio) ou base do perfil resolvida por
+   `execution_profile` + `compose_fileset` (vpn quando habilitado,
+   nginx-conf por último). Provision (plano), verify (config), sync
+   (fallback sem `COMPOSE_FILE`) e teardown (`down`) passam por ela; o
+   caminho antigo que montava `ctx.profile.compose_files` cru (vazio no
+   AniDeck legado) e devolvia só overlays foi removido. Prova:
+   `green_verify_triggers_teardown_down` agora assere o fileset histórico
+   completo (7 arquivos, `docker-compose.yml` primeiro) no `config` do
+   verify **e** no `down` do teardown; `legacy_anideck_sync_uses_the_full_historical_fileset`
+   cobre o sync sem `COMPOSE_FILE`.
+
+Sem mudança de contrato do manifesto: nenhum campo novo, nenhum
+`compose_profiles`. O que continua fora de escopo é o mesmo do relatório
+original (daemon/compose/clone/claim reais no run gated).

@@ -739,6 +739,54 @@ fn missing_optional_vars_do_not_break_env_generation() {
 }
 
 #[test]
+fn incomplete_profile_fails_every_builtin_action_before_effects() {
+    // One incomplete non-anideck profile must refuse ALL actions by name,
+    // before any workspace artifact or transport call — including a
+    // teardown policy that would otherwise fire `down` on the failure path.
+    for action in [
+        BuiltinAction::ProvisionStack,
+        BuiltinAction::SyncStack,
+        BuiltinAction::VerifyStack,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (fake, requests) = capturing_fake();
+        let mut ctx = make_ctx(
+            root.path().to_path_buf(),
+            fake as Arc<dyn ComposeTransport>,
+            None,
+        );
+        ctx.env.insert("PRODUCT".to_string(), "plex".to_string());
+        ctx.profile = Profile::default();
+        ctx.teardown = Some(TeardownPolicy {
+            enabled: true,
+            scope: Some("containers_only".to_string()),
+        });
+
+        let err = execute_builtin(action, &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("profile incomplete in manifest"),
+            "{action:?} must name the refusal: {err}"
+        );
+        assert!(err.contains("plex"), "{action:?}: {err}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "{action:?} must not reach the transport (no config, no up, no down)"
+        );
+        // No run artifact of any kind: no env, no summary, no events, no
+        // checkout — the refusal precedes every effect.
+        assert!(!root.path().join(".env").exists(), "{action:?}");
+        assert!(
+            !root.path().join(".provision-failure.json").exists(),
+            "{action:?} must not persist a summary for a pre-effect refusal"
+        );
+        assert!(!root.path().join("events.json").exists(), "{action:?}");
+        assert!(!root.path().join("anideck").exists(), "{action:?}");
+    }
+}
+
+#[test]
 fn unknown_product_is_refused_by_name_before_side_effects() {
     let root = tempfile::tempdir().unwrap();
     let fake = succeed_transport();
@@ -1838,6 +1886,11 @@ profiles:
     media_server: plex
     anime: false
     requires_secret: plex_claim
+    compose_files:
+      - docker-compose.yml
+      - docker-compose.hub.yml
+    stack_flavor: plex
+    nginx_base: nginx/nginx.conf
 execution:
   isolation: per-run
   project_name: media-stack-{run_id}
@@ -1912,6 +1965,51 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
     )
     .unwrap();
     assert_eq!(plex.product, Product::Plex);
+}
+
+#[test]
+fn seam_plan_refuses_an_incomplete_profile_before_any_workspace() {
+    // Same manifest with the plex execution triple stripped: the seam must
+    // reject it before the caller prepares a run workspace (load_seam_plan
+    // runs before RunWorkspace::prepare), so no directory is ever created.
+    let incomplete = SEAM_SPEC_YAML.replace(
+        "    compose_files:\n      - docker-compose.yml\n      - docker-compose.hub.yml\n    stack_flavor: plex\n    nginx_base: nginx/nginx.conf\n",
+        "",
+    );
+    assert!(
+        !incomplete.contains("docker-compose.hub.yml"),
+        "fixture must drop the plex triple"
+    );
+    let spec = ProvisionSpec::parse(&incomplete).unwrap();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("product".to_string(), "plex".to_string());
+    inputs.insert("PLEX_CLAIM".to_string(), "claim".to_string());
+    let err = resolve_seam_plan(&spec, None, 11, &inputs, std::path::Path::new("/workdir"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("profile incomplete in manifest"),
+        "seam must name the refusal: {err}"
+    );
+    assert!(err.contains("plex"), "seam must name the product: {err}");
+    assert!(
+        err.contains("compose_files"),
+        "seam must name the missing field: {err}"
+    );
+
+    // Negative: the same manifest resolves fine for anideck (historical
+    // fallback), so the refusal is profile-specific, not manifest-wide.
+    let mut anideck_inputs = BTreeMap::new();
+    anideck_inputs.insert("product".to_string(), "anideck".to_string());
+    let planned = resolve_seam_plan(
+        &spec,
+        None,
+        12,
+        &anideck_inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    assert_eq!(planned.product, Product::Anideck);
 }
 
 #[test]
@@ -2125,6 +2223,50 @@ fn green_verify_triggers_teardown_down() {
             vec!["config".to_string(), "--quiet".to_string()],
             vec!["down".to_string(), "--remove-orphans".to_string()],
         ]
+    );
+    // The legacy AniDeck profile (manifest without compose_files) resolves
+    // the FULL historical fileset on verify and on teardown — never only
+    // the overlays appended by the engine.
+    let expected = nervature::provision_engine::anideck_compose_files(true);
+    for request in recorded.iter() {
+        assert_eq!(
+            request.files, expected,
+            "legacy anideck {:?} must use the full historical fileset",
+            request.args
+        );
+        assert_eq!(
+            request.files.first().unwrap(),
+            &PathBuf::from("docker-compose.yml")
+        );
+    }
+}
+
+#[test]
+fn legacy_anideck_sync_uses_the_full_historical_fileset() {
+    let root = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+    // No COMPOSE_FILE: the sync fallback must resolve the profile fileset.
+    write_run_env(root.path(), &values).unwrap();
+    let (fake, requests) = capturing_fake();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].files,
+        nervature::provision_engine::anideck_compose_files(true),
+        "sync without COMPOSE_FILE must use the full historical fileset"
     );
 }
 

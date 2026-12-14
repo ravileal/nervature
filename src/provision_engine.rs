@@ -701,11 +701,14 @@ fn requested_product(ctx: &BuiltinCtx) -> String {
     .to_ascii_lowercase()
 }
 
-/// The product-name gate: every declared product runs now; an unknown
-/// name is refused here, before any side effect (the profile data itself
-/// is resolved later, in `plan_anideck`).
-fn ensure_profile_migrated(ctx: &BuiltinCtx) -> Result<()> {
-    Product::parse_name(&requested_product(ctx)).map(|_| ())
+/// Resolve the execution data of this context's profile. Single entry
+/// used by every builtin action: the product name must be known and its
+/// declared triple complete (the AniDeck historical fallback included).
+/// Called before any side effect, so an incomplete profile never creates
+/// a workspace, writes a file or reaches a transport.
+fn execution_profile(ctx: &BuiltinCtx) -> Result<ProfileExecution> {
+    let product = Product::parse_name(&requested_product(ctx))?;
+    resolve_profile_execution(product, &ctx.profile)
 }
 
 /// VPN choice from the env, shared by the plan and the pre-`down` paths.
@@ -720,22 +723,18 @@ fn resolve_vpn_enabled(ctx: &BuiltinCtx) -> Result<bool> {
     }
 }
 
-/// Effective fileset for the paths that only need `-f` flags (verify,
-/// teardown, sync fallback). An explicit caller override is already the
-/// full list; a profile-derived base gets the engine's overlay rule.
-fn effective_compose_files(ctx: &BuiltinCtx, vpn_enabled: bool) -> Vec<PathBuf> {
-    if ctx.compose_files.is_empty() {
-        compose_fileset(&ctx.profile.compose_files, vpn_enabled)
-    } else {
-        ctx.compose_files.clone()
+/// Single owner of the effective fileset: an explicit caller override is
+/// the full list as given; otherwise the resolved profile base plus the
+/// engine's overlay rule (vpn overlays when enabled, nginx-conf last).
+/// Provision, verify, sync and teardown all resolve through here, so the
+/// AniDeck historical fallback applies to every action instead of only to
+/// the plan.
+fn resolved_compose_files(ctx: &BuiltinCtx, vpn_enabled: bool) -> Result<Vec<PathBuf>> {
+    if !ctx.compose_files.is_empty() {
+        return Ok(ctx.compose_files.clone());
     }
-}
-
-/// Same fileset for paths that must not invent a new failure mode: an
-/// unparsable VPN value degrades to the vpn overlays (the setup default).
-fn lenient_compose_files(ctx: &BuiltinCtx) -> Vec<PathBuf> {
-    let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
-    effective_compose_files(ctx, vpn_enabled)
+    let execution = execution_profile(ctx)?;
+    Ok(compose_fileset(&execution.compose_files, vpn_enabled))
 }
 
 /// Build the plan from the context. Ports come from the seam's
@@ -744,8 +743,8 @@ fn lenient_compose_files(ctx: &BuiltinCtx) -> Vec<PathBuf> {
 /// profile execution data is resolved before anything else, so an
 /// incomplete profile refuses before any side effect.
 pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> {
+    let execution = execution_profile(ctx)?;
     let product = Product::parse_name(&requested_product(ctx))?;
-    let execution = resolve_profile_execution(product, &ctx.profile)?;
     // Ports another stack already published (per the Docker daemon) are
     // taken from the start, on top of the local bind probes.
     let mut allocator = PortAllocator::with_taken(ctx.published_ports.clone());
@@ -772,6 +771,7 @@ pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> 
     let compose_files = if ctx.compose_files.is_empty() {
         compose_fileset(&execution.compose_files, vpn_enabled)
     } else {
+        // Explicit caller override: already the full list.
         ctx.compose_files.clone()
     };
 
@@ -1177,7 +1177,11 @@ fn sync_act(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<Option<ActionOu
                 .collect::<Vec<_>>()
         })
         .filter(|files| !files.is_empty())
-        .unwrap_or_else(|| lenient_compose_files(ctx));
+        .map(Ok)
+        .unwrap_or_else(|| {
+            let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
+            resolved_compose_files(ctx, vpn_enabled)
+        })?;
     let req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
         project_name: ctx.project_name.clone(),
@@ -2143,9 +2147,18 @@ pub fn teardown_should_run(
 
 fn run_teardown(ctx: &BuiltinCtx, action: BuiltinAction, result: &mut Result<ActionOutcome>) {
     // Teardown still attempts `down` on an unparsable VPN value: it is the
-    // cleanup path, never a place to block a teardown.
+    // cleanup path, never a place to block a teardown. The profile itself
+    // was already validated by `execute_builtin` for every action.
     let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
-    let files = effective_compose_files(ctx, vpn_enabled);
+    let files = match resolved_compose_files(ctx, vpn_enabled) {
+        Ok(files) => files,
+        Err(err) => {
+            // Unreachable after the entry validation; log instead of
+            // masking the primary result with a second failure.
+            tracing::warn!(project = %ctx.project_name, "teardown skipped: {err}");
+            return;
+        }
+    };
     let req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
         project_name: ctx.project_name.clone(),
@@ -2184,6 +2197,11 @@ fn run_teardown(ctx: &BuiltinCtx, action: BuiltinAction, result: &mut Result<Act
 /// Teardown failures are recorded in the outcome output (success path) or
 /// logged (error path) — they never mask the primary result.
 pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
+    // Resolve and validate the profile of every builtin action here, before
+    // any side effect and before any teardown decision: verify/sync/down of
+    // a half-declared profile must refuse by name without touching the
+    // workspace, the transport or the manifest teardown.
+    execution_profile(ctx)?;
     let mut result = execute_builtin_inner(action, ctx);
     let succeeded = matches!(&result, Ok(outcome) if outcome.code == Some(0));
     if teardown_should_run(ctx.teardown.as_ref(), action, succeeded) {
@@ -2217,7 +2235,6 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         &owned_ctx
     };
 
-    ensure_profile_migrated(ctx)?;
     if action == BuiltinAction::SyncStack {
         ensure_sync_destination(ctx)?;
     }
@@ -2274,10 +2291,11 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
                         }
                     },
                     BuiltinAction::VerifyStack => {
+                        let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
                         let req = ComposeRequest {
                             workspace_host: ctx.workspace.host_root.clone(),
                             project_name: ctx.project_name.clone(),
-                            files: lenient_compose_files(ctx),
+                            files: resolved_compose_files(ctx, vpn_enabled)?,
                             args: vec!["config".to_string(), "--quiet".to_string()],
                             env: compose_request_env(ctx),
                         };
@@ -2310,10 +2328,11 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         // Caller-provided sections without an `act` label still run the
         // transport hook once, under the last section's name.
         let section = sections.last().map(String::as_str).unwrap_or("act");
+        let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
         let req = ComposeRequest {
             workspace_host: ctx.workspace.host_root.clone(),
             project_name: ctx.project_name.clone(),
-            files: lenient_compose_files(ctx),
+            files: resolved_compose_files(ctx, vpn_enabled)?,
             args: vec!["config".to_string(), "--quiet".to_string()],
             env: compose_request_env(ctx),
         };
@@ -2446,6 +2465,10 @@ pub fn resolve_seam_plan(
                 resolved.product.as_str()
             )
         })?;
+    // Fail closed at the seam, before the caller prepares a run workspace:
+    // an incomplete profile must not create a workspace or reach a
+    // transport for ANY builtin action (provision, sync, verify).
+    resolve_profile_execution(resolved.product, &profile)?;
     let environment = environment_name.and_then(|name| spec.environments.get(name));
     Ok(SeamPlan {
         project_name: crate::run_workspace::project_name_for(environment, run_id),
