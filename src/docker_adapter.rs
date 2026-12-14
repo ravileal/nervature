@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
@@ -165,6 +165,177 @@ impl PublishedPortSource for DockerPublishedPorts {
                 }
             }
             Ok(ports)
+        })
+    }
+}
+
+/// Fixed pool the per-run media network subnet is carved from: sequential
+/// /24 candidates starting at the pool base, skipping every candidate that
+/// overlaps an existing Docker network.
+pub const MEDIA_NET_SUBNET_POOL: &str = "172.28.0.0/16";
+/// Prefix length of every allocated per-run media network.
+pub const MEDIA_NET_SUBNET_PREFIX: u8 = 24;
+
+/// IPv4 CIDR block, normalized to its network address. Used to compare the
+/// Docker networks already present on the host against the media pool and
+/// to hand the allocated subnet to compose (`MEDIA_NET_SUBNET`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CidrV4 {
+    addr: Ipv4Addr,
+    prefix: u8,
+}
+
+impl CidrV4 {
+    pub fn new(addr: Ipv4Addr, prefix: u8) -> Result<Self> {
+        if prefix > 32 {
+            bail!("IPv4 CIDR prefix must be between 0 and 32 (got {prefix})");
+        }
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        };
+        let network = u32::from(addr) & mask;
+        Ok(Self {
+            addr: Ipv4Addr::from(network),
+            prefix,
+        })
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let (addr, prefix) = trimmed
+            .split_once('/')
+            .ok_or_else(|| anyhow!("IPv4 CIDR {trimmed:?} is missing the /prefix"))?;
+        let addr: Ipv4Addr = addr
+            .parse()
+            .map_err(|_| anyhow!("invalid IPv4 address in CIDR {trimmed:?}"))?;
+        let prefix: u8 = prefix
+            .parse()
+            .map_err(|_| anyhow!("invalid prefix length in CIDR {trimmed:?}"))?;
+        Self::new(addr, prefix)
+    }
+
+    pub fn addr(&self) -> Ipv4Addr {
+        self.addr
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    fn mask(&self) -> u32 {
+        if self.prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - self.prefix)
+        }
+    }
+
+    fn first_u32(&self) -> u32 {
+        u32::from(self.addr) & self.mask()
+    }
+
+    fn last_u32(&self) -> u32 {
+        self.first_u32() | !self.mask()
+    }
+
+    /// True when the two blocks share at least one IPv4 address.
+    pub fn overlaps(&self, other: &CidrV4) -> bool {
+        self.first_u32() <= other.last_u32() && other.first_u32() <= self.last_u32()
+    }
+}
+
+impl fmt::Display for CidrV4 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+/// Pick the first /24 inside [`MEDIA_NET_SUBNET_POOL`] that does not overlap
+/// any occupied Docker network. Exhaustion is a named error, never a
+/// wrap-around or an overlapping allocation.
+pub fn allocate_media_subnet(occupied: &[CidrV4]) -> Result<CidrV4> {
+    let pool = CidrV4::parse(MEDIA_NET_SUBNET_POOL)?;
+    let octets = pool.addr().octets();
+    for third in 0..=255u8 {
+        let candidate = CidrV4::new(
+            Ipv4Addr::new(octets[0], octets[1], third, 0),
+            MEDIA_NET_SUBNET_PREFIX,
+        )?;
+        if !occupied.iter().any(|network| network.overlaps(&candidate)) {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "no free /{MEDIA_NET_SUBNET_PREFIX} subnet remains in the media network pool {MEDIA_NET_SUBNET_POOL} (exhausted)"
+    )
+}
+
+/// Source of the subnets already used by Docker networks on this host.
+/// Injectable so allocation tests never need a daemon.
+pub trait NetworkSubnetSource: Send + Sync {
+    fn existing_subnets(&self) -> Result<Vec<CidrV4>>;
+}
+
+/// Real source: lists every Docker network through bollard and collects
+/// the IPv4 subnets declared in each network's IPAM config.
+#[derive(Debug, Clone)]
+pub struct DockerNetworkSubnets {
+    pub socket: PathBuf,
+}
+
+impl DockerNetworkSubnets {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn with_default_socket() -> Self {
+        Self::new(PathBuf::from(DOCKER_SOCKET))
+    }
+}
+
+impl NetworkSubnetSource for DockerNetworkSubnets {
+    fn existing_subnets(&self) -> Result<Vec<CidrV4>> {
+        let socket = self.socket.clone();
+        block_on_in_thread(move || async move {
+            let socket_str = socket.to_str().ok_or_else(|| {
+                anyhow!(
+                    "docker socket path is not valid UTF-8: {}",
+                    socket.display()
+                )
+            })?;
+            let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
+                .map_err(|err| {
+                    anyhow!("cannot connect to docker at {}: {err}", socket.display())
+                })?;
+            let networks = docker
+                .list_networks(None::<bollard::query_parameters::ListNetworksOptions>)
+                .await
+                .map_err(|err| anyhow!("cannot list networks: {err}"))?;
+            let mut subnets = Vec::new();
+            for network in networks {
+                let Some(ipam) = network.ipam else {
+                    continue;
+                };
+                for config in ipam.config.unwrap_or_default() {
+                    let Some(raw) = config.subnet else {
+                        continue;
+                    };
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || trimmed.contains(':') {
+                        // IPv6 blocks cannot collide with the IPv4 pool.
+                        continue;
+                    }
+                    let cidr = CidrV4::parse(trimmed).map_err(|err| {
+                        anyhow!("cannot parse Docker network subnet {trimmed:?}: {err}")
+                    })?;
+                    subnets.push(cidr);
+                }
+            }
+            Ok(subnets)
         })
     }
 }

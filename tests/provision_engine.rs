@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
-    CommandRequest, ComposeOutput, ComposeRequest, ComposeTransport, PublishedPortSource,
-    ServiceHealthProbe, SiblingCommandRunner, StackInspector,
+    CidrV4, CommandRequest, ComposeOutput, ComposeRequest, ComposeTransport, NetworkSubnetSource,
+    PublishedPortSource, ServiceHealthProbe, SiblingCommandRunner, StackInspector,
 };
 use nervature::provision_engine::{
     builtin_action_for_command, execute_builtin, execute_for_command, redact_tail,
@@ -182,6 +182,7 @@ fn make_ctx(
             bootstrap_env,
         )]),
         published_ports: BTreeSet::new(),
+        media_net_subnet: None,
         stack_inspector: None,
         argv_runner: Some(Arc::new(FakeArgvRunner::succeeding())),
         teardown: None,
@@ -623,8 +624,8 @@ fn two_runs_same_source_get_distinct_roots_and_no_summary_leak() {
 // ---------------------------------------------------------------------------
 
 use nervature::provision_engine::{
-    build_anideck_env, derive_whitelist, plan_anideck, read_run_env, verify_stack_with,
-    write_run_env, HealthProber, WHITELIST_FALLBACK,
+    build_anideck_env, derive_whitelist, derive_whitelist_for_subnet, plan_anideck, read_run_env,
+    verify_stack_with, write_run_env, HealthProber, WHITELIST_FALLBACK,
 };
 
 /// Published app image the fixture profile declares (manifest-owned).
@@ -1018,6 +1019,75 @@ fn whitelist_derivation_from_route_table() {
     );
     // No proven LAN address -> fallback.
     assert_eq!(derive_whitelist(with_default, None), WHITELIST_FALLBACK);
+}
+
+#[test]
+fn whitelist_with_allocated_subnet_replaces_generic_172() {
+    let with_default = "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\n";
+    let lan = Some("192.168.1.10".parse().unwrap());
+    let subnet = CidrV4::parse("172.28.5.0/24").unwrap();
+    let whitelist = derive_whitelist_for_subnet(with_default, lan, Some(&subnet));
+    // Positive: loopback + allocated subnet prefix + physical LAN /24 prefix.
+    assert_eq!(
+        whitelist,
+        "127.0.0.1,::1,172.28.*,192.168.1.*"
+    );
+    // Negative: the generic 172.* is gone and the LAN is never widened to
+    // a broad 192.168.*.
+    assert!(!whitelist.contains(",172.*"), "generic 172.* remains: {whitelist}");
+    assert!(
+        !whitelist.contains("192.168.*"),
+        "broad 192.168.* must not appear: {whitelist}"
+    );
+    // Without a proven LAN the allocated prefix still stands alone.
+    assert_eq!(
+        derive_whitelist_for_subnet(with_default, None, Some(&subnet)),
+        "127.0.0.1,::1,172.28.*"
+    );
+    // Without an allocated subnet the legacy fallback stays untouched.
+    assert_eq!(
+        derive_whitelist_for_subnet(with_default, lan, None),
+        "127.0.0.1,::1,172.*,192.168.1.*"
+    );
+}
+
+#[test]
+fn provision_with_allocated_subnet_exports_it_and_derives_whitelist() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let subnet = CidrV4::parse("172.28.9.0/24").unwrap();
+    ctx.media_net_subnet = Some(subnet);
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(values["MEDIA_NET_SUBNET"], "172.28.9.0/24");
+    assert!(
+        values["WHITELIST"].starts_with("127.0.0.1,::1,172.28.*"),
+        "allocated subnet prefix must lead the whitelist: {}",
+        values["WHITELIST"]
+    );
+    assert!(
+        !values["WHITELIST"].contains(",172.*"),
+        "generic 172.* must not survive an allocated subnet: {}",
+        values["WHITELIST"]
+    );
+    let settings =
+        std::fs::read_to_string(root.path().join("transmission/config/settings.json")).unwrap();
+    assert!(settings.contains(&values["WHITELIST"]));
+    // Both compose calls carry MEDIA_NET_SUBNET in their env.
+    let recorded = fake.requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    for request in recorded.iter() {
+        assert_eq!(
+            request.env.get("MEDIA_NET_SUBNET").map(String::as_str),
+            Some("172.28.9.0/24")
+        );
+    }
 }
 
 struct FakeProber {
@@ -2440,6 +2510,69 @@ impl PublishedPortSource for FailingPublishedPorts {
     fn published_ports(&self) -> anyhow::Result<std::collections::BTreeSet<u16>> {
         Err(anyhow::anyhow!("daemon unavailable"))
     }
+}
+
+struct FailingNetworkSubnets;
+
+impl NetworkSubnetSource for FailingNetworkSubnets {
+    fn existing_subnets(&self) -> anyhow::Result<Vec<CidrV4>> {
+        Err(anyhow::anyhow!("daemon unavailable"))
+    }
+}
+
+struct FakeNetworkSubnets(Vec<CidrV4>);
+
+impl NetworkSubnetSource for FakeNetworkSubnets {
+    fn existing_subnets(&self) -> anyhow::Result<Vec<CidrV4>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn network_subnet_failure_fails_closed_before_any_compose_call() {
+    use nervature::provision_engine::apply_media_net_subnet;
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let err = apply_media_net_subnet(&mut ctx, &FailingNetworkSubnets)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("network subnets"),
+        "error must name the source: {err}"
+    );
+    assert!(
+        err.contains("failing closed"),
+        "error must say fail-closed: {err}"
+    );
+    // Nothing was allocated or sent: the seam aborts before the transport.
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(ctx.media_net_subnet.is_none());
+}
+
+#[test]
+fn network_subnet_application_allocates_free_slash_24_from_fake_list() {
+    use nervature::provision_engine::apply_media_net_subnet;
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let source = FakeNetworkSubnets(vec![
+        CidrV4::parse("172.28.0.0/24").unwrap(),
+        CidrV4::parse("192.168.48.0/20").unwrap(),
+    ]);
+    apply_media_net_subnet(&mut ctx, &source).unwrap();
+    assert_eq!(
+        ctx.media_net_subnet.map(|net| net.to_string()),
+        Some("172.28.1.0/24".to_string())
+    );
 }
 
 #[test]
