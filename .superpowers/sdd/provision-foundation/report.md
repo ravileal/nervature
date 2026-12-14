@@ -412,3 +412,46 @@ de binário duplicado) — **nenhum warning referencia
 Não rodado (por instrução desta rodada): suíte de testes — o gestor a
 roda em seguida, também capada. Nada de docker foi executado; nenhum
 teste foi rodado pelo executor.
+
+## Test run 1 (CPU cheia liberada)
+
+`cargo check --tests` limpo (commit 46135a2). Suítes focadas:
+- docker_adapter 12/0, provision_spec 19/0, run_workspace 12/0.
+- provision_engine 35 passed / 3 failed:
+  - `default_scaffolding_contains_plan_for_every_action` (tests/provision_engine.rs:328): unwrap em Err "sync_stack requires the generated .env ... run provision_stack first".
+  - `plan_is_read_only` (:1175): esperado último compose `docker-compose.nginx-conf.yml`, obtido `docker-compose.yml`.
+  - `pipeline_input_product_wins_over_generic_product` (:762): left 2 != right 1.
+
+## Test run 1 — fix dos 3 failures (executor, CPU cheia)
+
+Reprodução individual das três falhas antes de corrigir (mesmos erros do
+gestor). Diagnóstico: **os três eram defeito de fixture dos testes, não
+do código** — nenhuma asserção de contrato foi enfraquecida:
+
+1. `default_scaffolding_contains_plan_for_every_action`: o teste rodava
+   `SyncStack`/`VerifyStack` num workspace vazio, mas sync/verify exigem
+   legitimamente os artefatos do provision do mesmo run (`.env` gerado —
+   comportamento correto introduzido no whole-branch fix). Fixture agora
+   semeia esse estado (`.env` gerado + inspector fake verde para o
+   verify); as asserções de scaffolding `1/4…4/4` com `plan` nas três
+   ações ficam intactas e passam.
+2. `plan_is_read_only`: o `make_ctx` genérico pré-seta
+   `compose_files=[docker-compose.yml]` (override explícito do chamador,
+   honrado pelo plano por desenho — a costura real passa vazio). O teste
+   agora limpa o preset, como a costura faz, e assere a lista completa
+   do fileset do perfil terminando em `docker-compose.nginx-conf.yml`;
+   a propriedade read-only (nada escrito) segue assertada.
+3. `pipeline_input_product_wins_over_generic_product`: a asserção de
+   contagem (`len == 1`) era anterior à sequência `config`→`up` do act
+   do provision; o sucesso correto hoje são 2 requests. Asserção agora
+   pinada mais forte: exatamente `[config --quiet, up -d]`, mantendo as
+   provas de precedência (recusa `plex` com zero calls no primeiro caso;
+   execução no inverso).
+
+Resultado medido após o fix (CPU cheia, sem teto):
+
+`/home/ravi/.cargo/bin/cargo test --test provision_spec --test run_workspace --test docker_adapter --test provision_engine`
+→ **EXIT=0**: provision_engine **38/0**, provision_spec **19/0**,
+docker_adapter **12/0**, run_workspace **12/0** (total 81 passed,
+0 failed). Reprodução pré-fix das três: 0 passed / 3 failed (mesmos
+panics do run do gestor).

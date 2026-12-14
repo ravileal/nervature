@@ -325,6 +325,19 @@ fn default_scaffolding_contains_plan_for_every_action() {
         // must still run the full preflight -> plan -> act -> verify.
         ctx.sections.clear();
         seed_checkout(root.path());
+        // Sync/Verify legitimately require the artifacts a provision of
+        // this same run generated: seed that state (this test pins the
+        // scaffolding labels, not the missing-artifact failures, which
+        // have their own tests).
+        let mut generated = BTreeMap::new();
+        generated.insert("COMPOSE_PROJECT_NAME".to_string(), "media-stack-42".to_string());
+        generated.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
+        generated.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
+        write_run_env(root.path(), &generated).unwrap();
+        ctx.stack_inspector = Some(Arc::new(FakeInspector {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            running: true,
+        }));
         let outcome = execute_builtin(action, &ctx).unwrap();
         assert_eq!(outcome.code, Some(0), "action {action:?}");
         assert_eq!(
@@ -759,7 +772,13 @@ fn pipeline_input_product_wins_over_generic_product() {
     ctx2.env.insert("EVENT_HUB_INPUT_PRODUCT".to_string(), "anideck".to_string());
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
     assert_eq!(outcome.code, Some(0));
-    assert_eq!(fake2.requests.lock().unwrap().len(), 1);
+    // Success is config + up: two transport calls, neither carrying a
+    // generic-PRODUCT override (precedence already proven by the refusal
+    // above and by execution running at all here).
+    let recorded = fake2.requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].args, ["config", "--quiet"]);
+    assert_eq!(recorded[1].args, ["up", "-d"]);
 }
 
 struct FailingCloner;
@@ -1165,12 +1184,20 @@ fn git_credential_is_scoped_to_the_expected_host() {
 fn plan_is_read_only() {
     let root = tempfile::tempdir().unwrap();
     let fake = succeed_transport();
-    let ctx = make_ctx(
+    let mut ctx = make_ctx(
         root.path().to_path_buf(),
         fake as Arc<dyn ComposeTransport>,
         None,
     );
+    // Plan with the default (profile-derived) fileset: the generic
+    // fixture preset in make_ctx is an explicit caller override, so the
+    // read-only plan under test clears it like the production seam does.
+    ctx.compose_files.clear();
     let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    assert_eq!(
+        plan.compose_files,
+        nervature::provision_engine::anideck_compose_files(true)
+    );
     assert_eq!(plan.http_port, 8080);
     assert_eq!(
         plan.compose_files.last().unwrap(),
