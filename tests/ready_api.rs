@@ -100,4 +100,7 @@ async fn ready_gate_tracks_boot_state_and_pool_health() {
         reason.contains("database"),
         "reason nomeia o banco indisponivel: {reason}"
     );
+
+    // Nao vazar a flag alta para testes futuros neste mesmo binario.
+    set_ready(false);
 }

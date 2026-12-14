@@ -89,12 +89,21 @@ async fn orphaned_run_returns_the_slot_without_counting_the_run() {
     assert_eq!(antes.status, "active");
     assert_eq!(antes.next_run_at, None, "o claim limpou o slot");
     assert_eq!(
+        antes.runs_count, 0,
+        "nenhuma execucao contada antes do recovery"
+    );
+    assert_eq!(
+        antes.last_run_at, None,
+        "last_run_at nulo antes do recovery"
+    );
+    assert_eq!(
         unica_run(&pool, criada.id).await.status,
         "running",
         "a run segue running antes do recovery"
     );
 
     // DURANTE: o recovery do boot.
+    let instante_antes = Utc::now();
     let recuperadas = db::recover_orphaned_activity_runs(&pool)
         .await
         .expect("recovery nao pode falhar");
@@ -117,8 +126,8 @@ async fn orphaned_run_returns_the_slot_without_counting_the_run() {
         .clone()
         .expect("slot devolvido nao pode ser nulo");
     assert!(
-        parse(&novo_slot) > parse(&slot_vencido),
-        "o slot devolvido e' posterior ao slot reclamado: {novo_slot}"
+        parse(&novo_slot) > instante_antes,
+        "o slot devolvido e' futuro em relacao ao instante anterior ao recovery: {novo_slot}"
     );
     assert_eq!(depois.runs_count, 0, "a run orfa nunca conta como execucao");
     assert_eq!(depois.last_run_at, None, "last_run_at fica intocado");
@@ -163,6 +172,21 @@ async fn orphaned_run_of_spent_once_schedule_finishes_the_activity() {
         .expect("execucao anterior ja contada");
     claim_and_leave_running(&pool, criada.id, &once_at).await;
 
+    // ANTES: ativa com o slot reclamado (nulo), execucao contada e run `running` orfa.
+    let antes = db::get_activity(&pool, &criada.id.to_string())
+        .await
+        .expect("lendo activity")
+        .expect("activity existe");
+    assert_eq!(antes.status, "active");
+    assert_eq!(antes.next_run_at, None, "o claim limpou o slot");
+    assert_eq!(antes.runs_count, 1, "a execucao anterior ja foi contada");
+    assert!(antes.last_run_at.is_some(), "o bump carimbou last_run_at");
+    assert_eq!(
+        unica_run(&pool, criada.id).await.status,
+        "running",
+        "a run orfa segue running antes do recovery"
+    );
+
     let recuperadas = db::recover_orphaned_activity_runs(&pool)
         .await
         .expect("recovery");
@@ -206,6 +230,27 @@ async fn orphaned_run_of_paused_activity_only_closes_the_run() {
     db::set_status(&pool, criada.id, "paused", None)
         .await
         .expect("pausando activity");
+
+    // ANTES: pausada com slot nulo, nada contado, run `running` orfa.
+    let antes = db::get_activity(&pool, &criada.id.to_string())
+        .await
+        .expect("lendo activity")
+        .expect("activity existe");
+    assert_eq!(antes.status, "paused");
+    assert_eq!(antes.next_run_at, None, "pausada nao tem slot");
+    assert_eq!(
+        antes.runs_count, 0,
+        "nenhuma execucao contada antes do recovery"
+    );
+    assert_eq!(
+        antes.last_run_at, None,
+        "last_run_at nulo antes do recovery"
+    );
+    assert_eq!(
+        unica_run(&pool, criada.id).await.status,
+        "running",
+        "a run orfa segue running antes do recovery"
+    );
 
     let recuperadas = db::recover_orphaned_activity_runs(&pool)
         .await
