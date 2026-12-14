@@ -1666,6 +1666,10 @@ fn stage_env(
         env.push((k.clone(), v.clone()));
     }
     for name in &stage.env {
+        // The selected environment's overrides win over the hub process value.
+        if env_overrides.contains_key(name) {
+            continue;
+        }
         match std::env::var(name) {
             Ok(value) => env.push((name.clone(), value)),
             Err(_) => warn!(
@@ -1848,6 +1852,80 @@ mod tests {
         env.iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    static STAGE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct StageEnvVarGuard {
+        name: String,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl StageEnvVarGuard {
+        fn set(name: &str, value: &str) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self {
+                name: name.to_string(),
+                previous,
+            }
+        }
+    }
+
+    impl Drop for StageEnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(&self.name, value),
+                None => std::env::remove_var(&self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn stage_env_keeps_selected_environment_override_over_hub_process_value() {
+        let _lock = STAGE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pid = std::process::id();
+        let overridden = format!("EVENT_HUB_TEST_OVERRIDDEN_{pid}");
+        let from_process = format!("EVENT_HUB_TEST_FROM_PROCESS_{pid}");
+        let _overridden_guard = StageEnvVarGuard::set(&overridden, "from-hub-process");
+        let _process_guard = StageEnvVarGuard::set(&from_process, "from-hub-process");
+
+        let mut stage = sample_stage();
+        stage.env = vec![overridden.clone(), from_process.clone()];
+        let env_overrides =
+            BTreeMap::from([(overridden.clone(), "from-selected-environment".to_string())]);
+        let env = stage_env(
+            &sample_run(json!({})),
+            &stage,
+            0,
+            1,
+            &env_overrides,
+            Some("gated"),
+            None,
+            &BTreeMap::new(),
+            None,
+        );
+
+        // The executor receives the vec as command env vars, where the last value for a
+        // name wins; collapsing it into a map mirrors that resolution.
+        let resolved: BTreeMap<String, String> = env.iter().cloned().collect();
+        assert_eq!(
+            resolved.get(&overridden).map(String::as_str),
+            Some("from-selected-environment"),
+            "the selected environment override must not be shadowed by the hub process"
+        );
+        assert_eq!(
+            env.iter().filter(|(name, _)| name == &overridden).count(),
+            1,
+            "the overridden name is pushed exactly once: {env:?}"
+        );
+        assert_eq!(
+            resolved.get(&from_process).map(String::as_str),
+            Some("from-hub-process"),
+            "names without an override still come from the hub process"
+        );
     }
 
     #[test]
