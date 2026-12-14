@@ -1365,3 +1365,9 @@ SEP-1. [done] `stage_env` em `src/pipelines.rs`: não empurrar variável do proc
    - [done] Teste de regressão em `pipelines.rs`: nome com override vence processo, nome sem override segue vindo do processo, com isolamento/restauração de env. RED medido antes do fix: 1 teste, 0 passed/1 failed (`left: Some("from-hub-process")`, `right: Some("from-selected-environment")`).
    - [done] GREEN depois: `cargo test --lib pipelines::` = 22 passed/0 failed/196 filtered; suítes do provision engine (`provision` 12/0, `provision_e2e_sim` 10/0, `provision_engine` 70/0, `provision_spec` 24/0, `run_workspace` 12/0) = 128 passed/0 failed; `git diff --check` EXIT=0; rustfmt sem diff novo nas regiões tocadas; commit único com paths explícitos; report em `.superpowers/sdd/stage-env-precedence/report.md`.
    - BAN-LIST: push/merge/deploy, media-stack, `/opt/stacks`, subagents, `git add -A`.
+
+# Frente engine-access-url (branch `fix/engine-access-url-v2`, base `912bd48`)
+
+EAU-1. [done] Correção dos findings do review do patch LAN-aware (`912bd48`): helper único `resolve_access_base(ctx, values)` usado por `SONARR_BASE` no `.env` e pelo verify (override explícito > label do perfil + LAN_DOMAIN > loopback); verify exibe a URL efetivamente sondada e, no modo LAN, o prober TCP conecta em `127.0.0.1:<porta>` com `Host: <label>.<lan>` (inspector exibe a base resolvida); matriz de testes cobre LAN_DOMAIN, label sem LAN, LAN sem label, override nos dois lados e linha/probe LAN.
+   - Prova: cinco suítes focadas EXIT=0 — provision_engine 76/0, provision_spec 24/0, docker_adapter 15/0, run_workspace 12/0, provision_e2e_sim 10/0 (total 137 passed, 0 failed); `git diff --check` limpo; commit único com paths explícitos, sem push.
+   - BAN-LIST: push/merge, media-stack, subagents, checkout principal.

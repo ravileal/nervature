@@ -561,10 +561,120 @@ impl AniDeckPlan {
     }
 
     /// Operator-facing LAN label declared by the profile (see
-    /// `build_anideck_env` for how it shapes SONARR_BASE/verify URLs).
+    /// `resolve_access_base` for how it shapes SONARR_BASE/verify URLs).
     pub fn access_label(&self) -> Option<&str> {
         self.execution.access_label.as_deref()
     }
+}
+
+/// Resolved access base for operator-facing URLs (single owner for the
+/// `.env` SONARR_BASE and the verify lines/probes).
+///
+/// Precedence: explicit `SONARR_BASE` override (ctx/input, then a custom
+/// `.env` value) > `<profile.access_label>.<LAN_DOMAIN>` > loopback
+/// `127.0.0.1`. A LAN base is probed through `127.0.0.1:<port>` with the
+/// LAN name in the `Host` header (nginx routes by server_name); the
+/// displayed URL stays the resolved LAN URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessBase {
+    override_url: Option<String>,
+    host: String,
+    lan: bool,
+}
+
+impl AccessBase {
+    /// Authority host without scheme/port (`<label>.<lan>` or `127.0.0.1`).
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub fn is_lan(&self) -> bool {
+        self.lan
+    }
+
+    /// Base URL without trailing slash: explicit override verbatim, else
+    /// `http://<host>:<port>`. Used for the generated `SONARR_BASE`.
+    pub fn base_url(&self, port: u16) -> String {
+        match &self.override_url {
+            Some(url) => url.clone(),
+            None => format!("http://{}:{port}", self.host),
+        }
+    }
+
+    /// URL displayed as `ok <url>` and handed to the prober: explicit
+    /// override verbatim, else `http://<host>:<port>/`.
+    pub fn verify_url(&self, port: u16) -> String {
+        match &self.override_url {
+            Some(url) => url.clone(),
+            None => format!("http://{}:{port}/", self.host),
+        }
+    }
+
+    /// TCP dial host for probing: LAN bases dial loopback while keeping
+    /// the resolved host in the `Host` header; other bases dial the URL.
+    pub fn connect_host(&self) -> Option<&'static str> {
+        if self.lan {
+            Some("127.0.0.1")
+        } else {
+            None
+        }
+    }
+}
+
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("http://")?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, _) = authority.rsplit_once(':').unwrap_or((authority, ""));
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Single owner of access URL resolution (see [`AccessBase`]).
+pub fn resolve_access_base(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+) -> Result<AccessBase> {
+    let execution = execution_profile(ctx)?;
+    let lan_domain = env_value(ctx, &["EVENT_HUB_INPUT_LAN_DOMAIN", "LAN_DOMAIN"]);
+    let lan_host = match (execution.access_label.as_deref(), lan_domain) {
+        (Some(label), Some(domain)) => Some(format!("{label}.{domain}")),
+        _ => None,
+    };
+
+    let ctx_override = env_value(ctx, &["SONARR_BASE"]).map(str::to_string);
+    let env_override = values
+        .get("SONARR_BASE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    let (override_url, host, lan) = if let Some(url) = ctx_override {
+        let host = url_host(&url).unwrap_or_else(|| "127.0.0.1".to_string());
+        let lan = lan_host.as_deref() == Some(host.as_str());
+        (Some(url), host, lan)
+    } else if let Some(url) = env_override {
+        let host = url_host(&url).unwrap_or_else(|| "127.0.0.1".to_string());
+        if lan_host.as_deref() == Some(host.as_str()) {
+            // The generated LAN SONARR_BASE is not an override; keep the
+            // loopback + Host-header probe for it.
+            (None, host, true)
+        } else if host == "127.0.0.1" && lan_host.is_some() {
+            // Stale loopback from an older run: current profile resolution wins.
+            let host = lan_host.expect("checked is_some");
+            (None, host, true)
+        } else {
+            (Some(url), host, false)
+        }
+    } else if let Some(host) = lan_host {
+        (None, host, true)
+    } else {
+        (None, "127.0.0.1".to_string(), false)
+    };
+
+    Ok(AccessBase {
+        override_url,
+        host,
+        lan,
+    })
 }
 
 fn env_value<'a>(ctx: &'a BuiltinCtx, keys: &[&str]) -> Option<&'a str> {
@@ -690,25 +800,19 @@ pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> 
 /// in a `BTreeMap`, so rendering is ordered.
 pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMap<String, String>> {
     let mut values: BTreeMap<String, String> = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        plan.project_name.clone(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), plan.http_port.to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), plan.alt_port.to_string());
+    // SONARR_BASE: single owner `resolve_access_base` (explicit context
+    // override > profile access_label + LAN domain > loopback).
+    let access = resolve_access_base(ctx, &values)?;
+    values.insert("SONARR_BASE".to_string(), access.base_url(plan.alt_port));
     let mut insert = |key: &str, value: String| {
         values.insert(key.to_string(), value);
     };
-    insert("COMPOSE_PROJECT_NAME", plan.project_name.clone());
-    insert("NGINX_HTTP_PORT", plan.http_port.to_string());
-    insert("NGINX_ALT_PORT", plan.alt_port.to_string());
-    // SONARR_BASE: explicit context override wins (same pattern as
-    // TRANSMISSION_URL below); else the LAN form when the profile declares
-    // an access label and a LAN domain is in context (operator-facing links
-    // must not come back as loopback); else the historical loopback form.
-    let sonarr_base = env_value(ctx, &["SONARR_BASE"])
-        .map(str::to_string)
-        .or_else(|| {
-            let lan = env_value(ctx, &["EVENT_HUB_INPUT_LAN_DOMAIN", "LAN_DOMAIN"])?;
-            let label = plan.access_label()?;
-            Some(format!("http://{label}.{lan}:{}", plan.alt_port))
-        })
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", plan.alt_port));
-    insert("SONARR_BASE", sonarr_base);
     insert(
         "TRANSMISSION_HOST",
         env_value(ctx, &["TRANSMISSION_HOST"])
@@ -893,6 +997,15 @@ pub fn read_run_env(path: &Path) -> Result<BTreeMap<String, String>> {
 /// Health probe seam for `VerifyStack` (injectable in tests).
 pub trait HealthProber: Send + Sync {
     fn healthy(&self, url: &str) -> bool;
+
+    /// Probe `url`; when `connect_host` is set (LAN base resolved by
+    /// `resolve_access_base`), dial that host on the URL's port while
+    /// keeping the URL host in the `Host` header. The default delegates
+    /// to `healthy(url)`.
+    fn probe_url(&self, url: &str, connect_host: Option<&str>) -> bool {
+        let _ = connect_host;
+        self.healthy(url)
+    }
 }
 
 /// Production prober: plain HTTP/1.0 GET over a TCP socket with timeouts,
@@ -912,11 +1025,15 @@ impl Default for TcpHealthProber {
 
 impl HealthProber for TcpHealthProber {
     fn healthy(&self, url: &str) -> bool {
-        probe_http(url, self.timeout).unwrap_or(false)
+        probe_http(url, None, self.timeout).unwrap_or(false)
+    }
+
+    fn probe_url(&self, url: &str, connect_host: Option<&str>) -> bool {
+        probe_http(url, connect_host, self.timeout).unwrap_or(false)
     }
 }
 
-fn probe_http(url: &str, timeout: Duration) -> Result<bool> {
+fn probe_http(url: &str, connect_host: Option<&str>, timeout: Duration) -> Result<bool> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| anyhow!("only http:// health URLs are supported: {url}"))?;
@@ -924,14 +1041,25 @@ fn probe_http(url: &str, timeout: Duration) -> Result<bool> {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, "/"),
     };
-    let addr = authority
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (
+            host,
+            port.parse::<u16>()
+                .with_context(|| format!("invalid port in health URL {url}"))?,
+        ),
+        None => (authority, 80),
+    };
+    let connect_authority = match connect_host {
+        Some(connect) => format!("{connect}:{port}"),
+        None => authority.to_string(),
+    };
+    let addr = connect_authority
         .to_socket_addrs()?
         .next()
         .ok_or_else(|| anyhow!("cannot resolve health endpoint {url}"))?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    let host = authority.rsplit(':').nth(1).unwrap_or(authority);
     let request = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes())?;
     let mut response = [0u8; 256];
@@ -945,7 +1073,9 @@ fn probe_http(url: &str, timeout: Duration) -> Result<bool> {
 /// both published ports through `check(project, port)`, and persist a
 /// failure summary on any unhealthy endpoint. A missing/unreadable
 /// `.env` is a named error before probing.
-fn verify_impl(ctx: &BuiltinCtx, check: &dyn Fn(&str, u16) -> bool) -> Result<ActionOutcome> {
+type VerifyCheck<'a> = dyn Fn(&str, u16, &str, Option<&str>) -> bool + 'a;
+
+fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcome> {
     let env_path = ctx.workspace.host_root.join(".env");
     if !env_path.is_file() {
         bail!(
@@ -972,36 +1102,19 @@ fn verify_impl(ctx: &BuiltinCtx, check: &dyn Fn(&str, u16) -> bool) -> Result<Ac
     let http_port = parse_port("NGINX_HTTP_PORT")?;
     let alt_port = parse_port("NGINX_ALT_PORT")?;
 
-    // Operator-facing URL per port: the LAN form when the profile declares
-    // an access label and a LAN domain is in context (same derivation as
-    // SONARR_BASE in `build_anideck_env`); the loopback probe URL otherwise.
-    // The health CHECK itself is unchanged (project/port through the
-    // injected source), only the reported line changes.
-    let lan_url = |port: u16| -> String {
-        let label = ctx
-            .profile
-            .access_label
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let lan = env_value(ctx, &["EVENT_HUB_INPUT_LAN_DOMAIN", "LAN_DOMAIN"]);
-        match (label, lan) {
-            (Some(label), Some(lan)) => format!("http://{label}.{lan}:{port}/"),
-            _ => format!("http://127.0.0.1:{port}/"),
-        }
-    };
+    // Single owner of the access URL (same helper as SONARR_BASE in
+    // `build_anideck_env`): explicit override > profile label + LAN domain
+    // > loopback. The displayed line is the URL actually probed/resolved.
+    let access = resolve_access_base(ctx, &values)?;
     let mut lines: Vec<String> = Vec::new();
     let mut all_healthy = true;
     for port in [http_port, alt_port] {
-        let healthy = check(&project, port);
+        let url = access.verify_url(port);
+        let healthy = check(&project, port, &url, access.connect_host());
         if !healthy {
             all_healthy = false;
         }
-        lines.push(format!(
-            "{} {}",
-            if healthy { "ok" } else { "FAIL" },
-            lan_url(port)
-        ));
+        lines.push(format!("{} {}", if healthy { "ok" } else { "FAIL" }, url));
     }
     let output = redact_secrets(&lines.join("\n"), &ctx.redactions);
     if all_healthy {
@@ -1032,8 +1145,8 @@ fn verify_impl(ctx: &BuiltinCtx, check: &dyn Fn(&str, u16) -> bool) -> Result<Ac
 /// Verify through the injected TCP prober (hub-namespace probes; kept for
 /// tests and same-host runs).
 pub fn verify_stack_with(ctx: &BuiltinCtx, prober: &dyn HealthProber) -> Result<ActionOutcome> {
-    verify_impl(ctx, &|_project, port| {
-        prober.healthy(&format!("http://127.0.0.1:{port}/"))
+    verify_impl(ctx, &|_project, _port, url, connect_host| {
+        prober.probe_url(url, connect_host)
     })
 }
 
@@ -1044,7 +1157,9 @@ pub fn verify_stack_with_inspector(
     ctx: &BuiltinCtx,
     inspector: &dyn StackInspector,
 ) -> Result<ActionOutcome> {
-    verify_impl(ctx, &|project, port| inspector.port_running(project, port))
+    verify_impl(ctx, &|project, port, _url, _connect_host| {
+        inspector.port_running(project, port)
+    })
 }
 
 /// Where `SyncStack` writes. Local runs (no selected environment, or the

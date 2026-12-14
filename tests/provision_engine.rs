@@ -625,7 +625,8 @@ fn two_runs_same_source_get_distinct_roots_and_no_summary_leak() {
 
 use nervature::provision_engine::{
     build_anideck_env, derive_whitelist, derive_whitelist_for_subnet, plan_anideck, read_run_env,
-    verify_stack_with, write_run_env, HealthProber, WHITELIST_FALLBACK,
+    verify_stack_with, verify_stack_with_inspector, write_run_env, HealthProber, TcpHealthProber,
+    WHITELIST_FALLBACK,
 };
 
 /// Published app image the fixture profile declares (manifest-owned).
@@ -686,12 +687,22 @@ fn provision_writes_structured_env_with_allocated_ports() {
     );
 }
 
+fn write_verify_env(root: &Path, http_port: u16, alt_port: u16) {
+    let mut env_values = BTreeMap::new();
+    env_values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    env_values.insert("NGINX_HTTP_PORT".to_string(), http_port.to_string());
+    env_values.insert("NGINX_ALT_PORT".to_string(), alt_port.to_string());
+    write_run_env(root, &env_values).unwrap();
+}
+
 #[test]
-fn access_label_and_lan_domain_shape_sonarr_base_and_verify_lines() {
-    // Frente K symptom 2: with a manifest-declared access label and a LAN
-    // domain in context, SONARR_BASE and the verify lines carry the LAN name
-    // (http://anime.test:<port>/), never 127.0.0.1. Without them the loopback
-    // defaults above stay byte-identical.
+fn lan_domain_and_access_label_shape_sonarr_base_and_lan_probe_line() {
+    // Matrix: LAN via the canonical `LAN_DOMAIN` key (not only the pipeline
+    // EVENT_HUB_INPUT_* form). The printed verify line is the URL actually
+    // handed to the prober (the LAN URL).
     let root = tempfile::tempdir().unwrap();
     let fake = succeed_transport();
     let mut ctx = make_ctx(
@@ -701,35 +712,245 @@ fn access_label_and_lan_domain_shape_sonarr_base_and_verify_lines() {
     );
     ctx.profile.access_label = Some("anime".to_string());
     ctx.env
-        .insert("EVENT_HUB_INPUT_LAN_DOMAIN".to_string(), "test".to_string());
+        .insert("LAN_DOMAIN".to_string(), "home.lan".to_string());
+    assert!(!ctx.env.contains_key("EVENT_HUB_INPUT_LAN_DOMAIN"));
 
     let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
     let values = build_anideck_env(&ctx, &plan).unwrap();
-    assert_eq!(values["SONARR_BASE"], "http://anime.test:8081");
+    assert_eq!(values["SONARR_BASE"], "http://anime.home.lan:8081");
 
-    let mut env_values = BTreeMap::new();
-    env_values.insert(
-        "COMPOSE_PROJECT_NAME".to_string(),
-        "media-stack-42".to_string(),
-    );
-    env_values.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
-    env_values.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
-    write_run_env(root.path(), &env_values).unwrap();
+    write_verify_env(root.path(), 8080, 8081);
+    let urls = Arc::new(Mutex::new(Vec::new()));
     let prober = FakeProber {
-        urls: Arc::new(Mutex::new(Vec::new())),
+        urls: Arc::clone(&urls),
         healthy: true,
     };
     let outcome = verify_stack_with(&ctx, &prober).unwrap();
     assert_eq!(outcome.code, Some(0));
-    assert!(
-        outcome.output.contains("http://anime.test:8080/"),
-        "verify line should carry the LAN URL: {}",
-        outcome.output
+    assert_eq!(
+        outcome.output,
+        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/"
+    );
+    assert_eq!(
+        *urls.lock().unwrap(),
+        [
+            "http://anime.home.lan:8080/".to_string(),
+            "http://anime.home.lan:8081/".to_string()
+        ]
+    );
+    assert!(!outcome.output.contains("127.0.0.1"));
+}
+
+#[test]
+fn access_label_without_lan_domain_stays_loopback() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile.access_label = Some("anime".to_string());
+
+    let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    let values = build_anideck_env(&ctx, &plan).unwrap();
+    assert_eq!(values["SONARR_BASE"], "http://127.0.0.1:8081");
+
+    write_verify_env(root.path(), 8080, 8081);
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(
+        outcome.output,
+        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/"
+    );
+    assert_eq!(
+        *urls.lock().unwrap(),
+        [
+            "http://127.0.0.1:8080/".to_string(),
+            "http://127.0.0.1:8081/".to_string()
+        ]
+    );
+    assert!(!outcome.output.contains("anime"));
+}
+
+#[test]
+fn lan_domain_without_access_label_stays_loopback() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_LAN_DOMAIN".to_string(),
+        "home.lan".to_string(),
+    );
+
+    let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    let values = build_anideck_env(&ctx, &plan).unwrap();
+    assert_eq!(values["SONARR_BASE"], "http://127.0.0.1:8081");
+
+    write_verify_env(root.path(), 8080, 8081);
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(
+        outcome.output,
+        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/"
+    );
+    assert_eq!(
+        *urls.lock().unwrap(),
+        [
+            "http://127.0.0.1:8080/".to_string(),
+            "http://127.0.0.1:8081/".to_string()
+        ]
+    );
+    assert!(!outcome.output.contains("home.lan"));
+}
+
+#[test]
+fn explicit_sonarr_base_override_wins_in_env_and_verify() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile.access_label = Some("anime".to_string());
+    ctx.env
+        .insert("LAN_DOMAIN".to_string(), "home.lan".to_string());
+    ctx.env.insert(
+        "SONARR_BASE".to_string(),
+        "http://override.lan:9999".to_string(),
+    );
+
+    let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    let values = build_anideck_env(&ctx, &plan).unwrap();
+    assert_eq!(values["SONARR_BASE"], "http://override.lan:9999");
+
+    write_verify_env(root.path(), 8080, 8081);
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        outcome.output,
+        "ok http://override.lan:9999\nok http://override.lan:9999"
+    );
+    assert_eq!(
+        *urls.lock().unwrap(),
+        [
+            "http://override.lan:9999".to_string(),
+            "http://override.lan:9999".to_string()
+        ]
+    );
+    assert!(!outcome.output.contains("anime.home.lan"));
+    assert!(!outcome.output.contains("127.0.0.1"));
+}
+
+#[test]
+fn verify_inspector_reports_resolved_lan_base() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile.access_label = Some("anime".to_string());
+    ctx.env
+        .insert("LAN_DOMAIN".to_string(), "home.lan".to_string());
+    write_verify_env(root.path(), 8080, 8081);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let inspector = FakeInspector {
+        calls: Arc::clone(&calls),
+        running: true,
+    };
+    let outcome = verify_stack_with_inspector(&ctx, &inspector).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        outcome.output,
+        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            ("media-stack-42".to_string(), 8080),
+            ("media-stack-42".to_string(), 8081),
+        ]
+    );
+}
+
+#[test]
+fn lan_tcp_probe_dials_loopback_with_lan_host_header() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile.access_label = Some("anime".to_string());
+    ctx.env
+        .insert("LAN_DOMAIN".to_string(), "home.lan".to_string());
+
+    let serve_once = |listener: TcpListener| {
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 512];
+            let read = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            request
+        })
+    };
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let alt_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let alt_port = alt_listener.local_addr().unwrap().port();
+    let http_thread = serve_once(http_listener);
+    let alt_thread = serve_once(alt_listener);
+
+    write_verify_env(root.path(), http_port, alt_port);
+    let prober = TcpHealthProber {
+        timeout: Duration::from_secs(2),
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    let http_request = http_thread.join().unwrap();
+    let alt_request = alt_thread.join().unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        outcome.output,
+        format!("ok http://anime.home.lan:{http_port}/\nok http://anime.home.lan:{alt_port}/")
     );
     assert!(
-        !outcome.output.contains("127.0.0.1"),
-        "verify lines must not fall back to loopback: {}",
-        outcome.output
+        http_request.contains("Host: anime.home.lan\r\n"),
+        "http probe must send the LAN Host header: {http_request:?}"
+    );
+    assert!(
+        alt_request.contains("Host: anime.home.lan\r\n"),
+        "alt probe must send the LAN Host header: {alt_request:?}"
     );
 }
 
