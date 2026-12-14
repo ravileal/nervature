@@ -111,6 +111,7 @@ impl AniDeckCloner for SimCloner {
 struct SimArgvRunner {
     calls: Arc<Mutex<Vec<(String, Vec<String>, PathBuf)>>>,
     fail_render: bool,
+    fail_headless: bool,
 }
 
 impl SimArgvRunner {
@@ -118,6 +119,7 @@ impl SimArgvRunner {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
             fail_render: false,
+            fail_headless: false,
         }
     }
 }
@@ -158,6 +160,31 @@ impl ArgvRunner for SimArgvRunner {
             std::fs::write(cwd.join("vpn/warp.conf"), "STUB-WARP-CONF\n")?;
             return Ok(ok("registered\n"));
         }
+        if args.iter().any(|arg| arg.contains("-render-conf.py")) {
+            if self.fail_headless
+                && args.iter().any(|arg| arg.contains("headless-render-conf.py"))
+            {
+                return Ok(ArgvOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "headless boom".to_string(),
+                });
+            }
+            // Player/lan/headless renders: copy input conf to the output
+            // path (args[1] -> args[2]), stubbing the upstream line when
+            // the input does not exist in the fixture root.
+            let out = args.get(2).cloned().unwrap_or_else(|| "nginx/nginx.headless.conf".to_string());
+            let content = args
+                .get(1)
+                .and_then(|rel| std::fs::read_to_string(cwd.join(rel)).ok())
+                .unwrap_or_else(|| "set $tr_upstream transmission:9091;\n".to_string());
+            let out_path = cwd.join(&out);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&out_path, content)?;
+            return Ok(ok("rendered conf\n"));
+        }
         Ok(ok(""))
     }
 }
@@ -172,6 +199,9 @@ struct UpSnapshot {
     anime_data_is_dir: bool,
     proxy_is_file: bool,
     warp_conf_is_file: bool,
+    nginx_upstream_vpn: bool,
+    settings_without_placeholders: bool,
+    settings_has_whitelist: bool,
 }
 
 impl UpSnapshot {
@@ -182,6 +212,9 @@ impl UpSnapshot {
             anime_data_is_dir: true,
             proxy_is_file: true,
             warp_conf_is_file: true,
+            nginx_upstream_vpn: true,
+            settings_without_placeholders: true,
+            settings_has_whitelist: true,
         }
     }
 }
@@ -208,12 +241,30 @@ impl ComposeTransport for SimTransport {
         }
         if req.args.iter().any(|arg| arg == "up") {
             let root = &req.workspace_host;
+            let nginx_text =
+                std::fs::read_to_string(root.join("nginx/nginx.generated.conf")).unwrap_or_default();
+            let settings_text =
+                std::fs::read_to_string(root.join("transmission/config/settings.json"))
+                    .unwrap_or_default();
+            let env_text = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
+            let whitelist = env_text
+                .lines()
+                .find_map(|line| line.strip_prefix("WHITELIST="))
+                .unwrap_or("")
+                .to_string();
             self.up_snapshots.lock().unwrap().push(UpSnapshot {
                 events_is_file: root.join("events.json").is_file(),
                 hub_data_is_dir: root.join("hub-data").is_dir(),
                 anime_data_is_dir: root.join("anime-data").is_dir(),
                 proxy_is_file: root.join("proxy.json").is_file(),
                 warp_conf_is_file: root.join("vpn/warp.conf").is_file(),
+                nginx_upstream_vpn: nginx_text.contains("set $tr_upstream vpn:9091;")
+                    && !nginx_text.contains("set $tr_upstream transmission:9091;"),
+                settings_without_placeholders: !settings_text.is_empty()
+                    && !settings_text.contains("__LAN_WHITELIST__")
+                    && !settings_text.contains("__VPN_PROXY__"),
+                settings_has_whitelist: !whitelist.is_empty()
+                    && settings_text.contains(&whitelist),
             });
         }
         self.requests.lock().unwrap().push(req.clone());
@@ -246,6 +297,20 @@ fn setup_source(parent: &Path) -> (PathBuf, PathBuf, SeamPlan, u16, u16) {
     let source = parent.join("source");
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("provision.yaml"), MANIFEST_YAML).unwrap();
+    // Media-stack inputs the pre-up artifacts render from (copied into
+    // the run workspace by prepare, like the real clone would carry).
+    std::fs::create_dir_all(source.join("transmission")).unwrap();
+    std::fs::write(
+        source.join("transmission/settings.template.json"),
+        "{\"rpc-whitelist\": \"__LAN_WHITELIST__\", \"proxy_url\": \"__VPN_PROXY__\"}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(source.join("nginx")).unwrap();
+    std::fs::write(
+        source.join("nginx/nginx.conf"),
+        "set $tr_upstream transmission:9091;\n",
+    )
+    .unwrap();
     let media_dir = parent.join("media");
     std::fs::create_dir_all(&media_dir).unwrap();
 
@@ -411,6 +476,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     ctx.argv_runner = Some(Arc::new(SimArgvRunner {
         calls: Arc::clone(&runner_calls),
         fail_render: false,
+        fail_headless: false,
     }));
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
@@ -508,6 +574,27 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     assert_eq!(values["ANIME"], "1");
     assert!(values["WHITELIST"].starts_with("127.0.0.1,::1,172.*"));
     assert!(!values.contains_key("GITHUB_TOKEN"));
+    // Transmission settings + generated nginx conf exist before up, fully
+    // substituted (no placeholders, generated whitelist, vpn upstream).
+    let settings =
+        std::fs::read_to_string(root.join("transmission/config/settings.json")).unwrap();
+    assert!(!settings.contains("__LAN_WHITELIST__"), "settings placeholders remain: {settings}");
+    assert!(!settings.contains("__VPN_PROXY__"), "settings placeholders remain: {settings}");
+    assert!(
+        settings.contains(&values["WHITELIST"]),
+        "settings must carry the derived whitelist: {settings}"
+    );
+    assert!(settings.contains("\"proxy_url\": \"\""), "gluetun netns empties the proxy: {settings}");
+    let generated_nginx =
+        std::fs::read_to_string(root.join("nginx/nginx.generated.conf")).unwrap();
+    assert!(
+        generated_nginx.contains("set $tr_upstream vpn:9091;"),
+        "generated conf must point upstream at vpn: {generated_nginx}"
+    );
+    assert!(
+        !generated_nginx.contains("set $tr_upstream transmission:9091;"),
+        "generated conf must not keep the transmission upstream: {generated_nginx}"
+    );
     {
         let recorded = requests.lock().unwrap();
         assert_eq!(recorded.len(), 2);
@@ -742,6 +829,7 @@ fn simulated_render_failure_never_reaches_up() {
     ctx.argv_runner = Some(Arc::new(SimArgvRunner {
         calls: Arc::new(Mutex::new(Vec::new())),
         fail_render: true,
+        fail_headless: false,
     }));
 
     // ANTES: no rendered events yet.
@@ -837,6 +925,7 @@ fn simulated_custom_vpn_conf_is_copied_without_leaking_content() {
             ctx.argv_runner = Some(Arc::new(SimArgvRunner {
                 calls: Arc::clone(&runner_calls),
                 fail_render: false,
+                fail_headless: false,
             }));
         });
     let outcome = result.unwrap();
@@ -921,7 +1010,7 @@ fn simulated_custom_vpn_conf_is_copied_without_leaking_content() {
 }
 
 #[test]
-fn simulated_existing_warp_conf_is_never_overwritten() {
+fn simulated_divergent_custom_vpn_conf_fails_without_overwriting() {
     let parent = tempfile::tempdir().unwrap();
     let custom_source = parent.path().join("other.conf");
     std::fs::write(&custom_source, "OTHER-CONF\n").unwrap();
@@ -929,8 +1018,9 @@ fn simulated_existing_warp_conf_is_never_overwritten() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let transport = sim_transport_succeeding(Arc::clone(&requests));
 
-    // The scenario helper prepares the workspace inside customize's run
-    // root already; a pre-existing warp.conf is seeded by the closure.
+    // Divergent: the custom source differs from the existing warp.conf —
+    // provision must abort by name, preserve the file, and never reach
+    // compose (mirrors setup.sh's "outro arquivo" refusal).
     let (root, _media_dir, _plan, result) =
         provision_scenario(parent.path(), transport, |ctx, root| {
             std::fs::create_dir_all(root.join("vpn")).unwrap();
@@ -940,12 +1030,41 @@ fn simulated_existing_warp_conf_is_never_overwritten() {
                 custom_source.to_string_lossy().into_owned(),
             );
         });
-    let outcome = result.unwrap();
-    assert_eq!(outcome.code, Some(0));
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("diverge"),
+        "failure must name the divergence: {err}"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("vpn/warp.conf")).unwrap(),
         "ORIGINAL-WARP-CONF\n",
-        "an existing .conf must never be overwritten"
+        "a divergent existing .conf must never be overwritten"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "divergent VPN_CONF must abort before any compose call"
+    );
+    assert!(root.join(".provision-failure.json").exists());
+
+    // Identical content proceeds: seed warp.conf with the custom content
+    // itself and the same scenario succeeds, file untouched.
+    let requests2 = Arc::new(Mutex::new(Vec::new()));
+    let transport2 = sim_transport_succeeding(Arc::clone(&requests2));
+    let (root2, _media_dir2, _plan2, result2) =
+        provision_scenario(parent.path(), transport2, |ctx, root| {
+            std::fs::create_dir_all(root.join("vpn")).unwrap();
+            std::fs::write(root.join("vpn/warp.conf"), "OTHER-CONF\n").unwrap();
+            ctx.env.insert(
+                "VPN_CONF".to_string(),
+                custom_source.to_string_lossy().into_owned(),
+            );
+        });
+    let outcome = result2.unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(root2, root, "same run reuses the same workspace root");
+    assert_eq!(
+        std::fs::read_to_string(root2.join("vpn/warp.conf")).unwrap(),
+        "OTHER-CONF\n"
     );
 }
 
@@ -975,4 +1094,57 @@ fn simulated_missing_custom_vpn_conf_fails_before_up() {
     );
     assert!(!root.join("vpn/warp.conf").exists());
     assert!(root.join(".provision-failure.json").exists());
+}
+
+#[test]
+fn simulated_headless_render_failure_aborts_before_up_with_summary() {
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path().join("base");
+    let (source, media_dir, plan, http_port, alt_port) = setup_source(parent.path());
+    let workspace =
+        RunWorkspace::prepare(&source, &base, RUN_ID, &plan.project_name).unwrap();
+    let root = workspace.host_root.clone();
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport: Arc<dyn ComposeTransport> = Arc::new(SimTransport {
+        requests: Arc::clone(&requests),
+        fail_on_up: false,
+        marker_path: Some(root.join(".provision-synced.json")),
+        marker_seen_at_call: Arc::new(Mutex::new(Vec::new())),
+        up_snapshots: Arc::new(Mutex::new(Vec::new())),
+    });
+    let mut ctx = sim_ctx(
+        workspace,
+        Arc::clone(&transport),
+        None,
+        &plan,
+        &media_dir,
+        http_port,
+        alt_port,
+        None,
+        None,
+    );
+    ctx.argv_runner = Some(Arc::new(SimArgvRunner {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        fail_render: false,
+        fail_headless: true,
+    }));
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("headless"), "failure must name the headless render: {err}");
+    assert!(err.contains("headless boom"), "failure must carry the render error: {err}");
+    // Pre-up failure: zero compose calls, no generated nginx conf, no .env
+    // (artifacts run before the structured env is written), summary saved.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "render failure must abort before config/up"
+    );
+    assert!(!root.join("nginx/nginx.generated.conf").exists());
+    assert!(!root.join(".env").exists());
+    let text = std::fs::read_to_string(root.join(".provision-failure.json"))
+        .expect("headless failure must persist a summary");
+    assert!(text.contains("headless"), "summary must name the step: {text}");
+    assert!(text.contains("provision_stack"), "summary action: {text}");
 }

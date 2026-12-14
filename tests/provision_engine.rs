@@ -101,6 +101,22 @@ impl ArgvRunner for FakeArgvRunner {
             std::fs::write(cwd.join("vpn/warp.conf"), "STUB-WARP-CONF\n")?;
             return Ok(ok("registered\n"));
         }
+        if args.iter().any(|arg| arg.contains("-render-conf.py")) {
+            // Player/lan/headless renders: copy input conf to the output
+            // path (args[1] -> args[2]), stubbing upstream content when
+            // the input does not exist in the fixture root.
+            let out = args.get(2).cloned().unwrap_or_else(|| "nginx/nginx.headless.conf".to_string());
+            let content = args
+                .get(1)
+                .and_then(|rel| std::fs::read_to_string(cwd.join(rel)).ok())
+                .unwrap_or_else(|| "set $tr_upstream transmission:9091;\n".to_string());
+            let out_path = cwd.join(&out);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&out_path, content)?;
+            return Ok(ok("rendered conf\n"));
+        }
         Ok(ok(""))
     }
 }
@@ -110,6 +126,20 @@ fn make_ctx(
     transport: Arc<dyn ComposeTransport>,
     live: Option<nervature::destinations::command::LiveSink>,
 ) -> BuiltinCtx {
+    // Seed the media-stack inputs the pre-up artifacts render from: the
+    // transmission settings template and the base nginx conf.
+    std::fs::create_dir_all(host_root.join("transmission")).unwrap();
+    std::fs::write(
+        host_root.join("transmission/settings.template.json"),
+        "{\"rpc-whitelist\": \"__LAN_WHITELIST__\", \"proxy_url\": \"__VPN_PROXY__\"}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(host_root.join("nginx")).unwrap();
+    std::fs::write(
+        host_root.join("nginx/nginx.conf"),
+        "set $tr_upstream transmission:9091;\n",
+    )
+    .unwrap();
     BuiltinCtx {
         run_id: 42,
         project_name: "media-stack-42".to_string(),
@@ -1512,6 +1542,10 @@ fn plan_is_read_only() {
     // fixture preset in make_ctx is an explicit caller override, so the
     // read-only plan under test clears it like the production seam does.
     ctx.compose_files.clear();
+    let entries_before: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
     let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
     assert_eq!(
         plan.compose_files,
@@ -1522,9 +1556,14 @@ fn plan_is_read_only() {
         plan.compose_files.last().unwrap(),
         &PathBuf::from("docker-compose.nginx-conf.yml")
     );
-    // Planning writes nothing: no .env, no marker, no files at all.
+    // Planning writes nothing: no .env, no marker, and the root listing
+    // is exactly what the fixture seeded before the plan ran.
     assert!(!root.path().join(".env").exists());
-    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    let entries_after: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries_after, entries_before);
 }
 
 #[tokio::test]

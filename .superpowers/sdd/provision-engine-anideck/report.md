@@ -187,3 +187,49 @@ nesta rodada; única verificação executada: `git diff --check`.
 Continua **não verificado**: compilação e execução destes testes —
 comandos pendentes são os mesmos das seções anteriores quando a CPU for
 liberada.
+
+## Fix round 2 (review)
+
+1. Important: bind `transmission/config` (docker-compose.yml:38) ausente no clone limpo — setup cria a pasta e renderiza `settings.json` do template com whitelist/VPN_PROXY substitution.
+2. Critical p/ próximo run: `nginx/nginx.generated.conf` não é rastreado; setup gera pela cadeia §5b (player→lan-domain→headless→netns sed) e o fileset sempre monta esse arquivo.
+3. Partial: `VPN_CONF` customizado divergindo de warp.conf existente deve abortar nomeadamente (setup.sh:1037-1047), nunca ignorar em silêncio.
+
+## Fix round 2 (executor — medido)
+
+- **Settings do Transmission (`ensure_transmission_settings`):** cria
+  `transmission/config/`; ausente, gera `settings.json` de
+  `transmission/settings.template.json` substituindo
+  `__LAN_WHITELIST__` pela whitelist do plano e `__VPN_PROXY__` pelo
+  proxy do perfil (vazio em gluetun/netns como o setup; fora dele,
+  `VPN_PROXY` do ctx ou o default do setup `socks5h://vpn:1080` —
+  fonte documentada no código). Existente é preservado.
+- **Conf do nginx (`ensure_nginx_conf`, cadeia §5b do perfil):** base
+  `nginx/nginx.conf` → player só com `PLAYER=1` → lan-domain só com
+  `LAN_DOMAIN`/`VPN_DOMAIN` não vazios (env `LAN_DOMAIN_SUFFIX=""`
+  explícita, args posicionais como no shell) → headless sempre →
+  netns: reescrita do upstream `transmission:9091`→`vpn:9091` em Rust ao
+  gravar `nginx/nginx.generated.conf` (sem netns, cópia). Todo passo
+  python via `ArgvRunner` (argv, sem shell); saída inexistente ou exit
+  ≠ 0 = erro nomeado **antes** de `config`/`up` (cai no summary do act).
+  Ordem no `provision_pre_up_artifacts`: events → binds → vpn →
+  transmission → nginx, tudo antes do compose.
+- **`VPN_CONF` divergente:** ramo customizado de `ensure_vpn_warp_conf`
+  reestruturado — fonte customizada resolvida primeiro; destino em
+  `vpn/` existente com conteúdo diferente (bytes) aborta nomeadamente
+  sem sobrescrever e sem imprimir conteúdo; idêntico segue preservado;
+  ausente copia com permissão `600` (unix). O teste preexistente que
+  pinava “preserva e segue” no divergente foi substituído pelo contrato
+  novo (divergente falha; idêntico segue).
+- **Testes:** `FakeArgvRunner`/`SimArgvRunner` ganharam renders de conf
+  (cópia input→output, stub quando falta input); `make_ctx` e o
+  `setup_source` da simulação semeiam template + `nginx.conf`; o
+  `UpSnapshot` da simulação agora também captura, no instante do `up`,
+  upstream `vpn:9091` no conf gerado e settings sem placeholders com a
+  whitelist do `.env`. Casos novos na simulação: falha do render
+  headless → erro nomeado + summary, zero compose, sem `.env` nem conf
+  gerado; VPN_CONF divergente → erro nomeado, arquivo preservado, zero
+  compose (e idêntico → sucesso na mesma raiz).
+- **Medido:** `cargo test --test provision_e2e_sim` 7/0 e as cinco
+  suítes focadas juntas **EXIT=0 — 90 passed / 0 failed**
+  (provision_engine 40, provision_spec 19, docker_adapter 12,
+  run_workspace 12, provision_e2e_sim 7). `git diff --check` limpo.

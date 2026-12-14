@@ -1356,23 +1356,12 @@ fn ensure_vpn_warp_conf(
     }
     let run_root = &ctx.workspace.host_root;
     let dest = run_root.join(VPN_CONF_DEFAULT);
-    if dest.is_file() {
-        parts.push(format!(
-            "{} already present; preserving it untouched",
-            VPN_CONF_DEFAULT
-        ));
-        return Ok(());
-    }
-    if dest.exists() {
-        bail!(
-            "{} exists at {} but is not a regular file; refusing to overwrite it",
-            VPN_CONF_DEFAULT,
-            dest.display()
-        );
-    }
-    ensure_dir_0755(&run_root.join("vpn"))?;
     let conf_value = plan.vpn_conf.trim();
     if !is_default_vpn_conf(conf_value) {
+        // Custom VPN_CONF (setup.sh:1037-1047): when the destination file
+        // already exists with different content, abort by name without
+        // overwriting; identical content simply proceeds. Content is
+        // compared as bytes and never printed.
         let source = PathBuf::from(conf_value);
         let source_path = if source.is_absolute() {
             source
@@ -1384,6 +1373,33 @@ fn ensure_vpn_warp_conf(
                 "VPN_CONF={conf_value:?} does not exist (expected an existing WireGuard .conf, absolute or relative to the run root); refusing to start gluetun without a VPN config"
             );
         }
+        if dest.exists() {
+            if !dest.is_file() {
+                bail!(
+                    "{} exists at {} but is not a regular file; refusing to overwrite it",
+                    VPN_CONF_DEFAULT,
+                    dest.display()
+                );
+            }
+            let source_bytes = std::fs::read(&source_path).with_context(|| {
+                format!("reading VPN_CONF source {}", source_path.display())
+            })?;
+            let dest_bytes = std::fs::read(&dest)
+                .with_context(|| format!("reading existing {}", dest.display()))?;
+            if source_bytes == dest_bytes {
+                parts.push(format!(
+                    "{} already identical to the VPN_CONF source; preserving it",
+                    VPN_CONF_DEFAULT
+                ));
+                return Ok(());
+            }
+            bail!(
+                "VPN_CONF source {} diverges from existing {}; refusing to overwrite it (rename the new conf or remove the existing one)",
+                source_path.display(),
+                dest.display()
+            );
+        }
+        ensure_dir_0755(&run_root.join("vpn"))?;
         std::fs::copy(&source_path, &dest).with_context(|| {
             format!(
                 "copying VPN_CONF source {} into {}",
@@ -1402,6 +1418,21 @@ fn ensure_vpn_warp_conf(
         ));
         return Ok(());
     }
+    if dest.is_file() {
+        parts.push(format!(
+            "{} already present; preserving it untouched",
+            VPN_CONF_DEFAULT
+        ));
+        return Ok(());
+    }
+    if dest.exists() {
+        bail!(
+            "{} exists at {} but is not a regular file; refusing to overwrite it",
+            VPN_CONF_DEFAULT,
+            dest.display()
+        );
+    }
+    ensure_dir_0755(&run_root.join("vpn"))?;
     let empty_env: BTreeMap<String, String> = BTreeMap::new();
     let args = vec![
         "scripts/warp-register.py".to_string(),
@@ -1433,10 +1464,180 @@ fn ensure_vpn_warp_conf(
     Ok(())
 }
 
+/// Generate `transmission/config/settings.json` from the template when
+/// absent (setup §6): `__LAN_WHITELIST__` becomes the plan whitelist and
+/// `__VPN_PROXY__` the profile proxy — empty under gluetun/netns (the
+/// setup empties `VPN_PROXY` in that mode because traffic already exits
+/// through the tunnel), otherwise the ctx `VPN_PROXY` or the setup
+/// default `socks5h://vpn:1080`. An existing settings file is preserved.
+fn ensure_transmission_settings(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let config_dir = run_root.join("transmission/config");
+    std::fs::create_dir_all(&config_dir)
+        .with_context(|| format!("creating transmission config dir {}", config_dir.display()))?;
+    let dest = config_dir.join("settings.json");
+    if dest.is_file() {
+        parts.push("transmission settings.json already present; preserving it".to_string());
+        return Ok(());
+    }
+    let template_path = run_root.join("transmission/settings.template.json");
+    let template = std::fs::read_to_string(&template_path).with_context(|| {
+        format!(
+            "reading transmission settings template {}",
+            template_path.display()
+        )
+    })?;
+    let vpn_proxy = if plan.vpn_enabled {
+        String::new()
+    } else {
+        env_value(ctx, &["VPN_PROXY"])
+            .unwrap_or("socks5h://vpn:1080")
+            .to_string()
+    };
+    let rendered = template
+        .replace("__LAN_WHITELIST__", &plan.whitelist)
+        .replace("__VPN_PROXY__", &vpn_proxy);
+    std::fs::write(&dest, rendered)
+        .with_context(|| format!("writing transmission settings {}", dest.display()))?;
+    parts.push(format!("transmission settings generated at {}", dest.display()));
+    Ok(())
+}
+
+fn run_python_render(
+    runner: &dyn ArgvRunner,
+    run_root: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    label: &str,
+) -> Result<()> {
+    let output = runner
+        .run("python3", args, run_root, env)
+        .with_context(|| format!("{label} via python3 {}", args[0]))?;
+    if output.exit_code != 0 {
+        bail!(
+            "{label} via python3 {} failed (exit {}): {}",
+            args[0],
+            output.exit_code,
+            output.stderr.trim()
+        );
+    }
+    if let Some(out) = args.get(2) {
+        let out_path = run_root.join(out);
+        if !out_path.is_file() {
+            bail!(
+                "{label} via python3 {} reported success but {} was not created",
+                args[0],
+                out_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Generate `nginx/nginx.generated.conf` through the setup §5b chain for
+/// the AniDeck/headless profile: base `nginx/nginx.conf`, optional player
+/// render (`PLAYER=1` only), optional LAN-domain render (explicit empty
+/// `LAN_DOMAIN_SUFFIX` env, per rollout contract), headless render
+/// (default_server moves to the anideck block), then the netns upstream
+/// rewrite (`transmission:9091` → `vpn:9091`) in Rust when the VPN is
+/// enabled — a plain copy otherwise. Any python failure is a named error
+/// before any compose call.
+fn ensure_nginx_conf(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    runner: &dyn ArgvRunner,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let empty_env: BTreeMap<String, String> = BTreeMap::new();
+    let mut src_rel = "nginx/nginx.conf".to_string();
+
+    if env_value(ctx, &["PLAYER"]) == Some("1") {
+        let out = "nginx/nginx.player.conf";
+        run_python_render(
+            runner,
+            run_root,
+            &[
+                "scripts/player-render-conf.py".to_string(),
+                src_rel.clone(),
+                out.to_string(),
+            ],
+            &empty_env,
+            "player nginx render",
+        )?;
+        src_rel = out.to_string();
+    }
+
+    let lan_domain = env_value(ctx, &["EVENT_HUB_INPUT_LAN_DOMAIN", "LAN_DOMAIN"]);
+    let vpn_domain = env_value(ctx, &["EVENT_HUB_INPUT_VPN_DOMAIN", "VPN_DOMAIN"]);
+    if lan_domain.is_some() || vpn_domain.is_some() {
+        let out = "nginx/nginx.lan.conf";
+        let mut args = vec![
+            "scripts/lan-domain-render.py".to_string(),
+            src_rel.clone(),
+            out.to_string(),
+        ];
+        if let Some(lan) = lan_domain {
+            args.push(lan.to_string());
+        }
+        if let Some(vpn) = vpn_domain {
+            args.push(vpn.to_string());
+        }
+        let mut env = BTreeMap::new();
+        env.insert("LAN_DOMAIN_SUFFIX".to_string(), String::new());
+        run_python_render(runner, run_root, &args, &env, "lan-domain nginx render")?;
+        src_rel = out.to_string();
+    }
+
+    let out = "nginx/nginx.headless.conf";
+    run_python_render(
+        runner,
+        run_root,
+        &[
+            "scripts/headless-render-conf.py".to_string(),
+            src_rel.clone(),
+            out.to_string(),
+        ],
+        &empty_env,
+        "headless nginx render",
+    )?;
+    src_rel = out.to_string();
+
+    let generated = run_root.join("nginx/nginx.generated.conf");
+    let src_abs = run_root.join(&src_rel);
+    if plan.vpn_enabled {
+        let content = std::fs::read_to_string(&src_abs).with_context(|| {
+            format!("reading rendered nginx conf {}", src_abs.display())
+        })?;
+        let rewritten =
+            content.replace(
+                "set $tr_upstream transmission:9091;",
+                "set $tr_upstream vpn:9091;",
+            );
+        std::fs::write(&generated, rewritten)
+            .with_context(|| format!("writing generated nginx conf {}", generated.display()))?;
+    } else {
+        std::fs::copy(&src_abs, &generated).with_context(|| {
+            format!(
+                "copying rendered nginx conf {} to {}",
+                src_abs.display(),
+                generated.display()
+            )
+        })?;
+    }
+    parts.push(format!("nginx conf generated at {}", generated.display()));
+    Ok(())
+}
+
 /// The pre-`up` artifacts the setup shell generated before bringing the
 /// stack up, now owned by the engine: events render, bind sources, VPN
-/// config — in this order, all before `config --quiet` and `up -d`. Any
-/// failure is a named error before any compose call.
+/// config, transmission settings, nginx conf — in this order, all before
+/// `config --quiet` and `up -d`. Any failure is a named error before any
+/// compose call.
 fn provision_pre_up_artifacts(
     ctx: &BuiltinCtx,
     plan: &AniDeckPlan,
@@ -1450,7 +1651,9 @@ fn provision_pre_up_artifacts(
         .unwrap_or(&default_runner);
     ensure_events_rendered(ctx, runner, parts)?;
     ensure_bind_sources(&ctx.workspace.host_root, parts)?;
-    ensure_vpn_warp_conf(ctx, plan, runner, parts)
+    ensure_vpn_warp_conf(ctx, plan, runner, parts)?;
+    ensure_transmission_settings(ctx, plan, parts)?;
+    ensure_nginx_conf(ctx, plan, runner, parts)
 }
 
 /// Provision act: checkout (preserved when present) → pre-`up` artifacts
