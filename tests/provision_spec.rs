@@ -388,3 +388,136 @@ fn non_per_run_isolation_fails_validation() {
     let err = ProvisionSpec::parse(&yaml).unwrap_err().to_string();
     assert!(err.contains("per-run"), "error must name per-run: {err}");
 }
+
+// ---------------------------------------------------------------------------
+// Per-profile execution data (compose_files / stack_flavor / nginx_base)
+// ---------------------------------------------------------------------------
+
+/// The canonical shape plus the per-profile execution triple the sibling
+/// media-stack manifest declares for the profiles it runs.
+fn manifest_with_execution_data() -> String {
+    let mut yaml = VALID_YAML.to_string();
+    yaml = yaml.replace(
+        "  anideck:\n    media_server: anideck\n    anime: true\n",
+        "  anideck:\n    media_server: anideck\n    anime: true\n    compose_files:\n      - docker-compose.yml\n      - docker-compose.headless.yml\n      - docker-compose.hub.yml\n      - docker-compose.anime.yml\n    stack_flavor: headless\n    nginx_base: nginx/nginx.conf\n",
+    );
+    yaml = yaml.replace(
+        "  plex:\n    media_server: plex\n    anime: false\n    requires_secret: plex_claim\n",
+        "  plex:\n    media_server: plex\n    anime: false\n    requires_secret: plex_claim\n    compose_files:\n      - docker-compose.yml\n      - docker-compose.plex.yml\n    stack_flavor: plex\n    nginx_base: nginx/nginx.conf\n",
+    );
+    yaml = yaml.replace(
+        "  jellyfin:\n    media_server: jellyfin\n    anime: false\n",
+        "  jellyfin:\n    media_server: jellyfin\n    anime: false\n    compose_files:\n      - docker-compose.yml\n      - docker-compose.jellyfin.yml\n    stack_flavor: jellyfin\n    nginx_base: nginx/nginx.conf.jellyfin\n",
+    );
+    yaml
+}
+
+#[test]
+fn profile_execution_fields_parse_in_declared_order() {
+    let spec = ProvisionSpec::parse(&manifest_with_execution_data()).expect("must parse");
+    let plex = &spec.profiles[&Product::Plex];
+    assert_eq!(
+        plex.compose_files,
+        [
+            PathBuf::from("docker-compose.yml"),
+            PathBuf::from("docker-compose.plex.yml"),
+        ],
+        "the base list keeps the manifest order"
+    );
+    assert_eq!(plex.stack_flavor.as_deref(), Some("plex"));
+    assert_eq!(plex.nginx_base.as_deref(), Some("nginx/nginx.conf"));
+    let jellyfin = &spec.profiles[&Product::Jellyfin];
+    assert_eq!(jellyfin.stack_flavor.as_deref(), Some("jellyfin"));
+    assert_eq!(
+        jellyfin.nginx_base.as_deref(),
+        Some("nginx/nginx.conf.jellyfin")
+    );
+    // AniDeck keeps its declared values too (the engine does not override
+    // a declared base).
+    let anideck = &spec.profiles[&Product::Anideck];
+    assert_eq!(anideck.compose_files.len(), 4);
+    assert_eq!(anideck.stack_flavor.as_deref(), Some("headless"));
+
+    // Positive/negative: the canonical manifest without the new fields
+    // still parses, with the fields absent (the engine's fallback case).
+    let legacy = ProvisionSpec::parse(VALID_YAML).unwrap();
+    let plex = &legacy.profiles[&Product::Plex];
+    assert!(plex.compose_files.is_empty());
+    assert_eq!(plex.stack_flavor, None);
+    assert_eq!(plex.nginx_base, None);
+}
+
+#[test]
+fn unknown_profile_execution_field_fails() {
+    let yaml = VALID_YAML.replace(
+        "  plex:\n    media_server: plex\n",
+        "  plex:\n    media_server: plex\n    nginx_bass: nginx/nginx.conf\n",
+    );
+    let err = ProvisionSpec::parse(&yaml).unwrap_err().to_string();
+    assert!(
+        err.contains("nginx_bass"),
+        "a typo in a profile field must be named: {err}"
+    );
+}
+
+#[test]
+fn malformed_profile_execution_paths_fail_validation() {
+    let absolute = manifest_with_execution_data().replace(
+        "      - docker-compose.plex.yml\n",
+        "      - /etc/passwd\n",
+    );
+    let err = ProvisionSpec::parse(&absolute).unwrap_err().to_string();
+    assert!(
+        err.contains("compose_files") && err.contains("relative"),
+        "absolute compose files must be refused: {err}"
+    );
+
+    let traversal = manifest_with_execution_data().replace(
+        "    nginx_base: nginx/nginx.conf.jellyfin\n",
+        "    nginx_base: ../outside.conf\n",
+    );
+    let err = ProvisionSpec::parse(&traversal).unwrap_err().to_string();
+    assert!(
+        err.contains("nginx_base") && err.contains("run root"),
+        "a traversal nginx base must be refused: {err}"
+    );
+
+    let blank_flavor = manifest_with_execution_data().replace(
+        "    stack_flavor: jellyfin\n",
+        "    stack_flavor: '  '\n",
+    );
+    let err = ProvisionSpec::parse(&blank_flavor).unwrap_err().to_string();
+    assert!(
+        err.contains("stack_flavor"),
+        "a blank flavor must be refused: {err}"
+    );
+}
+
+#[test]
+fn pipeline_input_product_wins_over_the_generic_keys_in_resolution() {
+    let spec = ProvisionSpec::parse(VALID_YAML).unwrap();
+    let resolved = resolve_inputs(
+        &spec,
+        &provided(&[
+            ("EVENT_HUB_INPUT_PRODUCT", "plex"),
+            ("PRODUCT", "anideck"),
+            ("product", "anideck"),
+            ("PLEX_CLAIM", "claim"),
+        ]),
+        &cwd(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolved.product,
+        Product::Plex,
+        "the pipeline input form owns the product, matching the engine gate"
+    );
+    assert_eq!(
+        resolved.plex_claim.as_ref().map(|secret| secret.expose()),
+        Some("claim")
+    );
+
+    // Negative: an uppercase PRODUCT alone still resolves (compatibility).
+    let upper = resolve_inputs(&spec, &provided(&[("PRODUCT", "jellyfin")]), &cwd()).unwrap();
+    assert_eq!(upper.product, Product::Jellyfin);
+}

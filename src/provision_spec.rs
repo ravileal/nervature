@@ -4,7 +4,8 @@
 //! The canonical shape is the media-stack `provision.yaml` approved in the
 //! sibling front: inputs with `type` (`text`/`select`/`secret`), optional
 //! `default`, `options` for selects and `when` conditions; profiles with
-//! `media_server`/`anime`/`requires_secret`; `execution` with nested
+//! `media_server`/`anime`/`requires_secret` plus the optional execution
+//! data (`compose_files`/`stack_flavor`/`nginx_base`); `execution` with nested
 //! `ports` preferences and a `teardown` object; builtin actions
 //! `provision_stack`/`sync_stack`/`verify_stack`.
 //!
@@ -202,9 +203,19 @@ impl Default for SpecInputs {
 
 /// Domain profile for one product, in the canonical manifest shape:
 /// which media server it runs (`media_server`), whether the anime stack
-/// comes up (`anime`), and which declared secret input it requires
-/// (`requires_secret`, e.g. `plex_claim` for Plex). Lives in the
-/// media-stack manifest, not in the hub.
+/// comes up (`anime`), which declared secret input it requires
+/// (`requires_secret`, e.g. `plex_claim` for Plex), and the execution
+/// data the engine runs it with. Lives in the media-stack manifest, not
+/// in the hub.
+///
+/// `compose_files` is the ordered base list WITHOUT the vpn/nginx-conf
+/// overlays (the engine appends those by its own rule); `stack_flavor` is
+/// the events-render `--stack` value; `nginx_base` is the base nginx conf
+/// path inside the run root. All three are optional at parse time so a
+/// manifest can carry declarations before they run; the AniDeck profile
+/// falls back to its historical values when they are absent, every other
+/// product must declare them (named "profile incomplete in manifest"
+/// refusal at execution, before any side effect).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -214,6 +225,24 @@ pub struct Profile {
     pub anime: bool,
     #[serde(default)]
     pub requires_secret: Option<String>,
+    #[serde(default)]
+    pub compose_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub stack_flavor: Option<String>,
+    #[serde(default)]
+    pub nginx_base: Option<String>,
+}
+
+/// The execution triple a profile resolves to, plus the anime flag the
+/// engine reads for the checkout and the `--anime` render flag. Resolved
+/// by `provision_engine::resolve_profile_execution` (single owner of the
+/// AniDeck historical fallback and of the incompleteness refusal).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileExecution {
+    pub compose_files: Vec<PathBuf>,
+    pub stack_flavor: String,
+    pub nginx_base: PathBuf,
+    pub anime: bool,
 }
 
 /// One port preference in the canonical manifest shape: the preferred
@@ -408,6 +437,29 @@ impl ProvisionSpec {
                     );
                 }
             }
+            // Execution data is shape-checked here (values come from the
+            // manifest, so a run-root escape or a blank flavor fails
+            // before any effect); completeness is an execution decision.
+            for (index, file) in profile.compose_files.iter().enumerate() {
+                validate_run_relative_path(
+                    file,
+                    &format!("profile {:?} compose_files[{index}]", product.as_str()),
+                )?;
+            }
+            if let Some(flavor) = &profile.stack_flavor {
+                if flavor.trim().is_empty() || flavor != flavor.trim() {
+                    bail!(
+                        "profile {:?} stack_flavor must be a non-empty trimmed value, got {flavor:?}",
+                        product.as_str()
+                    );
+                }
+            }
+            if let Some(base) = &profile.nginx_base {
+                validate_run_relative_path(
+                    Path::new(base),
+                    &format!("profile {:?} nginx_base", product.as_str()),
+                )?;
+            }
         }
 
         // Execution policy: per-run isolation only, sane port preferences
@@ -522,10 +574,33 @@ fn provided_value<'a>(provided: &'a BTreeMap<String, String>, keys: &[&str]) -> 
         .find_map(|key| provided.get(*key).map(String::as_str))
 }
 
+/// A manifest path the engine resolves inside the run root: relative,
+/// with no `.`/`..`/root escape. Absolute paths would let the manifest
+/// point the engine at host files; traversal would leave the run root.
+fn validate_run_relative_path(path: &Path, label: &str) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("{label} must not be empty");
+    }
+    if path.is_absolute() {
+        bail!("{label} must be relative to the run root, got {}", path.display());
+    }
+    for component in path.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            bail!(
+                "{label} must stay inside the run root (no . or .. segments), got {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the minimal user inputs into a pure plan. Keys accept both the
 /// lowercase manifest names (`media_dir`, `product`, `lan_domain`,
 /// `plex_claim`) and the uppercase environment spellings (`MEDIA_DIR`,
-/// `PRODUCT`, `LAN_DOMAIN`, `PLEX_CLAIM`); the lowercase name wins.
+/// `PRODUCT`, `LAN_DOMAIN`, `PLEX_CLAIM`); the lowercase name wins. The
+/// pipeline input-form spelling `EVENT_HUB_INPUT_PRODUCT` wins over both,
+/// mirroring the event payload the stage form carries.
 ///
 /// Defaults: `media_dir` falls back to `cwd`, `product` to the manifest
 /// default (`anideck`), empty `LAN_DOMAIN` disables the domain. The
@@ -550,7 +625,10 @@ pub fn resolve_inputs(
         },
     };
 
-    let product = match provided_value(provided, &["product", "PRODUCT"]) {
+    let product = match provided_value(
+        provided,
+        &["EVENT_HUB_INPUT_PRODUCT", "product", "PRODUCT"],
+    ) {
         Some(value) if !value.trim().is_empty() => Product::parse_name(value)?,
         _ => spec.declared_default_product()?,
     };

@@ -4,22 +4,28 @@
 //!
 //! Section scaffolding runs preflight → plan → act → verify hooks with
 //! `PROGRESS n/total label` lines emitted through the existing live
-//! output sink (`destinations::command::LiveSink`). AniDeck MVP:
-//! `ProvisionStack` checks the AniDeck repo out inside the run root
-//! (typed `git clone` argv, never shell; an existing checkout is never
-//! touched), writes the run `.env` as structured data (ordered map,
-//! atomic tmp+rename, absent optionals omitted — never an unbound
-//! variable), renders `events.json` and guarantees the fileset bind
-//! sources plus the VPN warp config through the injectable argv runner
-//! before any compose call, derives the Transmission whitelist from the default
-//! route without assuming an `ip` binary, and validates the profile
-//! fileset through the compose transport. `SyncStack` writes only inside
-//! the run root (production destinations refused outside the production
-//! environment). `VerifyStack` reads project/ports from the generated
-//! `.env` and probes the ingress endpoints. Plex/Jellyfin validate and
-//! plan but refuse execution with a named "profile not yet migrated"
-//! error. On act/verify failure a [`FailureSummary`] is persisted at
+//! output sink (`destinations::command::LiveSink`). `ProvisionStack`
+//! checks the AniDeck repo out inside the run root for profiles that run
+//! the anime stack (typed `git clone` argv, never shell; an existing
+//! checkout is never touched), writes the run `.env` as structured data
+//! (ordered map, atomic tmp+rename, absent optionals omitted — never an
+//! unbound variable), renders `events.json` and guarantees the fileset
+//! bind sources plus the VPN warp config through the injectable argv
+//! runner before any compose call, derives the Transmission whitelist
+//! from the default route without assuming an `ip` binary, and validates
+//! the profile fileset through the compose transport. `SyncStack` writes
+//! only inside the run root (production destinations refused outside the
+//! production environment). `VerifyStack` reads project/ports from the
+//! generated `.env` and probes the ingress endpoints. On act/verify
+//! failure a [`FailureSummary`] is persisted at
 //! `<run_root>/.provision-failure.json` before the failure propagates.
+//!
+//! Profile data is manifest-owned: the fileset base, the events stack
+//! flavor and the nginx base come from the selected profile, never from a
+//! hardcoded per-product file name. The only historical fallbacks are the
+//! AniDeck ones, applied when the manifest omits them; every other
+//! product must declare all three or execution refuses by name before any
+//! side effect.
 //!
 //! Dispatch: a pipeline stage whose command is exactly a builtin action
 //! name is executed by this engine; a builtin-looking but unknown name
@@ -45,7 +51,8 @@ use crate::docker_adapter::{
 };
 use crate::pipelines::redact_secrets;
 use crate::provision_spec::{
-    is_builtin_action, resolve_inputs, Product, ProvisionSpec, TeardownPolicy, BUILTIN_ACTIONS,
+    is_builtin_action, resolve_inputs, Product, Profile, ProfileExecution, ProvisionSpec,
+    TeardownPolicy, BUILTIN_ACTIONS,
 };
 use crate::run_workspace::{assert_destination_allowed, normalize_lexical, RunWorkspace};
 
@@ -57,7 +64,20 @@ pub const ANIDECK_DIR_NAME: &str = "anideck";
 pub const VPN_CONF_DEFAULT: &str = "vpn/warp.conf";
 /// Shell flavor of the AniDeck (headless) profile, mirroring the setup's
 /// `STACK=headless` chain: the events render is filtered for this stack.
+/// Historical fallback only, used when the AniDeck profile omits
+/// `stack_flavor`; every other profile declares its own.
 pub const EVENTS_SHELL_FLAVOR: &str = "headless";
+/// Historical AniDeck base fileset (overlays excluded), used only when
+/// the AniDeck profile omits `compose_files`.
+pub const ANIDECK_COMPOSE_BASE: [&str; 4] = [
+    "docker-compose.yml",
+    "docker-compose.headless.yml",
+    "docker-compose.hub.yml",
+    "docker-compose.anime.yml",
+];
+/// Historical AniDeck base nginx conf, used only when the AniDeck profile
+/// omits `nginx_base`.
+pub const ANIDECK_NGINX_BASE: &str = "nginx/nginx.conf";
 /// Default executor-bootstrap bind source of the hub overlay
 /// (`${HUB_EXECUTOR_BOOTSTRAP_DIR:-/var/lib/nervature/executor-bootstrap}`,
 /// an absolute host path shared identity host==container). Pre-checked
@@ -208,7 +228,13 @@ pub struct BuiltinCtx {
     /// back to the per-action default scaffolding.
     pub sections: Vec<String>,
     /// Compose files relative to (or under) the workspace host root.
+    /// Non-empty is an explicit caller override of the whole fileset
+    /// (overlays included, as given); empty means "derive it from the
+    /// profile with the engine's overlay rule".
     pub compose_files: Vec<PathBuf>,
+    /// Declared profile selected by the seam for this run (manifest
+    /// data: fileset base, events flavor, nginx base, anime flag).
+    pub profile: Profile,
     pub env: BTreeMap<String, String>,
     /// Host ports another stack already published (via the Docker
     /// daemon); the allocator must skip them on top of local probes.
@@ -538,19 +564,12 @@ fn whitelist_for(ctx: &BuiltinCtx) -> String {
     derive_whitelist(&route_table, lan_ip)
 }
 
-/// The AniDeck compose fileset, mirroring the setup's flavor chain for
-/// the headless AniDeck profile: base is the media-stack compose, the
-/// headless overlay parks plex/jellyfin/sonarr/seerr behind `media`
-/// profile, hub and anime overlays follow, the gluetun VPN overlays join
-/// when the VPN is enabled, and `docker-compose.nginx-conf.yml` is always
-/// the last overlay (the setup appends it unconditionally, last).
-pub fn anideck_compose_files(vpn_enabled: bool) -> Vec<PathBuf> {
-    let mut files = vec![
-        PathBuf::from("docker-compose.yml"),
-        PathBuf::from("docker-compose.headless.yml"),
-        PathBuf::from("docker-compose.hub.yml"),
-        PathBuf::from("docker-compose.anime.yml"),
-    ];
+/// Overlay rule shared by every profile: the declared base list, the two
+/// gluetun VPN overlays when the VPN is enabled, and
+/// `docker-compose.nginx-conf.yml` always last (the setup appends it
+/// unconditionally, last).
+pub fn compose_fileset(base: &[PathBuf], vpn_enabled: bool) -> Vec<PathBuf> {
+    let mut files = base.to_vec();
     if vpn_enabled {
         files.push(PathBuf::from("docker-compose.vpn-gluetun.yml"));
         files.push(PathBuf::from("docker-compose.vpn-netns.yml"));
@@ -559,7 +578,69 @@ pub fn anideck_compose_files(vpn_enabled: bool) -> Vec<PathBuf> {
     files
 }
 
-/// Resolved AniDeck execution plan (pure apart from the whitelist input).
+/// The AniDeck compose fileset, mirroring the setup's flavor chain for
+/// the headless AniDeck profile: base is the media-stack compose, the
+/// headless overlay parks plex/jellyfin/sonarr/seerr behind `media`
+/// profile, hub and anime overlays follow, the gluetun VPN overlays join
+/// when the VPN is enabled, and `docker-compose.nginx-conf.yml` is always
+/// the last overlay.
+pub fn anideck_compose_files(vpn_enabled: bool) -> Vec<PathBuf> {
+    let base: Vec<PathBuf> = ANIDECK_COMPOSE_BASE.iter().map(PathBuf::from).collect();
+    compose_fileset(&base, vpn_enabled)
+}
+
+/// Resolve the execution data of the selected profile. The AniDeck
+/// profile keeps its historical values per absent field; any other
+/// product must declare all three, otherwise execution refuses by name.
+fn resolve_profile_execution(product: Product, profile: &Profile) -> Result<ProfileExecution> {
+    let anideck_fallback = product == Product::Anideck;
+    let compose_files = if !profile.compose_files.is_empty() {
+        profile.compose_files.clone()
+    } else if anideck_fallback {
+        ANIDECK_COMPOSE_BASE.iter().map(PathBuf::from).collect()
+    } else {
+        bail!(
+            "profile incomplete in manifest: {} declares no compose_files",
+            product.as_str()
+        );
+    };
+    let stack_flavor = match profile
+        .stack_flavor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(flavor) => flavor.to_string(),
+        None if anideck_fallback => EVENTS_SHELL_FLAVOR.to_string(),
+        None => bail!(
+            "profile incomplete in manifest: {} declares no stack_flavor",
+            product.as_str()
+        ),
+    };
+    let nginx_base = match profile
+        .nginx_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(base) => PathBuf::from(base),
+        None if anideck_fallback => PathBuf::from(ANIDECK_NGINX_BASE),
+        None => bail!(
+            "profile incomplete in manifest: {} declares no nginx_base",
+            product.as_str()
+        ),
+    };
+    Ok(ProfileExecution {
+        compose_files,
+        stack_flavor,
+        nginx_base,
+        anime: profile.anime,
+    })
+}
+
+/// Resolved execution plan (pure apart from the whitelist input). The
+/// product and its manifest-declared execution data travel here so every
+/// act/verify path reads the same profile decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AniDeckPlan {
     pub project_name: String,
@@ -570,6 +651,22 @@ pub struct AniDeckPlan {
     pub vpn_conf: String,
     pub whitelist: String,
     pub checkout_dir: PathBuf,
+    pub product: Product,
+    pub execution: ProfileExecution,
+}
+
+impl AniDeckPlan {
+    pub fn anime(&self) -> bool {
+        self.execution.anime
+    }
+
+    pub fn stack_flavor(&self) -> &str {
+        &self.execution.stack_flavor
+    }
+
+    pub fn nginx_base(&self) -> &Path {
+        &self.execution.nginx_base
+    }
 }
 
 fn env_value<'a>(ctx: &'a BuiltinCtx, keys: &[&str]) -> Option<&'a str> {
@@ -584,7 +681,8 @@ fn env_value<'a>(ctx: &'a BuiltinCtx, keys: &[&str]) -> Option<&'a str> {
 /// The product this execution targets. Precedence mirrors the pipeline
 /// setup: the pipeline input form `EVENT_HUB_INPUT_PRODUCT` wins over the
 /// direct `PRODUCT` (and over the lowercase manifest spelling); the
-/// canonical manifest default is `anideck`.
+/// canonical manifest default is `anideck`. The seam resolves the same
+/// precedence into [`Profile`], so the declaration and the name agree.
 fn requested_product(ctx: &BuiltinCtx) -> String {
     // The legacy pipeline input name is STACK; it resolves after the
     // canonical PRODUCT keys (which, in EVENT_HUB_INPUT_* form, win).
@@ -603,24 +701,50 @@ fn requested_product(ctx: &BuiltinCtx) -> String {
     .to_ascii_lowercase()
 }
 
-/// Only the AniDeck profile is migrated. Plex/Jellyfin validate and plan
-/// upstream, but execution refuses them here by name, before any side
-/// effect (no checkout, no `.env`, no transport).
-fn ensure_profile_migrated(ctx: &BuiltinCtx) -> Result<()> {
-    match requested_product(ctx).as_str() {
-        "anideck" => Ok(()),
-        "plex" | "jellyfin" => bail!(
-            "profile not yet migrated: {} (only anideck runs in the engine)",
-            requested_product(ctx)
-        ),
-        other => bail!("unknown product {other:?} (expected anideck, plex or jellyfin)"),
+/// Resolve the execution data of this context's profile. Single entry
+/// used by every builtin action: the product name must be known and its
+/// declared triple complete (the AniDeck historical fallback included).
+/// Called before any side effect, so an incomplete profile never creates
+/// a workspace, writes a file or reaches a transport.
+fn execution_profile(ctx: &BuiltinCtx) -> Result<ProfileExecution> {
+    let product = Product::parse_name(&requested_product(ctx))?;
+    resolve_profile_execution(product, &ctx.profile)
+}
+
+/// VPN choice from the env, shared by the plan and the pre-`down` paths.
+fn resolve_vpn_enabled(ctx: &BuiltinCtx) -> Result<bool> {
+    let vpn_setting = env_value(ctx, &["VPN"])
+        .unwrap_or("gluetun")
+        .to_ascii_lowercase();
+    match vpn_setting.as_str() {
+        "gluetun" => Ok(true),
+        "none" => Ok(false),
+        other => bail!("VPN must be gluetun or none (got {other:?})"),
     }
 }
 
-/// Build the AniDeck plan from the context. Ports come from the seam's
+/// Single owner of the effective fileset: an explicit caller override is
+/// the full list as given; otherwise the resolved profile base plus the
+/// engine's overlay rule (vpn overlays when enabled, nginx-conf last).
+/// Provision, verify, sync and teardown all resolve through here, so the
+/// AniDeck historical fallback applies to every action instead of only to
+/// the plan.
+fn resolved_compose_files(ctx: &BuiltinCtx, vpn_enabled: bool) -> Result<Vec<PathBuf>> {
+    if !ctx.compose_files.is_empty() {
+        return Ok(ctx.compose_files.clone());
+    }
+    let execution = execution_profile(ctx)?;
+    Ok(compose_fileset(&execution.compose_files, vpn_enabled))
+}
+
+/// Build the plan from the context. Ports come from the seam's
 /// allocation when present; zero ports are allocated here against the
-/// canonical preferences (80 / 32560, next-free via the allocator).
+/// canonical preferences (80 / 32560, next-free via the allocator). The
+/// profile execution data is resolved before anything else, so an
+/// incomplete profile refuses before any side effect.
 pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> {
+    let execution = execution_profile(ctx)?;
+    let product = Product::parse_name(&requested_product(ctx))?;
     // Ports another stack already published (per the Docker daemon) are
     // taken from the start, on top of the local bind probes.
     let mut allocator = PortAllocator::with_taken(ctx.published_ports.clone());
@@ -639,23 +763,14 @@ pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> 
         allocator.allocate(32560)?
     };
 
-    let vpn_setting = env_value(ctx, &["VPN"])
-        .unwrap_or("gluetun")
-        .to_ascii_lowercase();
-    let vpn_enabled = match vpn_setting.as_str() {
-        "gluetun" => true,
-        "none" => false,
-        other => bail!("VPN must be gluetun or none (got {other:?})"),
-    };
+    let vpn_enabled = resolve_vpn_enabled(ctx)?;
     let vpn_conf = env_value(ctx, &["VPN_CONF"])
         .unwrap_or(VPN_CONF_DEFAULT)
         .to_string();
 
-    let compose_files = if ctx.compose_files.is_empty() {
-        anideck_compose_files(vpn_enabled)
-    } else {
-        ctx.compose_files.clone()
-    };
+    // Filled by the same resolver verify/sync/teardown use, so the plan can
+    // never diverge from the fileset the later stages operate on.
+    let compose_files = resolved_compose_files(ctx, vpn_enabled)?;
 
     Ok(AniDeckPlan {
         project_name: ctx.project_name.clone(),
@@ -666,17 +781,17 @@ pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> 
         vpn_conf,
         whitelist,
         checkout_dir: ctx.workspace.host_root.join(ANIDECK_DIR_NAME),
+        product,
+        execution,
     })
 }
 
-/// Build the structured `.env` values for an AniDeck run. Optional values
-/// are omitted when absent (never written unbound); secrets are never
-/// inserted. Keys are returned in a `BTreeMap`, so rendering is ordered.
+/// Build the structured `.env` values for a run. Optional values are
+/// omitted when absent (never written unbound). The anime block is only
+/// written for profiles that run the anime stack; the Plex claim token is
+/// written as `PLEX_TOKEN` only for the Plex profile. Keys are returned
+/// in a `BTreeMap`, so rendering is ordered.
 pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMap<String, String>> {
-    let import_mode = env_value(ctx, &["ANIME_IMPORT_MODE"]).unwrap_or("copy");
-    if !matches!(import_mode, "copy" | "hardlink" | "auto") {
-        bail!("ANIME_IMPORT_MODE must be copy, hardlink or auto (got {import_mode:?})");
-    }
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut insert = |key: &str, value: String| {
         values.insert(key.to_string(), value);
@@ -710,32 +825,55 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
             }),
     );
     insert("WHITELIST", plan.whitelist.clone());
-    insert("ANIME", "1".to_string());
-    insert(
-        "ANIME_IMAGE",
-        env_value(ctx, &["ANIME_IMAGE"])
-            .unwrap_or("anideck-api:local")
-            .to_string(),
-    );
-    insert(
-        "ANIME_DIR",
-        plan.checkout_dir.to_string_lossy().into_owned(),
-    );
-    insert(
-        "ANIME_REPO",
-        env_value(ctx, &["ANIME_REPO"])
-            .unwrap_or(ANIDECK_REPO_DEFAULT)
-            .to_string(),
-    );
-    insert(
-        "ANIME_DATA",
-        env_value(ctx, &["ANIME_DATA"])
-            .unwrap_or("./anime-data")
-            .to_string(),
-    );
-    insert("ANIME_IMPORT_MODE", import_mode.to_string());
-    if let Some(indexers) = env_value(ctx, &["ANIME_INDEXERS"]) {
-        insert("ANIME_INDEXERS", indexers.to_string());
+    // The anime block is the AniDeck profile contract: it must not be
+    // written for plex/jellyfin (their filesets carry no anime stack, and
+    // ANIME=1 would stage services that do not exist there).
+    if plan.anime() {
+        let import_mode = env_value(ctx, &["ANIME_IMPORT_MODE"]).unwrap_or("copy");
+        if !matches!(import_mode, "copy" | "hardlink" | "auto") {
+            bail!("ANIME_IMPORT_MODE must be copy, hardlink or auto (got {import_mode:?})");
+        }
+        insert("ANIME", "1".to_string());
+        insert(
+            "ANIME_IMAGE",
+            env_value(ctx, &["ANIME_IMAGE"])
+                .unwrap_or("anideck-api:local")
+                .to_string(),
+        );
+        insert(
+            "ANIME_DIR",
+            plan.checkout_dir.to_string_lossy().into_owned(),
+        );
+        insert(
+            "ANIME_REPO",
+            env_value(ctx, &["ANIME_REPO"])
+                .unwrap_or(ANIDECK_REPO_DEFAULT)
+                .to_string(),
+        );
+        insert(
+            "ANIME_DATA",
+            env_value(ctx, &["ANIME_DATA"])
+                .unwrap_or("./anime-data")
+                .to_string(),
+        );
+        insert("ANIME_IMPORT_MODE", import_mode.to_string());
+        if let Some(indexers) = env_value(ctx, &["ANIME_INDEXERS"]) {
+            insert("ANIME_INDEXERS", indexers.to_string());
+        }
+    }
+    // The Plex claim token lands only in the run `.env` (compose reads it
+    // from the project directory); no plan, output, summary, argv or
+    // compose process env carries it. The execution adds its value to the
+    // redactions, so a stray echo is masked too.
+    if plan.product == Product::Plex {
+        // The seam carries declared inputs as EVENT_HUB_INPUT_*; the bare
+        // spellings stay accepted for direct callers.
+        let claim = env_value(
+            ctx,
+            &["EVENT_HUB_INPUT_PLEX_CLAIM", "PLEX_CLAIM", "plex_claim"],
+        )
+        .ok_or_else(|| anyhow!("plex_claim is required when product is plex"))?;
+        insert("PLEX_TOKEN", claim.to_string());
     }
     insert(
         "COMPOSE_FILE",
@@ -1036,7 +1174,11 @@ fn sync_act(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<Option<ActionOu
                 .collect::<Vec<_>>()
         })
         .filter(|files| !files.is_empty())
-        .unwrap_or_else(|| ctx.compose_files.clone());
+        .map(Ok)
+        .unwrap_or_else(|| {
+            let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
+            resolved_compose_files(ctx, vpn_enabled)
+        })?;
     let req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
         project_name: ctx.project_name.clone(),
@@ -1136,6 +1278,20 @@ fn is_secret_env_key(key: &str) -> bool {
     ) || key.contains("TOKEN")
         || key.contains("SECRET")
         || key.contains("PASSWORD")
+        // Declared inputs travel as EVENT_HUB_INPUT_*; the Plex claim keeps
+        // its name there and must never ride a compose process env.
+        || key.contains("PLEX_CLAIM")
+}
+
+/// The generated values stripped of every secret-looking key: compose
+/// reads the run `.env` from the project directory for interpolation, so a
+/// token never needs to travel in the sibling's process env either.
+fn compose_env_values(values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    values
+        .iter()
+        .filter(|(key, _)| !is_secret_env_key(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// Env handed to a compose invocation: the generated `.env` values when
@@ -1222,21 +1378,24 @@ fn write_empty_json(path: &Path) -> Result<()> {
 }
 
 /// The `_events_extra` flags of the setup shell (`setup.sh:833-855`),
-/// mirrored for the AniDeck profile: `PTBR_SUBS=1` adds the translator
-/// subscriber, the ANIME=1 block (always on for this profile — the
-/// generated `.env` writes `ANIME=1`) adds `--with anideck --anime
-/// --without sonarr`, and `DEPLOY_AUTO=1` adds the deploy pipeline block.
-fn events_render_extra_args(ctx: &BuiltinCtx) -> Vec<String> {
+/// driven by the selected profile: `PTBR_SUBS=1` adds the translator
+/// subscriber, a profile that runs the anime stack adds `--with anideck
+/// --anime --without sonarr`, and `DEPLOY_AUTO=1` adds the deploy
+/// pipeline block. The `--stack` flavor itself is the profile's declared
+/// `stack_flavor`, appended by the caller.
+fn events_render_extra_args(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Vec<String> {
     let mut extra: Vec<String> = Vec::new();
     if env_value(ctx, &["PTBR_SUBS"]) == Some("1") {
         extra.push("--with".to_string());
         extra.push("translator".to_string());
     }
-    extra.push("--with".to_string());
-    extra.push("anideck".to_string());
-    extra.push("--anime".to_string());
-    extra.push("--without".to_string());
-    extra.push("sonarr".to_string());
+    if plan.anime() {
+        extra.push("--with".to_string());
+        extra.push("anideck".to_string());
+        extra.push("--anime".to_string());
+        extra.push("--without".to_string());
+        extra.push("sonarr".to_string());
+    }
     if env_value(ctx, &["DEPLOY_AUTO"]) == Some("1") {
         let flavors = env_value(ctx, &["PIPELINE_FLAVORS"])
             .unwrap_or("anideck,media-stack,event-hub")
@@ -1250,12 +1409,14 @@ fn events_render_extra_args(ctx: &BuiltinCtx) -> Vec<String> {
 
 /// Render `./events.json` through the typed argv runner, mirroring
 /// `setup.sh:856` (`python3 scripts/events-render.py scripts/events.json
-/// ./events.json --stack <flavor> <extra>`). `python3` availability is
-/// pre-checked by name; a stale empty `events.json` directory from a
+/// ./events.json --stack <flavor> <extra>`). The flavor comes from the
+/// selected profile, never from a fixed constant. `python3` availability
+/// is pre-checked by name; a stale empty `events.json` directory from a
 /// previous failed run is removed first (the script cannot write over a
 /// directory — the daemon-created-directory failure of runs 21/22).
 fn ensure_events_rendered(
     ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
     runner: &dyn ArgvRunner,
     parts: &mut Vec<String>,
 ) -> Result<()> {
@@ -1294,9 +1455,9 @@ fn ensure_events_rendered(
         "scripts/events.json".to_string(),
         "./events.json".to_string(),
         "--stack".to_string(),
-        EVENTS_SHELL_FLAVOR.to_string(),
+        plan.stack_flavor().to_string(),
     ];
-    args.extend(events_render_extra_args(ctx));
+    args.extend(events_render_extra_args(ctx, plan));
     let output = runner
         .run("python3", &args, run_root, &empty_env)
         .with_context(|| {
@@ -1304,7 +1465,8 @@ fn ensure_events_rendered(
         })?;
     if output.exit_code != 0 {
         bail!(
-            "rendering events.json via python3 scripts/events-render.py --stack {EVENTS_SHELL_FLAVOR} failed (exit {}): {}",
+            "rendering events.json via python3 scripts/events-render.py --stack {} failed (exit {}): {}",
+            plan.stack_flavor(),
             output.exit_code,
             output.stderr.trim()
         );
@@ -1316,7 +1478,8 @@ fn ensure_events_rendered(
         );
     }
     parts.push(format!(
-        "events.json rendered (stack {EVENTS_SHELL_FLAVOR}) at {}",
+        "events.json rendered (stack {}) at {}",
+        plan.stack_flavor(),
         events_path.display()
     ));
     Ok(())
@@ -1766,14 +1929,14 @@ fn run_python_render(
     Ok(())
 }
 
-/// Generate `nginx/nginx.generated.conf` through the setup §5b chain for
-/// the AniDeck/headless profile: base `nginx/nginx.conf`, optional player
-/// render (`PLAYER=1` only), optional LAN-domain render (explicit empty
-/// `LAN_DOMAIN_SUFFIX` env, per rollout contract), headless render
-/// (default_server moves to the anideck block), then the netns upstream
-/// rewrite (`transmission:9091` → `vpn:9091`) in Rust when the VPN is
-/// enabled — a plain copy otherwise. Any python failure is a named error
-/// before any compose call.
+/// Generate `nginx/nginx.generated.conf` through the setup §5b chain:
+/// the profile's declared base, optional player render (`PLAYER=1` only),
+/// optional LAN-domain render (explicit empty `LAN_DOMAIN_SUFFIX` env, per
+/// rollout contract), headless render only when the profile declares the
+/// `headless` stack flavor (default_server moves to the anideck block),
+/// then the netns upstream rewrite (`transmission:9091` → `vpn:9091`) in
+/// Rust when the VPN is enabled — a plain copy otherwise. Any python
+/// failure is a named error before any compose call.
 fn ensure_nginx_conf(
     ctx: &BuiltinCtx,
     plan: &AniDeckPlan,
@@ -1782,7 +1945,7 @@ fn ensure_nginx_conf(
 ) -> Result<()> {
     let run_root = &ctx.workspace.host_root;
     let empty_env: BTreeMap<String, String> = BTreeMap::new();
-    let mut src_rel = "nginx/nginx.conf".to_string();
+    let mut src_rel = plan.nginx_base().to_string_lossy().into_owned();
 
     if env_value(ctx, &["PLAYER"]) == Some("1") {
         let out = "nginx/nginx.player.conf";
@@ -1821,19 +1984,21 @@ fn ensure_nginx_conf(
         src_rel = out.to_string();
     }
 
-    let out = "nginx/nginx.headless.conf";
-    run_python_render(
-        runner,
-        run_root,
-        &[
-            "scripts/headless-render-conf.py".to_string(),
-            src_rel.clone(),
-            out.to_string(),
-        ],
-        &empty_env,
-        "headless nginx render",
-    )?;
-    src_rel = out.to_string();
+    if plan.stack_flavor() == EVENTS_SHELL_FLAVOR {
+        let out = "nginx/nginx.headless.conf";
+        run_python_render(
+            runner,
+            run_root,
+            &[
+                "scripts/headless-render-conf.py".to_string(),
+                src_rel.clone(),
+                out.to_string(),
+            ],
+            &empty_env,
+            "headless nginx render",
+        )?;
+        src_rel = out.to_string();
+    }
 
     let generated = run_root.join("nginx/nginx.generated.conf");
     let src_abs = run_root.join(&src_rel);
@@ -1878,29 +2043,37 @@ fn provision_pre_up_artifacts(
         .as_deref()
         .map(|runner| runner as &dyn ArgvRunner)
         .unwrap_or(&default_runner);
-    ensure_events_rendered(ctx, runner, parts)?;
+    ensure_events_rendered(ctx, plan, runner, parts)?;
     ensure_bind_sources(ctx, values, parts)?;
     ensure_vpn_warp_conf(ctx, plan, runner, parts)?;
     ensure_transmission_settings(ctx, plan, parts)?;
     ensure_nginx_conf(ctx, plan, runner, parts)
 }
 
-/// Provision act: checkout (preserved when present) → pre-`up` artifacts
-/// (events render, bind sources, VPN config) → structured `.env` →
-/// compose config validation of the profile fileset → `up -d`.
+/// Provision act: checkout (anime profiles only, preserved when present)
+/// → pre-`up` artifacts (events render, bind sources, VPN config) →
+/// structured `.env` → compose config validation of the profile fileset
+/// → `up -d`.
 fn provision_act(
     ctx: &BuiltinCtx,
     plan: &AniDeckPlan,
     parts: &mut Vec<String>,
 ) -> Result<Option<ActionOutcome>> {
-    let repo = env_value(ctx, &["ANIME_REPO"])
-        .unwrap_or(ANIDECK_REPO_DEFAULT)
-        .to_string();
-    let credential_env = git_credential_env(ctx, &repo);
-    let default_cloner = GitAniDeckCloner;
-    let cloner: &dyn AniDeckCloner = ctx.cloner.as_deref().unwrap_or(&default_cloner);
-    let checkout = checkout_anideck(cloner, &ctx.workspace.host_root, &repo, &credential_env)?;
-    parts.push(format!("anideck checkout ready at {}", checkout.display()));
+    if plan.anime() {
+        let repo = env_value(ctx, &["ANIME_REPO"])
+            .unwrap_or(ANIDECK_REPO_DEFAULT)
+            .to_string();
+        let credential_env = git_credential_env(ctx, &repo);
+        let default_cloner = GitAniDeckCloner;
+        let cloner: &dyn AniDeckCloner = ctx.cloner.as_deref().unwrap_or(&default_cloner);
+        let checkout = checkout_anideck(cloner, &ctx.workspace.host_root, &repo, &credential_env)?;
+        parts.push(format!("anideck checkout ready at {}", checkout.display()));
+    } else {
+        parts.push(format!(
+            "{} profile runs without an anideck checkout",
+            plan.product.as_str()
+        ));
+    }
 
     // Effective env values first (bind sources resolve from them), then
     // the pre-up artifacts — the setup shell generated these before `up`;
@@ -1924,7 +2097,7 @@ fn provision_act(
         project_name: ctx.project_name.clone(),
         files: plan.compose_files.clone(),
         args: vec!["config".to_string(), "--quiet".to_string()],
-        env: values.clone(),
+        env: compose_env_values(&values),
     };
     if let Some(outcome) = run_act(
         BuiltinAction::ProvisionStack,
@@ -1970,13 +2143,18 @@ pub fn teardown_should_run(
 }
 
 fn run_teardown(ctx: &BuiltinCtx, action: BuiltinAction, result: &mut Result<ActionOutcome>) {
-    let vpn_enabled = env_value(ctx, &["VPN"])
-        .map(|value| !value.eq_ignore_ascii_case("none"))
-        .unwrap_or(true);
-    let files = if ctx.compose_files.is_empty() {
-        anideck_compose_files(vpn_enabled)
-    } else {
-        ctx.compose_files.clone()
+    // Teardown still attempts `down` on an unparsable VPN value: it is the
+    // cleanup path, never a place to block a teardown. The profile itself
+    // was already validated by `execute_builtin` for every action.
+    let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
+    let files = match resolved_compose_files(ctx, vpn_enabled) {
+        Ok(files) => files,
+        Err(err) => {
+            // Unreachable after the entry validation; log instead of
+            // masking the primary result with a second failure.
+            tracing::warn!(project = %ctx.project_name, "teardown skipped: {err}");
+            return;
+        }
     };
     let req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
@@ -2016,6 +2194,11 @@ fn run_teardown(ctx: &BuiltinCtx, action: BuiltinAction, result: &mut Result<Act
 /// Teardown failures are recorded in the outcome output (success path) or
 /// logged (error path) — they never mask the primary result.
 pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
+    // Resolve and validate the profile of every builtin action here, before
+    // any side effect and before any teardown decision: verify/sync/down of
+    // a half-declared profile must refuse by name without touching the
+    // workspace, the transport or the manifest teardown.
+    execution_profile(ctx)?;
     let mut result = execute_builtin_inner(action, ctx);
     let succeeded = matches!(&result, Ok(outcome) if outcome.code == Some(0));
     if teardown_should_run(ctx.teardown.as_ref(), action, succeeded) {
@@ -2025,25 +2208,30 @@ pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Action
 }
 
 fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
-    // The git token, when present, joins the local redactions so no
-    // output, summary or error from this execution can leak it.
+    // The clone credential and the Plex claim token join the local
+    // redactions, so no output, summary, plan or error from this execution
+    // can leak them even if a child echoes the value back.
     let mut owned_ctx;
-    let token = ctx
-        .env
-        .get("GITHUB_TOKEN")
+    let secrets: Vec<String> = [
+        "GITHUB_TOKEN",
+        "EVENT_HUB_INPUT_PLEX_CLAIM",
+        "PLEX_CLAIM",
+        "plex_claim",
+    ]
+        .iter()
+        .filter_map(|key| ctx.env.get(*key))
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let ctx = match &token {
-        Some(token) => {
-            owned_ctx = ctx.clone();
-            owned_ctx.redactions.push(token.clone());
-            &owned_ctx
-        }
-        None => ctx,
+        .map(str::to_string)
+        .collect();
+    let ctx = if secrets.is_empty() {
+        ctx
+    } else {
+        owned_ctx = ctx.clone();
+        owned_ctx.redactions.extend(secrets);
+        &owned_ctx
     };
 
-    ensure_profile_migrated(ctx)?;
     if action == BuiltinAction::SyncStack {
         ensure_sync_destination(ctx)?;
     }
@@ -2100,10 +2288,11 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
                         }
                     },
                     BuiltinAction::VerifyStack => {
+                        let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
                         let req = ComposeRequest {
                             workspace_host: ctx.workspace.host_root.clone(),
                             project_name: ctx.project_name.clone(),
-                            files: ctx.compose_files.clone(),
+                            files: resolved_compose_files(ctx, vpn_enabled)?,
                             args: vec!["config".to_string(), "--quiet".to_string()],
                             env: compose_request_env(ctx),
                         };
@@ -2136,10 +2325,11 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         // Caller-provided sections without an `act` label still run the
         // transport hook once, under the last section's name.
         let section = sections.last().map(String::as_str).unwrap_or("act");
+        let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
         let req = ComposeRequest {
             workspace_host: ctx.workspace.host_root.clone(),
             project_name: ctx.project_name.clone(),
-            files: ctx.compose_files.clone(),
+            files: resolved_compose_files(ctx, vpn_enabled)?,
             args: vec!["config".to_string(), "--quiet".to_string()],
             env: compose_request_env(ctx),
         };
@@ -2230,6 +2420,10 @@ pub struct SeamPlan {
     pub media_dir: PathBuf,
     pub product: Product,
     pub lan_domain: Option<String>,
+    /// Declared profile of `product`: the fileset base, events flavor,
+    /// nginx base and anime flag travel from the manifest to the engine
+    /// here, resolved by [`resolve_profile_execution`] at plan time.
+    pub profile: Profile,
 }
 
 pub fn resolve_seam_plan(
@@ -2249,11 +2443,29 @@ pub fn resolve_seam_plan(
         )
     });
     if !has_product_key {
-        if let Some(stack) = provided.get("STACK").or_else(|| provided.get("stack")) {
+        if let Some(stack) = provided
+            .get("EVENT_HUB_INPUT_STACK")
+            .or_else(|| provided.get("STACK"))
+            .or_else(|| provided.get("stack"))
+        {
             provided.insert("product".to_string(), stack.clone());
         }
     }
     let resolved = resolve_inputs(spec, &provided, cwd)?;
+    let profile = spec
+        .profiles
+        .get(&resolved.product)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!(
+                "no profile declared for product {:?}",
+                resolved.product.as_str()
+            )
+        })?;
+    // Fail closed at the seam, before the caller prepares a run workspace:
+    // an incomplete profile must not create a workspace or reach a
+    // transport for ANY builtin action (provision, sync, verify).
+    resolve_profile_execution(resolved.product, &profile)?;
     let environment = environment_name.and_then(|name| spec.environments.get(name));
     Ok(SeamPlan {
         project_name: crate::run_workspace::project_name_for(environment, run_id),
@@ -2263,6 +2475,7 @@ pub fn resolve_seam_plan(
         media_dir: resolved.media_dir,
         product: resolved.product,
         lan_domain: resolved.lan_domain,
+        profile,
     })
 }
 

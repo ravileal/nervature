@@ -15,6 +15,7 @@ use nervature::provision_engine::{
     builtin_action_for_command, execute_builtin, execute_for_command, redact_tail,
     remove_created_bind_segments, ArgvOutput, ArgvRunner, BuiltinAction, BuiltinCtx,
 };
+use nervature::provision_spec::Profile;
 use nervature::run_workspace::RunWorkspace;
 
 #[derive(Clone)]
@@ -163,7 +164,17 @@ fn make_ctx(
             "act".to_string(),
             "verify".to_string(),
         ],
-        compose_files: vec![PathBuf::from("docker-compose.yml")],
+        // Empty: the fileset is derived from the profile (the production
+        // seam passes empty too); a test that exercises the explicit
+        // caller override sets it itself.
+        compose_files: Vec::new(),
+        // AniDeck-shaped declaration: anime profile, engine historical
+        // fileset/flavor/nginx defaults (the new fields stay absent).
+        profile: Profile {
+            media_server: Some("anideck".to_string()),
+            anime: true,
+            ..Profile::default()
+        },
         env: BTreeMap::from([(
             "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
             bootstrap_env,
@@ -728,7 +739,187 @@ fn missing_optional_vars_do_not_break_env_generation() {
 }
 
 #[test]
-fn plex_execution_is_refused_by_name_before_side_effects() {
+fn plan_verify_and_teardown_share_one_fileset_resolver() {
+    let anideck_legacy = Profile {
+        media_server: Some("anideck".to_string()),
+        anime: true,
+        ..Profile::default()
+    };
+    let compose = |names: &[&str]| -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    };
+    // (label, profile, product, caller override, expected fileset)
+    let scenarios: Vec<(&str, Profile, Option<&str>, Vec<PathBuf>, Vec<PathBuf>)> = vec![
+        // Declared plex list the manifest carries, plus the engine's
+        // overlays: vpn (default gluetun) and nginx-conf last.
+        (
+            "manifest list",
+            plex_profile(),
+            Some("plex"),
+            Vec::new(),
+            compose(&[
+                "docker-compose.yml",
+                "docker-compose.hub.yml",
+                "docker-compose.vpn-gluetun.yml",
+                "docker-compose.vpn-netns.yml",
+                "docker-compose.nginx-conf.yml",
+            ]),
+        ),
+        // Legacy AniDeck: no compose_files, the full historical fallback.
+        (
+            "legacy anideck",
+            anideck_legacy.clone(),
+            None,
+            Vec::new(),
+            nervature::provision_engine::anideck_compose_files(true),
+        ),
+        // Explicit caller override: taken as given, no overlay appended.
+        (
+            "explicit override",
+            anideck_legacy,
+            None,
+            compose(&["docker-compose.yml", "docker-compose.custom.yml"]),
+            compose(&["docker-compose.yml", "docker-compose.custom.yml"]),
+        ),
+    ];
+
+    for (label, profile, product, override_files, expected) in scenarios {
+        let root = tempfile::tempdir().unwrap();
+        // verify reads project/ports from the generated .env.
+        let mut values = BTreeMap::new();
+        values.insert(
+            "COMPOSE_PROJECT_NAME".to_string(),
+            "media-stack-42".to_string(),
+        );
+        values.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+        values.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+        write_run_env(root.path(), &values).unwrap();
+
+        let build = |transport: Arc<dyn ComposeTransport>| {
+            let mut ctx = make_ctx(root.path().to_path_buf(), transport, None);
+            ctx.profile = profile.clone();
+            if let Some(product) = product {
+                ctx.env.insert("PRODUCT".to_string(), product.to_string());
+            }
+            ctx.compose_files = override_files.clone();
+            ctx.stack_inspector = Some(Arc::new(FakeInspector {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                running: true,
+            }));
+            ctx.teardown = Some(TeardownPolicy {
+                enabled: true,
+                scope: Some("per-run".to_string()),
+            });
+            ctx
+        };
+
+        let planned = nervature::provision_engine::plan_anideck(
+            &build(capturing_fake().0 as Arc<dyn ComposeTransport>),
+            nervature::provision_engine::WHITELIST_FALLBACK.to_string(),
+        )
+        .unwrap()
+        .compose_files;
+        assert_eq!(
+            planned, expected,
+            "{label}: the plan must carry the expected fileset, in order"
+        );
+
+        let (fake, requests) = capturing_fake();
+        let outcome = execute_builtin(
+            BuiltinAction::VerifyStack,
+            &build(fake as Arc<dyn ComposeTransport>),
+        )
+        .unwrap();
+        assert_eq!(outcome.code, Some(0));
+        let recorded = requests.lock().unwrap();
+        let captured_args: Vec<Vec<String>> =
+            recorded.iter().map(|request| request.args.clone()).collect();
+        assert_eq!(
+            captured_args,
+            [
+                vec!["config".to_string(), "--quiet".to_string()],
+                vec!["down".to_string(), "--remove-orphans".to_string()],
+            ],
+            "{label}: verify config then teardown down, exact argv"
+        );
+        for (request, expected_argv) in recorded.iter().zip(["config", "down"]) {
+            assert_eq!(
+                request.files, expected,
+                "{label}: {expected_argv} must use the expected fileset"
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_profile_fails_every_builtin_action_before_effects() {
+    // One incomplete non-anideck profile must refuse ALL actions by name,
+    // before any workspace artifact or transport call — including a
+    // teardown policy that would otherwise fire `down` on the failure path.
+    for action in [
+        BuiltinAction::ProvisionStack,
+        BuiltinAction::SyncStack,
+        BuiltinAction::VerifyStack,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (fake, requests) = capturing_fake();
+        let mut ctx = make_ctx(
+            root.path().to_path_buf(),
+            fake as Arc<dyn ComposeTransport>,
+            None,
+        );
+        ctx.env.insert("PRODUCT".to_string(), "plex".to_string());
+        ctx.profile = Profile::default();
+        ctx.teardown = Some(TeardownPolicy {
+            enabled: true,
+            scope: Some("containers_only".to_string()),
+        });
+
+        let err = execute_builtin(action, &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("profile incomplete in manifest"),
+            "{action:?} must name the refusal: {err}"
+        );
+        assert!(err.contains("plex"), "{action:?}: {err}");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "{action:?} must not reach the transport (no config, no up, no down)"
+        );
+        // No run artifact of any kind: no env, no summary, no events, no
+        // checkout — the refusal precedes every effect.
+        assert!(!root.path().join(".env").exists(), "{action:?}");
+        assert!(
+            !root.path().join(".provision-failure.json").exists(),
+            "{action:?} must not persist a summary for a pre-effect refusal"
+        );
+        assert!(!root.path().join("events.json").exists(), "{action:?}");
+        assert!(!root.path().join("anideck").exists(), "{action:?}");
+    }
+}
+
+#[test]
+fn unknown_product_is_refused_by_name_before_side_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert("PRODUCT".to_string(), "emby".to_string());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown product"), "must name the refusal: {err}");
+    assert!(err.contains("emby"), "must name the product: {err}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(!root.path().join(".env").exists());
+}
+
+#[test]
+fn incomplete_plex_profile_is_refused_before_side_effects() {
     let root = tempfile::tempdir().unwrap();
     let fake = succeed_transport();
     let mut ctx = make_ctx(
@@ -737,19 +928,41 @@ fn plex_execution_is_refused_by_name_before_side_effects() {
         None,
     );
     ctx.env.insert("PRODUCT".to_string(), "plex".to_string());
+    // The AniDeck declaration carries no plex execution data: plex has no
+    // historical fallback, so the run must refuse by name.
+    ctx.profile = Profile::default();
 
     let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("profile not yet migrated"),
+        err.contains("profile incomplete in manifest"),
         "must name the refusal: {err}"
     );
     assert!(err.contains("plex"), "must name the profile: {err}");
+    assert!(
+        err.contains("compose_files"),
+        "must name the missing field: {err}"
+    );
     // Negative: nothing was started — no env, no checkout, no transport.
     assert!(!root.path().join(".env").exists());
     assert!(!root.path().join("anideck").exists());
     assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+/// Complete Plex declaration: the three fields the engine runs it with.
+fn plex_profile() -> Profile {
+    Profile {
+        media_server: Some("plex".to_string()),
+        anime: false,
+        requires_secret: Some("plex_claim".to_string()),
+        compose_files: vec![
+            PathBuf::from("docker-compose.yml"),
+            PathBuf::from("docker-compose.hub.yml"),
+        ],
+        stack_flavor: Some("plex".to_string()),
+        nginx_base: Some("nginx/nginx.plex.conf".to_string()),
+    }
 }
 
 #[test]
@@ -1012,7 +1225,8 @@ fn anideck_fileset_ends_with_nginx_conf_overlay() {
 #[test]
 fn pipeline_input_product_wins_over_generic_product() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
+    std::fs::create_dir_all(root.path().join("nginx")).unwrap();
+    std::fs::write(root.path().join("nginx/nginx.plex.conf"), "plex-base-conf\n").unwrap();
     let fake = succeed_transport();
     let mut ctx = make_ctx(
         root.path().to_path_buf(),
@@ -1020,37 +1234,351 @@ fn pipeline_input_product_wins_over_generic_product() {
         None,
     );
     // Both set: the pipeline input (plex) must win over the generic env.
+    ctx.profile = plex_profile();
     ctx.env.insert("PRODUCT".to_string(), "anideck".to_string());
     ctx.env
         .insert("EVENT_HUB_INPUT_PRODUCT".to_string(), "plex".to_string());
-    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
-        .unwrap_err()
-        .to_string();
+    ctx.env
+        .insert("PLEX_CLAIM".to_string(), "claim-input-wins".to_string());
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    {
+        let recorded = fake.requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].args, ["config", "--quiet"]);
+        assert_eq!(
+            recorded[0].files,
+            [
+                PathBuf::from("docker-compose.yml"),
+                PathBuf::from("docker-compose.hub.yml"),
+                PathBuf::from("docker-compose.vpn-gluetun.yml"),
+                PathBuf::from("docker-compose.vpn-netns.yml"),
+                PathBuf::from("docker-compose.nginx-conf.yml"),
+            ],
+            "the plex declaration drives the fileset"
+        );
+    }
     assert!(
-        err.contains("profile not yet migrated"),
-        "input must win: {err}"
+        !root.path().join("anideck").exists(),
+        "the plex profile won: no anideck checkout"
     );
-    assert!(fake.requests.lock().unwrap().is_empty());
 
-    // Inverse: input anideck wins over a generic plex and execution runs.
+    // Inverse: input anideck wins over a generic plex and the anideck
+    // profile runs (checkout + historical headless fileset).
     let fake2 = succeed_transport();
     let mut ctx2 = make_ctx(
         root.path().to_path_buf(),
         fake2.clone() as Arc<dyn ComposeTransport>,
         None,
     );
+    seed_checkout(root.path());
     ctx2.env.insert("PRODUCT".to_string(), "plex".to_string());
     ctx2.env
         .insert("EVENT_HUB_INPUT_PRODUCT".to_string(), "anideck".to_string());
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
     assert_eq!(outcome.code, Some(0));
-    // Success is config + up: two transport calls, neither carrying a
-    // generic-PRODUCT override (precedence already proven by the refusal
-    // above and by execution running at all here).
     let recorded = fake2.requests.lock().unwrap();
     assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[0].args, ["config", "--quiet"]);
     assert_eq!(recorded[1].args, ["up", "-d"]);
+    assert!(recorded[0]
+        .files
+        .contains(&PathBuf::from("docker-compose.headless.yml")));
+}
+
+
+/// Cloner that fails the test if the engine ever tries to check the
+/// AniDeck repository out for a profile that does not run the anime stack.
+struct PanicCloner;
+
+impl AniDeckCloner for PanicCloner {
+    fn clone(
+        &self,
+        _repo: &str,
+        _dest: &std::path::Path,
+        _credential_env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        panic!("plex/jellyfin profiles must not clone the anideck checkout");
+    }
+}
+
+fn jellyfin_profile() -> Profile {
+    Profile {
+        media_server: Some("jellyfin".to_string()),
+        anime: false,
+        requires_secret: None,
+        compose_files: vec![
+            PathBuf::from("docker-compose.jellyfin.yml"),
+            PathBuf::from("docker-compose.hub.yml"),
+        ],
+        stack_flavor: Some("jellyfin".to_string()),
+        nginx_base: Some("nginx/nginx.conf.jellyfin".to_string()),
+    }
+}
+
+fn argv_calls(
+    ctx: &mut BuiltinCtx,
+) -> Arc<Mutex<Vec<(String, Vec<String>)>>> {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.argv_runner = Some(Arc::new(FakeArgvRunner {
+        calls: Arc::clone(&calls),
+        fail_render: false,
+    }));
+    calls
+}
+
+/// Every regular file under the run root that carries `needle`.
+fn files_carrying(root: &Path, needle: &str) -> Vec<PathBuf> {
+    fn walk(dir: &Path, needle: &str, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(&path, needle, found);
+            } else if entry.file_type().unwrap().is_file()
+                && std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .contains(needle)
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, needle, &mut found);
+    found
+}
+
+#[test]
+fn plex_profile_runs_without_checkout_and_keeps_the_claim_in_the_run_env() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("nginx")).unwrap();
+    std::fs::write(root.path().join("nginx/nginx.plex.conf"), "plex-base-conf\n").unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile = plex_profile();
+    ctx.cloner = Some(Arc::new(PanicCloner));
+    let calls = argv_calls(&mut ctx);
+    ctx.env.insert("PRODUCT".to_string(), "plex".to_string());
+    ctx.env
+        .insert("PLEX_CLAIM".to_string(), "claim-plex-secret-42".to_string());
+    // The seam spelling also stays out of every compose env.
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_PLEX_CLAIM".to_string(),
+        "claim-plex-secret-42".to_string(),
+    );
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(!outcome.output.contains("claim-plex-secret-42"));
+
+    // No checkout and no staging: the plex profile never clones AniDeck.
+    assert!(!root.path().join("anideck").exists());
+    assert!(!root.path().join("anideck.cloning").exists());
+
+    // Events render: the profile flavor, and no anime block.
+    {
+        let recorded = calls.lock().unwrap();
+        let render = recorded
+            .iter()
+            .find(|(_, args)| args.iter().any(|arg| arg.contains("events-render.py")))
+            .expect("events render must run");
+        let stack_index = render
+            .1
+            .iter()
+            .position(|arg| arg == "--stack")
+            .expect("--stack must be present");
+        assert_eq!(render.1[stack_index + 1], "plex");
+        for forbidden in ["--anime", "--without", "anideck"] {
+            assert!(
+                !render.1.iter().any(|arg| arg == forbidden),
+                "plex render argv must not carry {forbidden}: {:?}",
+                render.1
+            );
+        }
+        assert!(
+            !recorded
+                .iter()
+                .any(|(_, args)| args.iter().any(|arg| arg.contains("headless-render-conf.py"))),
+            "plex must not run the headless nginx render"
+        );
+    }
+
+    // The generated nginx conf is the manifest base, byte for byte.
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("nginx/nginx.generated.conf")).unwrap(),
+        "plex-base-conf\n"
+    );
+    assert!(!root.path().join("nginx/nginx.headless.conf").exists());
+
+    // Exact fileset: declared base, vpn overlays (VPN defaults to
+    // gluetun), nginx-conf last.
+    {
+        let recorded = fake.requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].files,
+            [
+                PathBuf::from("docker-compose.yml"),
+                PathBuf::from("docker-compose.hub.yml"),
+                PathBuf::from("docker-compose.vpn-gluetun.yml"),
+                PathBuf::from("docker-compose.vpn-netns.yml"),
+                PathBuf::from("docker-compose.nginx-conf.yml"),
+            ]
+        );
+        for req in recorded.iter() {
+            assert!(
+                !req.env.keys().any(|key| key.contains("PLEX_CLAIM")),
+                "the claim key reached the compose process env"
+            );
+            assert!(
+                !req.env.values().any(|value| value.contains("claim-plex-secret-42")),
+                "the claim must not travel in the compose process env"
+            );
+            assert!(!req.args.iter().any(|arg| arg.contains("claim-plex-secret-42")));
+        }
+    }
+
+    // The claim lives in the run `.env` as PLEX_TOKEN and nowhere else.
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(values["PLEX_TOKEN"], "claim-plex-secret-42");
+    assert!(!values.contains_key("ANIME"), "plex writes no anime block");
+    assert!(!values.contains_key("ANIME_DATA"));
+    let carriers = files_carrying(root.path(), "claim-plex-secret-42");
+    assert_eq!(
+        carriers,
+        [root.path().join(".env")],
+        "the run .env must be the only file carrying the claim"
+    );
+    assert!(!root.path().join(".provision-failure.json").exists());
+}
+
+#[test]
+fn jellyfin_profile_uses_its_own_flavor_fileset_and_nginx_base() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("nginx")).unwrap();
+    std::fs::write(
+        root.path().join("nginx/nginx.conf.jellyfin"),
+        "jellyfin-base-conf\n",
+    )
+    .unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile = jellyfin_profile();
+    ctx.cloner = Some(Arc::new(PanicCloner));
+    let calls = argv_calls(&mut ctx);
+    ctx.env.insert("PRODUCT".to_string(), "jellyfin".to_string());
+    ctx.env.insert("VPN".to_string(), "none".to_string());
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(!root.path().join("anideck").exists());
+
+    {
+        let recorded = calls.lock().unwrap();
+        let render = recorded
+            .iter()
+            .find(|(_, args)| args.iter().any(|arg| arg.contains("events-render.py")))
+            .expect("events render must run");
+        let stack_index = render
+            .1
+            .iter()
+            .position(|arg| arg == "--stack")
+            .unwrap();
+        assert_eq!(render.1[stack_index + 1], "jellyfin");
+        assert!(!render.1.iter().any(|arg| arg == "--anime"));
+    }
+    {
+        let recorded = fake.requests.lock().unwrap();
+        assert_eq!(
+            recorded[0].files,
+            [
+                PathBuf::from("docker-compose.jellyfin.yml"),
+                PathBuf::from("docker-compose.hub.yml"),
+                PathBuf::from("docker-compose.nginx-conf.yml"),
+            ],
+            "VPN=none keeps the vpn overlays out and nginx-conf last"
+        );
+        assert!(
+            !recorded[0]
+                .files
+                .contains(&PathBuf::from("docker-compose.yml")),
+            "the jellyfin base replaces the default compose file"
+        );
+        assert!(
+            !recorded[0]
+                .files
+                .contains(&PathBuf::from("docker-compose.headless.yml")),
+            "jellyfin never carries the headless overlay"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("nginx/nginx.generated.conf")).unwrap(),
+        "jellyfin-base-conf\n"
+    );
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert!(!values.contains_key("PLEX_TOKEN"));
+    assert!(!values.contains_key("ANIME"));
+}
+
+#[test]
+fn anideck_declared_fileset_wins_over_the_historical_default() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile = Profile {
+        media_server: Some("anideck".to_string()),
+        anime: true,
+        compose_files: vec![
+            PathBuf::from("docker-compose.yml"),
+            PathBuf::from("docker-compose.custom.yml"),
+        ],
+        stack_flavor: Some("custom-flavor".to_string()),
+        nginx_base: Some("nginx/nginx.conf".to_string()),
+        ..Profile::default()
+    };
+    let calls = argv_calls(&mut ctx);
+    ctx.env.insert("VPN".to_string(), "none".to_string());
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(root.path().join("anideck/.git").exists());
+    {
+        let recorded = fake.requests.lock().unwrap();
+        assert_eq!(
+            recorded[0].files,
+            [
+                PathBuf::from("docker-compose.yml"),
+                PathBuf::from("docker-compose.custom.yml"),
+                PathBuf::from("docker-compose.nginx-conf.yml"),
+            ],
+            "a declared base replaces the historical chain, overlays still appended"
+        );
+    }
+    {
+        let recorded = calls.lock().unwrap();
+        let render = recorded
+            .iter()
+            .find(|(_, args)| args.iter().any(|arg| arg.contains("events-render.py")))
+            .unwrap();
+        let stack_index = render.1.iter().position(|arg| arg == "--stack").unwrap();
+        assert_eq!(render.1[stack_index + 1], "custom-flavor");
+        // anime: true keeps the anideck render block.
+        assert!(render.1.iter().any(|arg| arg == "--anime"));
+    }
 }
 
 struct FailingCloner;
@@ -1369,27 +1897,55 @@ fn stage_action_field_wins_and_unknown_action_errors() {
 }
 
 #[test]
-fn stack_input_reaches_profile_gate_and_media_dir_reaches_env() {
-    // STACK=plex (legacy input name, as the seam receives it) must hit the
-    // same named refusal as PRODUCT=plex — the gate sees pipeline inputs.
+fn stack_input_reaches_the_profile_and_media_dir_reaches_env() {
+    // STACK=plex (legacy input name, as the seam receives it) must reach
+    // the profile decision: the plex declaration drives the fileset.
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
+    std::fs::create_dir_all(root.path().join("nginx")).unwrap();
+    std::fs::write(
+        root.path().join("nginx/nginx.plex.conf"),
+        "plex-base-conf\n",
+    )
+    .unwrap();
     let fake = succeed_transport();
     let mut ctx = make_ctx(
         root.path().to_path_buf(),
         fake.clone() as Arc<dyn ComposeTransport>,
         None,
     );
+    ctx.profile = plex_profile();
     ctx.env
         .insert("EVENT_HUB_INPUT_STACK".to_string(), "plex".to_string());
-    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
-        .unwrap_err()
-        .to_string();
+    ctx.env
+        .insert("PLEX_CLAIM".to_string(), "claim-from-stack-input".to_string());
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    {
+        let recorded = fake.requests.lock().unwrap();
+        assert_eq!(recorded[0].files[0], PathBuf::from("docker-compose.yml"));
+        assert_eq!(
+            recorded[0].files,
+            [
+                PathBuf::from("docker-compose.yml"),
+                PathBuf::from("docker-compose.hub.yml"),
+                PathBuf::from("docker-compose.vpn-gluetun.yml"),
+                PathBuf::from("docker-compose.vpn-netns.yml"),
+                PathBuf::from("docker-compose.nginx-conf.yml"),
+            ],
+            "the plex declaration drives the fileset"
+        );
+        assert_eq!(
+            recorded[0].files.last(),
+            Some(&PathBuf::from("docker-compose.nginx-conf.yml"))
+        );
+    }
     assert!(
-        err.contains("profile not yet migrated"),
-        "STACK must reach the gate: {err}"
+        !root.path().join("anideck").exists(),
+        "plex runs without an anideck checkout"
     );
-    assert!(fake.requests.lock().unwrap().is_empty());
+    let generated =
+        std::fs::read_to_string(root.path().join("nginx/nginx.generated.conf")).unwrap();
+    assert_eq!(generated, "plex-base-conf\n");
 
     // MEDIA_DIR resolved from the pipeline input is written to the .env,
     // with DOWNLOAD_DIR derived from it.
@@ -1443,6 +1999,11 @@ profiles:
     media_server: plex
     anime: false
     requires_secret: plex_claim
+    compose_files:
+      - docker-compose.yml
+      - docker-compose.hub.yml
+    stack_flavor: plex
+    nginx_base: nginx/nginx.conf
 execution:
   isolation: per-run
   project_name: media-stack-{run_id}
@@ -1520,6 +2081,51 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
 }
 
 #[test]
+fn seam_plan_refuses_an_incomplete_profile_before_any_workspace() {
+    // Same manifest with the plex execution triple stripped: the seam must
+    // reject it before the caller prepares a run workspace (load_seam_plan
+    // runs before RunWorkspace::prepare), so no directory is ever created.
+    let incomplete = SEAM_SPEC_YAML.replace(
+        "    compose_files:\n      - docker-compose.yml\n      - docker-compose.hub.yml\n    stack_flavor: plex\n    nginx_base: nginx/nginx.conf\n",
+        "",
+    );
+    assert!(
+        !incomplete.contains("docker-compose.hub.yml"),
+        "fixture must drop the plex triple"
+    );
+    let spec = ProvisionSpec::parse(&incomplete).unwrap();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("product".to_string(), "plex".to_string());
+    inputs.insert("PLEX_CLAIM".to_string(), "claim".to_string());
+    let err = resolve_seam_plan(&spec, None, 11, &inputs, std::path::Path::new("/workdir"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("profile incomplete in manifest"),
+        "seam must name the refusal: {err}"
+    );
+    assert!(err.contains("plex"), "seam must name the product: {err}");
+    assert!(
+        err.contains("compose_files"),
+        "seam must name the missing field: {err}"
+    );
+
+    // Negative: the same manifest resolves fine for anideck (historical
+    // fallback), so the refusal is profile-specific, not manifest-wide.
+    let mut anideck_inputs = BTreeMap::new();
+    anideck_inputs.insert("product".to_string(), "anideck".to_string());
+    let planned = resolve_seam_plan(
+        &spec,
+        None,
+        12,
+        &anideck_inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    assert_eq!(planned.product, Product::Anideck);
+}
+
+#[test]
 fn git_credential_is_scoped_to_the_expected_host() {
     let env = build_git_credential_env("https://github.com/ravileal/AniDeck.git", Some("tok-1"));
     assert_eq!(
@@ -1553,9 +2159,8 @@ fn plan_is_read_only() {
         fake as Arc<dyn ComposeTransport>,
         None,
     );
-    // Plan with the default (profile-derived) fileset: the generic
-    // fixture preset in make_ctx is an explicit caller override, so the
-    // read-only plan under test clears it like the production seam does.
+    // Plan with the profile-derived fileset (the fixture leaves the
+    // override empty, like the production seam).
     ctx.compose_files.clear();
     let entries_before: Vec<_> = std::fs::read_dir(root.path())
         .unwrap()
@@ -1731,6 +2336,50 @@ fn green_verify_triggers_teardown_down() {
             vec!["config".to_string(), "--quiet".to_string()],
             vec!["down".to_string(), "--remove-orphans".to_string()],
         ]
+    );
+    // The legacy AniDeck profile (manifest without compose_files) resolves
+    // the FULL historical fileset on verify and on teardown — never only
+    // the overlays appended by the engine.
+    let expected = nervature::provision_engine::anideck_compose_files(true);
+    for request in recorded.iter() {
+        assert_eq!(
+            request.files, expected,
+            "legacy anideck {:?} must use the full historical fileset",
+            request.args
+        );
+        assert_eq!(
+            request.files.first().unwrap(),
+            &PathBuf::from("docker-compose.yml")
+        );
+    }
+}
+
+#[test]
+fn legacy_anideck_sync_uses_the_full_historical_fileset() {
+    let root = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+    // No COMPOSE_FILE: the sync fallback must resolve the profile fileset.
+    write_run_env(root.path(), &values).unwrap();
+    let (fake, requests) = capturing_fake();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].files,
+        nervature::provision_engine::anideck_compose_files(true),
+        "sync without COMPOSE_FILE must use the full historical fileset"
     );
 }
 
