@@ -1,0 +1,346 @@
+//! Task 3 contract: port allocation matrix and the sibling compose spec
+//! built from a typed request. No Docker daemon is contacted: transport
+//! behavior is pinned through a recording fake and the pure spec builder.
+//! Written in the no-compile round — executed only after the operator
+//! releases CPU (see `.superpowers/sdd/provision-engine-runtime/report.md`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use nervature::docker_adapter::{
+    build_sibling_config, collect_host_ports, container_publishes_port, host_port_free,
+    ComposeOutput, ComposeRequest, ComposeTransport, DockerComposeTransport, PortAllocator,
+    DOCKER_SOCKET,
+};
+
+/// A definitely-free ephemeral port (probe-verified before use).
+fn free_port() -> u16 {
+    for _ in 0..64 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        if host_port_free(port) {
+            return port;
+        }
+    }
+    panic!("could not find a free port to test with");
+}
+
+#[test]
+fn allocate_returns_preferred_when_free() {
+    let preferred = free_port();
+    let mut allocator = PortAllocator::new();
+    assert_eq!(allocator.allocate(preferred).unwrap(), preferred);
+    // Negative: the allocation is remembered as taken.
+    assert!(allocator.taken.contains(&preferred));
+}
+
+#[test]
+fn allocate_skips_taken_preferred_to_next_free() {
+    let preferred = free_port();
+    // Ensure the next port up is also free before demanding it.
+    let preferred = if host_port_free(preferred + 1) {
+        preferred
+    } else {
+        free_port()
+    };
+    let mut allocator = PortAllocator::with_taken(BTreeSet::from([preferred]));
+    assert_eq!(allocator.allocate(preferred).unwrap(), preferred + 1);
+}
+
+#[test]
+fn two_allocations_are_never_equal() {
+    let preferred = free_port();
+    let mut allocator = PortAllocator::new();
+    let first = allocator.allocate(preferred).unwrap();
+    let second = allocator.allocate(preferred).unwrap();
+    assert_ne!(first, second);
+    // http/alt pattern: distinct preferences stay distinct too.
+    let third = allocator.allocate(preferred + 2).unwrap();
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+}
+
+#[test]
+fn allocate_errors_on_exhaustion_and_zero() {
+    // Everything from 65534 up is taken/out of range: no next-free exists.
+    let mut allocator = PortAllocator::with_taken(BTreeSet::from([65534u16]));
+    let err = allocator.allocate(65534).unwrap_err().to_string();
+    assert!(
+        err.contains("65534"),
+        "error must name the search start: {err}"
+    );
+
+    let mut allocator = PortAllocator::new();
+    assert!(allocator.allocate(0).is_err());
+}
+
+#[test]
+fn host_port_free_detects_bound_and_free_ports() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let occupied = listener.local_addr().unwrap().port();
+    // DURANTE: while bound, the probe reports not-free (negative).
+    assert!(!host_port_free(occupied));
+    drop(listener);
+    // DEPOIS: once released, the same port probes free (positive).
+    assert!(host_port_free(occupied));
+}
+
+/// Recording fake behind the trait seam.
+struct RecordingTransport {
+    requests: Arc<Mutex<Vec<ComposeRequest>>>,
+    output: ComposeOutput,
+}
+
+impl ComposeTransport for RecordingTransport {
+    fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        self.requests.lock().unwrap().push(req.clone());
+        Ok(self.output.clone())
+    }
+}
+
+fn request(workspace_host: PathBuf) -> ComposeRequest {
+    let mut env = BTreeMap::new();
+    env.insert("EXAMPLE".to_string(), "1".to_string());
+    ComposeRequest {
+        workspace_host,
+        project_name: "media-stack-7".to_string(),
+        files: vec![PathBuf::from("docker-compose.yml")],
+        args: vec!["config".to_string(), "--quiet".to_string()],
+        env,
+    }
+}
+
+#[test]
+fn fake_transport_records_typed_request_without_shell() {
+    let workspace = PathBuf::from("/tmp/base/runs/media-stack-7");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport = RecordingTransport {
+        requests: Arc::clone(&requests),
+        output: ComposeOutput {
+            exit_code: 0,
+            stdout: "ok".to_string(),
+            stderr: String::new(),
+        },
+    };
+    let output = transport.run_compose(&request(workspace.clone())).unwrap();
+    assert_eq!(output.exit_code, 0);
+
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let req = &recorded[0];
+    // The request carries only host paths and argv pieces — no shell.
+    assert_eq!(req.workspace_host, workspace);
+    assert!(req.workspace_host.is_absolute());
+    assert!(!req.workspace_host.starts_with("/work"));
+    assert!(!req.args.iter().any(|arg| arg == "sh" || arg == "-c"));
+    assert_eq!(req.project_name, "media-stack-7");
+
+    // The sibling spec built from the captured request identity-binds the
+    // run root (source == target == host root) with the host root as
+    // working directory — never a divergent `/work` target, so relative
+    // compose binds resolve to host paths in the daemon.
+    let config = build_sibling_config(req, Path::new(DOCKER_SOCKET)).expect("valid capture");
+    let workspace_str = workspace.to_str().unwrap();
+    assert_eq!(config.working_dir.as_deref(), Some(workspace_str));
+    let mounts = config
+        .host_config
+        .expect("host config")
+        .mounts
+        .expect("mounts");
+    assert!(mounts.iter().any(|mount| {
+        mount.source.as_deref() == Some(workspace_str)
+            && mount.target.as_deref() == Some(workspace_str)
+    }));
+    assert!(!mounts.iter().any(|mount| {
+        mount.target.as_deref() == Some("/work")
+            && mount.source.as_deref() != mount.target.as_deref()
+    }));
+}
+
+#[test]
+fn sibling_spec_binds_only_host_paths_and_runs_argv() {
+    let workspace = PathBuf::from("/tmp/base/runs/media-stack-7");
+    let config = build_sibling_config(&request(workspace.clone()), Path::new(DOCKER_SOCKET))
+        .expect("valid request must build a sibling spec");
+
+    assert_eq!(config.image.as_deref(), Some("docker:27-cli"));
+    let workspace_str = workspace.to_str().unwrap();
+    // Identity form: the sibling sees the run root at the same absolute
+    // path as the host, and that is its working directory.
+    assert_eq!(config.working_dir.as_deref(), Some(workspace_str));
+
+    // cmd is pure argv: docker compose with project/files translated to
+    // the same absolute paths, resolved against the host root.
+    let cmd = config.cmd.clone().expect("cmd argv");
+    assert_eq!(cmd[0], "docker");
+    assert_eq!(cmd[1], "compose");
+    let project_dir = cmd
+        .iter()
+        .position(|arg| arg == "--project-directory")
+        .map(|pos| cmd[pos + 1].as_str());
+    assert_eq!(project_dir, Some(workspace_str));
+    assert!(cmd.iter().any(|arg| arg == "-p"));
+    assert!(cmd.iter().any(|arg| arg == "media-stack-7"));
+    assert!(cmd
+        .iter()
+        .any(|arg| arg == &format!("{workspace_str}/docker-compose.yml")));
+    assert!(!cmd
+        .iter()
+        .any(|arg| arg == "/work" || arg.starts_with("/work/")));
+    assert!(cmd.iter().any(|arg| arg == "config"));
+    // Negative: no shell anywhere in argv.
+    assert!(!cmd
+        .iter()
+        .any(|arg| arg == "sh" || arg == "-c" || arg.contains("&&")));
+
+    // Mounts: workspace host path identity-bound (source == target ==
+    // host root), socket -> socket. No mount source is a container path
+    // and no bind targets `/work` with a divergent source.
+    let host = config.host_config.expect("host config");
+    let mounts = host.mounts.expect("mounts");
+    assert_eq!(mounts.len(), 2);
+    let sources: Vec<&str> = mounts
+        .iter()
+        .filter_map(|mount| mount.source.as_deref())
+        .collect();
+    assert!(sources.contains(&workspace_str));
+    assert!(sources.contains(&DOCKER_SOCKET));
+    for mount in &mounts {
+        let source = mount.source.as_deref().unwrap_or("");
+        assert!(
+            !source.starts_with("/work"),
+            "bind source must be a host path, never /work: {source}"
+        );
+        assert_eq!(mount.typ, Some(bollard::models::MountTypeEnum::BIND));
+        assert!(
+            !(mount.target.as_deref() == Some("/work")
+                && mount.source.as_deref() != mount.target.as_deref()),
+            "no bind may target /work with a divergent source"
+        );
+    }
+    let workspace_mount = mounts
+        .iter()
+        .find(|mount| mount.source.as_deref() == Some(workspace_str))
+        .expect("workspace bind mount");
+    assert_eq!(workspace_mount.target.as_deref(), Some(workspace_str));
+    let targets: Vec<&str> = mounts
+        .iter()
+        .filter_map(|mount| mount.target.as_deref())
+        .collect();
+    assert!(targets.contains(&workspace_str));
+    assert!(!targets.contains(&"/work"));
+    assert!(targets.contains(&DOCKER_SOCKET));
+
+    // Env travels as container env strings, not argv.
+    let env = config.env.clone().expect("env strings");
+    assert!(env.iter().any(|entry| entry == "EXAMPLE=1"));
+}
+
+#[test]
+fn sibling_builder_rejects_container_paths_before_docker() {
+    // Workspace itself given as a container path: rejected by translation.
+    let container_request = request(PathBuf::from("/work/run"));
+    assert!(build_sibling_config(&container_request, Path::new(DOCKER_SOCKET)).is_err());
+    let transport = DockerComposeTransport::with_default_socket();
+    assert!(transport.run_compose(&container_request).is_err());
+
+    // Compose file given as a container path: rejected too.
+    let mut bad_file = request(PathBuf::from("/tmp/base/runs/media-stack-7"));
+    bad_file.files = vec![PathBuf::from("/work/docker-compose.yml")];
+    assert!(build_sibling_config(&bad_file, Path::new(DOCKER_SOCKET)).is_err());
+    assert!(transport.run_compose(&bad_file).is_err());
+}
+
+#[test]
+fn allocate_skips_docker_published_ports() {
+    let preferred = free_port();
+    let preferred = if host_port_free(preferred + 1) {
+        preferred
+    } else {
+        free_port()
+    };
+    let mut allocator = PortAllocator::new();
+    // The daemon says another stack already published our preference (and
+    // the next one): allocation must skip both even though the local
+    // probe in this namespace would call them free.
+    let published = BTreeSet::from([preferred, preferred + 1]);
+    assert_eq!(
+        allocator
+            .allocate_with_published(preferred, &published)
+            .unwrap(),
+        preferred + 2
+    );
+    assert!(allocator.taken.contains(&(preferred + 2)));
+}
+
+#[test]
+fn collect_host_ports_parses_bindings() {
+    let collected = collect_host_ports([
+        Some("8080"),
+        None,
+        Some("not-a-port"),
+        Some(" 32560 "),
+        Some("8080"),
+    ]);
+    assert_eq!(collected, BTreeSet::from([8080, 32560]));
+}
+
+#[test]
+fn container_publishes_port_matches_project_running_and_port() {
+    let names = vec!["/media-stack-7-nginx-1".to_string()];
+    // Positive: right project, running, published port matches.
+    assert!(container_publishes_port(
+        &names,
+        "media-stack-7",
+        true,
+        &[8080],
+        8080
+    ));
+    // Negative: wrong port, stopped container, other project, no names.
+    assert!(!container_publishes_port(
+        &names,
+        "media-stack-7",
+        true,
+        &[8080],
+        9090
+    ));
+    assert!(!container_publishes_port(
+        &names,
+        "media-stack-7",
+        false,
+        &[8080],
+        8080
+    ));
+    assert!(!container_publishes_port(
+        &names,
+        "anime2",
+        true,
+        &[8080],
+        8080
+    ));
+    assert!(!container_publishes_port(
+        &[],
+        "media-stack-7",
+        true,
+        &[8080],
+        8080
+    ));
+}
+
+#[test]
+fn compose_request_debug_redacts_env_values() {
+    let mut req = request(PathBuf::from("/tmp/base/runs/media-stack-7"));
+    req.env
+        .insert("PLEX_CLAIM".to_string(), "claim-must-not-print".to_string());
+    let debug = format!("{req:?}");
+    assert!(
+        !debug.contains("claim-must-not-print"),
+        "Debug leaked env: {debug}"
+    );
+    assert!(
+        debug.contains("PLEX_CLAIM"),
+        "Debug should show keys only: {debug}"
+    );
+}

@@ -1,0 +1,2288 @@
+//! Builtin provision actions (Tasks 4+6): typed execution of the closed
+//! catalog from `provision_spec` through the docker adapter, with the
+//! AniDeck profile semantics ported from the media-stack setup.
+//!
+//! Section scaffolding runs preflight → plan → act → verify hooks with
+//! `PROGRESS n/total label` lines emitted through the existing live
+//! output sink (`destinations::command::LiveSink`). AniDeck MVP:
+//! `ProvisionStack` checks the AniDeck repo out inside the run root
+//! (typed `git clone` argv, never shell; an existing checkout is never
+//! touched), writes the run `.env` as structured data (ordered map,
+//! atomic tmp+rename, absent optionals omitted — never an unbound
+//! variable), renders `events.json` and guarantees the fileset bind
+//! sources plus the VPN warp config through the injectable argv runner
+//! before any compose call, derives the Transmission whitelist from the default
+//! route without assuming an `ip` binary, and validates the profile
+//! fileset through the compose transport. `SyncStack` writes only inside
+//! the run root (production destinations refused outside the production
+//! environment). `VerifyStack` reads project/ports from the generated
+//! `.env` and probes the ingress endpoints. Plex/Jellyfin validate and
+//! plan but refuse execution with a named "profile not yet migrated"
+//! error. On act/verify failure a [`FailureSummary`] is persisted at
+//! `<run_root>/.provision-failure.json` before the failure propagates.
+//!
+//! Dispatch: a pipeline stage whose command is exactly a builtin action
+//! name is executed by this engine; a builtin-looking but unknown name
+//! fails before any transport call; anything else is legacy and
+//! untouched. The pipelines seam owns building the context (run id,
+//! workspace, live sink, redactions) — this module owns the catalog
+//! decision, the AniDeck semantics and execution.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+
+use crate::destinations::command::LiveSink;
+use crate::docker_adapter::{
+    ComposeRequest, ComposeTransport, PortAllocator, PublishedPortSource, StackInspector,
+};
+use crate::pipelines::redact_secrets;
+use crate::provision_spec::{
+    is_builtin_action, resolve_inputs, Product, ProvisionSpec, TeardownPolicy, BUILTIN_ACTIONS,
+};
+use crate::run_workspace::{assert_destination_allowed, normalize_lexical, RunWorkspace};
+
+/// Default AniDeck repository (mirrors the setup's `ANIME_REPO` default).
+pub const ANIDECK_REPO_DEFAULT: &str = "https://github.com/ravileal/AniDeck.git";
+/// Checkout directory name inside the run root.
+pub const ANIDECK_DIR_NAME: &str = "anideck";
+/// Default WireGuard config path inside the run root (warp).
+pub const VPN_CONF_DEFAULT: &str = "vpn/warp.conf";
+/// Shell flavor of the AniDeck (headless) profile, mirroring the setup's
+/// `STACK=headless` chain: the events render is filtered for this stack.
+pub const EVENTS_SHELL_FLAVOR: &str = "headless";
+/// Default executor-bootstrap bind source of the hub overlay
+/// (`${HUB_EXECUTOR_BOOTSTRAP_DIR:-/var/lib/nervature/executor-bootstrap}`,
+/// an absolute host path shared identity host==container). Pre-checked
+/// as an existing directory before `up` — never created here and never
+/// left for the daemon to create blindly.
+pub const EXECUTOR_BOOTSTRAP_DEFAULT: &str = "/var/lib/nervature/executor-bootstrap";
+/// Bind-source JSON files of the fileset that must exist as regular files
+/// before `up` (`./proxy.json`, read by the hub proxy). Created with `{}`
+/// when absent, mirroring the setup's copy of `scripts/proxy.json`.
+pub const BIND_SOURCE_JSON_FILES: [&str; 1] = ["proxy.json"];
+/// Fallback Transmission RPC whitelist when no default route/LAN address
+/// can be proven (mirrors the setup's undetected-interface branch).
+pub const WHITELIST_FALLBACK: &str = "127.0.0.1,::1,172.*";
+
+/// One builtin provision action, parsed from a stage `action` name.
+/// Unknown names are already rejected by `ProvisionSpec` validation; this
+/// parse is the dispatch-time guard for stages that bypass the manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinAction {
+    ProvisionStack,
+    SyncStack,
+    VerifyStack,
+}
+
+impl BuiltinAction {
+    pub fn parse(name: &str) -> Result<Self> {
+        let trimmed = name.trim();
+        if !is_builtin_action(trimmed) {
+            bail!(
+                "unknown builtin action {trimmed:?} (catalog: {})",
+                BUILTIN_ACTIONS.join(", ")
+            );
+        }
+        Ok(match trimmed {
+            "provision_stack" => BuiltinAction::ProvisionStack,
+            "sync_stack" => BuiltinAction::SyncStack,
+            _ => BuiltinAction::VerifyStack,
+        })
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BuiltinAction::ProvisionStack => "provision_stack",
+            BuiltinAction::SyncStack => "sync_stack",
+            BuiltinAction::VerifyStack => "verify_stack",
+        }
+    }
+}
+
+/// Decide whether a stage command declares a builtin action. Exact
+/// catalog names dispatch to the engine; builtin-looking unknowns
+/// (`provision_*`, `sync_*`, `verify_*` outside the catalog) are errors
+/// raised before any transport call; everything else is legacy.
+pub fn builtin_action_for_command(command: &str) -> Result<Option<BuiltinAction>> {
+    let trimmed = command.trim();
+    if let Ok(action) = BuiltinAction::parse(trimmed) {
+        return Ok(Some(action));
+    }
+    if trimmed.starts_with("provision_")
+        || trimmed.starts_with("sync_")
+        || trimmed.starts_with("verify_")
+    {
+        bail!(
+            "unknown builtin action {trimmed:?} (catalog: {})",
+            BUILTIN_ACTIONS.join(", ")
+        );
+    }
+    Ok(None)
+}
+
+/// Last 40 lines of stage output, secrets redacted. Redaction runs on the
+/// sliced tail (line-based, so a secret cannot be split by the cut).
+pub fn redact_tail(output: &str, redactions: &[String]) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines.len().saturating_sub(40);
+    redact_secrets(&lines[start..].join("\n"), redactions)
+}
+
+/// Persisted failure evidence for a run. Serialized to
+/// `<run_root>/.provision-failure.json`; `tail` is always redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FailureSummary {
+    pub run_id: i64,
+    pub section: String,
+    pub action: String,
+    pub project_name: String,
+    pub http_port: u16,
+    pub alt_port: u16,
+    pub tail: String,
+}
+
+impl FailureSummary {
+    pub fn new(
+        run_id: i64,
+        section: &str,
+        action: BuiltinAction,
+        project_name: &str,
+        http_port: u16,
+        alt_port: u16,
+        output: &str,
+        redactions: &[String],
+    ) -> Self {
+        Self {
+            run_id,
+            section: section.to_string(),
+            action: action.as_str().to_string(),
+            project_name: project_name.to_string(),
+            http_port,
+            alt_port,
+            tail: redact_tail(output, redactions),
+        }
+    }
+
+    /// Write `<run_root>/.provision-failure.json`, returning its path.
+    pub fn write_to(&self, run_root: &Path) -> Result<PathBuf> {
+        std::fs::create_dir_all(run_root)
+            .with_context(|| format!("creating run root {}", run_root.display()))?;
+        let path = run_root.join(".provision-failure.json");
+        let text = serde_json::to_string_pretty(self).context("serializing failure summary")?;
+        std::fs::write(&path, text)
+            .with_context(|| format!("writing failure summary {}", path.display()))?;
+        Ok(path)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionOutcome {
+    pub code: Option<i32>,
+    pub output: String,
+    pub summary_path: Option<PathBuf>,
+}
+
+/// Everything a builtin execution needs. Built by the pipelines seam from
+/// the run/stage context; the engine itself reads no globals. Profile
+/// inputs that have no dedicated field yet (product, repo, VPN choice,
+/// sync target) travel in `env`, the same map the seam already passes.
+#[derive(Clone)]
+pub struct BuiltinCtx {
+    pub run_id: i64,
+    pub project_name: String,
+    pub workspace: RunWorkspace,
+    pub transport: Arc<dyn ComposeTransport>,
+    pub live: Option<LiveSink>,
+    pub redactions: Vec<String>,
+    pub http_port: u16,
+    pub alt_port: u16,
+    /// Caller-provided section labels (one per spec stage). Empty falls
+    /// back to the per-action default scaffolding.
+    pub sections: Vec<String>,
+    /// Compose files relative to (or under) the workspace host root.
+    pub compose_files: Vec<PathBuf>,
+    pub env: BTreeMap<String, String>,
+    /// Host ports another stack already published (via the Docker
+    /// daemon); the allocator must skip them on top of local probes.
+    pub published_ports: BTreeSet<u16>,
+    /// Real-stack inspector for verify (project container + published
+    /// port). `None` falls back to the TCP prober.
+    pub stack_inspector: Option<Arc<dyn StackInspector>>,
+    /// AniDeck clone seam. `None` uses the production git cloner.
+    pub cloner: Option<Arc<dyn AniDeckCloner>>,
+    /// Pre-`up` argv seam (events render, WARP registration). `None` uses
+    /// the production [`SystemArgvRunner`]; tests inject a fake so no real
+    /// `python3` runs.
+    pub argv_runner: Option<Arc<dyn ArgvRunner>>,
+    /// Manifest teardown policy; `None` never tears down.
+    pub teardown: Option<TeardownPolicy>,
+}
+
+/// The full default scaffolding every action runs through:
+/// preflight → plan → act → verify. Callers that assemble a context from
+/// the action alone use this instead of inventing their own labels.
+pub fn default_sections(_action: BuiltinAction) -> Vec<String> {
+    ["preflight", "plan", "act", "verify"]
+        .iter()
+        .map(|label| (*label).to_string())
+        .collect()
+}
+
+fn section_labels(action: BuiltinAction, provided: &[String]) -> Vec<String> {
+    if !provided.is_empty() {
+        return provided.to_vec();
+    }
+    default_sections(action)
+}
+
+fn emit(ctx: &BuiltinCtx, parts: &mut Vec<String>, line: String) {
+    if let Some(sink) = &ctx.live {
+        let _ = sink.try_send(line.clone());
+    }
+    parts.push(line);
+}
+
+// ---------------------------------------------------------------------------
+// AniDeck semantics (Task 6)
+// ---------------------------------------------------------------------------
+
+/// Typed AniDeck clone seam. Implementations receive the credential env
+/// (`GIT_CONFIG_*` extraheader entries) separately from argv; the token
+/// must never appear in argv, logs or errors.
+pub trait AniDeckCloner: Send + Sync {
+    fn clone(
+        &self,
+        repo: &str,
+        dest: &Path,
+        credential_env: &BTreeMap<String, String>,
+    ) -> Result<()>;
+}
+
+/// Production cloner: `git clone --depth 1 --branch main` as argv, never
+/// a shell. Credentials travel only via the `GIT_CONFIG_*` environment.
+pub struct GitAniDeckCloner;
+
+impl AniDeckCloner for GitAniDeckCloner {
+    fn clone(
+        &self,
+        repo: &str,
+        dest: &Path,
+        credential_env: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let output = std::process::Command::new("git")
+            .args(["clone", "--quiet", "--depth", "1", "--branch", "main"])
+            .arg("--")
+            .arg(repo)
+            .arg(dest)
+            .envs(credential_env.iter())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("spawning git clone of {repo} into {}", dest.display()))?;
+        if !output.status.success() {
+            bail!(
+                "git clone of {repo} into {} failed: {}",
+                dest.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Output of one typed argv invocation: exit code plus captured streams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgvOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Injectable argv runner — the generalization of the [`AniDeckCloner`]
+/// seam (trait + production impl, argv never shell) to any program: one
+/// program, its argv pieces, a working directory and an env map. The
+/// pre-`up` artifacts (`events.json` render, WARP registration) run
+/// through this seam so tests fake them without a real `python3`.
+/// `GitAniDeckCloner` keeps its credential-env specialization against
+/// the same pattern.
+pub trait ArgvRunner: Send + Sync {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<ArgvOutput>;
+}
+
+/// Production argv runner: `Command` argv in `cwd`, never a shell string.
+/// A spawn failure is a named error naming the program.
+pub struct SystemArgvRunner;
+
+impl ArgvRunner for SystemArgvRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<ArgvOutput> {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .envs(env.iter())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| {
+                format!(
+                    "spawning {program} in {} (is {program} installed and on PATH?)",
+                    cwd.display()
+                )
+            })?;
+        Ok(ArgvOutput {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// The only repo host the GitHub token may authenticate to.
+pub const EXPECTED_REPO_HOST: &str = "github.com";
+
+/// Extract the host from an https/http URL or an scp-style `git@host:path`
+/// remote. `None` for shapes without an identifiable host.
+pub fn repo_host(repo: &str) -> Option<String> {
+    let trimmed = repo.trim();
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = trimmed.strip_prefix(scheme) {
+            let authority = rest.split('/').next().unwrap_or("");
+            let host_port = authority.rsplit('@').next().unwrap_or(authority);
+            let host = host_port.split(':').next().unwrap_or("");
+            return (!host.is_empty()).then(|| host.to_ascii_lowercase());
+        }
+    }
+    // scp-like: [user@]host:path (a colon before any slash).
+    let (before_colon, _) = trimmed.split_once(':')?;
+    if before_colon.contains('/') {
+        return None;
+    }
+    let host = before_colon.rsplit('@').next().unwrap_or(before_colon);
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Credential env for the clone of `repo` with an optional token. The
+/// token is attached only when the repo host is the expected one
+/// (`github.com`), as a host-scoped `http.<scheme>://<host>.extraheader`
+/// entry; any other host clones without credential by design. Terminal
+/// prompts are always off so a missing credential fails fast instead of
+/// hanging a headless run.
+pub fn build_git_credential_env(repo: &str, token: Option<&str>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) else {
+        return env;
+    };
+    let Some(host) = repo_host(repo) else {
+        return env;
+    };
+    if !host.eq_ignore_ascii_case(EXPECTED_REPO_HOST) {
+        return env;
+    }
+    let scheme = if repo.trim().starts_with("http://") {
+        "http"
+    } else {
+        "https"
+    };
+    env.insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
+    env.insert(
+        "GIT_CONFIG_KEY_0".to_string(),
+        format!("http.{scheme}://{host}.extraheader"),
+    );
+    env.insert(
+        "GIT_CONFIG_VALUE_0".to_string(),
+        format!("Authorization: Bearer {token}"),
+    );
+    env
+}
+
+fn git_credential_env(ctx: &BuiltinCtx, repo: &str) -> BTreeMap<String, String> {
+    build_git_credential_env(repo, ctx.env.get("GITHUB_TOKEN").map(String::as_str))
+}
+
+/// Ensure the AniDeck checkout inside the run root. An existing checkout
+/// (`.git` present) is preserved untouched — it is a working tree, never
+/// reset. A missing checkout is cloned into a sibling staging directory
+/// (`anideck.cloning`, mirroring the setup) and promoted by rename only
+/// on success; on any failure the staging tree is removed and no partial
+/// destination ever appears. A non-empty directory without `.git` is a
+/// named refusal (never overwritten).
+pub fn checkout_anideck(
+    cloner: &dyn AniDeckCloner,
+    workspace: &Path,
+    repo: &str,
+    credential_env: &BTreeMap<String, String>,
+) -> Result<PathBuf> {
+    let dest = workspace.join(ANIDECK_DIR_NAME);
+    if dest.join(".git").exists() {
+        return Ok(dest);
+    }
+    if dest.exists() {
+        let empty = dest.is_dir()
+            && std::fs::read_dir(&dest)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+        if empty {
+            std::fs::remove_dir(&dest)
+                .with_context(|| format!("removing empty checkout dir {}", dest.display()))?;
+        } else {
+            bail!(
+                "anideck checkout dir {} exists, is not empty and has no .git; refusing to overwrite it",
+                dest.display()
+            );
+        }
+    }
+    std::fs::create_dir_all(workspace)
+        .with_context(|| format!("creating run workspace {}", workspace.display()))?;
+    let staging = workspace.join(format!("{ANIDECK_DIR_NAME}.cloning"));
+    remove_path_if_exists(&staging)?;
+    if let Err(err) = cloner.clone(repo, &staging, credential_env) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&staging, &dest) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(anyhow!(
+            "promoting anideck checkout staging {} into {} failed: {err}",
+            staging.display(),
+            dest.display()
+        ));
+    }
+    Ok(dest)
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting stale staging path {}", path.display()));
+        }
+    };
+    if metadata.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+    .with_context(|| format!("removing stale staging path {}", path.display()))
+}
+
+/// Pure whitelist derivation from `/proc/net/route` content plus the LAN
+/// address: the `a.b.c.*` LAN prefix is included only when a default
+/// route exists and a LAN address was proven; otherwise the documented
+/// fallback applies.
+pub fn derive_whitelist(route_table: &str, lan_ip: Option<Ipv4Addr>) -> String {
+    let has_default_route = route_table.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let _iface = fields.next();
+        fields.next() == Some("00000000")
+    });
+    match (has_default_route, lan_ip) {
+        (true, Some(ip)) => {
+            let octets = ip.octets();
+            format!(
+                "127.0.0.1,::1,172.*,{}.{}.{}.*",
+                octets[0], octets[1], octets[2]
+            )
+        }
+        _ => WHITELIST_FALLBACK.to_string(),
+    }
+}
+
+/// Whitelist for this run: explicit `WHITELIST` env override wins;
+/// otherwise derive from `/proc/net/route` and the UDP-probed LAN
+/// address (no `ip` binary assumed). Any failure degrades to the
+/// documented fallback.
+fn whitelist_for(ctx: &BuiltinCtx) -> String {
+    if let Some(override_value) = ctx
+        .env
+        .get("WHITELIST")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return override_value.to_string();
+    }
+    let route_table = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let lan_ip = UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("1.1.1.1:80")?;
+            socket.local_addr()
+        })
+        .ok()
+        .and_then(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        });
+    derive_whitelist(&route_table, lan_ip)
+}
+
+/// The AniDeck compose fileset, mirroring the setup's flavor chain for
+/// the headless AniDeck profile: base is the media-stack compose, the
+/// headless overlay parks plex/jellyfin/sonarr/seerr behind `media`
+/// profile, hub and anime overlays follow, the gluetun VPN overlays join
+/// when the VPN is enabled, and `docker-compose.nginx-conf.yml` is always
+/// the last overlay (the setup appends it unconditionally, last).
+pub fn anideck_compose_files(vpn_enabled: bool) -> Vec<PathBuf> {
+    let mut files = vec![
+        PathBuf::from("docker-compose.yml"),
+        PathBuf::from("docker-compose.headless.yml"),
+        PathBuf::from("docker-compose.hub.yml"),
+        PathBuf::from("docker-compose.anime.yml"),
+    ];
+    if vpn_enabled {
+        files.push(PathBuf::from("docker-compose.vpn-gluetun.yml"));
+        files.push(PathBuf::from("docker-compose.vpn-netns.yml"));
+    }
+    files.push(PathBuf::from("docker-compose.nginx-conf.yml"));
+    files
+}
+
+/// Resolved AniDeck execution plan (pure apart from the whitelist input).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AniDeckPlan {
+    pub project_name: String,
+    pub http_port: u16,
+    pub alt_port: u16,
+    pub compose_files: Vec<PathBuf>,
+    pub vpn_enabled: bool,
+    pub vpn_conf: String,
+    pub whitelist: String,
+    pub checkout_dir: PathBuf,
+}
+
+fn env_value<'a>(ctx: &'a BuiltinCtx, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        ctx.env
+            .get(*key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// The product this execution targets. Precedence mirrors the pipeline
+/// setup: the pipeline input form `EVENT_HUB_INPUT_PRODUCT` wins over the
+/// direct `PRODUCT` (and over the lowercase manifest spelling); the
+/// canonical manifest default is `anideck`.
+fn requested_product(ctx: &BuiltinCtx) -> String {
+    // The legacy pipeline input name is STACK; it resolves after the
+    // canonical PRODUCT keys (which, in EVENT_HUB_INPUT_* form, win).
+    env_value(
+        ctx,
+        &[
+            "EVENT_HUB_INPUT_PRODUCT",
+            "PRODUCT",
+            "product",
+            "EVENT_HUB_INPUT_STACK",
+            "STACK",
+            "stack",
+        ],
+    )
+    .unwrap_or("anideck")
+    .to_ascii_lowercase()
+}
+
+/// Only the AniDeck profile is migrated. Plex/Jellyfin validate and plan
+/// upstream, but execution refuses them here by name, before any side
+/// effect (no checkout, no `.env`, no transport).
+fn ensure_profile_migrated(ctx: &BuiltinCtx) -> Result<()> {
+    match requested_product(ctx).as_str() {
+        "anideck" => Ok(()),
+        "plex" | "jellyfin" => bail!(
+            "profile not yet migrated: {} (only anideck runs in the engine)",
+            requested_product(ctx)
+        ),
+        other => bail!("unknown product {other:?} (expected anideck, plex or jellyfin)"),
+    }
+}
+
+/// Build the AniDeck plan from the context. Ports come from the seam's
+/// allocation when present; zero ports are allocated here against the
+/// canonical preferences (80 / 32560, next-free via the allocator).
+pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> {
+    // Ports another stack already published (per the Docker daemon) are
+    // taken from the start, on top of the local bind probes.
+    let mut allocator = PortAllocator::with_taken(ctx.published_ports.clone());
+    let http_port = if ctx.http_port != 0 {
+        let _ = allocator.taken.insert(ctx.http_port);
+        ctx.http_port
+    } else {
+        allocator.allocate(80)?
+    };
+    let alt_port = if ctx.alt_port != 0 {
+        if ctx.alt_port == http_port {
+            bail!("http and alt ports must be distinct, both are {http_port}");
+        }
+        ctx.alt_port
+    } else {
+        allocator.allocate(32560)?
+    };
+
+    let vpn_setting = env_value(ctx, &["VPN"])
+        .unwrap_or("gluetun")
+        .to_ascii_lowercase();
+    let vpn_enabled = match vpn_setting.as_str() {
+        "gluetun" => true,
+        "none" => false,
+        other => bail!("VPN must be gluetun or none (got {other:?})"),
+    };
+    let vpn_conf = env_value(ctx, &["VPN_CONF"])
+        .unwrap_or(VPN_CONF_DEFAULT)
+        .to_string();
+
+    let compose_files = if ctx.compose_files.is_empty() {
+        anideck_compose_files(vpn_enabled)
+    } else {
+        ctx.compose_files.clone()
+    };
+
+    Ok(AniDeckPlan {
+        project_name: ctx.project_name.clone(),
+        http_port,
+        alt_port,
+        compose_files,
+        vpn_enabled,
+        vpn_conf,
+        whitelist,
+        checkout_dir: ctx.workspace.host_root.join(ANIDECK_DIR_NAME),
+    })
+}
+
+/// Build the structured `.env` values for an AniDeck run. Optional values
+/// are omitted when absent (never written unbound); secrets are never
+/// inserted. Keys are returned in a `BTreeMap`, so rendering is ordered.
+pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMap<String, String>> {
+    let import_mode = env_value(ctx, &["ANIME_IMPORT_MODE"]).unwrap_or("copy");
+    if !matches!(import_mode, "copy" | "hardlink" | "auto") {
+        bail!("ANIME_IMPORT_MODE must be copy, hardlink or auto (got {import_mode:?})");
+    }
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut insert = |key: &str, value: String| {
+        values.insert(key.to_string(), value);
+    };
+    insert("COMPOSE_PROJECT_NAME", plan.project_name.clone());
+    insert("NGINX_HTTP_PORT", plan.http_port.to_string());
+    insert("NGINX_ALT_PORT", plan.alt_port.to_string());
+    insert("SONARR_BASE", format!("http://127.0.0.1:{}", plan.alt_port));
+    insert(
+        "TRANSMISSION_HOST",
+        env_value(ctx, &["TRANSMISSION_HOST"])
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if plan.vpn_enabled {
+                    "vpn".to_string()
+                } else {
+                    "transmission".to_string()
+                }
+            }),
+    );
+    insert(
+        "TRANSMISSION_URL",
+        env_value(ctx, &["TRANSMISSION_URL"])
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if plan.vpn_enabled {
+                    "http://vpn:9091/transmission/rpc".to_string()
+                } else {
+                    "http://transmission:9091/transmission/rpc".to_string()
+                }
+            }),
+    );
+    insert("WHITELIST", plan.whitelist.clone());
+    insert("ANIME", "1".to_string());
+    insert(
+        "ANIME_IMAGE",
+        env_value(ctx, &["ANIME_IMAGE"])
+            .unwrap_or("anideck-api:local")
+            .to_string(),
+    );
+    insert(
+        "ANIME_DIR",
+        plan.checkout_dir.to_string_lossy().into_owned(),
+    );
+    insert(
+        "ANIME_REPO",
+        env_value(ctx, &["ANIME_REPO"])
+            .unwrap_or(ANIDECK_REPO_DEFAULT)
+            .to_string(),
+    );
+    insert(
+        "ANIME_DATA",
+        env_value(ctx, &["ANIME_DATA"])
+            .unwrap_or("./anime-data")
+            .to_string(),
+    );
+    insert("ANIME_IMPORT_MODE", import_mode.to_string());
+    if let Some(indexers) = env_value(ctx, &["ANIME_INDEXERS"]) {
+        insert("ANIME_INDEXERS", indexers.to_string());
+    }
+    insert(
+        "COMPOSE_FILE",
+        plan.compose_files
+            .iter()
+            .map(|file| file.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":"),
+    );
+    // Custom bind paths are written resolved so compose interpolates the
+    // exact paths `ensure_bind_sources` prepared — never divergent. With
+    // no customization both keys stay absent and the compose defaults
+    // (`./hub-data`, the bootstrap default path) apply unchanged.
+    if let Some(hub_data) = env_value(ctx, &["EVENT_HUB_INPUT_HUB_DATA", "HUB_DATA"]) {
+        insert("HUB_DATA", hub_data.to_string());
+    }
+    if let Some(bootstrap_dir) = env_value(
+        ctx,
+        &[
+            "EVENT_HUB_INPUT_HUB_EXECUTOR_BOOTSTRAP_DIR",
+            "HUB_EXECUTOR_BOOTSTRAP_DIR",
+        ],
+    ) {
+        insert("HUB_EXECUTOR_BOOTSTRAP_DIR", bootstrap_dir.to_string());
+    }
+    insert(
+        "HUB_EXECUTOR_NETWORK",
+        format!("{}_media_net", plan.project_name),
+    );
+    insert("NAME_PREFIX", format!("{}-", plan.project_name));
+    insert(
+        "VPN",
+        if plan.vpn_enabled {
+            "gluetun".to_string()
+        } else {
+            "none".to_string()
+        },
+    );
+    insert("VPN_CONF", plan.vpn_conf.clone());
+    // MEDIA_DIR is always written resolved (pipeline input wins, then the
+    // direct env, then the run-local media dir), and DOWNLOAD_DIR derives
+    // from it unless explicitly provided — never conditional on whatever
+    // happened to be in the context.
+    let media_dir = env_value(ctx, &["EVENT_HUB_INPUT_MEDIA_DIR", "MEDIA_DIR"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.workspace.host_root.join("media"));
+    insert("MEDIA_DIR", media_dir.to_string_lossy().into_owned());
+    let download_dir = env_value(ctx, &["EVENT_HUB_INPUT_DOWNLOAD_DIR", "DOWNLOAD_DIR"])
+        .map(str::to_string)
+        .unwrap_or_else(|| media_dir.join("downloads").to_string_lossy().into_owned());
+    insert("DOWNLOAD_DIR", download_dir);
+    if let Some(lan_domain) = env_value(ctx, &["LAN_DOMAIN"]) {
+        insert("LAN_DOMAIN", lan_domain.to_string());
+    }
+    for key in ["PUID", "PGID", "TZ"] {
+        if let Some(value) = env_value(ctx, &[key]) {
+            insert(key, value.to_string());
+        }
+    }
+    Ok(values)
+}
+
+/// Write the run `.env` as structured data: `KEY=VALUE` lines from the
+/// ordered map, written to a tmp file and renamed into place (atomic on
+/// POSIX). Values containing newlines are refused, keys must be plain.
+pub fn write_run_env(run_root: &Path, values: &BTreeMap<String, String>) -> Result<PathBuf> {
+    let mut rendered = String::new();
+    for (key, value) in values {
+        if key.is_empty() || key.contains('=') || key.contains('\n') {
+            bail!("invalid .env key {key:?}");
+        }
+        if value.contains('\n') || value.contains('\r') {
+            bail!(".env value for {key} contains a newline");
+        }
+        rendered.push_str(&format!("{key}={value}\n"));
+    }
+    std::fs::create_dir_all(run_root)
+        .with_context(|| format!("creating run root {}", run_root.display()))?;
+    let tmp = run_root.join(".env.tmp");
+    let dest = run_root.join(".env");
+    std::fs::write(&tmp, rendered)
+        .with_context(|| format!("writing temporary env file {}", tmp.display()))?;
+    std::fs::rename(&tmp, &dest)
+        .with_context(|| format!("renaming {} into {}", tmp.display(), dest.display()))?;
+    Ok(dest)
+}
+
+/// Parse a generated `.env` back into an ordered map (comments and blank
+/// lines skipped; later keys win, matching shell sourcing order).
+pub fn read_run_env(path: &Path) -> Result<BTreeMap<String, String>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading generated env file {}", path.display()))?;
+    let mut values = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+    Ok(values)
+}
+
+/// Health probe seam for `VerifyStack` (injectable in tests).
+pub trait HealthProber: Send + Sync {
+    fn healthy(&self, url: &str) -> bool;
+}
+
+/// Production prober: plain HTTP/1.0 GET over a TCP socket with timeouts,
+/// succeeding on a 200 response line. No `curl` binary assumed.
+#[derive(Debug, Clone)]
+pub struct TcpHealthProber {
+    pub timeout: Duration,
+}
+
+impl Default for TcpHealthProber {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl HealthProber for TcpHealthProber {
+    fn healthy(&self, url: &str) -> bool {
+        probe_http(url, self.timeout).unwrap_or(false)
+    }
+}
+
+fn probe_http(url: &str, timeout: Duration) -> Result<bool> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("only http:// health URLs are supported: {url}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    let addr = authority
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow!("cannot resolve health endpoint {url}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let host = authority.rsplit(':').nth(1).unwrap_or(authority);
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes())?;
+    let mut response = [0u8; 256];
+    let read = stream.read(&mut response)?;
+    let text = String::from_utf8_lossy(&response[..read]);
+    Ok(text.starts_with("HTTP/") && text.contains(" 200 "))
+}
+
+/// `VerifyStack` semantics over an injected health source: read
+/// project/ports from the generated `.env` (never fixed defaults), check
+/// both published ports through `check(project, port)`, and persist a
+/// failure summary on any unhealthy endpoint. A missing/unreadable
+/// `.env` is a named error before probing.
+fn verify_impl(ctx: &BuiltinCtx, check: &dyn Fn(&str, u16) -> bool) -> Result<ActionOutcome> {
+    let env_path = ctx.workspace.host_root.join(".env");
+    if !env_path.is_file() {
+        bail!(
+            "verify_stack requires the generated .env at {} (run provision_stack first)",
+            env_path.display()
+        );
+    }
+    let values = read_run_env(&env_path)?;
+    let project = values
+        .get("COMPOSE_PROJECT_NAME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ctx.project_name.clone());
+    let parse_port = |key: &str| -> Result<u16> {
+        let raw = values
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("generated .env is missing {key}"))?;
+        raw.parse::<u16>()
+            .map_err(|_| anyhow!("generated .env {key}={raw:?} is not a port number"))
+    };
+    let http_port = parse_port("NGINX_HTTP_PORT")?;
+    let alt_port = parse_port("NGINX_ALT_PORT")?;
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut all_healthy = true;
+    for port in [http_port, alt_port] {
+        let healthy = check(&project, port);
+        if !healthy {
+            all_healthy = false;
+        }
+        lines.push(format!(
+            "{} http://127.0.0.1:{port}/",
+            if healthy { "ok" } else { "FAIL" }
+        ));
+    }
+    let output = redact_secrets(&lines.join("\n"), &ctx.redactions);
+    if all_healthy {
+        return Ok(ActionOutcome {
+            code: Some(0),
+            output,
+            summary_path: None,
+        });
+    }
+    let summary = FailureSummary::new(
+        ctx.run_id,
+        "verify",
+        BuiltinAction::VerifyStack,
+        &project,
+        http_port,
+        alt_port,
+        &lines.join("\n"),
+        &ctx.redactions,
+    );
+    let path = summary.write_to(&ctx.workspace.host_root)?;
+    Ok(ActionOutcome {
+        code: Some(1),
+        output,
+        summary_path: Some(path),
+    })
+}
+
+/// Verify through the injected TCP prober (hub-namespace probes; kept for
+/// tests and same-host runs).
+pub fn verify_stack_with(ctx: &BuiltinCtx, prober: &dyn HealthProber) -> Result<ActionOutcome> {
+    verify_impl(ctx, &|_project, port| {
+        prober.healthy(&format!("http://127.0.0.1:{port}/"))
+    })
+}
+
+/// Verify through the Docker stack inspector: the project's container
+/// publishing the allocated port must be running. This is the correct
+/// namespace when the hub itself runs in a container.
+pub fn verify_stack_with_inspector(
+    ctx: &BuiltinCtx,
+    inspector: &dyn StackInspector,
+) -> Result<ActionOutcome> {
+    verify_impl(ctx, &|project, port| inspector.port_running(project, port))
+}
+
+/// Local sync may only write inside the run workspace. An explicit
+/// `STACK_DIR` in the env is treated as the requested target and must
+/// pass the Task 2 destination policy for a local run; anything pointing
+/// outside the workspace is refused by name.
+fn ensure_sync_destination(ctx: &BuiltinCtx) -> Result<()> {
+    let requested = env_value(ctx, &["STACK_DIR"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.workspace.host_root.clone());
+    let environment_stack_dir = env_value(ctx, &["ENVIRONMENT_STACK_DIR"]).map(str::to_string);
+    assert_destination_allowed(&requested, environment_stack_dir.as_deref())?;
+    if requested != ctx.workspace.host_root {
+        bail!(
+            "local sync target {} is outside the run workspace {}; refusing to write outside the run root",
+            requested.display(),
+            ctx.workspace.host_root.display()
+        );
+    }
+    Ok(())
+}
+
+/// Name of the sync marker written into the run root by `SyncStack`.
+pub const SYNC_MARKER: &str = ".provision-synced.json";
+
+/// Local sync act: validate the artifacts `ProvisionStack` generated in
+/// the run root (`.env` with project/ports) and the generated fileset
+/// through the transport; only after that validation passes, record the
+/// sync marker there.
+/// Writes never leave the run root; syncing to a production destination
+/// stays refused here (named in `ensure_sync_destination`) until the
+/// gated production rollout.
+fn sync_act(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<Option<ActionOutcome>> {
+    let env_path = ctx.workspace.host_root.join(".env");
+    if !env_path.is_file() {
+        bail!(
+            "sync_stack requires the generated .env at {} (run provision_stack first)",
+            env_path.display()
+        );
+    }
+    let values = read_run_env(&env_path)?;
+    for key in ["COMPOSE_PROJECT_NAME", "NGINX_HTTP_PORT", "NGINX_ALT_PORT"] {
+        let present = values
+            .get(key)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if !present {
+            bail!("generated .env is missing {key}; refusing to sync incomplete artifacts");
+        }
+    }
+    let files = values
+        .get("COMPOSE_FILE")
+        .map(|raw| {
+            raw.split(':')
+                .filter(|name| !name.trim().is_empty())
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        })
+        .filter(|files| !files.is_empty())
+        .unwrap_or_else(|| ctx.compose_files.clone());
+    let req = ComposeRequest {
+        workspace_host: ctx.workspace.host_root.clone(),
+        project_name: ctx.project_name.clone(),
+        files,
+        args: vec!["config".to_string(), "--quiet".to_string()],
+        env: compose_request_env(ctx),
+    };
+    let terminal = run_act(BuiltinAction::SyncStack, ctx, &req, "act", parts)?;
+    if terminal.is_none() {
+        // The marker is written only after the compose validation passed:
+        // a failed validation or transport leaves no marker behind (the
+        // failure summary from run_act still records what happened).
+        let marker = ctx.workspace.host_root.join(SYNC_MARKER);
+        let text = serde_json::json!({
+            "run_id": ctx.run_id,
+            "project_name": values.get("COMPOSE_PROJECT_NAME").map(String::as_str).unwrap_or(ctx.project_name.as_str()),
+            "synced": true,
+        })
+        .to_string();
+        std::fs::write(&marker, format!("{text}\n"))
+            .with_context(|| format!("writing sync marker {}", marker.display()))?;
+        parts.push(format!(
+            "sync artifacts validated at {}",
+            ctx.workspace.host_root.display()
+        ));
+    }
+    Ok(terminal)
+}
+
+fn persist_failure(
+    ctx: &BuiltinCtx,
+    action: BuiltinAction,
+    section: &str,
+    output: &str,
+) -> Result<PathBuf> {
+    FailureSummary::new(
+        ctx.run_id,
+        section,
+        action,
+        &ctx.project_name,
+        ctx.http_port,
+        ctx.alt_port,
+        output,
+        &ctx.redactions,
+    )
+    .write_to(&ctx.workspace.host_root)
+}
+
+/// The typed `act` stub: one compose transport call. Success continues
+/// the scaffolding; failure persists the summary and ends the action
+/// (non-zero exit as an outcome, transport error as an `Err` after the
+/// summary is on disk).
+fn run_act(
+    action: BuiltinAction,
+    ctx: &BuiltinCtx,
+    req: &ComposeRequest,
+    section: &str,
+    parts: &mut Vec<String>,
+) -> Result<Option<ActionOutcome>> {
+    match ctx.transport.run_compose(req) {
+        Ok(output) => {
+            if !output.stdout.is_empty() {
+                parts.push(output.stdout.clone());
+            }
+            if !output.stderr.is_empty() {
+                parts.push(output.stderr.clone());
+            }
+            if output.exit_code != 0 {
+                let combined = parts.join("\n");
+                let path = persist_failure(ctx, action, section, &combined)?;
+                return Ok(Some(ActionOutcome {
+                    code: Some(output.exit_code as i32),
+                    output: redact_secrets(&combined, &ctx.redactions),
+                    summary_path: Some(path),
+                }));
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            parts.push(err.to_string());
+            let combined = parts.join("\n");
+            persist_failure(ctx, action, section, &combined)?;
+            Err(anyhow!(redact_secrets(&err.to_string(), &ctx.redactions)))
+        }
+    }
+}
+
+fn is_secret_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "GITHUB_TOKEN"
+            | "PLEX_CLAIM"
+            | "GIT_CONFIG_VALUE_0"
+            | "DEPLOY_REGISTRY_TOKEN"
+            | "PLAYER_TOKEN"
+            | "JELLYFIN_PASSWORD"
+    ) || key.contains("TOKEN")
+        || key.contains("SECRET")
+        || key.contains("PASSWORD")
+}
+
+/// Env handed to a compose invocation: the generated `.env` values when
+/// present, otherwise the context env — in both cases with every
+/// secret-looking key stripped (the generated file is secret-free by
+/// construction, but a hand-edited one must not smuggle a token through
+/// this path either). Credentials such as `GITHUB_TOKEN` travel only to
+/// the git clone extraheader, never to compose.
+fn compose_request_env(ctx: &BuiltinCtx) -> BTreeMap<String, String> {
+    if let Ok(values) = read_run_env(&ctx.workspace.host_root.join(".env")) {
+        if !values.is_empty() {
+            return values
+                .into_iter()
+                .filter(|(key, _)| !is_secret_env_key(key))
+                .collect();
+        }
+    }
+    ctx.env
+        .iter()
+        .filter(|(key, _)| !is_secret_env_key(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// Create `path` as a directory with mode 0755 when absent. An existing
+/// directory is preserved untouched; an existing non-directory is a named
+/// refusal (never clobbered).
+fn ensure_dir_0755(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => bail!(
+            "bind source {} exists but is not a directory; refusing to overwrite it",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path)
+                .with_context(|| format!("creating bind-source dir {}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("setting mode 0755 on {}", path.display()))?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| format!("inspecting bind source {}", path.display())),
+    }
+}
+
+/// Create `path` as a regular JSON file containing `{}` when absent. An
+/// existing regular file is preserved untouched. An existing empty
+/// directory (the artifact a previous failed `up` leaves behind when the
+/// daemon creates the bind source) is removed and replaced; a non-empty
+/// directory is a named refusal.
+fn ensure_json_file(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(metadata) if metadata.is_dir() => {
+            let empty = std::fs::read_dir(path)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if !empty {
+                bail!(
+                    "bind source {} exists as a non-empty directory; refusing to replace it with a file",
+                    path.display()
+                );
+            }
+            std::fs::remove_dir(path)
+                .with_context(|| format!("removing empty bind-source dir {}", path.display()))?;
+            write_empty_json(path)
+        }
+        Ok(_) => bail!(
+            "bind source {} exists but is neither a regular file nor a directory; refusing to overwrite it",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => write_empty_json(path),
+        Err(err) => Err(err).with_context(|| format!("inspecting bind source {}", path.display())),
+    }
+}
+
+fn write_empty_json(path: &Path) -> Result<()> {
+    std::fs::write(path, "{}")
+        .with_context(|| format!("writing empty JSON bind source {}", path.display()))
+}
+
+/// The `_events_extra` flags of the setup shell (`setup.sh:833-855`),
+/// mirrored for the AniDeck profile: `PTBR_SUBS=1` adds the translator
+/// subscriber, the ANIME=1 block (always on for this profile — the
+/// generated `.env` writes `ANIME=1`) adds `--with anideck --anime
+/// --without sonarr`, and `DEPLOY_AUTO=1` adds the deploy pipeline block.
+fn events_render_extra_args(ctx: &BuiltinCtx) -> Vec<String> {
+    let mut extra: Vec<String> = Vec::new();
+    if env_value(ctx, &["PTBR_SUBS"]) == Some("1") {
+        extra.push("--with".to_string());
+        extra.push("translator".to_string());
+    }
+    extra.push("--with".to_string());
+    extra.push("anideck".to_string());
+    extra.push("--anime".to_string());
+    extra.push("--without".to_string());
+    extra.push("sonarr".to_string());
+    if env_value(ctx, &["DEPLOY_AUTO"]) == Some("1") {
+        let flavors = env_value(ctx, &["PIPELINE_FLAVORS"])
+            .unwrap_or("anideck,media-stack,event-hub")
+            .to_string();
+        extra.push("--deploy".to_string());
+        extra.push("--pipelines".to_string());
+        extra.push(flavors);
+    }
+    extra
+}
+
+/// Render `./events.json` through the typed argv runner, mirroring
+/// `setup.sh:856` (`python3 scripts/events-render.py scripts/events.json
+/// ./events.json --stack <flavor> <extra>`). `python3` availability is
+/// pre-checked by name; a stale empty `events.json` directory from a
+/// previous failed run is removed first (the script cannot write over a
+/// directory — the daemon-created-directory failure of runs 21/22).
+fn ensure_events_rendered(
+    ctx: &BuiltinCtx,
+    runner: &dyn ArgvRunner,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let events_path = run_root.join("events.json");
+    if events_path.is_dir() {
+        let empty = std::fs::read_dir(&events_path)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            bail!(
+                "events.json at {} exists as a non-empty directory; refusing to replace it, remove it manually",
+                events_path.display()
+            );
+        }
+        std::fs::remove_dir(&events_path).with_context(|| {
+            format!(
+                "removing stale empty events.json directory {}",
+                events_path.display()
+            )
+        })?;
+    }
+    let empty_env: BTreeMap<String, String> = BTreeMap::new();
+    let version_args = vec!["--version".to_string()];
+    match runner.run("python3", &version_args, run_root, &empty_env) {
+        Ok(output) if output.exit_code == 0 => {}
+        Ok(output) => bail!(
+            "python3 is required to render events.json but `python3 --version` exited {}: {}",
+            output.exit_code,
+            output.stderr.trim()
+        ),
+        Err(err) => bail!("python3 is required to render events.json but is not available: {err}"),
+    }
+    let mut args = vec![
+        "scripts/events-render.py".to_string(),
+        "scripts/events.json".to_string(),
+        "./events.json".to_string(),
+        "--stack".to_string(),
+        EVENTS_SHELL_FLAVOR.to_string(),
+    ];
+    args.extend(events_render_extra_args(ctx));
+    let output = runner
+        .run("python3", &args, run_root, &empty_env)
+        .with_context(|| {
+            "rendering events.json via python3 scripts/events-render.py".to_string()
+        })?;
+    if output.exit_code != 0 {
+        bail!(
+            "rendering events.json via python3 scripts/events-render.py --stack {EVENTS_SHELL_FLAVOR} failed (exit {}): {}",
+            output.exit_code,
+            output.stderr.trim()
+        );
+    }
+    if !events_path.is_file() {
+        bail!(
+            "events render reported success but {} is not a regular file afterwards",
+            events_path.display()
+        );
+    }
+    parts.push(format!(
+        "events.json rendered (stack {EVENTS_SHELL_FLAVOR}) at {}",
+        events_path.display()
+    ));
+    Ok(())
+}
+
+/// Resolve one bind-dir value. Absolute values are operator keys only
+/// (`MEDIA_DIR`, `DOWNLOAD_DIR`, `ANIME_DATA`, `HUB_DATA` — or the
+/// bootstrap dir, which is only ever checked, never created): they pass
+/// through as-is. Relative values resolve against the run root and must
+/// stay inside it after lexical normalization — an escape via `..` is a
+/// named refusal and nothing is created.
+fn resolve_bind_dir(run_root: &Path, raw: &str, key: &str) -> Result<PathBuf> {
+    let path = Path::new(raw.trim());
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let normalized = normalize_lexical(&run_root.join(path));
+    if !normalized.starts_with(normalize_lexical(run_root)) {
+        bail!(
+            "bind dir {key}={raw:?} escapes the run root {} after normalization; refusing to create it",
+            run_root.display()
+        );
+    }
+    Ok(normalized)
+}
+
+fn push_bind_dir(
+    dirs: &mut Vec<PathBuf>,
+    run_root: &Path,
+    raw: &str,
+    key: &str,
+) -> Result<()> {
+    let resolved = resolve_bind_dir(run_root, raw, key)?;
+    if !dirs.contains(&resolved) {
+        dirs.push(resolved);
+    }
+    Ok(())
+}
+
+/// Pre-check the hub overlay's absolute bootstrap bind source: it must
+/// already exist as a directory on the host. Missing is a named pre-`up`
+/// error — the engine never creates directories outside the run root
+/// without permission and never leaves the daemon to create it blindly.
+fn ensure_executor_bootstrap_dir(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    // The generated value wins: it is the exact path written to `.env`
+    // for the compose interpolation, so check and bind can never diverge.
+    let raw = values
+        .get("HUB_EXECUTOR_BOOTSTRAP_DIR")
+        .map(String::as_str)
+        .or_else(|| {
+            env_value(
+                ctx,
+                &[
+                    "EVENT_HUB_INPUT_HUB_EXECUTOR_BOOTSTRAP_DIR",
+                    "HUB_EXECUTOR_BOOTSTRAP_DIR",
+                ],
+            )
+        })
+        .unwrap_or(EXECUTOR_BOOTSTRAP_DEFAULT);
+    let path = resolve_bind_dir(run_root, raw, "HUB_EXECUTOR_BOOTSTRAP_DIR")?;
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => {
+            parts.push(format!("executor bootstrap dir present at {}", path.display()));
+            Ok(())
+        }
+        Ok(_) => bail!(
+            "executor bootstrap dir {} exists but is not a directory; refusing to continue",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "executor bootstrap dir {} does not exist; refusing to let the daemon create it blindly (create it on the host or set HUB_EXECUTOR_BOOTSTRAP_DIR)",
+            path.display()
+        ),
+        Err(err) => Err(err)
+            .with_context(|| format!("inspecting executor bootstrap dir {}", path.display())),
+    }
+}
+
+/// Remove exactly the segments recorded as missing before creation,
+/// deepest first, with `remove_dir` only. `remove_dir` succeeds solely on
+/// empty directories, so content a concurrent actor (or a pre-existing
+/// tree) placed in one of those paths after the walk is never deleted —
+/// at worst the removal fails and is reported. Pre-existing segments are
+/// never in the list, so they are never candidates. Returns the cleanup
+/// failures as messages for the caller to fold into its primary error.
+pub fn remove_created_bind_segments(segments: &[PathBuf]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for segment in segments {
+        match std::fs::remove_dir(segment) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => errors.push(format!("{}: {err}", segment.display())),
+        }
+    }
+    errors
+}
+
+/// Create one bind dir under the lexical-containment rule plus its
+/// canonical counterpart: for paths lexically inside the run root,
+/// canonicalize the nearest existing ancestor and require it inside the
+/// canonical root *before* creating anything (an intermediate symlink
+/// pointing outside is a named refusal), record the exact missing
+/// segments, then re-canonicalize the target after creation; on a late
+/// escape only those recorded segments are removed (deepest first) and
+/// cleanup failures join the error message without masking it. Absolute
+/// operator paths outside the root keep their existing policy and skip
+/// this check.
+fn ensure_bind_dir_contained(run_root: &Path, dir: &Path) -> Result<()> {
+    if !dir.starts_with(normalize_lexical(run_root)) {
+        return ensure_dir_0755(dir);
+    }
+    let canonical_root = std::fs::canonicalize(run_root)
+        .with_context(|| format!("canonicalizing run root {}", run_root.display()))?;
+    let mut ancestor = dir.to_path_buf();
+    let mut missing_segments: Vec<PathBuf> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing_segments.push(ancestor.clone());
+                if !ancestor.pop() {
+                    bail!(
+                        "bind dir {} has no existing ancestor inside the run root {}; refusing to create it",
+                        dir.display(),
+                        run_root.display()
+                    );
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("inspecting bind dir ancestor {}", ancestor.display())
+                });
+            }
+        }
+    }
+    let canonical_ancestor = std::fs::canonicalize(&ancestor).with_context(|| {
+        format!(
+            "canonicalizing bind dir ancestor {} (cannot prove it stays inside the run root {})",
+            ancestor.display(),
+            run_root.display()
+        )
+    })?;
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        bail!(
+            "bind dir {} escapes the run root {} through existing ancestor {} (canonical {}); refusing to create it",
+            dir.display(),
+            run_root.display(),
+            ancestor.display(),
+            canonical_ancestor.display()
+        );
+    }
+    if std::fs::symlink_metadata(dir).is_ok_and(|metadata| !metadata.is_dir()) {
+        return ensure_dir_0755(dir);
+    }
+    ensure_dir_0755(dir)?;
+    let canonical_target = std::fs::canonicalize(dir)
+        .with_context(|| format!("canonicalizing created bind dir {}", dir.display()))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        let cleanup_errors = remove_created_bind_segments(&missing_segments);
+        let cleanup_note = if cleanup_errors.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; cleanup of created segments also failed: {}",
+                cleanup_errors.join(", ")
+            )
+        };
+        bail!(
+            "bind dir {} escaped the run root {} after creation (canonical {}){cleanup_note}; refusing to accept it",
+            dir.display(),
+            run_root.display(),
+            canonical_target.display()
+        );
+    }
+    Ok(())
+}
+
+/// Guarantee every bind source of the AniDeck fileset exists with the
+/// right kind before `up`, resolved from the effective values (the
+/// generated `.env` map plus ctx fallbacks), never from a fixed list:
+/// `MEDIA_DIR`/`DOWNLOAD_DIR`/`ANIME_DATA` from the generated values
+/// (relative values resolve against the run root), `HUB_DATA` from the
+/// ctx or its `./hub-data` default, `vpn`, the JSON bind files, and the
+/// absolute executor-bootstrap dir (pre-checked, not created). Directories
+/// are created 0755 when absent; anything present with the right kind is
+/// preserved.
+fn ensure_bind_sources(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(media_dir) = values.get("MEDIA_DIR") {
+        push_bind_dir(&mut dirs, run_root, media_dir, "MEDIA_DIR")?;
+    }
+    if let Some(download_dir) = values.get("DOWNLOAD_DIR") {
+        push_bind_dir(&mut dirs, run_root, download_dir, "DOWNLOAD_DIR")?;
+    }
+    if let Some(anime_data) = values.get("ANIME_DATA") {
+        push_bind_dir(&mut dirs, run_root, anime_data, "ANIME_DATA")?;
+    }
+    // HUB_DATA: the generated value wins (it mirrors the ctx custom value
+    // when present); otherwise the ctx value or the compose default.
+    match values
+        .get("HUB_DATA")
+        .map(String::as_str)
+        .or_else(|| env_value(ctx, &["EVENT_HUB_INPUT_HUB_DATA", "HUB_DATA"]))
+    {
+        Some(hub_data) => push_bind_dir(&mut dirs, run_root, hub_data, "HUB_DATA")?,
+        None => push_bind_dir(&mut dirs, run_root, "./hub-data", "HUB_DATA")?,
+    }
+    push_bind_dir(&mut dirs, run_root, "vpn", "vpn")?;
+    for dir in &dirs {
+        ensure_bind_dir_contained(run_root, dir)?;
+    }
+    for rel in BIND_SOURCE_JSON_FILES {
+        ensure_json_file(&run_root.join(rel))?;
+    }
+    ensure_executor_bootstrap_dir(ctx, values, parts)?;
+    parts.push(format!(
+        "bind sources ready ({} dirs, {} json files, executor bootstrap checked)",
+        dirs.len(),
+        BIND_SOURCE_JSON_FILES.join(", ")
+    ));
+    Ok(())
+}
+
+fn is_default_vpn_conf(value: &str) -> bool {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Path::new(value).components().collect();
+    if matches!(parts.first(), Some(Component::CurDir)) {
+        parts.remove(0);
+    }
+    parts.len() == 2
+        && matches!(&parts[0], Component::Normal(part) if *part == "vpn")
+        && matches!(&parts[1], Component::Normal(part) if *part == "warp.conf")
+}
+
+/// Guarantee `vpn/warp.conf` before `up` (gluetun profile only), mirroring
+/// `setup.sh:1221-1236` and `:1019-1058`: an existing `.conf` is never
+/// overwritten; with the default `VPN_CONF` a fresh WARP identity is
+/// registered through the argv runner; with a custom `VPN_CONF` the named
+/// file (absolute, or relative to the run root) must exist and is copied
+/// in without its content ever reaching argv, requests or output.
+fn ensure_vpn_warp_conf(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    runner: &dyn ArgvRunner,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    if !plan.vpn_enabled {
+        return Ok(());
+    }
+    let run_root = &ctx.workspace.host_root;
+    let dest = run_root.join(VPN_CONF_DEFAULT);
+    let conf_value = plan.vpn_conf.trim();
+    if !is_default_vpn_conf(conf_value) {
+        // Custom VPN_CONF (setup.sh:1037-1047): when the destination file
+        // already exists with different content, abort by name without
+        // overwriting; identical content simply proceeds. Content is
+        // compared as bytes and never printed.
+        let source = PathBuf::from(conf_value);
+        let source_path = if source.is_absolute() {
+            source
+        } else {
+            run_root.join(source)
+        };
+        if !source_path.is_file() {
+            bail!(
+                "VPN_CONF={conf_value:?} does not exist (expected an existing WireGuard .conf, absolute or relative to the run root); refusing to start gluetun without a VPN config"
+            );
+        }
+        if dest.exists() {
+            if !dest.is_file() {
+                bail!(
+                    "{} exists at {} but is not a regular file; refusing to overwrite it",
+                    VPN_CONF_DEFAULT,
+                    dest.display()
+                );
+            }
+            let source_bytes = std::fs::read(&source_path).with_context(|| {
+                format!("reading VPN_CONF source {}", source_path.display())
+            })?;
+            let dest_bytes = std::fs::read(&dest)
+                .with_context(|| format!("reading existing {}", dest.display()))?;
+            if source_bytes == dest_bytes {
+                parts.push(format!(
+                    "{} already identical to the VPN_CONF source; preserving it",
+                    VPN_CONF_DEFAULT
+                ));
+                return Ok(());
+            }
+            bail!(
+                "VPN_CONF source {} diverges from existing {}; refusing to overwrite it (rename the new conf or remove the existing one)",
+                source_path.display(),
+                dest.display()
+            );
+        }
+        ensure_dir_0755(&run_root.join("vpn"))?;
+        std::fs::copy(&source_path, &dest).with_context(|| {
+            format!(
+                "copying VPN_CONF source {} into {}",
+                source_path.display(),
+                dest.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "setting mode 0600 on copied VPN conf {} (it holds a private key)",
+                        dest.display()
+                    )
+                })?;
+        }
+        parts.push(format!(
+            "vpn config copied from VPN_CONF source into {}",
+            dest.display()
+        ));
+        return Ok(());
+    }
+    if dest.is_file() {
+        parts.push(format!(
+            "{} already present; preserving it untouched",
+            VPN_CONF_DEFAULT
+        ));
+        return Ok(());
+    }
+    if dest.exists() {
+        bail!(
+            "{} exists at {} but is not a regular file; refusing to overwrite it",
+            VPN_CONF_DEFAULT,
+            dest.display()
+        );
+    }
+    ensure_dir_0755(&run_root.join("vpn"))?;
+    let empty_env: BTreeMap<String, String> = BTreeMap::new();
+    let args = vec![
+        "scripts/warp-register.py".to_string(),
+        "--out".to_string(),
+        VPN_CONF_DEFAULT.to_string(),
+    ];
+    let output = runner
+        .run("python3", &args, run_root, &empty_env)
+        .with_context(|| {
+            "registering WARP identity via python3 scripts/warp-register.py".to_string()
+        })?;
+    if output.exit_code != 0 {
+        bail!(
+            "registering WARP identity via python3 scripts/warp-register.py --out {VPN_CONF_DEFAULT} failed (exit {}): {}",
+            output.exit_code,
+            output.stderr.trim()
+        );
+    }
+    if !dest.is_file() {
+        bail!(
+            "WARP registration reported success but {} was not created at {}",
+            VPN_CONF_DEFAULT,
+            dest.display()
+        );
+    }
+    parts.push(format!(
+        "{VPN_CONF_DEFAULT} registered via scripts/warp-register.py (gluetun)"
+    ));
+    Ok(())
+}
+
+/// Generate `transmission/config/settings.json` from the template when
+/// absent (setup §6): `__LAN_WHITELIST__` becomes the plan whitelist and
+/// `__VPN_PROXY__` the profile proxy — empty under gluetun/netns (the
+/// setup empties `VPN_PROXY` in that mode because traffic already exits
+/// through the tunnel), otherwise the ctx `VPN_PROXY` or the setup
+/// default `socks5h://vpn:1080`. An existing settings file is preserved.
+fn ensure_transmission_settings(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let config_dir = run_root.join("transmission/config");
+    std::fs::create_dir_all(&config_dir)
+        .with_context(|| format!("creating transmission config dir {}", config_dir.display()))?;
+    let dest = config_dir.join("settings.json");
+    if dest.is_file() {
+        parts.push("transmission settings.json already present; preserving it".to_string());
+        return Ok(());
+    }
+    let template_path = run_root.join("transmission/settings.template.json");
+    let template = std::fs::read_to_string(&template_path).with_context(|| {
+        format!(
+            "reading transmission settings template {}",
+            template_path.display()
+        )
+    })?;
+    let vpn_proxy = if plan.vpn_enabled {
+        String::new()
+    } else {
+        env_value(ctx, &["VPN_PROXY"])
+            .unwrap_or("socks5h://vpn:1080")
+            .to_string()
+    };
+    let rendered = template
+        .replace("__LAN_WHITELIST__", &plan.whitelist)
+        .replace("__VPN_PROXY__", &vpn_proxy);
+    std::fs::write(&dest, rendered)
+        .with_context(|| format!("writing transmission settings {}", dest.display()))?;
+    parts.push(format!("transmission settings generated at {}", dest.display()));
+    Ok(())
+}
+
+fn run_python_render(
+    runner: &dyn ArgvRunner,
+    run_root: &Path,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    label: &str,
+) -> Result<()> {
+    let output = runner
+        .run("python3", args, run_root, env)
+        .with_context(|| format!("{label} via python3 {}", args[0]))?;
+    if output.exit_code != 0 {
+        bail!(
+            "{label} via python3 {} failed (exit {}): {}",
+            args[0],
+            output.exit_code,
+            output.stderr.trim()
+        );
+    }
+    if let Some(out) = args.get(2) {
+        let out_path = run_root.join(out);
+        if !out_path.is_file() {
+            bail!(
+                "{label} via python3 {} reported success but {} was not created",
+                args[0],
+                out_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Generate `nginx/nginx.generated.conf` through the setup §5b chain for
+/// the AniDeck/headless profile: base `nginx/nginx.conf`, optional player
+/// render (`PLAYER=1` only), optional LAN-domain render (explicit empty
+/// `LAN_DOMAIN_SUFFIX` env, per rollout contract), headless render
+/// (default_server moves to the anideck block), then the netns upstream
+/// rewrite (`transmission:9091` → `vpn:9091`) in Rust when the VPN is
+/// enabled — a plain copy otherwise. Any python failure is a named error
+/// before any compose call.
+fn ensure_nginx_conf(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    runner: &dyn ArgvRunner,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let empty_env: BTreeMap<String, String> = BTreeMap::new();
+    let mut src_rel = "nginx/nginx.conf".to_string();
+
+    if env_value(ctx, &["PLAYER"]) == Some("1") {
+        let out = "nginx/nginx.player.conf";
+        run_python_render(
+            runner,
+            run_root,
+            &[
+                "scripts/player-render-conf.py".to_string(),
+                src_rel.clone(),
+                out.to_string(),
+            ],
+            &empty_env,
+            "player nginx render",
+        )?;
+        src_rel = out.to_string();
+    }
+
+    let lan_domain = env_value(ctx, &["EVENT_HUB_INPUT_LAN_DOMAIN", "LAN_DOMAIN"]);
+    let vpn_domain = env_value(ctx, &["EVENT_HUB_INPUT_VPN_DOMAIN", "VPN_DOMAIN"]);
+    if lan_domain.is_some() || vpn_domain.is_some() {
+        let out = "nginx/nginx.lan.conf";
+        let mut args = vec![
+            "scripts/lan-domain-render.py".to_string(),
+            src_rel.clone(),
+            out.to_string(),
+        ];
+        if let Some(lan) = lan_domain {
+            args.push(lan.to_string());
+        }
+        if let Some(vpn) = vpn_domain {
+            args.push(vpn.to_string());
+        }
+        let mut env = BTreeMap::new();
+        env.insert("LAN_DOMAIN_SUFFIX".to_string(), String::new());
+        run_python_render(runner, run_root, &args, &env, "lan-domain nginx render")?;
+        src_rel = out.to_string();
+    }
+
+    let out = "nginx/nginx.headless.conf";
+    run_python_render(
+        runner,
+        run_root,
+        &[
+            "scripts/headless-render-conf.py".to_string(),
+            src_rel.clone(),
+            out.to_string(),
+        ],
+        &empty_env,
+        "headless nginx render",
+    )?;
+    src_rel = out.to_string();
+
+    let generated = run_root.join("nginx/nginx.generated.conf");
+    let src_abs = run_root.join(&src_rel);
+    if plan.vpn_enabled {
+        let content = std::fs::read_to_string(&src_abs).with_context(|| {
+            format!("reading rendered nginx conf {}", src_abs.display())
+        })?;
+        let rewritten =
+            content.replace(
+                "set $tr_upstream transmission:9091;",
+                "set $tr_upstream vpn:9091;",
+            );
+        std::fs::write(&generated, rewritten)
+            .with_context(|| format!("writing generated nginx conf {}", generated.display()))?;
+    } else {
+        std::fs::copy(&src_abs, &generated).with_context(|| {
+            format!(
+                "copying rendered nginx conf {} to {}",
+                src_abs.display(),
+                generated.display()
+            )
+        })?;
+    }
+    parts.push(format!("nginx conf generated at {}", generated.display()));
+    Ok(())
+}
+
+/// The pre-`up` artifacts the setup shell generated before bringing the
+/// stack up, now owned by the engine: events render, bind sources, VPN
+/// config, transmission settings, nginx conf — in this order, all before
+/// `config --quiet` and `up -d`. Any failure is a named error before any
+/// compose call.
+fn provision_pre_up_artifacts(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let default_runner = SystemArgvRunner;
+    let runner: &dyn ArgvRunner = ctx
+        .argv_runner
+        .as_deref()
+        .map(|runner| runner as &dyn ArgvRunner)
+        .unwrap_or(&default_runner);
+    ensure_events_rendered(ctx, runner, parts)?;
+    ensure_bind_sources(ctx, values, parts)?;
+    ensure_vpn_warp_conf(ctx, plan, runner, parts)?;
+    ensure_transmission_settings(ctx, plan, parts)?;
+    ensure_nginx_conf(ctx, plan, runner, parts)
+}
+
+/// Provision act: checkout (preserved when present) → pre-`up` artifacts
+/// (events render, bind sources, VPN config) → structured `.env` →
+/// compose config validation of the profile fileset → `up -d`.
+fn provision_act(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    parts: &mut Vec<String>,
+) -> Result<Option<ActionOutcome>> {
+    let repo = env_value(ctx, &["ANIME_REPO"])
+        .unwrap_or(ANIDECK_REPO_DEFAULT)
+        .to_string();
+    let credential_env = git_credential_env(ctx, &repo);
+    let default_cloner = GitAniDeckCloner;
+    let cloner: &dyn AniDeckCloner = ctx.cloner.as_deref().unwrap_or(&default_cloner);
+    let checkout = checkout_anideck(cloner, &ctx.workspace.host_root, &repo, &credential_env)?;
+    parts.push(format!("anideck checkout ready at {}", checkout.display()));
+
+    // Effective env values first (bind sources resolve from them), then
+    // the pre-up artifacts — the setup shell generated these before `up`;
+    // without them the daemon creates empty directories at the bind paths
+    // and the stack dies in a restart loop (real runs 21/22). Any failure
+    // names the step and aborts before `config`/`up` below. The `.env`
+    // file itself is written only after the artifacts pass.
+    let values = build_anideck_env(ctx, plan)?;
+    provision_pre_up_artifacts(ctx, plan, &values, parts)?;
+
+    write_run_env(&ctx.workspace.host_root, &values)?;
+    parts.push(format!(
+        "run env written (project {}, http {}, alt {})",
+        plan.project_name, plan.http_port, plan.alt_port
+    ));
+
+    // Only the generated values reach compose — never the raw ctx env
+    // (which may carry the clone credential).
+    let config_req = ComposeRequest {
+        workspace_host: ctx.workspace.host_root.clone(),
+        project_name: ctx.project_name.clone(),
+        files: plan.compose_files.clone(),
+        args: vec!["config".to_string(), "--quiet".to_string()],
+        env: values.clone(),
+    };
+    if let Some(outcome) = run_act(
+        BuiltinAction::ProvisionStack,
+        ctx,
+        &config_req,
+        "act",
+        parts,
+    )? {
+        return Ok(Some(outcome));
+    }
+    // The first local run actually brings the stack up after validating it.
+    let up_req = ComposeRequest {
+        workspace_host: ctx.workspace.host_root.clone(),
+        project_name: ctx.project_name.clone(),
+        files: plan.compose_files.clone(),
+        args: vec!["up".to_string(), "-d".to_string()],
+        env: compose_request_env(ctx),
+    };
+    run_act(BuiltinAction::ProvisionStack, ctx, &up_req, "act", parts)
+}
+
+/// Whether the manifest teardown policy fires for this action/outcome.
+/// Teardown is the end of the flow, not of every action: on success only
+/// `VerifyStack` (the last stage) tears down, exactly once, when enabled;
+/// `ProvisionStack`/`SyncStack` success never tears down. On any failure
+/// the policy fires only when its scope is `containers_only`.
+pub fn teardown_should_run(
+    policy: Option<&TeardownPolicy>,
+    action: BuiltinAction,
+    succeeded: bool,
+) -> bool {
+    let Some(policy) = policy else {
+        return false;
+    };
+    if !policy.enabled {
+        return false;
+    }
+    if succeeded {
+        action == BuiltinAction::VerifyStack
+    } else {
+        policy.scope.as_deref().map(str::trim) == Some("containers_only")
+    }
+}
+
+fn run_teardown(ctx: &BuiltinCtx, action: BuiltinAction, result: &mut Result<ActionOutcome>) {
+    let vpn_enabled = env_value(ctx, &["VPN"])
+        .map(|value| !value.eq_ignore_ascii_case("none"))
+        .unwrap_or(true);
+    let files = if ctx.compose_files.is_empty() {
+        anideck_compose_files(vpn_enabled)
+    } else {
+        ctx.compose_files.clone()
+    };
+    let req = ComposeRequest {
+        workspace_host: ctx.workspace.host_root.clone(),
+        project_name: ctx.project_name.clone(),
+        files,
+        args: vec!["down".to_string(), "--remove-orphans".to_string()],
+        env: compose_request_env(ctx),
+    };
+    let note = match ctx.transport.run_compose(&req) {
+        Ok(output) if output.exit_code == 0 => "teardown down ok".to_string(),
+        Ok(output) => format!("teardown down exited {}", output.exit_code),
+        Err(err) => format!(
+            "teardown down failed: {}",
+            redact_secrets(&err.to_string(), &ctx.redactions)
+        ),
+    };
+    match result {
+        Ok(outcome) => {
+            if !outcome.output.is_empty() {
+                outcome.output.push('\n');
+            }
+            outcome.output.push_str(&note);
+        }
+        Err(_) => {
+            // Never mask the primary error: the teardown result is only logged.
+            tracing::warn!(
+                action = action.as_str(),
+                project = %ctx.project_name,
+                "{note}"
+            );
+        }
+    }
+}
+
+/// Execute one builtin action through its section scaffolding, then run
+/// the manifest teardown policy (`down --remove-orphans`) when it fires.
+/// Teardown failures are recorded in the outcome output (success path) or
+/// logged (error path) — they never mask the primary result.
+pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
+    let mut result = execute_builtin_inner(action, ctx);
+    let succeeded = matches!(&result, Ok(outcome) if outcome.code == Some(0));
+    if teardown_should_run(ctx.teardown.as_ref(), action, succeeded) {
+        run_teardown(ctx, action, &mut result);
+    }
+    result
+}
+
+fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
+    // The git token, when present, joins the local redactions so no
+    // output, summary or error from this execution can leak it.
+    let mut owned_ctx;
+    let token = ctx
+        .env
+        .get("GITHUB_TOKEN")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let ctx = match &token {
+        Some(token) => {
+            owned_ctx = ctx.clone();
+            owned_ctx.redactions.push(token.clone());
+            &owned_ctx
+        }
+        None => ctx,
+    };
+
+    ensure_profile_migrated(ctx)?;
+    if action == BuiltinAction::SyncStack {
+        ensure_sync_destination(ctx)?;
+    }
+
+    let sections = section_labels(action, &ctx.sections);
+    let total = sections.len();
+    let mut parts: Vec<String> = Vec::new();
+    let mut plan: Option<AniDeckPlan> = None;
+    let mut acted = false;
+    for (index, label) in sections.iter().enumerate() {
+        emit(
+            ctx,
+            &mut parts,
+            format!("PROGRESS {}/{total} {label}", index + 1),
+        );
+        match label.as_str() {
+            "plan" if action == BuiltinAction::ProvisionStack && plan.is_none() => {
+                plan = Some(plan_anideck(ctx, whitelist_for(ctx))?);
+            }
+            "act" if !acted => {
+                acted = true;
+                let terminal = match action {
+                    BuiltinAction::ProvisionStack => {
+                        // Sections without a `plan` label (caller-provided) still get a
+                        // plan derived here, at the act hook.
+                        let plan_owned;
+                        let plan = match &plan {
+                            Some(plan) => plan,
+                            None => {
+                                plan_owned = plan_anideck(ctx, whitelist_for(ctx))?;
+                                &plan_owned
+                            }
+                        };
+                        match provision_act(ctx, plan, &mut parts) {
+                            Ok(terminal) => terminal,
+                            Err(err) => {
+                                parts.push(err.to_string());
+                                let combined = parts.join("\n");
+                                persist_failure(ctx, action, label, &combined)?;
+                                return Err(anyhow!(redact_secrets(
+                                    &err.to_string(),
+                                    &ctx.redactions
+                                )));
+                            }
+                        }
+                    }
+                    BuiltinAction::SyncStack => match sync_act(ctx, &mut parts) {
+                        Ok(terminal) => terminal,
+                        Err(err) => {
+                            parts.push(err.to_string());
+                            let combined = parts.join("\n");
+                            persist_failure(ctx, action, label, &combined)?;
+                            return Err(anyhow!(redact_secrets(&err.to_string(), &ctx.redactions)));
+                        }
+                    },
+                    BuiltinAction::VerifyStack => {
+                        let req = ComposeRequest {
+                            workspace_host: ctx.workspace.host_root.clone(),
+                            project_name: ctx.project_name.clone(),
+                            files: ctx.compose_files.clone(),
+                            args: vec!["config".to_string(), "--quiet".to_string()],
+                            env: compose_request_env(ctx),
+                        };
+                        run_act(action, ctx, &req, label, &mut parts)?
+                    }
+                };
+                if let Some(outcome) = terminal {
+                    return Ok(outcome);
+                }
+            }
+            "verify" if action == BuiltinAction::VerifyStack => {
+                // Prefer the Docker-namespace inspector (the hub may run in
+                // a container probing itself otherwise); TCP prober is the
+                // fallback when no inspector was injected.
+                let outcome = match &ctx.stack_inspector {
+                    Some(inspector) => verify_stack_with_inspector(ctx, inspector.as_ref())?,
+                    None => verify_stack_with(ctx, &TcpHealthProber::default())?,
+                };
+                if !outcome.output.is_empty() {
+                    parts.push(outcome.output.clone());
+                }
+                if outcome.code != Some(0) {
+                    return Ok(outcome);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !acted {
+        // Caller-provided sections without an `act` label still run the
+        // transport hook once, under the last section's name.
+        let section = sections.last().map(String::as_str).unwrap_or("act");
+        let req = ComposeRequest {
+            workspace_host: ctx.workspace.host_root.clone(),
+            project_name: ctx.project_name.clone(),
+            files: ctx.compose_files.clone(),
+            args: vec!["config".to_string(), "--quiet".to_string()],
+            env: compose_request_env(ctx),
+        };
+        if let Some(outcome) = run_act(action, ctx, &req, section, &mut parts)? {
+            return Ok(outcome);
+        }
+    }
+    Ok(ActionOutcome {
+        code: Some(0),
+        output: redact_secrets(&parts.join("\n"), &ctx.redactions),
+        summary_path: None,
+    })
+}
+
+/// Dispatch seam used by the pipelines runner: a builtin command runs the
+/// engine, a legacy command returns `Ok(None)` untouched, and an unknown
+/// builtin-looking command errors before any transport call.
+pub fn execute_for_command(command: &str, ctx: &BuiltinCtx) -> Result<Option<ActionOutcome>> {
+    match builtin_action_for_command(command)? {
+        Some(action) => Ok(Some(execute_builtin(action, ctx)?)),
+        None => Ok(None),
+    }
+}
+
+/// Dispatch decision preferring the explicit stage `action` field and
+/// falling back to the exact builtin name in `command` (compatibility
+/// with manifests written before the field existed). An unknown explicit
+/// action is a named error, never a silent legacy fallthrough.
+pub fn builtin_action_for_stage(
+    action: Option<&str>,
+    command: &str,
+) -> Result<Option<BuiltinAction>> {
+    if let Some(action) = action.map(str::trim).filter(|action| !action.is_empty()) {
+        return BuiltinAction::parse(action).map(Some);
+    }
+    builtin_action_for_command(command)
+}
+
+/// Load the Docker-published host ports into the context, failing
+/// closed: a source error is a named failure before any port is
+/// allocated or any compose request is sent (never a silent empty set,
+/// which could hand out a port another stack already published).
+pub fn apply_published_ports(ctx: &mut BuiltinCtx, source: &dyn PublishedPortSource) -> Result<()> {
+    match source.published_ports() {
+        Ok(ports) => {
+            ctx.published_ports = ports;
+            Ok(())
+        }
+        Err(err) => Err(anyhow!(
+            "listing Docker-published ports failed (failing closed, refusing to allocate without the daemon view): {}",
+            redact_secrets(&err.to_string(), &ctx.redactions)
+        )),
+    }
+}
+
+/// Run blocking builtin work under the stage timeout. On timeout the
+/// error names action and project; the blocking task itself is not
+/// abortable and may keep running detached to completion.
+pub async fn run_timed_blocking<F>(
+    action: BuiltinAction,
+    project_name: &str,
+    timeout: Duration,
+    work: F,
+) -> Result<ActionOutcome>
+where
+    F: FnOnce() -> Result<ActionOutcome> + Send + 'static,
+{
+    let project = project_name.to_string();
+    match tokio::time::timeout(timeout, tokio::task::spawn_blocking(work)).await {
+        Ok(joined) => joined.map_err(|err| anyhow!("builtin provision task failed: {err}"))?,
+        Err(_) => bail!(
+            "builtin action {} for project {project} timed out after {}ms",
+            action.as_str(),
+            timeout.as_millis()
+        ),
+    }
+}
+
+/// Seam-side resolution of one builtin stage: project name (environment
+/// value or `media-stack-<run_id>`), manifest port preferences, teardown
+/// policy and the resolved user inputs (media dir, product, LAN domain).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeamPlan {
+    pub project_name: String,
+    pub http_preference: u16,
+    pub alt_preference: u16,
+    pub teardown: Option<TeardownPolicy>,
+    pub media_dir: PathBuf,
+    pub product: Product,
+    pub lan_domain: Option<String>,
+}
+
+pub fn resolve_seam_plan(
+    spec: &ProvisionSpec,
+    environment_name: Option<&str>,
+    run_id: i64,
+    inputs: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> Result<SeamPlan> {
+    // The legacy STACK input name maps onto the canonical product key
+    // when no product input was provided.
+    let mut provided = inputs.clone();
+    let has_product_key = provided.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "PRODUCT" | "product" | "EVENT_HUB_INPUT_PRODUCT"
+        )
+    });
+    if !has_product_key {
+        if let Some(stack) = provided.get("STACK").or_else(|| provided.get("stack")) {
+            provided.insert("product".to_string(), stack.clone());
+        }
+    }
+    let resolved = resolve_inputs(spec, &provided, cwd)?;
+    let environment = environment_name.and_then(|name| spec.environments.get(name));
+    Ok(SeamPlan {
+        project_name: crate::run_workspace::project_name_for(environment, run_id),
+        http_preference: spec.execution.ports.http.preferred.unwrap_or(80),
+        alt_preference: spec.execution.ports.alt.preferred.unwrap_or(32560),
+        teardown: Some(spec.execution.teardown.clone()),
+        media_dir: resolved.media_dir,
+        product: resolved.product,
+        lan_domain: resolved.lan_domain,
+    })
+}
+
+/// Load `provision.yaml` from the (source) clone root and resolve the
+/// seam plan for one builtin stage. Missing/unparseable manifest is a
+/// named error: builtin stages only run against a declared manifest.
+pub fn load_seam_plan(
+    source_root: &Path,
+    environment_name: Option<&str>,
+    run_id: i64,
+    inputs: &BTreeMap<String, String>,
+) -> Result<SeamPlan> {
+    let path = source_root.join("provision.yaml");
+    let text = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "reading provision manifest {} for builtin stage",
+            path.display()
+        )
+    })?;
+    let spec = ProvisionSpec::parse(&text)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_seam_plan(&spec, environment_name, run_id, inputs, &cwd)
+}

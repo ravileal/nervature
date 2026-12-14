@@ -70,17 +70,19 @@ fn every_command_is_safe_and_never_setup() {
     let mut commands = Vec::new();
     for pipeline in &cfg.pipelines {
         for stage in &pipeline.stages {
+            // Action-only stages carry command=None, which reads as empty here.
+            let command = stage.command.as_deref().unwrap_or("");
             assert!(
-                command_valid(&stage.command),
+                command_valid(command),
                 "command {:?} violates ^[a-z0-9][a-z0-9._-]*$",
-                stage.command
+                command
             );
             assert!(
-                !stage.command.contains("setup"),
+                !command.contains("setup"),
                 "command {:?} must not touch setup",
-                stage.command
+                command
             );
-            let lowered = stage.command.to_ascii_lowercase();
+            let lowered = command.to_ascii_lowercase();
             assert!(
                 !lowered.contains(';')
                     && !lowered.contains('|')
@@ -90,9 +92,9 @@ fn every_command_is_safe_and_never_setup() {
                     && !lowered.contains('<')
                     && !lowered.contains('`'),
                 "command {:?} carries a shell metacharacter",
-                stage.command
+                command
             );
-            commands.push(stage.command.clone());
+            commands.push(command.to_string());
         }
     }
     // Negative: the manifest declares at least one stage, and none is the bare `setup`.
@@ -204,7 +206,7 @@ fn stages_run_provision_sync_verify_in_order() {
     assert!(sync_at < verify_at, "verify runs after sync");
 
     let provision: &StageConfig = &pipeline.stages[provision_at];
-    assert_eq!(provision.command, "pipeline-provision-stack");
+    assert_eq!(provision.command.as_deref(), Some("pipeline-provision-stack"));
     assert!(provision.docker, "provision runs dockerized like sync");
     assert_eq!(provision.timeout_ms, Some(1_800_000));
     assert_eq!(
@@ -227,7 +229,7 @@ fn stages_run_provision_sync_verify_in_order() {
     assert!(!provision.manual, "the stage runs, it does not pause");
 
     let verify: &StageConfig = &pipeline.stages[verify_at];
-    assert_eq!(verify.command, "pipeline-verify-stack");
+    assert_eq!(verify.command.as_deref(), Some("pipeline-verify-stack"));
     assert!(verify.docker, "verify runs dockerized like sync");
     assert_eq!(verify.timeout_ms, Some(300_000));
     assert_eq!(
@@ -261,7 +263,7 @@ fn sync_stack_is_dockerized_with_the_expected_env_and_no_outputs() {
         .find(|stage| stage.name == "sync-stack")
         .expect("sync-stack stage");
 
-    assert_eq!(stage.command, "pipeline-sync-stack");
+    assert_eq!(stage.command.as_deref(), Some("pipeline-sync-stack"));
     assert!(
         stage.docker,
         "docker: true is required for the socket/stack mounts"

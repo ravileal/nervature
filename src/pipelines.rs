@@ -722,7 +722,7 @@ async fn execute_run(
                 .unwrap_or(None);
             let commands: Vec<String> = stages
                 .iter()
-                .map(|stage| stage.command.clone())
+                .filter_map(|stage| stage.command.clone())
                 .filter(|command| !command.trim().is_empty())
                 .collect();
             let bootstrap_dir = ctx.config.bootstrap_dir.clone();
@@ -960,6 +960,26 @@ async fn execute_run(
     Ok(())
 }
 
+/// Single-owner holder for one attempt's live-output sender. The
+/// executing branch (builtin ctx, legacy call, or an error arm) takes it
+/// exactly once; no clone is ever kept in `attempt_stage`'s scope, so when
+/// the branch finishes and drops its copy every sender is gone and the
+/// forwarder's channel closes (the rollout deadlock this prevents: the
+/// original sender must never outlive the executor that owns the sink).
+struct LiveSinkSlot {
+    sender: Option<command::LiveSink>,
+}
+
+impl LiveSinkSlot {
+    fn new(sender: command::LiveSink) -> Self {
+        Self { sender: Some(sender) }
+    }
+
+    fn take(&mut self) -> Option<command::LiveSink> {
+        self.sender.take()
+    }
+}
+
 /// Executes one stage with retry. Each attempt is persisted before any backoff or output work, so
 /// a crash never leaves an execution without its evidence row. Invalid stdout is an output error
 /// only: it is logged and never turns a successful stage into a failure.
@@ -1011,25 +1031,231 @@ async fn attempt_stage(
             effective_config.writable_root = writable.to_string();
         }
         let (live_tx, live_rx) = tokio::sync::mpsc::channel::<String>(128);
+        let mut live_slot = LiveSinkSlot::new(live_tx);
         let forwarder = tokio::spawn(forward_live_output(
             pool.clone(),
             step.id,
             redactions.to_vec(),
             live_rx,
         ));
-        let result = command::execute_with_access_redacted(
-            &ctx.executor,
-            &effective_config,
-            &stage.command,
-            &env,
-            timeout,
-            capture,
-            stage.docker,
-            stage.data_dir.as_deref(),
-            redactions,
-            Some(live_tx),
-        )
-        .await;
+        // Provision-engine seam: a stage declaring a builtin `action` (or,
+        // for compatibility, whose command is exactly a builtin action
+        // name) runs in the engine (sync transport on a blocking thread,
+        // PROGRESS flowing through the same live sink); an unknown builtin
+        // name fails before any spawn; anything else keeps the legacy
+        // execution below untouched.
+        let result = match crate::provision_engine::builtin_action_for_stage(
+            stage.action.as_deref(),
+            stage.command.as_deref().unwrap_or(""),
+        ) {
+            Ok(Some(action)) => {
+                // Take (never clone) the sender for the builtin ctx: it
+                // dies with the ctx inside the blocking closure, so the
+                // forwarder channel closes as soon as the engine returns.
+                let live = live_slot.take();
+                let source_root = writable_override
+                    .map(std::path::PathBuf::from)
+                    .filter(|dir| !dir.as_os_str().is_empty())
+                    .or_else(|| {
+                        let configured = ctx.config.writable_root.trim();
+                        (!configured.is_empty()).then(|| std::path::PathBuf::from(configured))
+                    });
+                match source_root {
+                    Some(source_root) => {
+                        // Per-run base: the bootstrap dir when configured, else the source
+                        // root's parent, else the source root. prepare() lands the workspace
+                        // at <base>/runs/<run_id>-<project_name>, unique per run.
+                        let base_dir = {
+                            let bootstrap = ctx.config.bootstrap_dir.trim();
+                            if !bootstrap.is_empty() {
+                                std::path::PathBuf::from(bootstrap)
+                            } else {
+                                source_root
+                                    .parent()
+                                    .filter(|parent| !parent.as_os_str().is_empty())
+                                    .map(|parent| parent.to_path_buf())
+                                    .unwrap_or_else(|| source_root.clone())
+                            }
+                        };
+                        match crate::provision_engine::load_seam_plan(
+                            &source_root,
+                            environment_name,
+                            run.id,
+                            inputs,
+                        ) {
+                            Ok(seam_plan) => {
+                                let project_name = seam_plan.project_name.clone();
+                                let project_for_error = project_name.clone();
+                                let run_id = run.id;
+                                let http_preference = seam_plan.http_preference;
+                                let alt_preference = seam_plan.alt_preference;
+                                let teardown = seam_plan.teardown.clone();
+                                let transport: std::sync::Arc<
+                                    dyn crate::docker_adapter::ComposeTransport,
+                                > = std::sync::Arc::new(
+                                    crate::docker_adapter::DockerComposeTransport::new(
+                                        ctx.config.socket.clone(),
+                                    ),
+                                );
+                                let socket_path = ctx.config.socket.clone();
+                                let builtin_redactions = redactions.to_vec();
+                                // Same environment the legacy stage would see (stage_env:
+                                // EVENT_HUB_INPUT_* already mounted, inputs last), overlaid
+                                // with the manifest-resolved canonical values.
+                                let mut builtin_env: std::collections::BTreeMap<String, String> =
+                                    env.iter().cloned().collect();
+                                builtin_env.insert(
+                                    "MEDIA_DIR".to_string(),
+                                    seam_plan.media_dir.to_string_lossy().into_owned(),
+                                );
+                                builtin_env.insert(
+                                    "PRODUCT".to_string(),
+                                    seam_plan.product.as_str().to_string(),
+                                );
+                                if let Some(lan_domain) = &seam_plan.lan_domain {
+                                    builtin_env
+                                        .insert("LAN_DOMAIN".to_string(), lan_domain.clone());
+                                }
+                                let sections =
+                                    crate::provision_engine::default_sections(action);
+                                // The stage timeout wraps the whole blocking unit (workspace
+                                // prepare + port allocation + execute) via the engine's named
+                                // timeout helper. Limitation: a blocking task cannot be
+                                // aborted — on timeout we stop waiting and report the stage
+                                // error while the detached thread runs on in the background.
+                                let joined = crate::provision_engine::run_timed_blocking(
+                                    action,
+                                    &project_for_error,
+                                    timeout,
+                                    move || -> Result<crate::provision_engine::ActionOutcome> {
+                                        let workspace =
+                                            crate::run_workspace::RunWorkspace::prepare(
+                                                &source_root,
+                                                &base_dir,
+                                                run_id,
+                                                &project_name,
+                                            )
+                                            .with_context(|| {
+                                                format!(
+                                                    "preparing run workspace for project {project_name}"
+                                                )
+                                            })?;
+                                        let mut builtin_ctx =
+                                            crate::provision_engine::BuiltinCtx {
+                                                run_id,
+                                                workspace,
+                                                project_name,
+                                                transport,
+                                                live,
+                                                redactions: builtin_redactions,
+                                                http_port: 0,
+                                                alt_port: 0,
+                                                sections,
+                                                compose_files: Vec::new(),
+                                                env: builtin_env,
+                                                published_ports: std::collections::BTreeSet::new(),
+                                                stack_inspector: Some(std::sync::Arc::new(
+                                                    crate::docker_adapter::DockerStackInspector::new(
+                                                        socket_path.clone(),
+                                                    ),
+                                                )),
+                                                cloner: None,
+                                                argv_runner: None,
+                                                teardown,
+                                            };
+                                        // Fail closed: without the daemon's published-port
+                                        // view no port is allocated and no compose runs.
+                                        crate::provision_engine::apply_published_ports(
+                                            &mut builtin_ctx,
+                                            &crate::docker_adapter::DockerPublishedPorts::new(
+                                                socket_path,
+                                            ),
+                                        )?;
+                                        let mut ports =
+                                            crate::docker_adapter::PortAllocator::with_taken(
+                                                builtin_ctx.published_ports.clone(),
+                                            );
+                                        builtin_ctx.http_port =
+                                            ports.allocate(http_preference)?;
+                                        builtin_ctx.alt_port =
+                                            ports.allocate(alt_preference)?;
+                                        let outcome = crate::provision_engine::execute_builtin(
+                                            action,
+                                            &builtin_ctx,
+                                        );
+                                        // Release every sender clone held by the ctx (the
+                                        // moved live sink) before the blocking task ends,
+                                        // so the forwarder channel closes promptly.
+                                        drop(builtin_ctx);
+                                        outcome
+                                    },
+                                )
+                                .await;
+                                match joined {
+                                    Ok(outcome) => command::ExecRun {
+                                        code: outcome.code,
+                                        stdout: outcome.output.clone(),
+                                        stderr: String::new(),
+                                        detail: outcome.output,
+                                        timed_out: false,
+                                        error: None,
+                                        ms: 0,
+                                    },
+                                    Err(err) => command::ExecRun {
+                                        detail: redact_secrets(&err.to_string(), redactions),
+                                        error: Some(redact_secrets(&err.to_string(), redactions)),
+                                        ..Default::default()
+                                    },
+                                }
+                            }
+                            Err(err) => command::ExecRun {
+                                detail: format!("builtin seam plan failed: {err}"),
+                                error: Some(format!("builtin seam plan failed: {err}")),
+                                ..Default::default()
+                            },
+                        }
+                    }
+                    None => command::ExecRun {
+                        detail: "builtin stage requires a run workspace (no writable clone root)"
+                            .to_string(),
+                        error: Some(
+                            "builtin stage requires a run workspace (no writable clone root)"
+                                .to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                }
+            }
+            Ok(None) => {
+                command::execute_with_access_redacted(
+                    &ctx.executor,
+                    &effective_config,
+                    stage.command.as_deref().unwrap_or(""),
+                    &env,
+                    timeout,
+                    capture,
+                    stage.docker,
+                    stage.data_dir.as_deref(),
+                    redactions,
+                    Some(
+                        live_slot
+                            .take()
+                            .expect("live sender is taken exactly once, by the branch that runs"),
+                    ),
+                )
+                .await
+            }
+            Err(err) => {
+                // Drop the sender here too: no executor runs on this arm,
+                // so nobody else can close the forwarder's channel.
+                let _ = live_slot.take();
+                command::ExecRun {
+                    detail: err.to_string(),
+                    error: Some(err.to_string()),
+                    ..Default::default()
+                }
+            }
+        };
         let _ = forwarder.await;
         let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
 
@@ -1554,6 +1780,34 @@ mod tests {
     fn sample_stage() -> StageConfig {
         serde_json::from_value(json!({"name": "capture", "command": "/bin/true"}))
             .expect("stage parses")
+    }
+
+    #[tokio::test]
+    async fn live_slot_builtin_path_closes_channel_after_engine_finishes() {
+        // Regression (rollout run 23 deadlock): the builtin arm takes the
+        // sender into its ctx (never clones it in attempt_stage scope), so
+        // once the engine task drops its copy the channel closes and the
+        // forwarder can finish — while messages sent before the end were
+        // delivered.
+        let (live_tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+        let mut slot = LiveSinkSlot::new(live_tx);
+        let live = slot.take();
+        assert!(live.is_some());
+        assert!(slot.take().is_none(), "the sender is taken exactly once");
+        let engine = tokio::task::spawn_blocking(move || {
+            let holder = live;
+            if let Some(sender) = &holder {
+                let _ = sender.try_send("PROGRESS 1/1 done".to_string());
+            }
+            drop(holder);
+        });
+        engine.await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("message must arrive before the channel closes");
+        assert_eq!(first.as_deref(), Some("PROGRESS 1/1 done"));
+        let closed = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert_eq!(closed, Ok(None), "channel must close once every sender is dropped");
     }
 
     fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {

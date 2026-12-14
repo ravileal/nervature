@@ -1262,7 +1262,15 @@ impl PipelineConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StageConfig {
     pub name: String,
-    pub command: String,
+    /// Legacy executor command name. Exactly one of `command`/`action`
+    /// must be declared (enforced in `EventsConfig` stage validation).
+    /// `None` (absent) is the action-only stage; legacy stages carry `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Builtin provision-engine action (e.g. `provision_stack`). Takes
+    /// dispatch precedence over `command` when declared.
+    #[serde(default)]
+    pub action: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -1778,11 +1786,47 @@ impl EventsConfig {
                         pipeline.slug, name
                     ));
                 }
-                if !comando_valido(&stage.command) {
-                    return Err(format!(
-                        "pipeline '{}' stage '{}': command invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
-                        pipeline.slug, name
-                    ));
+                // Exactly one execution declaration per stage: a legacy
+                // `command` or a builtin `action`, never both, never neither.
+                let declared_command = stage
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty());
+                let declared_action = stage
+                    .action
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|action| !action.is_empty());
+                match (declared_command, declared_action) {
+                    (Some(_), Some(_)) => {
+                        return Err(format!(
+                            "pipeline '{}' stage '{}': declares both `command` and `action` (declare exactly one)",
+                            pipeline.slug, name
+                        ));
+                    }
+                    (None, None) => {
+                        return Err(format!(
+                            "pipeline '{}' stage '{}': declares neither `command` nor `action` (declare exactly one)",
+                            pipeline.slug, name
+                        ));
+                    }
+                    (Some(command), None) => {
+                        if !comando_valido(command) {
+                            return Err(format!(
+                                "pipeline '{}' stage '{}': command invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
+                                pipeline.slug, name
+                            ));
+                        }
+                    }
+                    (None, Some(action)) => {
+                        if !comando_valido(action) {
+                            return Err(format!(
+                                "pipeline '{}' stage '{}': action invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
+                                pipeline.slug, name
+                            ));
+                        }
+                    }
                 }
                 if let Some(data_dir) = stage.data_dir.as_deref() {
                     if !data_dir_valido(data_dir) {
@@ -1953,7 +1997,8 @@ mod tests {
             description: None,
             stages: vec![StageConfig {
                 name: "s1".to_string(),
-                command: "true".to_string(),
+                command: Some("true".to_string()),
+                action: None,
                 timeout_ms: None,
                 docker: false,
                 env: Vec::new(),
@@ -1973,10 +2018,112 @@ mod tests {
         assert!(error.contains("data_dir"), "mensagem: {error}");
     }
 
+    fn config_with_one_stage(command: &str, action: Option<&str>) -> EventsConfig {
+        let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
+        c.pipelines.push(PipelineConfig {
+            slug: "pipe".to_string(),
+            name: "Pipe".to_string(),
+            description: None,
+            stages: vec![StageConfig {
+                name: "s1".to_string(),
+                command: Some(command.to_string()),
+                action: action.map(str::to_string),
+                timeout_ms: None,
+                docker: false,
+                env: Vec::new(),
+                outputs: Vec::new(),
+                max_attempts: None,
+                backoff_ms: None,
+                depends_on: Vec::new(),
+                manual: false,
+                when: BTreeMap::new(),
+                data_dir: None,
+            }],
+            environments: BTreeMap::new(),
+            inputs: Vec::new(),
+            executor_source: None,
+        });
+        c
+    }
+
+    #[test]
+    fn validar_aceita_stage_so_com_action_e_so_com_command() {
+        // Builtin-only stage (the media manifest shape) loads and validates.
+        let only_action = config_with_one_stage("", Some("provision_stack"));
+        assert!(only_action.validate().is_ok(), "{:?}", only_action.validate().err());
+        // Legacy command-only stage keeps validating untouched.
+        let only_command = config_with_one_stage("pipeline-provision-stack", None);
+        assert!(only_command.validate().is_ok(), "{:?}", only_command.validate().err());
+    }
+
+    #[test]
+    fn validar_recusa_stage_com_command_e_action_ou_com_nenhum() {
+        let both = config_with_one_stage("true", Some("provision_stack"));
+        let err = both.validate().expect_err("both must be refused");
+        assert!(err.contains("both `command` and `action`"), "mensagem: {err}");
+
+        let neither = config_with_one_stage("", None);
+        let err = neither.validate().expect_err("neither must be refused");
+        assert!(err.contains("neither `command` nor `action`"), "mensagem: {err}");
+
+        // Blank action counts as undeclared: command-only still passes,
+        // blank-everything still refuses as neither.
+        let blank_action = config_with_one_stage("true", Some("   "));
+        assert!(blank_action.validate().is_ok(), "{:?}", blank_action.validate().err());
+        let blank_both = config_with_one_stage("", Some(""));
+        assert!(blank_both.validate().is_err());
+    }
+
     #[test]
     fn validar_aprova_when_todo_topic_citado_exists() {
         let c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn stage_json_action_only_deserializes_missing_command() {
+        // Regression (rollout bloqueio 1): a stage declaring only `action`
+        // (as in the media-stack nerv.json) must deserialize — `command`
+        // defaults to "" — and the exactly-one validation decides.
+        fn config_with_stage_json(stage: serde_json::Value) -> EventsConfig {
+            let mut value: serde_json::Value =
+                serde_json::from_str(EXEMPLO_TOPICOS).expect("base config");
+            value
+                .as_object_mut()
+                .expect("base config object")
+                .insert(
+                    "pipelines".to_string(),
+                    serde_json::json!([{
+                        "slug": "setup-apply",
+                        "name": "Setup",
+                        "stages": [stage],
+                    }]),
+                );
+            serde_json::from_value(value).expect("config with staged pipeline must deserialize")
+        }
+
+        let only_action = config_with_stage_json(serde_json::json!({
+            "name": "provision", "action": "provision_stack"
+        }));
+        let stage = &only_action.pipelines[0].stages[0];
+        assert_eq!(stage.command, None);
+        assert_eq!(stage.action.as_deref(), Some("provision_stack"));
+        assert!(only_action.validate().is_ok(), "{:?}", only_action.validate().err());
+
+        let only_command = config_with_stage_json(serde_json::json!({
+            "name": "legacy", "command": "pipeline-provision-stack"
+        }));
+        assert!(only_command.validate().is_ok(), "{:?}", only_command.validate().err());
+
+        let both = config_with_stage_json(serde_json::json!({
+            "name": "both", "command": "true", "action": "provision_stack"
+        }));
+        let err = both.validate().expect_err("both must be refused");
+        assert!(err.contains("both `command` and `action`"), "mensagem: {err}");
+
+        let neither = config_with_stage_json(serde_json::json!({"name": "none"}));
+        let err = neither.validate().expect_err("neither must be refused");
+        assert!(err.contains("neither `command` nor `action`"), "mensagem: {err}");
     }
 
     #[test]

@@ -1,0 +1,2076 @@
+//! Task 4 contract: builtin dispatch, ordered PROGRESS emission through
+//! the live sink, and the persisted redacted failure summary. Fake
+//! transport/workspace only — no Docker daemon. Written in the
+//! no-compile round — executed only after the operator releases CPU
+//! (see `.superpowers/sdd/provision-engine-runtime/report.md`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use nervature::docker_adapter::{
+    ComposeOutput, ComposeRequest, ComposeTransport, PublishedPortSource, StackInspector,
+};
+use nervature::provision_engine::{
+    builtin_action_for_command, execute_builtin, execute_for_command, redact_tail,
+    remove_created_bind_segments, ArgvOutput, ArgvRunner, BuiltinAction, BuiltinCtx,
+};
+use nervature::run_workspace::RunWorkspace;
+
+#[derive(Clone)]
+enum Behavior {
+    Succeed { stdout: String },
+    Exit { code: i64, stderr: String },
+    Fail { message: String },
+}
+
+struct FakeTransport {
+    requests: Arc<Mutex<Vec<ComposeRequest>>>,
+    behavior: Behavior,
+}
+
+impl ComposeTransport for FakeTransport {
+    fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        self.requests.lock().unwrap().push(req.clone());
+        match &self.behavior {
+            Behavior::Succeed { stdout } => Ok(ComposeOutput {
+                exit_code: 0,
+                stdout: stdout.clone(),
+                stderr: String::new(),
+            }),
+            Behavior::Exit { code, stderr } => Ok(ComposeOutput {
+                exit_code: *code,
+                stdout: String::new(),
+                stderr: stderr.clone(),
+            }),
+            Behavior::Fail { message } => Err(anyhow::anyhow!("{message}")),
+        }
+    }
+}
+
+/// Fake pre-`up` argv runner: `--version` ok, events render writes a stub
+/// `events.json`, WARP registration writes a stub `vpn/warp.conf` — the
+/// happy-path artifacts, without a real `python3`.
+struct FakeArgvRunner {
+    calls: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    fail_render: bool,
+}
+
+impl FakeArgvRunner {
+    fn succeeding() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            fail_render: false,
+        }
+    }
+}
+
+impl ArgvRunner for FakeArgvRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        _env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<ArgvOutput> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((program.to_string(), args.to_vec()));
+        let ok = |stdout: &str| ArgvOutput {
+            exit_code: 0,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        };
+        if args.iter().any(|arg| arg == "--version") {
+            return Ok(ok("Python 3.12.0\n"));
+        }
+        if args.iter().any(|arg| arg.contains("events-render.py")) {
+            if self.fail_render {
+                return Ok(ArgvOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "render boom".to_string(),
+                });
+            }
+            std::fs::write(cwd.join("events.json"), "{\"rendered\":true}\n")?;
+            return Ok(ok("rendered\n"));
+        }
+        if args.iter().any(|arg| arg.contains("warp-register.py")) {
+            std::fs::create_dir_all(cwd.join("vpn"))?;
+            std::fs::write(cwd.join("vpn/warp.conf"), "STUB-WARP-CONF\n")?;
+            return Ok(ok("registered\n"));
+        }
+        if args.iter().any(|arg| arg.contains("-render-conf.py")) {
+            // Player/lan/headless renders: copy input conf to the output
+            // path (args[1] -> args[2]), stubbing upstream content when
+            // the input does not exist in the fixture root.
+            let out = args.get(2).cloned().unwrap_or_else(|| "nginx/nginx.headless.conf".to_string());
+            let content = args
+                .get(1)
+                .and_then(|rel| std::fs::read_to_string(cwd.join(rel)).ok())
+                .unwrap_or_else(|| "set $tr_upstream transmission:9091;\n".to_string());
+            let out_path = cwd.join(&out);
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&out_path, content)?;
+            return Ok(ok("rendered conf\n"));
+        }
+        Ok(ok(""))
+    }
+}
+
+fn make_ctx(
+    host_root: PathBuf,
+    transport: Arc<dyn ComposeTransport>,
+    live: Option<nervature::destinations::command::LiveSink>,
+) -> BuiltinCtx {
+    // Seed the media-stack inputs the pre-up artifacts render from: the
+    // transmission settings template and the base nginx conf.
+    std::fs::create_dir_all(host_root.join("transmission")).unwrap();
+    std::fs::write(
+        host_root.join("transmission/settings.template.json"),
+        "{\"rpc-whitelist\": \"__LAN_WHITELIST__\", \"proxy_url\": \"__VPN_PROXY__\"}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(host_root.join("nginx")).unwrap();
+    std::fs::write(
+        host_root.join("nginx/nginx.conf"),
+        "set $tr_upstream transmission:9091;\n",
+    )
+    .unwrap();
+    // Existing executor-bootstrap dir inside the fixture root (the hub
+    // overlay bind source is pre-checked, never created by the engine).
+    let bootstrap_dir = host_root.join("executor-bootstrap");
+    std::fs::create_dir_all(&bootstrap_dir).unwrap();
+    let bootstrap_env = bootstrap_dir.to_string_lossy().into_owned();
+    BuiltinCtx {
+        run_id: 42,
+        project_name: "media-stack-42".to_string(),
+        workspace: RunWorkspace {
+            host_root,
+            container_root: PathBuf::from("/work"),
+            project_name: "media-stack-42".to_string(),
+        },
+        transport,
+        live,
+        redactions: vec!["claim-secret".to_string()],
+        http_port: 8080,
+        alt_port: 8081,
+        sections: vec![
+            "preflight".to_string(),
+            "act".to_string(),
+            "verify".to_string(),
+        ],
+        compose_files: vec![PathBuf::from("docker-compose.yml")],
+        env: BTreeMap::from([(
+            "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+            bootstrap_env,
+        )]),
+        published_ports: BTreeSet::new(),
+        stack_inspector: None,
+        cloner: None,
+        argv_runner: Some(Arc::new(FakeArgvRunner::succeeding())),
+        teardown: None,
+    }
+}
+
+/// Pre-seed an existing AniDeck checkout so provision semantics never
+/// invoke the real cloner in tests.
+fn seed_checkout(root: &std::path::Path) {
+    std::fs::create_dir_all(root.join("anideck/.git")).unwrap();
+}
+
+fn drain(rx: &mut tokio::sync::mpsc::Receiver<String>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Ok(line) = rx.try_recv() {
+        lines.push(line);
+    }
+    lines
+}
+
+#[test]
+fn provision_stack_emits_ordered_progress_and_writes_no_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: "compose ok token=claim-secret".to_string(),
+        },
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        Some(tx),
+    );
+
+    // ANTES: no summary, no transport call yet.
+    assert!(!root.path().join(".provision-failure.json").exists());
+    assert!(requests.lock().unwrap().is_empty());
+    seed_checkout(root.path());
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+
+    // DEPOIS (positive): ordered progress, success code, one typed call.
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(outcome.summary_path, None);
+    assert_eq!(
+        drain(&mut rx),
+        [
+            "PROGRESS 1/3 preflight",
+            "PROGRESS 2/3 act",
+            "PROGRESS 3/3 verify"
+        ]
+    );
+    let recorded = requests.lock().unwrap();
+    // Act sequence: validate the fileset, then bring the stack up.
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].args, ["config", "--quiet"]);
+    assert_eq!(recorded[1].args, ["up", "-d"]);
+    assert_eq!(recorded[0].workspace_host, root.path());
+    // Negative: secret redacted everywhere, and no summary on success.
+    assert!(!outcome.output.contains("claim-secret"));
+    assert!(outcome.output.contains("***"));
+    assert!(!root.path().join(".provision-failure.json").exists());
+    // Pre-up artifacts exist with the right kinds (fake runner rendered
+    // events.json and registered warp; bind sources were created).
+    assert!(
+        root.path().join("events.json").is_file(),
+        "events.json must be a regular file before up"
+    );
+    assert!(root.path().join("hub-data").is_dir());
+    assert!(root.path().join("anime-data").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("proxy.json")).unwrap(),
+        "{}"
+    );
+    assert!(
+        root.path().join("vpn/warp.conf").is_file(),
+        "vpn/warp.conf must exist before up"
+    );
+}
+
+#[test]
+fn provision_render_failure_aborts_before_any_compose_call() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: "compose ok".to_string(),
+        },
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.argv_runner = Some(Arc::new(FakeArgvRunner {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        fail_render: true,
+    }));
+    seed_checkout(root.path());
+
+    // ANTES: no rendered events, no compose call yet.
+    assert!(!root.path().join("events.json").exists());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("rendering events.json"),
+        "failure must name the render step: {err}"
+    );
+
+    // DEPOIS: zero compose calls (no config, no up), named summary persisted.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "render failure must abort before any compose call"
+    );
+    assert!(!root.path().join("events.json").is_file());
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json"))
+        .expect("failure summary must be persisted");
+    assert!(
+        text.contains("rendering events.json"),
+        "summary must name the render failure: {text}"
+    );
+}
+
+#[test]
+fn provision_replaces_stale_empty_events_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: "compose ok".to_string(),
+        },
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    seed_checkout(root.path());
+    // The daemon-created artifact of a previous failed run: an empty
+    // directory where the render output file belongs.
+    std::fs::create_dir_all(root.path().join("events.json")).unwrap();
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(
+        root.path().join("events.json").is_file(),
+        "stale empty dir must be replaced by the rendered file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("events.json")).unwrap(),
+        "{\"rendered\":true}\n"
+    );
+}
+
+#[test]
+fn injected_failure_writes_redacted_summary_before_returning() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Fail {
+            message: "boom token=claim-secret".to_string(),
+        },
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        Some(tx),
+    );
+
+    seed_checkout(root.path());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("boom"), "error must carry the failure: {err}");
+    assert!(
+        !err.contains("claim-secret"),
+        "error leaked the secret: {err}"
+    );
+
+    // DURANTE a falha: progress stopped at the failing section.
+    assert_eq!(
+        drain(&mut rx),
+        ["PROGRESS 1/3 preflight", "PROGRESS 2/3 act"]
+    );
+
+    // DEPOIS: the summary persisted with section/action/project/ports
+    // and a redacted tail; the secret appears nowhere in the file.
+    let path = root.path().join(".provision-failure.json");
+    let text = std::fs::read_to_string(&path).expect("summary must be persisted");
+    assert!(
+        !text.contains("claim-secret"),
+        "summary leaked the secret: {text}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["run_id"], 42);
+    assert_eq!(value["section"], "act");
+    assert_eq!(value["action"], "provision_stack");
+    assert_eq!(value["project_name"], "media-stack-42");
+    assert_eq!(value["http_port"], 8080);
+    assert_eq!(value["alt_port"], 8081);
+    let tail = value["tail"].as_str().unwrap();
+    assert!(tail.contains("boom"), "tail must carry the failure: {tail}");
+    assert!(tail.contains("***"), "tail must redact: {tail}");
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn nonzero_exit_returns_outcome_and_writes_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        behavior: Behavior::Exit {
+            code: 3,
+            stderr: "bad compose claim-secret".to_string(),
+        },
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        Some(tx),
+    );
+
+    let outcome = execute_builtin(BuiltinAction::VerifyStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(3));
+    assert_eq!(
+        outcome.summary_path,
+        Some(root.path().join(".provision-failure.json"))
+    );
+    assert_eq!(
+        drain(&mut rx),
+        ["PROGRESS 1/3 preflight", "PROGRESS 2/3 act"]
+    );
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json")).unwrap();
+    assert!(
+        !text.contains("claim-secret"),
+        "summary leaked the secret: {text}"
+    );
+    assert!(
+        text.contains("bad compose"),
+        "tail must carry stderr: {text}"
+    );
+}
+
+#[test]
+fn unknown_builtin_errors_before_any_transport_call() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: String::new(),
+        },
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    let err = execute_for_command("provision_now", &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("provision_now"),
+        "error must name the action: {err}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(!root.path().join(".provision-failure.json").exists());
+}
+
+#[test]
+fn legacy_command_takes_no_builtin_path() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: String::new(),
+        },
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    assert_eq!(
+        builtin_action_for_command("pipeline-provision-stack").unwrap(),
+        None
+    );
+    let outcome = execute_for_command("pipeline-provision-stack", &ctx).unwrap();
+    assert!(
+        outcome.is_none(),
+        "legacy command must not enter the engine"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    // And the canonical names dispatch, each exactly once.
+    for (command, action) in [
+        ("provision_stack", BuiltinAction::ProvisionStack),
+        ("sync_stack", BuiltinAction::SyncStack),
+        ("verify_stack", BuiltinAction::VerifyStack),
+    ] {
+        assert_eq!(builtin_action_for_command(command).unwrap(), Some(action));
+    }
+}
+
+#[test]
+fn builtin_action_parse_uses_canonical_catalog_only() {
+    for action in [
+        BuiltinAction::ProvisionStack,
+        BuiltinAction::SyncStack,
+        BuiltinAction::VerifyStack,
+    ] {
+        assert_eq!(BuiltinAction::parse(action.as_str()).unwrap(), action);
+    }
+    // Legacy stage names are not builtin actions anymore.
+    assert!(BuiltinAction::parse("provision").is_err());
+    assert!(BuiltinAction::parse("sync-stack").is_err());
+    assert!(BuiltinAction::parse("").is_err());
+}
+
+#[test]
+fn tail_keeps_last_40_lines_and_redacts() {
+    let mut output = String::from("first-secret-line claim-secret\n");
+    for index in 1..45 {
+        output.push_str(&format!("line{index}\n"));
+    }
+    output.push_str("last claim-secret\n");
+    let tail = redact_tail(&output, &["claim-secret".to_string()]);
+    assert_eq!(tail.lines().count(), 40);
+    assert!(!tail.contains("claim-secret"), "tail leaked: {tail}");
+    assert!(tail.contains("***"), "tail must redact: {tail}");
+    assert!(tail.contains("last ***"), "last line redacted: {tail}");
+    assert!(
+        !tail.contains("first-secret-line"),
+        "old lines must be cut: {tail}"
+    );
+}
+
+#[test]
+fn default_scaffolding_contains_plan_for_every_action() {
+    for action in [
+        BuiltinAction::ProvisionStack,
+        BuiltinAction::SyncStack,
+        BuiltinAction::VerifyStack,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeTransport {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            behavior: Behavior::Succeed {
+                stdout: String::new(),
+            },
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+        let mut ctx = make_ctx(
+            root.path().to_path_buf(),
+            fake as Arc<dyn ComposeTransport>,
+            Some(tx),
+        );
+        // No caller-provided sections: the per-action default scaffolding
+        // must still run the full preflight -> plan -> act -> verify.
+        ctx.sections.clear();
+        seed_checkout(root.path());
+        // Sync/Verify legitimately require the artifacts a provision of
+        // this same run generated: seed that state (this test pins the
+        // scaffolding labels, not the missing-artifact failures, which
+        // have their own tests).
+        let mut generated = BTreeMap::new();
+        generated.insert(
+            "COMPOSE_PROJECT_NAME".to_string(),
+            "media-stack-42".to_string(),
+        );
+        generated.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
+        generated.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
+        write_run_env(root.path(), &generated).unwrap();
+        ctx.stack_inspector = Some(Arc::new(FakeInspector {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            running: true,
+        }));
+        let outcome = execute_builtin(action, &ctx).unwrap();
+        assert_eq!(outcome.code, Some(0), "action {action:?}");
+        assert_eq!(
+            drain(&mut rx),
+            [
+                "PROGRESS 1/4 preflight",
+                "PROGRESS 2/4 plan",
+                "PROGRESS 3/4 act",
+                "PROGRESS 4/4 verify"
+            ],
+            "action {action:?} must include the plan phase"
+        );
+    }
+}
+
+#[test]
+fn two_runs_same_source_get_distinct_roots_and_no_summary_leak() {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(
+        source.path().join("provision.yaml"),
+        "schema: provision/v1\n",
+    )
+    .unwrap();
+    let base = tempfile::tempdir().unwrap();
+
+    // Run 7 fails and persists its summary inside its own workspace.
+    let first = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7").unwrap();
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        behavior: Behavior::Fail {
+            message: "boom".to_string(),
+        },
+    });
+    let mut ctx = make_ctx(
+        first.host_root.clone(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.run_id = 7;
+    ctx.project_name = "media-stack-7".to_string();
+    seed_checkout(&first.host_root);
+    assert!(execute_builtin(BuiltinAction::ProvisionStack, &ctx).is_err());
+    assert!(first.host_root.join(".provision-failure.json").exists());
+
+    // Run 8 over the same source and base: distinct root, and the first
+    // run's summary must not be visible there (positive + negative).
+    let second = RunWorkspace::prepare(source.path(), base.path(), 8, "media-stack-8").unwrap();
+    assert_ne!(first.host_root, second.host_root);
+    assert!(second.host_root.join("provision.yaml").exists());
+    assert!(!second.host_root.join(".provision-failure.json").exists());
+    // And the immutable source never gained the summary either.
+    assert!(!source.path().join(".provision-failure.json").exists());
+}
+
+// ---------------------------------------------------------------------------
+// Task 6: AniDeck semantics
+// ---------------------------------------------------------------------------
+
+use nervature::provision_engine::{
+    build_anideck_env, checkout_anideck, derive_whitelist, plan_anideck, read_run_env,
+    verify_stack_with, write_run_env, AniDeckCloner, HealthProber, WHITELIST_FALLBACK,
+};
+
+fn succeed_transport() -> Arc<FakeTransport> {
+    Arc::new(FakeTransport {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        behavior: Behavior::Succeed {
+            stdout: String::new(),
+        },
+    })
+}
+
+#[test]
+fn provision_writes_structured_env_with_allocated_ports() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    // ANTES: fresh workspace has no .env.
+    assert!(!root.path().join(".env").exists());
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("GITHUB_TOKEN".to_string(), "tok-must-not-leak".to_string());
+    ctx.redactions.push("tok-must-not-leak".to_string());
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DEPOIS (positive): generated env carries the allocated ports and the
+    // derived keys, written atomically (no tmp left behind).
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(values["COMPOSE_PROJECT_NAME"], "media-stack-42");
+    assert_eq!(values["NGINX_HTTP_PORT"], "8080");
+    assert_eq!(values["NGINX_ALT_PORT"], "8081");
+    assert_eq!(values["SONARR_BASE"], "http://127.0.0.1:8081");
+    assert_eq!(values["TRANSMISSION_HOST"], "vpn");
+    assert_eq!(values["ANIME"], "1");
+    assert!(values["ANIME_DIR"].ends_with("anideck"));
+    assert!(values["WHITELIST"].starts_with("127.0.0.1,::1,172.*"));
+    assert!(!root.path().join(".env.tmp").exists());
+    // Negative: the token never lands in the env file or the output.
+    let raw = std::fs::read_to_string(root.path().join(".env")).unwrap();
+    assert!(!raw.contains("tok-must-not-leak"));
+    assert!(!outcome.output.contains("tok-must-not-leak"));
+    // VPN default warp is recorded and registered before up (fake runner
+    // stub): gluetun would die without the endpoint config.
+    assert_eq!(values["VPN"], "gluetun");
+    assert_eq!(values["VPN_CONF"], "vpn/warp.conf");
+    assert!(
+        root.path().join("vpn/warp.conf").is_file(),
+        "warp registration must land before up"
+    );
+}
+
+#[test]
+fn missing_optional_vars_do_not_break_env_generation() {
+    // Regression (run 6 class): absent optional registry vars must not
+    // fail generation — they are omitted or defaulted, never unbound.
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    let values = build_anideck_env(&ctx, &plan).unwrap();
+    for key in [
+        "COMPOSE_PROJECT_NAME",
+        "NGINX_HTTP_PORT",
+        "NGINX_ALT_PORT",
+        "SONARR_BASE",
+        "TRANSMISSION_HOST",
+        "WHITELIST",
+        "ANIME_DIR",
+        "COMPOSE_FILE",
+        "HUB_EXECUTOR_NETWORK",
+        "NAME_PREFIX",
+    ] {
+        assert!(!values[key].is_empty(), "missing required env key {key}");
+    }
+    // Optionals stay absent instead of being written empty/unbound.
+    assert!(!values.contains_key("ANIME_INDEXERS"));
+    assert!(!values.contains_key("LAN_DOMAIN"));
+    assert!(!values.contains_key("GITHUB_TOKEN"));
+    // MEDIA_DIR/DOWNLOAD_DIR are always written resolved, never conditional.
+    assert_eq!(
+        values["MEDIA_DIR"],
+        root.path().join("media").to_string_lossy().into_owned()
+    );
+    assert_eq!(
+        values["DOWNLOAD_DIR"],
+        root.path()
+            .join("media/downloads")
+            .to_string_lossy()
+            .into_owned()
+    );
+
+    let path = write_run_env(root.path(), &values).unwrap();
+    let reread = read_run_env(&path).unwrap();
+    assert_eq!(reread, values);
+}
+
+#[test]
+fn plex_execution_is_refused_by_name_before_side_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert("PRODUCT".to_string(), "plex".to_string());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("profile not yet migrated"),
+        "must name the refusal: {err}"
+    );
+    assert!(err.contains("plex"), "must name the profile: {err}");
+    // Negative: nothing was started — no env, no checkout, no transport.
+    assert!(!root.path().join(".env").exists());
+    assert!(!root.path().join("anideck").exists());
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn local_sync_cannot_target_production() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("STACK_DIR".to_string(), "/opt/stacks/anime2".to_string());
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("production"), "must name production: {err}");
+    assert!(fake.requests.lock().unwrap().is_empty());
+
+    // Positive control: sync without a target stays inside the run root,
+    // validates the generated artifacts and records the sync marker.
+    let mut generated = BTreeMap::new();
+    generated.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    generated.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
+    generated.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
+    write_run_env(root.path(), &generated).unwrap();
+    let ok_fake = succeed_transport();
+    let ok_ctx = make_ctx(
+        root.path().to_path_buf(),
+        ok_fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ok_ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(ok_fake.requests.lock().unwrap().len(), 1);
+    assert!(root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn whitelist_derivation_from_route_table() {
+    let with_default = "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\neth0\t0001A8C0\t00000000\t0001\n";
+    assert_eq!(
+        derive_whitelist(with_default, Some("192.168.1.10".parse().unwrap())),
+        "127.0.0.1,::1,172.*,192.168.1.*"
+    );
+    // No default route -> documented fallback even with an address.
+    assert_eq!(
+        derive_whitelist(
+            "eth0\t0001A8C0\t00000000\t0001\n",
+            Some("192.168.1.10".parse().unwrap())
+        ),
+        WHITELIST_FALLBACK
+    );
+    // No proven LAN address -> fallback.
+    assert_eq!(derive_whitelist(with_default, None), WHITELIST_FALLBACK);
+}
+
+struct FakeProber {
+    urls: Arc<Mutex<Vec<String>>>,
+    healthy: bool,
+}
+
+impl HealthProber for FakeProber {
+    fn healthy(&self, url: &str) -> bool {
+        self.urls.lock().unwrap().push(url.to_string());
+        self.healthy
+    }
+}
+
+#[test]
+fn verify_reads_ports_from_generated_env() {
+    let root = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-99".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+    write_run_env(root.path(), &values).unwrap();
+
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    // The prober saw the generated ports — never the fixed prod defaults.
+    assert_eq!(
+        *urls.lock().unwrap(),
+        [
+            "http://127.0.0.1:18080/".to_string(),
+            "http://127.0.0.1:18081/".to_string()
+        ]
+    );
+
+    // Unhealthy endpoint -> outcome 1 with a summary carrying those ports.
+    let failing = FakeProber {
+        urls: Arc::new(Mutex::new(Vec::new())),
+        healthy: false,
+    };
+    let outcome = verify_stack_with(&ctx, &failing).unwrap();
+    assert_eq!(outcome.code, Some(1));
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json")).unwrap();
+    assert!(text.contains("media-stack-99"), "summary project: {text}");
+    assert!(
+        text.contains("18080") && text.contains("18081"),
+        "summary ports: {text}"
+    );
+}
+
+#[test]
+fn verify_without_generated_env_fails_by_name() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let prober = FakeProber {
+        urls: Arc::new(Mutex::new(Vec::new())),
+        healthy: true,
+    };
+    let err = verify_stack_with(&ctx, &prober).unwrap_err().to_string();
+    assert!(
+        err.contains(".env"),
+        "error must name the missing env: {err}"
+    );
+}
+
+struct FakeCloner {
+    calls: Arc<Mutex<Vec<(String, PathBuf, BTreeMap<String, String>)>>>,
+}
+
+impl AniDeckCloner for FakeCloner {
+    fn clone(
+        &self,
+        repo: &str,
+        dest: &std::path::Path,
+        credential_env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        self.calls.lock().unwrap().push((
+            repo.to_string(),
+            dest.to_path_buf(),
+            credential_env.clone(),
+        ));
+        std::fs::create_dir_all(dest.join(".git"))?;
+        Ok(())
+    }
+}
+
+#[test]
+fn checkout_clones_missing_and_preserves_existing() {
+    let root = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let cloner = FakeCloner {
+        calls: Arc::clone(&calls),
+    };
+    let mut creds = BTreeMap::new();
+    creds.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+
+    // Missing checkout -> cloned exactly once, into the run root.
+    let dest = checkout_anideck(
+        &cloner,
+        root.path(),
+        "https://example.invalid/AniDeck.git",
+        &creds,
+    )
+    .unwrap();
+    assert_eq!(dest, root.path().join("anideck"));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // Existing checkout -> preserved untouched, cloner never called again.
+    calls.lock().unwrap().clear();
+    std::fs::write(dest.join("sentinel.txt"), "keep me\n").unwrap();
+    let again = checkout_anideck(
+        &cloner,
+        root.path(),
+        "https://example.invalid/AniDeck.git",
+        &creds,
+    )
+    .unwrap();
+    assert_eq!(again, dest);
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dest.join("sentinel.txt")).unwrap(),
+        "keep me\n"
+    );
+
+    // Non-empty foreign directory without .git -> named refusal.
+    let other = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(other.path().join("anideck")).unwrap();
+    std::fs::write(other.path().join("anideck/file.txt"), "foreign\n").unwrap();
+    assert!(checkout_anideck(&cloner, other.path(), "repo", &creds).is_err());
+}
+
+#[test]
+fn existing_vpn_conf_is_preserved_by_provision() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    std::fs::create_dir_all(root.path().join("vpn")).unwrap();
+    std::fs::write(root.path().join("vpn/warp.conf"), "private-key-material\n").unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("vpn/warp.conf")).unwrap(),
+        "private-key-material\n"
+    );
+}
+
+#[test]
+fn anideck_fileset_ends_with_nginx_conf_overlay() {
+    use nervature::provision_engine::anideck_compose_files;
+    let expected = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+    assert_eq!(
+        anideck_compose_files(true),
+        expected(&[
+            "docker-compose.yml",
+            "docker-compose.headless.yml",
+            "docker-compose.hub.yml",
+            "docker-compose.anime.yml",
+            "docker-compose.vpn-gluetun.yml",
+            "docker-compose.vpn-netns.yml",
+            "docker-compose.nginx-conf.yml",
+        ])
+    );
+    assert_eq!(
+        anideck_compose_files(false),
+        expected(&[
+            "docker-compose.yml",
+            "docker-compose.headless.yml",
+            "docker-compose.hub.yml",
+            "docker-compose.anime.yml",
+            "docker-compose.nginx-conf.yml",
+        ])
+    );
+    assert_eq!(
+        anideck_compose_files(true).last().unwrap(),
+        &PathBuf::from("docker-compose.nginx-conf.yml")
+    );
+}
+
+#[test]
+fn pipeline_input_product_wins_over_generic_product() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    // Both set: the pipeline input (plex) must win over the generic env.
+    ctx.env.insert("PRODUCT".to_string(), "anideck".to_string());
+    ctx.env
+        .insert("EVENT_HUB_INPUT_PRODUCT".to_string(), "plex".to_string());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("profile not yet migrated"),
+        "input must win: {err}"
+    );
+    assert!(fake.requests.lock().unwrap().is_empty());
+
+    // Inverse: input anideck wins over a generic plex and execution runs.
+    let fake2 = succeed_transport();
+    let mut ctx2 = make_ctx(
+        root.path().to_path_buf(),
+        fake2.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx2.env.insert("PRODUCT".to_string(), "plex".to_string());
+    ctx2.env
+        .insert("EVENT_HUB_INPUT_PRODUCT".to_string(), "anideck".to_string());
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    // Success is config + up: two transport calls, neither carrying a
+    // generic-PRODUCT override (precedence already proven by the refusal
+    // above and by execution running at all here).
+    let recorded = fake2.requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].args, ["config", "--quiet"]);
+    assert_eq!(recorded[1].args, ["up", "-d"]);
+}
+
+struct FailingCloner;
+
+impl AniDeckCloner for FailingCloner {
+    fn clone(
+        &self,
+        _repo: &str,
+        dest: &std::path::Path,
+        _credential_env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
+        std::fs::create_dir_all(dest)?;
+        std::fs::write(dest.join("partial.txt"), "half a clone\n")?;
+        Err(anyhow::anyhow!("clone boom"))
+    }
+}
+
+#[test]
+fn failed_clone_leaves_no_destination_and_no_staging() {
+    let root = tempfile::tempdir().unwrap();
+    let creds = BTreeMap::new();
+    let err = checkout_anideck(
+        &FailingCloner,
+        root.path(),
+        "https://example.invalid/AniDeck.git",
+        &creds,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("clone boom"), "error must propagate: {err}");
+    assert!(
+        root.path().join("anideck").symlink_metadata().is_err(),
+        "partial destination must never appear"
+    );
+    assert!(
+        root.path()
+            .join("anideck.cloning")
+            .symlink_metadata()
+            .is_err(),
+        "staging dir must be cleaned on failure"
+    );
+}
+
+#[test]
+fn compose_request_never_carries_the_git_credential() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: String::new(),
+        },
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("GITHUB_TOKEN".to_string(), "tok-for-compose".to_string());
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests.lock().unwrap();
+    // config + up: neither request carries the credential.
+    assert_eq!(recorded.len(), 2);
+    for req in recorded.iter() {
+        assert!(!req.env.contains_key("GITHUB_TOKEN"));
+        assert!(!req
+            .env
+            .values()
+            .any(|value| value.contains("tok-for-compose")));
+    }
+    let req = &recorded[0];
+    assert!(!req.env.contains_key("GITHUB_TOKEN"));
+    assert!(
+        !req.env
+            .values()
+            .any(|value| value.contains("tok-for-compose")),
+        "credential leaked into compose env: {:?}",
+        req.env.keys().collect::<Vec<_>>()
+    );
+    // The request carries the generated values instead.
+    assert_eq!(
+        req.env.get("COMPOSE_PROJECT_NAME").map(String::as_str),
+        Some("media-stack-42")
+    );
+    assert_eq!(
+        req.env.get("NGINX_HTTP_PORT").map(String::as_str),
+        Some("8080")
+    );
+}
+
+fn capturing_fake() -> (Arc<FakeTransport>, Arc<Mutex<Vec<ComposeRequest>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: String::new(),
+        },
+    });
+    (fake, requests)
+}
+
+fn secret_ctx(root: &std::path::Path, transport: Arc<dyn ComposeTransport>) -> BuiltinCtx {
+    let mut ctx = make_ctx(root.to_path_buf(), transport, None);
+    ctx.env.insert(
+        "GITHUB_TOKEN".to_string(),
+        "tok-sync-verify-secret".to_string(),
+    );
+    ctx.env
+        .insert("OTHER_SECRET".to_string(), "other-secret-value".to_string());
+    ctx.env.insert("EXAMPLE".to_string(), "legit-1".to_string());
+    ctx
+}
+
+fn assert_request_sanitized(req: &ComposeRequest, secrets: &[&str]) {
+    assert!(
+        !req.env.contains_key("GITHUB_TOKEN"),
+        "GITHUB_TOKEN reached compose: {:?}",
+        req.env.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !req.env.contains_key("OTHER_SECRET"),
+        "OTHER_SECRET reached compose"
+    );
+    for secret in secrets {
+        assert!(
+            !req.env.values().any(|value| value.contains(secret)),
+            "secret value leaked into compose env"
+        );
+    }
+}
+
+#[test]
+fn sync_request_carries_no_credential() {
+    let root = tempfile::tempdir().unwrap();
+    // Sync validates the generated artifacts first: seed a generated .env
+    // (legitimate EXAMPLE there reaches compose through the file branch).
+    let mut generated = BTreeMap::new();
+    generated.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    generated.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
+    generated.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
+    generated.insert("EXAMPLE".to_string(), "legit-1".to_string());
+    write_run_env(root.path(), &generated).unwrap();
+    let (fake, requests) = capturing_fake();
+    let ctx = secret_ctx(root.path(), fake as Arc<dyn ComposeTransport>);
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_request_sanitized(
+        &recorded[0],
+        &["tok-sync-verify-secret", "other-secret-value"],
+    );
+    // Legitimate variables still reach compose.
+    assert_eq!(
+        recorded[0].env.get("EXAMPLE").map(String::as_str),
+        Some("legit-1")
+    );
+}
+
+#[test]
+fn verify_request_carries_no_credential() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let ctx = secret_ctx(root.path(), fake as Arc<dyn ComposeTransport>);
+
+    // No generated .env: the act transport call still happens (and is
+    // captured) before the verify hook fails naming the missing .env.
+    let err = execute_builtin(BuiltinAction::VerifyStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(".env"),
+        "verify must name the missing env: {err}"
+    );
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_request_sanitized(
+        &recorded[0],
+        &["tok-sync-verify-secret", "other-secret-value"],
+    );
+    assert_eq!(
+        recorded[0].env.get("EXAMPLE").map(String::as_str),
+        Some("legit-1")
+    );
+}
+
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+#[test]
+fn sync_and_verify_requests_from_generated_env_carry_no_secret() {
+    let root = tempfile::tempdir().unwrap();
+    let http_port = closed_port();
+    let mut alt_port = closed_port();
+    while alt_port == http_port {
+        alt_port = closed_port();
+    }
+    // Generated-file branch, with a token planted in the file itself:
+    // compose must still never see it.
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), http_port.to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), alt_port.to_string());
+    values.insert(
+        "GITHUB_TOKEN".to_string(),
+        "planted-in-env-file".to_string(),
+    );
+    write_run_env(root.path(), &values).unwrap();
+
+    // Sync over the generated env.
+    let (fake, requests) = capturing_fake();
+    let ctx = secret_ctx(root.path(), fake as Arc<dyn ComposeTransport>);
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    {
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_request_sanitized(
+            &recorded[0],
+            &[
+                "tok-sync-verify-secret",
+                "other-secret-value",
+                "planted-in-env-file",
+            ],
+        );
+        assert_eq!(
+            recorded[0]
+                .env
+                .get("COMPOSE_PROJECT_NAME")
+                .map(String::as_str),
+            Some("media-stack-42")
+        );
+        assert_eq!(
+            recorded[0].env.get("NGINX_HTTP_PORT").map(String::as_str),
+            Some(http_port.to_string().as_str())
+        );
+    }
+
+    // Verify over the generated env: closed ports -> unhealthy outcome 1,
+    // with the captured request sanitized the same way.
+    let (fake2, requests2) = capturing_fake();
+    let ctx2 = secret_ctx(root.path(), fake2 as Arc<dyn ComposeTransport>);
+    let outcome = execute_builtin(BuiltinAction::VerifyStack, &ctx2).unwrap();
+    assert_eq!(outcome.code, Some(1));
+    let recorded = requests2.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_request_sanitized(
+        &recorded[0],
+        &[
+            "tok-sync-verify-secret",
+            "other-secret-value",
+            "planted-in-env-file",
+        ],
+    );
+    assert_eq!(
+        recorded[0].env.get("NGINX_ALT_PORT").map(String::as_str),
+        Some(alt_port.to_string().as_str())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Whole-branch review: seam inputs, teardown, scoped token, remaining gaps
+// ---------------------------------------------------------------------------
+
+use nervature::provision_engine::{
+    build_git_credential_env, builtin_action_for_stage, resolve_seam_plan, run_timed_blocking,
+    ActionOutcome,
+};
+use nervature::provision_spec::{Product, ProvisionSpec, TeardownPolicy};
+
+#[test]
+fn stage_action_field_wins_and_unknown_action_errors() {
+    // Explicit action wins over a legacy command name.
+    assert_eq!(
+        builtin_action_for_stage(Some("verify_stack"), "pipeline-provision-stack").unwrap(),
+        Some(BuiltinAction::VerifyStack)
+    );
+    // Compatibility fallback: exact builtin name in command still dispatches.
+    assert_eq!(
+        builtin_action_for_stage(None, "sync_stack").unwrap(),
+        Some(BuiltinAction::SyncStack)
+    );
+    // Blank action counts as undeclared and falls back to command.
+    assert_eq!(
+        builtin_action_for_stage(Some("  "), "provision_stack").unwrap(),
+        Some(BuiltinAction::ProvisionStack)
+    );
+    // Unknown explicit action is a named error, never legacy fallthrough.
+    let err = builtin_action_for_stage(Some("destroy_stack"), "pipeline-provision-stack")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("destroy_stack"),
+        "error must name the action: {err}"
+    );
+    // Plain legacy command stays legacy.
+    assert_eq!(
+        builtin_action_for_stage(None, "pipeline-provision-stack").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn stack_input_reaches_profile_gate_and_media_dir_reaches_env() {
+    // STACK=plex (legacy input name, as the seam receives it) must hit the
+    // same named refusal as PRODUCT=plex — the gate sees pipeline inputs.
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("EVENT_HUB_INPUT_STACK".to_string(), "plex".to_string());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("profile not yet migrated"),
+        "STACK must reach the gate: {err}"
+    );
+    assert!(fake.requests.lock().unwrap().is_empty());
+
+    // MEDIA_DIR resolved from the pipeline input is written to the .env,
+    // with DOWNLOAD_DIR derived from it.
+    let fake2 = succeed_transport();
+    let mut ctx2 = make_ctx(
+        root.path().to_path_buf(),
+        fake2 as Arc<dyn ComposeTransport>,
+        None,
+    );
+    // A tempdir media path (not a fictional absolute): the engine now
+    // creates the resolved MEDIA_DIR/DOWNLOAD_DIR before up.
+    let input_media = root.path().join("input-media");
+    ctx2.env.insert(
+        "EVENT_HUB_INPUT_MEDIA_DIR".to_string(),
+        input_media.to_string_lossy().into_owned(),
+    );
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(values["MEDIA_DIR"], input_media.to_string_lossy().into_owned());
+    assert_eq!(
+        values["DOWNLOAD_DIR"],
+        input_media.join("downloads").to_string_lossy().into_owned()
+    );
+    assert!(input_media.join("downloads").is_dir());
+}
+
+const SEAM_SPEC_YAML: &str = r#"schema: provision/v1
+inputs:
+  media_dir:
+    type: text
+    required: true
+    default: $cwd
+  product:
+    type: select
+    required: true
+    default: anideck
+    options: [anideck, plex, jellyfin]
+  lan_domain:
+    type: text
+    required: false
+  plex_claim:
+    type: secret
+    required: false
+    when: product=plex
+profiles:
+  anideck:
+    media_server: anideck
+    anime: true
+  plex:
+    media_server: plex
+    anime: false
+    requires_secret: plex_claim
+execution:
+  isolation: per-run
+  project_name: media-stack-{run_id}
+  ports:
+    http:
+      preferred: 18080
+      fallback: next-free
+    alt:
+      preferred: 18090
+      fallback: next-free
+  teardown:
+    enabled: true
+    scope: containers_only
+environments:
+  local:
+    stack_dir: null
+    project_name: null
+  anime2:
+    stack_dir: /opt/stacks/anime2
+    project_name: custom-stack
+stages:
+  - name: provision
+    action: provision_stack
+    timeout_ms: 1800000
+"#;
+
+#[test]
+fn seam_plan_respects_environment_and_manifest_preferences() {
+    let spec = ProvisionSpec::parse(SEAM_SPEC_YAML).unwrap();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("MEDIA_DIR".to_string(), "/data/media".to_string());
+
+    // Selected environment wins for the project name; manifest port
+    // preferences (not the old hardcoded 80/32560) drive allocation.
+    let planned = resolve_seam_plan(
+        &spec,
+        Some("anime2"),
+        7,
+        &inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    assert_eq!(planned.project_name, "custom-stack");
+    assert_eq!(planned.http_preference, 18080);
+    assert_eq!(planned.alt_preference, 18090);
+    assert_eq!(planned.media_dir, PathBuf::from("/data/media"));
+    assert_eq!(planned.product, Product::Anideck);
+    assert_eq!(
+        planned
+            .teardown
+            .as_ref()
+            .map(|policy| policy.scope.as_deref()),
+        Some(Some("containers_only"))
+    );
+
+    // Without an environment: Task 2 local name, manifest prefs still apply.
+    let local =
+        resolve_seam_plan(&spec, None, 7, &inputs, std::path::Path::new("/workdir")).unwrap();
+    assert_eq!(local.project_name, "media-stack-7");
+    assert_eq!(local.http_preference, 18080);
+
+    // The STACK alias resolves the product through the manifest rules.
+    let mut stack_inputs = BTreeMap::new();
+    stack_inputs.insert("STACK".to_string(), "plex".to_string());
+    stack_inputs.insert("PLEX_CLAIM".to_string(), "claim".to_string());
+    let plex = resolve_seam_plan(
+        &spec,
+        None,
+        9,
+        &stack_inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    assert_eq!(plex.product, Product::Plex);
+}
+
+#[test]
+fn git_credential_is_scoped_to_the_expected_host() {
+    let env = build_git_credential_env("https://github.com/ravileal/AniDeck.git", Some("tok-1"));
+    assert_eq!(
+        env.get("GIT_CONFIG_KEY_0").map(String::as_str),
+        Some("http.https://github.com.extraheader")
+    );
+    assert_eq!(
+        env.get("GIT_CONFIG_VALUE_0").map(String::as_str),
+        Some("Authorization: Bearer tok-1")
+    );
+
+    // Foreign host: clones without credential by design.
+    let foreign = build_git_credential_env("https://example.com/repo.git", Some("tok-1"));
+    assert!(!foreign.contains_key("GIT_CONFIG_VALUE_0"));
+    assert!(!foreign.contains_key("GIT_CONFIG_KEY_0"));
+
+    // scp-style GitHub remote still gets the scoped https key.
+    let scp = build_git_credential_env("git@github.com:ravileal/AniDeck.git", Some("tok-1"));
+    assert_eq!(
+        scp.get("GIT_CONFIG_KEY_0").map(String::as_str),
+        Some("http.https://github.com.extraheader")
+    );
+}
+
+#[test]
+fn plan_is_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    // Plan with the default (profile-derived) fileset: the generic
+    // fixture preset in make_ctx is an explicit caller override, so the
+    // read-only plan under test clears it like the production seam does.
+    ctx.compose_files.clear();
+    let entries_before: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    assert_eq!(
+        plan.compose_files,
+        nervature::provision_engine::anideck_compose_files(true)
+    );
+    assert_eq!(plan.http_port, 8080);
+    assert_eq!(
+        plan.compose_files.last().unwrap(),
+        &PathBuf::from("docker-compose.nginx-conf.yml")
+    );
+    // Planning writes nothing: no .env, no marker, and the root listing
+    // is exactly what the fixture seeded before the plan ran.
+    assert!(!root.path().join(".env").exists());
+    let entries_after: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries_after, entries_before);
+}
+
+#[tokio::test]
+async fn timed_blocking_names_action_and_project_on_timeout() {
+    let err = run_timed_blocking(
+        BuiltinAction::ProvisionStack,
+        "media-stack-7",
+        std::time::Duration::from_millis(100),
+        || {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            Ok(ActionOutcome {
+                code: Some(0),
+                output: String::new(),
+                summary_path: None,
+            })
+        },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("provision_stack"),
+        "error must name the action: {err}"
+    );
+    assert!(
+        err.contains("media-stack-7"),
+        "error must name the project: {err}"
+    );
+    assert!(err.contains("timed out"), "error must say timed out: {err}");
+}
+
+#[test]
+fn clone_failure_propagates_to_failure_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.cloner = Some(Arc::new(FailingCloner));
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("clone boom"),
+        "clone error must propagate: {err}"
+    );
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json"))
+        .expect("clone failure must persist a summary");
+    assert!(text.contains("provision_stack"), "summary action: {text}");
+    assert!(text.contains("clone boom"), "summary tail: {text}");
+    assert!(!root.path().join(".env").exists());
+    assert!(root.path().join("anideck").symlink_metadata().is_err());
+    assert!(root
+        .path()
+        .join("anideck.cloning")
+        .symlink_metadata()
+        .is_err());
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sync_failure_without_generated_env_writes_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(".env"),
+        "error must name the missing env: {err}"
+    );
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json"))
+        .expect("sync failure must persist a summary");
+    assert!(text.contains("sync_stack"), "summary action: {text}");
+    assert!(
+        text.contains("\"section\": \"act\""),
+        "summary section: {text}"
+    );
+}
+
+struct FakeInspector {
+    calls: Arc<Mutex<Vec<(String, u16)>>>,
+    running: bool,
+}
+
+impl StackInspector for FakeInspector {
+    fn port_running(&self, project: &str, host_port: u16) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((project.to_string(), host_port));
+        self.running
+    }
+}
+
+#[test]
+fn green_verify_triggers_teardown_down() {
+    let root = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+    write_run_env(root.path(), &values).unwrap();
+    let (fake, requests) = capturing_fake();
+    let inspector_calls = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.stack_inspector = Some(Arc::new(FakeInspector {
+        calls: Arc::clone(&inspector_calls),
+        running: true,
+    }));
+    ctx.teardown = Some(TeardownPolicy {
+        enabled: true,
+        scope: Some("per-run".to_string()),
+    });
+
+    let outcome = execute_builtin(BuiltinAction::VerifyStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(
+        outcome.output.contains("teardown down ok"),
+        "output: {}",
+        outcome.output
+    );
+    // Inspector saw the generated ports under the generated project.
+    assert_eq!(
+        *inspector_calls.lock().unwrap(),
+        [
+            ("media-stack-42".to_string(), 18080),
+            ("media-stack-42".to_string(), 18081),
+        ]
+    );
+    let recorded = requests.lock().unwrap();
+    let arg_sets: Vec<Vec<String>> = recorded.iter().map(|req| req.args.clone()).collect();
+    assert_eq!(
+        arg_sets,
+        [
+            vec!["config".to_string(), "--quiet".to_string()],
+            vec!["down".to_string(), "--remove-orphans".to_string()],
+        ]
+    );
+}
+
+#[test]
+fn failure_with_containers_only_teardown_preserves_primary_error() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Fail {
+            message: "boom primary".to_string(),
+        },
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.teardown = Some(TeardownPolicy {
+        enabled: true,
+        scope: Some("containers_only".to_string()),
+    });
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    // The primary error survives teardown (which also fails on this fake).
+    assert!(
+        err.contains("boom primary"),
+        "primary error preserved: {err}"
+    );
+    let recorded = requests.lock().unwrap();
+    let arg_sets: Vec<Vec<String>> = recorded.iter().map(|req| req.args.clone()).collect();
+    assert_eq!(
+        arg_sets,
+        [
+            vec!["config".to_string(), "--quiet".to_string()],
+            vec!["down".to_string(), "--remove-orphans".to_string()],
+        ]
+    );
+}
+
+#[test]
+fn provision_and_sync_success_do_not_teardown() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.teardown = Some(TeardownPolicy {
+        enabled: true,
+        scope: Some("per-run".to_string()),
+    });
+
+    // Provision success: config + up, and NO down (sync/verify still come).
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    {
+        let recorded = requests.lock().unwrap();
+        let arg_sets: Vec<Vec<String>> = recorded.iter().map(|req| req.args.clone()).collect();
+        assert_eq!(
+            arg_sets,
+            [
+                vec!["config".to_string(), "--quiet".to_string()],
+                vec!["up".to_string(), "-d".to_string()],
+            ]
+        );
+    }
+
+    // Sync success (over the .env provision just wrote): config only, NO down.
+    let (fake2, requests2) = capturing_fake();
+    let mut ctx2 = make_ctx(
+        root.path().to_path_buf(),
+        fake2 as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx2.teardown = Some(TeardownPolicy {
+        enabled: true,
+        scope: Some("per-run".to_string()),
+    });
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx2).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests2.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].args, ["config", "--quiet"]);
+    assert!(root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn sync_validation_failure_leaves_no_marker_but_writes_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
+    write_run_env(root.path(), &values).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Fail {
+            message: "compose validation boom".to_string(),
+        },
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("compose validation boom"),
+        "primary error: {err}"
+    );
+    // The marker is recorded only after validation passes: none here.
+    assert!(!root.path().join(".provision-synced.json").exists());
+    // But the failure summary was persisted by the act.
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json"))
+        .expect("sync validation failure must persist a summary");
+    assert!(text.contains("sync_stack"), "summary action: {text}");
+    assert!(
+        text.contains("compose validation boom"),
+        "summary tail: {text}"
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+struct FailingPublishedPorts;
+
+impl PublishedPortSource for FailingPublishedPorts {
+    fn published_ports(&self) -> anyhow::Result<std::collections::BTreeSet<u16>> {
+        Err(anyhow::anyhow!("daemon unavailable"))
+    }
+}
+
+#[test]
+fn published_ports_failure_fails_closed_before_any_compose_call() {
+    use nervature::provision_engine::apply_published_ports;
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let err = apply_published_ports(&mut ctx, &FailingPublishedPorts)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("published"),
+        "error must name the source: {err}"
+    );
+    assert!(
+        err.contains("failing closed"),
+        "error must say fail-closed: {err}"
+    );
+    // Nothing was allocated or sent: the seam aborts before the transport.
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(ctx.published_ports.is_empty());
+}
+
+#[test]
+fn absolute_custom_anime_data_dir_is_created_before_up() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let custom_data = root.path().join("elsewhere/anime-data");
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "ANIME_DATA".to_string(),
+        custom_data.to_string_lossy().into_owned(),
+    );
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(custom_data.is_dir(), "absolute custom ANIME_DATA must be created");
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(
+        values["ANIME_DATA"],
+        custom_data.to_string_lossy().into_owned()
+    );
+    // The run-root default was not created instead.
+    assert!(!root.path().join("anime-data").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn relative_bind_through_escaping_symlink_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    // The escape target lives in a separate tempdir, truly outside the run root.
+    let outside_root = tempfile::tempdir().unwrap();
+    let outside = outside_root.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.path().join("link-out")).unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("ANIME_DATA".to_string(), "link-out/subdir".to_string());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the run root"),
+        "symlink escape must be refused by name: {err}"
+    );
+    assert!(!outside.join("subdir").exists(), "nothing may be created outside");
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(root.path().join(".provision-failure.json").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn relative_bind_through_internal_symlink_is_accepted() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let real = root.path().join("real-data");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.path().join("link-in")).unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("ANIME_DATA".to_string(), "link-in/sub".to_string());
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(real.join("sub").is_dir(), "created through the internal symlink");
+}
+
+#[test]
+fn cleanup_removes_only_recorded_missing_segments_deepest_first() {
+    let root = tempfile::tempdir().unwrap();
+    // Two nested levels recorded as missing before creation: both are
+    // removed (deepest first), their pre-existing parent stays.
+    let target = root.path().join("outside-target");
+    let level1 = target.join("level1");
+    let level2 = level1.join("level2");
+    std::fs::create_dir_all(&level2).unwrap();
+    let errors = remove_created_bind_segments(&[level2.clone(), level1.clone()]);
+    assert!(errors.is_empty(), "cleanup errors: {errors:?}");
+    assert!(!level2.exists() && !level1.exists());
+    assert!(target.exists(), "the pre-existing parent is never a candidate");
+
+    // A pre-existing segment on the path (not recorded) stays intact
+    // with its content, while the recorded missing ones below it go.
+    let pre = root.path().join("pre-existing");
+    std::fs::create_dir_all(pre.join("new1/new2")).unwrap();
+    std::fs::write(pre.join("keep.txt"), "keep me\n").unwrap();
+    let errors = remove_created_bind_segments(&[
+        pre.join("new1/new2"),
+        pre.join("new1"),
+    ]);
+    assert!(errors.is_empty(), "cleanup errors: {errors:?}");
+    assert!(pre.join("keep.txt").is_file());
+    assert!(!pre.join("new1").exists());
+
+    // Non-empty protection: remove_dir refuses, the failure is reported
+    // (not swallowed) and the foreign content survives.
+    let busy = root.path().join("busy");
+    std::fs::create_dir_all(&busy).unwrap();
+    std::fs::write(busy.join("foreign.txt"), "not ours to delete\n").unwrap();
+    let errors = remove_created_bind_segments(&[busy.clone()]);
+    assert_eq!(errors.len(), 1, "cleanup failure must be reported: {errors:?}");
+    assert!(errors[0].contains("busy"), "error names the segment: {}", errors[0]);
+    assert!(busy.join("foreign.txt").is_file());
+}
+
+#[test]
+fn custom_hub_data_and_bootstrap_are_written_and_prepared() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let bootstrap_abs = root.path().join("my-bootstrap");
+    std::fs::create_dir_all(&bootstrap_abs).unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("HUB_DATA".to_string(), "custom-hub-data".to_string());
+    ctx.env.insert(
+        "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+        bootstrap_abs.to_string_lossy().into_owned(),
+    );
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    // The generated .env carries exactly the customized values compose
+    // will interpolate — the same paths the bind pass prepared.
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(values["HUB_DATA"], "custom-hub-data");
+    assert_eq!(
+        values["HUB_EXECUTOR_BOOTSTRAP_DIR"],
+        bootstrap_abs.to_string_lossy().into_owned()
+    );
+    assert!(root.path().join("custom-hub-data").is_dir());
+    assert!(!root.path().join("hub-data").exists());
+    assert!(bootstrap_abs.is_dir());
+}
+
+#[test]
+fn relative_bind_escape_is_refused_and_creates_nothing_outside() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().join("ws"),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    seed_checkout(&root.path().join("ws"));
+    ctx.env
+        .insert("ANIME_DATA".to_string(), "../escape".to_string());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the run root"),
+        "escape must be refused by name: {err}"
+    );
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(!root.path().join("escape").exists(), "nothing created outside the run root");
+    assert!(root.path().join("ws/.provision-failure.json").exists());
+}

@@ -119,6 +119,18 @@ pub async fn execute_with_access_redacted(
     redactions: &[String],
     live: Option<LiveSink>,
 ) -> ExecRun {
+    // Provision-engine dispatch guard: a builtin-looking but unknown action
+    // name fails here, before anything is spawned. Known builtin names are
+    // executed by the pipelines seam (which owns run/workspace context);
+    // every other command keeps the legacy path below byte-for-byte.
+    if let Err(err) = crate::provision_engine::builtin_action_for_command(command) {
+        let detail = err.to_string();
+        return ExecRun {
+            detail: detail.clone(),
+            error: Some(detail),
+            ..Default::default()
+        };
+    }
     match executor {
         Executor::Docker(docker) => {
             let env_owned = data_dir

@@ -642,7 +642,8 @@ mod tests {
             description: None,
             stages: vec![crate::routes::StageConfig {
                 name: "s1".into(),
-                command: "echo".into(),
+                command: Some("echo".into()),
+                action: None,
                 timeout_ms: None,
                 docker: false,
                 env: Vec::new(),
