@@ -216,3 +216,27 @@ comportamento apareceu.
    compara com `anideck_compose_files(true)` (histórico completo) e o
    override com a lista do caller exatamente como veio, sem overlay. A
    asserção `!is_empty()` foi removida por ser redundante.
+
+## Read-fail fixture
+
+`production_sync_rolls_back_when_a_later_source_read_fails` simulava a
+falha de leitura com modo `0000`; como root lê mesmo assim (gates em
+`rust:1-slim` rodam com UID 0), a leitura tinha sucesso e o teste
+panica na pré-condição. A fonte agora vira DIRETÓRIO entre a primeira
+escrita e a segunda leitura (via costura `before_rename`), então o read
+falha com `EISDIR` para qualquer UID; asserções de rollback mantidas
+(nested/lib.sh removido, run.sh ausente, `.env` OLD, zero build/compose).
+O teste irmão `production_sync_checks_destination_containment_before_reading`
+trocou o alvo externo ilegível por diretório vazio e passou a negar
+`is a directory` em vez de `permission denied`, provando a ordem sob root.
+
+Medido: cinco suítes focadas no host (UID 1000), um comando, EXIT=0 —
+**125 passed, 0 failed** (`provision_engine` 67, `provision_spec` 23,
+`provision_e2e_sim` 10, `run_workspace` 12, `docker_adapter` 13); o
+teste específico verde. No container `rust:1-slim` como root (UID 0,
+worktree montada em `/work/src`): o teste específico **1 passed, 0
+failed**; as cinco suítes deram **124 passed, 1 failed** — só
+`stack_input_reaches_the_profile_and_media_dir_reaches_env` cai porque
+a imagem não tem `git` (`NO-GIT`) e o teste dispara um clone real do
+AniDeck; falha de ambiente pré-existente, alheia à fixture. `git diff
+--check` limpo.
