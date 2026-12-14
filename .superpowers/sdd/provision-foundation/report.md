@@ -582,3 +582,34 @@ Concerns para o gestor:
 - Fora do diagnóstico do run 22: `nginx/nginx.generated.conf` também é bind-source de arquivo do fileset (`docker-compose.nginx-conf.yml`, gerado pelo passo 5b do setup) e continua não garantido pelo engine — se o run 23 tropeçar nele, é o mesmo padrão de fix.
 - Conf customizado com destino já existente: o engine preserva o existente em silêncio (nunca sobrescreve); o `setup.sh` aborta quando o conteúdo diverge. Escolha deliberada, registrada aqui para o reviewer.
 - Sem push/merge/publish/deploy; media-stack intocado (leitura apenas).
+
+## Rollout run real 23 — deadlock do forwarder (contido)
+
+Stack subiu saudável (todos os containers healthy aos 4 min, artefatos corretos), mas o stage `provision` nunca fechou: a costura clona `live_tx` para o ctx (`pipelines.rs:1076`) e mantém o original vivo no escopo de `attempt_stage`; depois do `execute_builtin` retornar, `forwarder.await` espera o canal fechar para sempre (o caminho legado MOVE o sender, por isso não trava). Threads do hub todas parked, nenhum work em andamento. Contenção: restart do serviço do hub (run 23 interrupted, hub healthy); containers media-stack-23-* seguem de pé para inspeção/teardown posterior. Fix: mover (não clonar) o sender no braço builtin.
+
+### Deadlock do forwarder — fix medido (executor)
+
+- **Causa no seam:** o braço builtin fazia `live_tx.clone()` para o ctx e
+  o sender original ficava vivo no escopo de `attempt_stage` até depois
+  do `forwarder.await` — o canal nunca fechava e o stage travava com o
+  executor já terminado (o legado move o sender, por isso não travava).
+- **Correção (`src/pipelines.rs`):** novo `LiveSinkSlot` — dono único do
+  sender da tentativa, tomado exatamente uma vez pelo ramo que executa:
+  builtin move para o `BuiltinCtx` (sem clone; os sub-caminhos de erro
+  sem ctx dropam a variável local ao fim do ramo), legado move para
+  `execute_with_access_redacted`, e o ramo de erro de dispatch também
+  toma/dropa o sender. Defesa adicional: o closure do `spawn_blocking`
+  faz `drop(builtin_ctx)` explícito após `execute_builtin`, liberando
+  qualquer clone interno do sender (ex.: o do contexto clonado no engine)
+  antes de a task terminar — quando o engine termina, todos os senders
+  morreram e o forwarder termina.
+- **Regressão (sem DB/Docker):**
+  `pipelines::tests::live_slot_builtin_path_closes_channel_after_engine_finishes`
+  exercita o mesmo slot/tomada do seam: mensagem entregue antes do fim e
+  canal fechando (`recv() == None`) em timeout curto depois que o holder
+  do engine morre; sender só pode ser tomado uma vez.
+- **Medido:** `cargo test --lib -- pipelines` **22 passed / 0 failed**;
+  cinco suítes do engine **97 passed / 0 failed** (46/19/12/12/8);
+  ambos EXIT=0. `git diff --check` limpo. Republicar a partir deste
+  commit destrava o retry do run 23 (os containers `media-stack-23-*`
+  seguem para teardown pelo fluxo normal).

@@ -960,6 +960,26 @@ async fn execute_run(
     Ok(())
 }
 
+/// Single-owner holder for one attempt's live-output sender. The
+/// executing branch (builtin ctx, legacy call, or an error arm) takes it
+/// exactly once; no clone is ever kept in `attempt_stage`'s scope, so when
+/// the branch finishes and drops its copy every sender is gone and the
+/// forwarder's channel closes (the rollout deadlock this prevents: the
+/// original sender must never outlive the executor that owns the sink).
+struct LiveSinkSlot {
+    sender: Option<command::LiveSink>,
+}
+
+impl LiveSinkSlot {
+    fn new(sender: command::LiveSink) -> Self {
+        Self { sender: Some(sender) }
+    }
+
+    fn take(&mut self) -> Option<command::LiveSink> {
+        self.sender.take()
+    }
+}
+
 /// Executes one stage with retry. Each attempt is persisted before any backoff or output work, so
 /// a crash never leaves an execution without its evidence row. Invalid stdout is an output error
 /// only: it is logged and never turns a successful stage into a failure.
@@ -1011,6 +1031,7 @@ async fn attempt_stage(
             effective_config.writable_root = writable.to_string();
         }
         let (live_tx, live_rx) = tokio::sync::mpsc::channel::<String>(128);
+        let mut live_slot = LiveSinkSlot::new(live_tx);
         let forwarder = tokio::spawn(forward_live_output(
             pool.clone(),
             step.id,
@@ -1028,6 +1049,10 @@ async fn attempt_stage(
             stage.command.as_deref().unwrap_or(""),
         ) {
             Ok(Some(action)) => {
+                // Take (never clone) the sender for the builtin ctx: it
+                // dies with the ctx inside the blocking closure, so the
+                // forwarder channel closes as soon as the engine returns.
+                let live = live_slot.take();
                 let source_root = writable_override
                     .map(std::path::PathBuf::from)
                     .filter(|dir| !dir.as_os_str().is_empty())
@@ -1073,7 +1098,6 @@ async fn attempt_stage(
                                     ),
                                 );
                                 let socket_path = ctx.config.socket.clone();
-                                let live = Some(live_tx.clone());
                                 let builtin_redactions = redactions.to_vec();
                                 // Same environment the legacy stage would see (stage_env:
                                 // EVENT_HUB_INPUT_* already mounted, inputs last), overlaid
@@ -1155,10 +1179,15 @@ async fn attempt_stage(
                                             ports.allocate(http_preference)?;
                                         builtin_ctx.alt_port =
                                             ports.allocate(alt_preference)?;
-                                        crate::provision_engine::execute_builtin(
+                                        let outcome = crate::provision_engine::execute_builtin(
                                             action,
                                             &builtin_ctx,
-                                        )
+                                        );
+                                        // Release every sender clone held by the ctx (the
+                                        // moved live sink) before the blocking task ends,
+                                        // so the forwarder channel closes promptly.
+                                        drop(builtin_ctx);
+                                        outcome
                                     },
                                 )
                                 .await;
@@ -1208,15 +1237,24 @@ async fn attempt_stage(
                     stage.docker,
                     stage.data_dir.as_deref(),
                     redactions,
-                    Some(live_tx),
+                    Some(
+                        live_slot
+                            .take()
+                            .expect("live sender is taken exactly once, by the branch that runs"),
+                    ),
                 )
                 .await
             }
-            Err(err) => command::ExecRun {
-                detail: err.to_string(),
-                error: Some(err.to_string()),
-                ..Default::default()
-            },
+            Err(err) => {
+                // Drop the sender here too: no executor runs on this arm,
+                // so nobody else can close the forwarder's channel.
+                let _ = live_slot.take();
+                command::ExecRun {
+                    detail: err.to_string(),
+                    error: Some(err.to_string()),
+                    ..Default::default()
+                }
+            }
         };
         let _ = forwarder.await;
         let ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
@@ -1742,6 +1780,34 @@ mod tests {
     fn sample_stage() -> StageConfig {
         serde_json::from_value(json!({"name": "capture", "command": "/bin/true"}))
             .expect("stage parses")
+    }
+
+    #[tokio::test]
+    async fn live_slot_builtin_path_closes_channel_after_engine_finishes() {
+        // Regression (rollout run 23 deadlock): the builtin arm takes the
+        // sender into its ctx (never clones it in attempt_stage scope), so
+        // once the engine task drops its copy the channel closes and the
+        // forwarder can finish — while messages sent before the end were
+        // delivered.
+        let (live_tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+        let mut slot = LiveSinkSlot::new(live_tx);
+        let live = slot.take();
+        assert!(live.is_some());
+        assert!(slot.take().is_none(), "the sender is taken exactly once");
+        let engine = tokio::task::spawn_blocking(move || {
+            let holder = live;
+            if let Some(sender) = &holder {
+                let _ = sender.try_send("PROGRESS 1/1 done".to_string());
+            }
+            drop(holder);
+        });
+        engine.await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("message must arrive before the channel closes");
+        assert_eq!(first.as_deref(), Some("PROGRESS 1/1 done"));
+        let closed = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert_eq!(closed, Ok(None), "channel must close once every sender is dropped");
     }
 
     fn env_value<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
