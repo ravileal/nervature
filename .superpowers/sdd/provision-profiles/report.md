@@ -163,3 +163,29 @@ Medido após as correções: cinco suítes focadas, um comando, EXIT=0 —
 Sem mudança de contrato do manifesto: nenhum campo novo, nenhum
 `compose_profiles`. O que continua fora de escopo é o mesmo do relatório
 original (daemon/compose/clone/claim reais no run gated).
+
+## Fix round 2 (re-review)
+
+1. `resolved_compose_files` centraliza verify/sync/teardown, mas o provision ainda decide o fileset em `plan_anideck` com outro condicional + `compose_fileset` (`src/provision_engine.rs:771-776`). Usar o resolvedor único também no plano do provision (um dono só).
+
+## Fix round 2 (executor)
+
+Medido: cinco suítes focadas, um comando, EXIT=0 — **111 passed, 0
+failed** (`provision_engine` 54, `provision_spec` 23,
+`provision_e2e_sim` 10, `run_workspace` 12, `docker_adapter` 12). `git diff --check` limpo.
+
+1. **Um resolvedor só, inclusive no plano.** `plan_anideck` não monta
+   mais o fileset: `AniDeckPlan.compose_files` é preenchido por
+   `resolved_compose_files(ctx, vpn_enabled)`, a mesma função usada por
+   verify, sync e teardown. O condicional duplicado e a chamada direta a
+   `compose_fileset` saíram do caminho do plano; `execution` continua
+   sendo resolvido uma vez para flavor/base de nginx/anime.
+2. **Prova de identidade plano × verify × teardown**
+   (`plan_verify_and_teardown_share_one_fileset_resolver`), loop em três
+   cenários com o mesmo `Profile`/env nos dois lados: (a) manifesto com
+   lista explícita (plex `[docker-compose.yml, docker-compose.hub.yml]`),
+   (b) AniDeck legado sem `compose_files` (fallback histórico completo,
+   comparado a `anideck_compose_files(true)`), (c) override explícito do
+   caller (usado como veio, sem overlay anexado). Em cada cenário o teste
+   assere `plan.compose_files ==` o fileset do `config` do verify **e** do
+   `down` do teardown, além da lista esperada por cenário.

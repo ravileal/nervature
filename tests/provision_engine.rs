@@ -739,6 +739,100 @@ fn missing_optional_vars_do_not_break_env_generation() {
 }
 
 #[test]
+fn plan_verify_and_teardown_share_one_fileset_resolver() {
+    let anideck_legacy = Profile {
+        media_server: Some("anideck".to_string()),
+        anime: true,
+        ..Profile::default()
+    };
+    let scenarios: Vec<(&str, Profile, Option<&str>, Vec<PathBuf>)> = vec![
+        // Declared list: the plex manifest triple.
+        ("manifest list", plex_profile(), Some("plex"), Vec::new()),
+        // Legacy AniDeck: no compose_files, the historical fallback applies.
+        ("legacy anideck", anideck_legacy.clone(), None, Vec::new()),
+        // Explicit caller override: taken as given, no overlay appended.
+        (
+            "explicit override",
+            anideck_legacy,
+            None,
+            vec![
+                PathBuf::from("docker-compose.yml"),
+                PathBuf::from("docker-compose.custom.yml"),
+            ],
+        ),
+    ];
+
+    for (label, profile, product, override_files) in scenarios {
+        let root = tempfile::tempdir().unwrap();
+        // verify reads project/ports from the generated .env.
+        let mut values = BTreeMap::new();
+        values.insert(
+            "COMPOSE_PROJECT_NAME".to_string(),
+            "media-stack-42".to_string(),
+        );
+        values.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+        values.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+        write_run_env(root.path(), &values).unwrap();
+
+        let build = |transport: Arc<dyn ComposeTransport>| {
+            let mut ctx = make_ctx(root.path().to_path_buf(), transport, None);
+            ctx.profile = profile.clone();
+            if let Some(product) = product {
+                ctx.env.insert("PRODUCT".to_string(), product.to_string());
+            }
+            ctx.compose_files = override_files.clone();
+            ctx.stack_inspector = Some(Arc::new(FakeInspector {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                running: true,
+            }));
+            ctx.teardown = Some(TeardownPolicy {
+                enabled: true,
+                scope: Some("per-run".to_string()),
+            });
+            ctx
+        };
+
+        let planned = nervature::provision_engine::plan_anideck(
+            &build(capturing_fake().0 as Arc<dyn ComposeTransport>),
+            nervature::provision_engine::WHITELIST_FALLBACK.to_string(),
+        )
+        .unwrap()
+        .compose_files;
+        assert!(!planned.is_empty(), "{label}: plan fileset is empty");
+
+        let (fake, requests) = capturing_fake();
+        let outcome = execute_builtin(
+            BuiltinAction::VerifyStack,
+            &build(fake as Arc<dyn ComposeTransport>),
+        )
+        .unwrap();
+        assert_eq!(outcome.code, Some(0));
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "{label}: verify config + teardown down");
+        for request in recorded.iter() {
+            assert_eq!(
+                request.files, planned,
+                "{label}: {:?} must use the exact plan fileset",
+                request.args
+            );
+        }
+
+        if !override_files.is_empty() {
+            assert_eq!(
+                planned, override_files,
+                "{label}: the override is the whole fileset, as given"
+            );
+        } else if label == "legacy anideck" {
+            assert_eq!(
+                planned,
+                nervature::provision_engine::anideck_compose_files(true),
+                "{label}: the historical fallback is the full base+overlays list"
+            );
+        }
+    }
+}
+
+#[test]
 fn incomplete_profile_fails_every_builtin_action_before_effects() {
     // One incomplete non-anideck profile must refuse ALL actions by name,
     // before any workspace artifact or transport call — including a

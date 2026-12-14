@@ -768,12 +768,9 @@ pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> 
         .unwrap_or(VPN_CONF_DEFAULT)
         .to_string();
 
-    let compose_files = if ctx.compose_files.is_empty() {
-        compose_fileset(&execution.compose_files, vpn_enabled)
-    } else {
-        // Explicit caller override: already the full list.
-        ctx.compose_files.clone()
-    };
+    // Filled by the same resolver verify/sync/teardown use, so the plan can
+    // never diverge from the fileset the later stages operate on.
+    let compose_files = resolved_compose_files(ctx, vpn_enabled)?;
 
     Ok(AniDeckPlan {
         project_name: ctx.project_name.clone(),
