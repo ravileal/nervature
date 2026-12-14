@@ -9,10 +9,12 @@
 //! child sets in one batched query per table.
 
 use anyhow::{anyhow, bail, Context, Result};
+use chrono::Utc;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection, SqlitePool};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use tracing::warn;
 
-use super::now;
+use super::{formatar, now};
 use crate::models::{
     merge_clearable, Activity, ActivityFilter, ActivityPause, ActivityRun, ActivitySchedule,
     NewActivityRequest,
@@ -878,4 +880,136 @@ pub async fn bump_run(pool: &SqlitePool, id: i64, last_run_at: &str) -> Result<(
     .await
     .context("incrementando runs_count")?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Boot recovery.
+// ---------------------------------------------------------------------------------------------
+
+/// Boot recovery: every `activity_runs` row still `running` belongs to a hub that died between
+/// the claim (`claim_due` clears `next_run_at`) and the finish, so the activity would stay
+/// claimed at `next_run_at = NULL` forever. Each orphaned run is closed as `interrupted` with
+/// `detail = 'hub restart'` and, when the activity is still `active`, its slot is handed back
+/// through the same `schedule::next_run` + store path the scheduler uses on failure: the view
+/// fed to the engine carries `runs_count` and `last_run_at` untouched (no `bump_run` — the
+/// execution was never confirmed), and an exhausted schedule finishes the activity instead of
+/// leaving it `active` with a null slot. A non-`active` activity only gets its run closed; its
+/// slot is the owner's decision, not the recovery's. All writes happen in one transaction and
+/// the recovery is idempotent (a second call finds nothing `running` and returns 0). Failures
+/// are logged and reported as zero, like `recover_running`, so a boot with a locked database
+/// still starts; the next boot retries the same idempotent updates.
+pub async fn recover_orphaned_activity_runs(pool: &SqlitePool) -> Result<usize> {
+    match try_recover_orphaned_activity_runs(pool).await {
+        Ok(recovered) => Ok(recovered),
+        Err(err) => {
+            warn!(error = %err, "recovering orphaned activity runs");
+            Ok(0)
+        }
+    }
+}
+
+async fn try_recover_orphaned_activity_runs(pool: &SqlitePool) -> Result<usize> {
+    let now = Utc::now();
+    let stamp = formatar(now);
+    let mut tx = pool
+        .begin()
+        .await
+        .context("opening activity run recovery transaction")?;
+
+    let orphaned: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, activity_id FROM activity_runs WHERE status = 'running' ORDER BY id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .context("loading orphaned activity runs")?;
+
+    let mut recovered = 0usize;
+    let mut slot_returned: HashSet<i64> = HashSet::new();
+    for (run_id, activity_id) in orphaned {
+        let closed = sqlx::query(
+            "UPDATE activity_runs SET status = 'interrupted', finished_at = ?, \
+             detail = 'hub restart' WHERE id = ? AND status = 'running'",
+        )
+        .bind(&stamp)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await
+        .context("closing orphaned activity run")?;
+        if closed.rows_affected() == 0 {
+            continue;
+        }
+        recovered += 1;
+        if !slot_returned.insert(activity_id) {
+            continue;
+        }
+
+        let sql = format!("SELECT {ACTIVITY_COLUMNS} FROM activities a WHERE a.id = ?");
+        let row = sqlx::query_as::<_, ActivityRow>(&sql)
+            .bind(activity_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("loading activity of orphaned run recovery")?;
+        let Some(row) = row else {
+            continue;
+        };
+        let pause_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT starts_at, ends_at, reason FROM activity_pauses \
+             WHERE activity_id = ? ORDER BY starts_at, id",
+        )
+        .bind(activity_id)
+        .fetch_all(&mut *tx)
+        .await
+        .context("loading pauses of orphaned run recovery")?;
+        let mut pauses: HashMap<i64, Vec<ActivityPause>> = HashMap::new();
+        pauses.insert(
+            activity_id,
+            pause_rows
+                .into_iter()
+                .map(|(starts_at, ends_at, reason)| ActivityPause {
+                    starts_at,
+                    ends_at,
+                    reason,
+                })
+                .collect(),
+        );
+        let activity = activity_from(row, &mut HashMap::new(), &mut pauses);
+        if activity.status != "active" {
+            continue;
+        }
+
+        // Same view as the scheduler's failure path (`activity_view(activity, false, ..)`):
+        // the claimed slot is gone, but the run was never counted.
+        let mut view = activity.clone();
+        view.next_run_at = None;
+        match crate::schedule::next_run(&view, now) {
+            Some(slot) => {
+                sqlx::query(
+                    "UPDATE activities SET status = 'active', next_run_at = ?, updated_at = ? \
+                     WHERE id = ?",
+                )
+                .bind(formatar(slot))
+                .bind(&stamp)
+                .bind(activity_id)
+                .execute(&mut *tx)
+                .await
+                .context("returning slot of orphaned activity run")?;
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE activities SET status = 'finished', next_run_at = NULL, \
+                     updated_at = ? WHERE id = ?",
+                )
+                .bind(&stamp)
+                .bind(activity_id)
+                .execute(&mut *tx)
+                .await
+                .context("finishing activity of orphaned run recovery")?;
+            }
+        }
+    }
+
+    tx.commit()
+        .await
+        .context("confirming activity run recovery")?;
+    Ok(recovered)
 }

@@ -1,3 +1,17 @@
+# Frente hub-smooth-deploy — Tasks 1–3 + parte nervature da Task 4 (branch `feat/hub-smooth-deploy`, worktree `.worktrees/nervature-hub-smooth-deploy`)
+
+Plano: `docs/superpowers/plans/2026-12-14-hub-smooth-deploy.md`; spec: `docs/superpowers/specs/2026-12-14-hub-smooth-deploy-design.md`. Regra dura do gestor: código e testes escritos, SEM compilar e SEM rodar testes nesta frente — prova de cada item = "pendente gate do gestor". Um commit por task, caminhos explícitos, sem merge/push/deploy.
+
+HSD-1. [done] Task 1: `recover_orphaned_activity_runs` no boot (`src/db/activities.rs`, re-export pelo glob `pub use activities::*` já existente em `src/db/mod.rs`, chamada em `src/main.rs` após o recovery de pipelines, teste `tests/hub_smooth_deploy_activity_recovery.rs`).
+   - Escrito: fecha runs `running` como `interrupted`/`hub restart`, devolve slot via `schedule::next_run` sem bump para `active` (`None` → `finished`), não-active só fecha a run; transação única, idempotente, falha de escrita = warn + 0 no padrão `recover_running`; log de boot `boot: N activity run(s) órfãs recuperadas`.
+   - Prova declarada: teste de integração cobre slot devolvido com `runs_count` inalterado, schedule esgotado (`once` gasto, `runs_count=1` → `next_run` None → `finished`; com `runs_count=0` o engine dispara `once_at` passado ASAP, nao esgota — `src/schedule.rs:360`), idempotência (2ª chamada = 0) e negativo (`paused` fecha a run, slot segue nulo); execução pendente gate do gestor. `git diff --check` e `rustfmt --check` nos arquivos tocados EXIT=0.
+HSD-2. [pending] Task 2: `GET /ready` em `src/api.rs` (200 pool são + flag de prontidão; 503 com `reason`), fiação em `src/main.rs`, teste novo.
+   - Prova declarada: pool são → 200 `ready:true`; pool fechado → 503 com `reason`; execução pendente gate do gestor.
+HSD-3. [pending] Task 3: sidecar `.sha256` em `src/backup.rs` (`backup_uma_vez` grava, `rotacionar` apaga junto), teste novo.
+   - Prova declarada: par `.db`+`.sha256` gerado, hash recalculado confere, rotação remove os dois; execução pendente gate do gestor.
+HSD-4. [pending] Task 4 (só nervature): criar `deploy/nervature.service` espelhando a unit viva + `TimeoutStopUSec=90s`; nada instalado, `~/.config/systemd` intocado.
+   - Prova declarada: arquivo no repo com os campos do vivo + teto de 90s; conferência por leitura pendente gate do gestor.
+
 # Frente pipeline-provision FASE 1 (branch `feat/pipeline-provision`, base `develop` e98e3e2, worktree `.worktrees/nervature-pipeline-provision`)
 
 PP-F1. [done] Manifesto `media-stack/nerv.setup.json`: inputs MEDIA_DIR, DOWNLOAD_DIR, STACK select plex/jellyfin/headless, LAN_DOMAIN, PLEX_CLAIM secret; stages provision antes do sync e verify depois do sync no `setup-apply`; atualizar `tests/nerv_setup_manifest.rs`.

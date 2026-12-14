@@ -526,6 +526,16 @@ async fn main() -> Result<()> {
         info!("boot: no pipeline run stuck in 'running'");
     }
 
+    // Activity runs left `running` by a crash lost their slot when `claim_due` cleared
+    // `next_run_at`: close them as interrupted and hand the slot back before the scheduler
+    // starts, or the activity would stay claimed forever.
+    let activity_recovered = db::recover_orphaned_activity_runs(&pool).await?;
+    if activity_recovered > 0 {
+        warn!("boot: {activity_recovered} activity run(s) órfãs recuperadas");
+    } else {
+        info!("boot: no orphaned activity run in 'running'");
+    }
+
     let cache = Arc::new(SubscriberCache::new());
     let total = cache.load(&pool).await?;
     tracing::info!("{} active subscribers loaded into cache", total);
