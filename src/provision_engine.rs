@@ -13,12 +13,17 @@
 //! bind sources plus the VPN warp config through the injectable argv
 //! runner before any compose call, derives the Transmission whitelist
 //! from the default route without assuming an `ip` binary, and validates
-//! the profile fileset through the compose transport. `SyncStack` writes
-//! only inside the run root (production destinations refused outside the
-//! production environment). `VerifyStack` reads project/ports from the
-//! generated `.env` and probes the ingress endpoints. On act/verify
-//! failure a [`FailureSummary`] is persisted at
-//! `<run_root>/.provision-failure.json` before the failure propagates.
+//! the profile fileset through the compose transport. `SyncStack` keeps
+//! the historical validate-only behavior for local runs (writes stay
+//! inside the run root); with a selected environment that declares its
+//! own `stack_dir` it promotes the run artifacts there with a timestamped
+//! backup + manifest, rebuilds `hub-executor:local` through a typed CLI
+//! sibling, restarts the hub and waits for its health under a named
+//! deadline, rolling the replaced files back on any later failure.
+//! `VerifyStack` reads project/ports from the generated `.env` and probes
+//! the ingress endpoints. On act/verify failure a [`FailureSummary`] is
+//! persisted at `<run_root>/.provision-failure.json` before the failure
+//! propagates.
 //!
 //! Profile data is manifest-owned: the fileset base, the events stack
 //! flavor and the nginx base come from the selected profile, never from a
@@ -43,11 +48,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use sha2::Digest;
 use serde::Serialize;
 
 use crate::destinations::command::LiveSink;
 use crate::docker_adapter::{
-    ComposeRequest, ComposeTransport, PortAllocator, PublishedPortSource, StackInspector,
+    CommandRequest, ComposeRequest, ComposeTransport, PortAllocator, PublishedPortSource,
+    ServiceHealthProbe, SiblingCommandRunner, StackInspector,
 };
 use crate::pipelines::redact_secrets;
 use crate::provision_spec::{
@@ -250,6 +257,10 @@ pub struct BuiltinCtx {
     pub argv_runner: Option<Arc<dyn ArgvRunner>>,
     /// Manifest teardown policy; `None` never tears down.
     pub teardown: Option<TeardownPolicy>,
+    /// Typed argv runner in the CLI sibling (production rebuild).
+    pub sibling_runner: Option<Arc<dyn SiblingCommandRunner>>,
+    /// Container health source for the production hub restart wait.
+    pub service_health: Option<Arc<dyn ServiceHealthProbe>>,
 }
 
 /// The full default scaffolding every action runs through:
@@ -1117,54 +1128,591 @@ pub fn verify_stack_with_inspector(
     verify_impl(ctx, &|project, port| inspector.port_running(project, port))
 }
 
-/// Local sync may only write inside the run workspace. An explicit
-/// `STACK_DIR` in the env is treated as the requested target and must
-/// pass the Task 2 destination policy for a local run; anything pointing
-/// outside the workspace is refused by name.
-fn ensure_sync_destination(ctx: &BuiltinCtx) -> Result<()> {
-    let requested = env_value(ctx, &["STACK_DIR"])
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.workspace.host_root.clone());
-    let environment_stack_dir = env_value(ctx, &["ENVIRONMENT_STACK_DIR"]).map(str::to_string);
-    assert_destination_allowed(&requested, environment_stack_dir.as_deref())?;
-    if requested != ctx.workspace.host_root {
-        bail!(
-            "local sync target {} is outside the run workspace {}; refusing to write outside the run root",
-            requested.display(),
-            ctx.workspace.host_root.display()
-        );
+/// Where `SyncStack` writes. Local runs (no selected environment, or the
+/// environment pointing at the run root) keep the historical validate-only
+/// behavior; a selected environment with its own `stack_dir` promotes the
+/// run artifacts to that real stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncTarget {
+    Local,
+    Production(PathBuf),
+}
+
+/// Resolve the sync destination, the single owner of that decision.
+///
+/// Production destinations come only from the selected environment's
+/// `stack_dir` (never a hardcoded default): a local run may target its own
+/// run root, an explicit `STACK_DIR` is accepted only when it matches the
+/// environment destination, and the production path additionally passes
+/// [`assert_destination_allowed`].
+fn resolve_sync_target(ctx: &BuiltinCtx) -> Result<SyncTarget> {
+    let run_root = normalize_lexical(&ctx.workspace.host_root);
+    let environment = env_value(ctx, &["ENVIRONMENT_STACK_DIR"]).map(PathBuf::from);
+    let requested = env_value(ctx, &["STACK_DIR"]).map(PathBuf::from);
+    let environment_label = environment
+        .as_ref()
+        .map(|dir| dir.to_string_lossy().into_owned());
+
+    match &environment {
+        Some(environment_dir) if normalize_lexical(environment_dir) != run_root => {
+            assert_destination_allowed(environment_dir, environment_label.as_deref())?;
+            if let Some(requested) = &requested {
+                assert_destination_allowed(requested, environment_label.as_deref())?;
+                if normalize_lexical(requested) != normalize_lexical(environment_dir) {
+                    bail!(
+                        "STACK_DIR {} diverges from the selected environment stack_dir {}; refusing to sync",
+                        requested.display(),
+                        environment_dir.display()
+                    );
+                }
+            }
+            Ok(SyncTarget::Production(environment_dir.clone()))
+        }
+        _ => {
+            let requested = requested.unwrap_or_else(|| ctx.workspace.host_root.clone());
+            assert_destination_allowed(&requested, environment_label.as_deref())?;
+            if normalize_lexical(&requested) != run_root {
+                bail!(
+                    "local sync target {} is outside the run workspace {}; refusing to write outside the run root",
+                    requested.display(),
+                    ctx.workspace.host_root.display()
+                );
+            }
+            Ok(SyncTarget::Local)
+        }
     }
-    Ok(())
 }
 
 /// Name of the sync marker written into the run root by `SyncStack`.
 pub const SYNC_MARKER: &str = ".provision-synced.json";
 
+/// Backup tree (relative to the run root) holding the pre-sync copies of
+/// every destination file a production sync replaces.
+pub const SYNC_BACKUP_DIR: &str = "backup";
+/// Manifest recording every write of a production sync (backup path and
+/// pre/post sha256), written in the run root.
+pub const SYNC_BACKUP_MANIFEST: &str = ".provision-sync-backup.json";
+/// Generated artifacts promoted from the run root, only when they exist.
+pub const SYNC_PROMOTE_FILES: [&str; 7] = [
+    ".env",
+    "events.json",
+    "nginx/nginx.generated.conf",
+    "nginx/nginx.player.conf",
+    "nginx/nginx.lan.conf",
+    "nginx/nginx.headless.conf",
+    "transmission/config/settings.json",
+];
+/// Repo content copied to the destination before the promotion.
+pub const SYNC_REPO_SCRIPTS: &str = "executor/scripts";
+pub const SYNC_REPO_COMPOSE: &str = "docker-compose.hub.yml";
+/// Image the production sync rebuilds from the destination executor dir.
+pub const HUB_EXECUTOR_IMAGE: &str = "hub-executor:local";
+/// Default deadline of the hub health wait after the restart.
+pub const HUB_HEALTH_TIMEOUT_SECS: u64 = 120;
+const HUB_HEALTH_POLL: Duration = Duration::from_secs(1);
+
+/// One file written by a production sync, with everything rollback and the
+/// manifest need.
+#[derive(Debug, Clone)]
+struct SyncWrite {
+    rel: PathBuf,
+    destination: PathBuf,
+    backup: Option<PathBuf>,
+    sha256_before: Option<String>,
+    sha256_after: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// Atomic write inside the destination: tmp file in the same directory,
+/// then rename. Parent directories are created as needed.
+fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = destination.parent().ok_or_else(|| {
+        anyhow!(
+            "destination {} has no parent directory",
+            destination.display()
+        )
+    })?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating destination dir {}", parent.display()))?;
+    let name = destination
+        .file_name()
+        .ok_or_else(|| anyhow!("destination {} has no file name", destination.display()))?;
+    let tmp = parent.join(format!(".{}.provision-tmp", name.to_string_lossy()));
+    std::fs::write(&tmp, bytes)
+        .with_context(|| format!("writing temporary file {}", tmp.display()))?;
+    std::fs::rename(&tmp, destination).with_context(|| {
+        format!(
+            "renaming {} into {}",
+            tmp.display(),
+            destination.display()
+        )
+    })
+}
+
+/// Every regular file under `dir`, as paths relative to `root`, refusing a
+/// symlink whose target escapes the source root (and any symlinked
+/// directory, so the copy is a flat file enumeration).
+fn collect_files_under(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let canonical_root = std::fs::canonicalize(root)
+        .with_context(|| format!("canonicalizing sync source {}", root.display()))?;
+    collect_files_inner(root, dir, &canonical_root, out)
+}
+
+fn collect_files_inner(
+    root: &Path,
+    dir: &Path,
+    canonical_root: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("listing sync source dir {}", dir.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("reading sync source dir {}", dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspecting sync source {}", path.display()))?;
+        if file_type.is_symlink() {
+            let target = std::fs::canonicalize(&path).with_context(|| {
+                format!("resolving sync source symlink {}", path.display())
+            })?;
+            if !target.starts_with(canonical_root) {
+                bail!(
+                    "sync source symlink {} escapes the source root {} (target {}); refusing to copy it",
+                    path.display(),
+                    root.display(),
+                    target.display()
+                );
+            }
+            if target.is_dir() {
+                bail!(
+                    "sync source symlink {} points to a directory inside the source; refusing to recurse through it",
+                    path.display()
+                );
+            }
+            out.push(
+                path.strip_prefix(root)
+                    .with_context(|| format!("relativizing sync source {}", path.display()))?
+                    .to_path_buf(),
+            );
+        } else if file_type.is_dir() {
+            collect_files_inner(root, &path, canonical_root, out)?;
+        } else if file_type.is_file() {
+            out.push(
+                path.strip_prefix(root)
+                    .with_context(|| format!("relativizing sync source {}", path.display()))?
+                    .to_path_buf(),
+            );
+        } else {
+            bail!(
+                "sync source {} is neither a regular file, a directory nor a symlink; refusing to copy it",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Every relative path a production sync writes, computed (and validated)
+/// before the first write: repo scripts recursively, the hub compose
+/// override, then the existing promoted artifacts in allowlist order.
+fn plan_production_sync(run_root: &Path) -> Result<Vec<PathBuf>> {
+    let scripts = run_root.join(SYNC_REPO_SCRIPTS);
+    if !scripts.is_dir() {
+        bail!(
+            "production sync requires the repo scripts dir {} (run provision_stack first)",
+            scripts.display()
+        );
+    }
+    let mut rels: Vec<PathBuf> = Vec::new();
+    collect_files_under(run_root, &scripts, &mut rels)?;
+    let compose = run_root.join(SYNC_REPO_COMPOSE);
+    if !compose.is_file() {
+        bail!(
+            "production sync requires the hub compose override {} (run provision_stack first)",
+            compose.display()
+        );
+    }
+    rels.push(PathBuf::from(SYNC_REPO_COMPOSE));
+    for rel in SYNC_PROMOTE_FILES {
+        if run_root.join(rel).is_file() {
+            rels.push(PathBuf::from(rel));
+        }
+    }
+    Ok(rels)
+}
+
+/// Restore every replaced destination file from its backup and remove the
+/// ones this sync created (best effort, named failures returned).
+fn rollback_sync_writes(writes: &[SyncWrite]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for write in writes.iter().rev() {
+        let outcome = match &write.backup {
+            Some(backup) => std::fs::read(backup)
+                .map_err(anyhow::Error::from)
+                .and_then(|bytes| write_atomic(&write.destination, &bytes)),
+            None => match std::fs::remove_file(&write.destination) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err.into()),
+            },
+        };
+        if let Err(err) = outcome {
+            failures.push(format!("{}: {err}", write.rel.display()));
+        }
+    }
+    failures
+}
+
+fn rollback_note(failures: &[String]) -> String {
+    if failures.is_empty() {
+        "rollback restored every replaced file".to_string()
+    } else {
+        format!("rollback also failed for: {}", failures.join(", "))
+    }
+}
+
+/// Apply the planned copy/promotion with backup + atomic writes. Any error
+/// during the writes rolls the already-applied ones back before returning.
+fn apply_production_sync(
+    ctx: &BuiltinCtx,
+    stack_dir: &Path,
+    rels: &[PathBuf],
+    parts: &mut Vec<String>,
+) -> Result<Vec<SyncWrite>> {
+    let run_root = &ctx.workspace.host_root;
+    let backup_dir = run_root
+        .join(SYNC_BACKUP_DIR)
+        .join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
+    // Created even when nothing is replaced, so the manifest's backup_dir
+    // always names an existing directory of this attempt.
+    std::fs::create_dir_all(&backup_dir)
+        .with_context(|| format!("creating sync backup dir {}", backup_dir.display()))?;
+    let mut writes: Vec<SyncWrite> = Vec::new();
+
+    for rel in rels {
+        let source = run_root.join(rel);
+        let bytes = std::fs::read(&source)
+            .with_context(|| format!("reading sync source {}", source.display()))?;
+        let destination = stack_dir.join(rel);
+        let (backup, sha256_before) = if destination.is_file() {
+            let previous = std::fs::read(&destination).with_context(|| {
+                format!("reading pre-sync destination {}", destination.display())
+            })?;
+            let backup_path = backup_dir.join(rel);
+            if let Err(err) = write_atomic(&backup_path, &previous) {
+                let rollback = rollback_sync_writes(&writes);
+                return Err(err.context(format!(
+                    "backing up {} into {}; {}",
+                    destination.display(),
+                    backup_path.display(),
+                    rollback_note(&rollback)
+                )));
+            }
+            (Some(backup_path), Some(sha256_hex(&previous)))
+        } else if destination.exists() {
+            let rollback = rollback_sync_writes(&writes);
+            bail!(
+                "sync destination {} exists and is not a regular file; refusing to replace it; {}",
+                destination.display(),
+                rollback_note(&rollback)
+            );
+        } else {
+            (None, None)
+        };
+        if let Err(err) = write_atomic(&destination, &bytes) {
+            let rollback = rollback_sync_writes(&writes);
+            return Err(err.context(format!(
+                "writing {}; {}",
+                destination.display(),
+                rollback_note(&rollback)
+            )));
+        }
+        writes.push(SyncWrite {
+            rel: rel.clone(),
+            destination,
+            backup,
+            sha256_before,
+            sha256_after: sha256_hex(&bytes),
+        });
+    }
+
+    let manifest = serde_json::json!({
+        "run_id": ctx.run_id,
+        "project_name": ctx.project_name,
+        "stack_dir": stack_dir.to_string_lossy(),
+        "created_at": chrono::Utc::now().to_rfc3339(),
+        "backup_dir": backup_dir.to_string_lossy(),
+        "files": writes.iter().map(|write| serde_json::json!({
+            "path": write.rel.to_string_lossy(),
+            "destination": write.destination.to_string_lossy(),
+            "backup": write.backup.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            "existed_before": write.backup.is_some(),
+            "sha256_before": write.sha256_before,
+            "sha256_after": write.sha256_after,
+        })).collect::<Vec<_>>(),
+    });
+    let manifest_path = run_root.join(SYNC_BACKUP_MANIFEST);
+    if let Err(err) = write_atomic(
+        &manifest_path,
+        format!("{manifest}\n").as_bytes(),
+    ) {
+        let rollback = rollback_sync_writes(&writes);
+        return Err(err.context(format!(
+            "writing the sync backup manifest {}; {}",
+            manifest_path.display(),
+            rollback_note(&rollback)
+        )));
+    }
+    parts.push(format!(
+        "promoted {} files into {} (backup at {})",
+        writes.len(),
+        stack_dir.display(),
+        backup_dir.display()
+    ));
+    Ok(writes)
+}
+
+/// Restart files of the destination: `DEPLOY_FILES` when the context
+/// carries it (mirroring pipeline-restart-hub.sh), otherwise the promoted
+/// `COMPOSE_FILE` from the generated `.env`. Names are relative to the
+/// stack dir; absolute or escaping entries are refused.
+fn restart_compose_files(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+) -> Result<Vec<PathBuf>> {
+    let raw = env_value(ctx, &["DEPLOY_FILES"])
+        .map(str::to_string)
+        .or_else(|| values.get("COMPOSE_FILE").cloned())
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "production sync restart needs DEPLOY_FILES or a COMPOSE_FILE in the generated .env"
+            )
+        })?;
+    let files: Vec<PathBuf> = raw
+        .split(':')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    for file in &files {
+        if file.is_absolute()
+            || file
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            bail!(
+                "restart compose file {} must be a plain name relative to the stack dir",
+                file.display()
+            );
+        }
+    }
+    Ok(files)
+}
+
+/// Candidate hub container names, most specific first: the generated
+/// `NAME_PREFIX` + `hub`, then the compose default of the project.
+fn hub_container_candidates(values: &BTreeMap<String, String>) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        if !name.trim().is_empty() && !candidates.contains(&name) {
+            candidates.push(name);
+        }
+    };
+    if let Some(prefix) = values
+        .get("NAME_PREFIX")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        push(format!("{prefix}hub"));
+    }
+    if let Some(project) = values
+        .get("COMPOSE_PROJECT_NAME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        push(format!("{project}-hub-1"));
+        push(format!("{project}-hub"));
+    }
+    candidates
+}
+
+/// Wait for the hub container to report healthy, with a named deadline.
+/// Timeout is a named error (the caller rolls the promotion back).
+fn wait_for_hub_health(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let probe = ctx.service_health.as_deref().ok_or_else(|| {
+        anyhow!("production sync requires the container health probe (restart wait seam missing)")
+    })?;
+    let timeout = match env_value(ctx, &["HUB_HEALTH_TIMEOUT_SECS"]) {
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            anyhow!("HUB_HEALTH_TIMEOUT_SECS must be a whole number of seconds (got {raw:?})")
+        })?,
+        None => HUB_HEALTH_TIMEOUT_SECS,
+    };
+    let candidates = hub_container_candidates(values);
+    if candidates.is_empty() {
+        bail!(
+            "production sync restart cannot name the hub container (no NAME_PREFIX or COMPOSE_PROJECT_NAME in the generated .env)"
+        );
+    }
+    let deadline = Duration::from_secs(timeout);
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(name) = candidates.iter().find(|name| probe.healthy(name)) {
+            parts.push(format!("hub {name} healthy"));
+            return Ok(());
+        }
+        if started.elapsed() >= deadline {
+            bail!(
+                "hub did not become healthy within {timeout}s (deadline hub-health); containers tried: {}",
+                candidates.join(", ")
+            );
+        }
+        let remaining = deadline.saturating_sub(started.elapsed());
+        std::thread::sleep(HUB_HEALTH_POLL.min(remaining));
+    }
+}
+
+/// Rebuild the executor image from the destination scripts through the
+/// typed CLI sibling (argv only, identity bind of the stack dir).
+fn rebuild_hub_executor(
+    ctx: &BuiltinCtx,
+    stack_dir: &Path,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let runner = ctx.sibling_runner.as_deref().ok_or_else(|| {
+        anyhow!("production sync requires the sibling command runner (docker build seam missing)")
+    })?;
+    let executor = stack_dir.join("executor");
+    let argv = vec![
+        "build".to_string(),
+        "-t".to_string(),
+        HUB_EXECUTOR_IMAGE.to_string(),
+        executor.to_string_lossy().into_owned(),
+    ];
+    let output = runner
+        .run(&CommandRequest {
+            workdir: stack_dir.to_path_buf(),
+            argv,
+            env: BTreeMap::new(),
+        })
+        .with_context(|| format!("rebuilding {HUB_EXECUTOR_IMAGE} through the sibling"))?;
+    if output.exit_code != 0 {
+        bail!(
+            "rebuilding {HUB_EXECUTOR_IMAGE} exited {}: {}",
+            output.exit_code,
+            redact_tail(&output.stdout, &ctx.redactions)
+        );
+    }
+    parts.push(format!(
+        "{HUB_EXECUTOR_IMAGE} rebuilt from {}",
+        executor.display()
+    ));
+    Ok(())
+}
+
+/// Restart the hub service of the destination stack (`up -d --no-deps
+/// --force-recreate hub`), mirroring the restart-hub command.
+fn restart_hub(
+    ctx: &BuiltinCtx,
+    stack_dir: &Path,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let files = restart_compose_files(ctx, values)?;
+    let request = ComposeRequest {
+        workspace_host: stack_dir.to_path_buf(),
+        project_name: ctx.project_name.clone(),
+        files,
+        args: vec![
+            "up".to_string(),
+            "-d".to_string(),
+            "--no-deps".to_string(),
+            "--force-recreate".to_string(),
+            "hub".to_string(),
+        ],
+        // Compose reads the destination `.env` from `--project-directory`;
+        // no run secret travels in the sibling process env.
+        env: BTreeMap::new(),
+    };
+    let output = ctx
+        .transport
+        .run_compose(&request)
+        .with_context(|| format!("restarting hub in {}", stack_dir.display()))?;
+    if output.exit_code != 0 {
+        bail!(
+            "restarting hub in {} exited {}: {}",
+            stack_dir.display(),
+            output.exit_code,
+            redact_tail(&output.stdout, &ctx.redactions)
+        );
+    }
+    parts.push(format!("hub restarted in {}", stack_dir.display()));
+    Ok(())
+}
+
+/// Production sync: repo copy + allowlist promotion (backup, sha256 and
+/// rollback), executor rebuild, hub restart and the health deadline. Any
+/// failure after the first write restores the replaced files first.
+fn sync_production(
+    ctx: &BuiltinCtx,
+    stack_dir: &Path,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let rels = plan_production_sync(&ctx.workspace.host_root)?;
+    let writes = apply_production_sync(ctx, stack_dir, &rels, parts)?;
+    let mut finish = || -> Result<()> {
+        rebuild_hub_executor(ctx, stack_dir, parts)?;
+        restart_hub(ctx, stack_dir, values, parts)?;
+        wait_for_hub_health(ctx, values, parts)
+    };
+    if let Err(err) = finish() {
+        let failures = rollback_sync_writes(&writes);
+        // Flatten the cause: the stage output and failure summary must name
+        // which step failed, not only that the sync failed.
+        return Err(anyhow!(
+            "{err:#}\nproduction sync failed after writing {}; {}",
+            stack_dir.display(),
+            rollback_note(&failures)
+        ));
+    }
+    let marker = ctx.workspace.host_root.join(SYNC_MARKER);
+    let text = serde_json::json!({
+        "run_id": ctx.run_id,
+        "project_name": values.get("COMPOSE_PROJECT_NAME").map(String::as_str).unwrap_or(ctx.project_name.as_str()),
+        "synced": true,
+        "stack_dir": stack_dir.to_string_lossy(),
+    })
+    .to_string();
+    std::fs::write(&marker, format!("{text}\n"))
+        .with_context(|| format!("writing sync marker {}", marker.display()))?;
+    parts.push(format!(
+        "production sync complete at {}",
+        stack_dir.display()
+    ));
+    Ok(())
+}
+
 /// Local sync act: validate the artifacts `ProvisionStack` generated in
 /// the run root (`.env` with project/ports) and the generated fileset
 /// through the transport; only after that validation passes, record the
-/// sync marker there.
-/// Writes never leave the run root; syncing to a production destination
-/// stays refused here (named in `ensure_sync_destination`) until the
-/// gated production rollout.
-fn sync_act(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<Option<ActionOutcome>> {
-    let env_path = ctx.workspace.host_root.join(".env");
-    if !env_path.is_file() {
-        bail!(
-            "sync_stack requires the generated .env at {} (run provision_stack first)",
-            env_path.display()
-        );
-    }
-    let values = read_run_env(&env_path)?;
-    for key in ["COMPOSE_PROJECT_NAME", "NGINX_HTTP_PORT", "NGINX_ALT_PORT"] {
-        let present = values
-            .get(key)
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false);
-        if !present {
-            bail!("generated .env is missing {key}; refusing to sync incomplete artifacts");
-        }
-    }
+/// sync marker there. Byte-for-byte the historical behavior.
+fn sync_local(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<Option<ActionOutcome>> {
     let files = values
         .get("COMPOSE_FILE")
         .map(|raw| {
@@ -1206,6 +1754,36 @@ fn sync_act(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<Option<ActionOu
         ));
     }
     Ok(terminal)
+}
+
+/// `SyncStack` act: local runs validate the generated artifacts in place;
+/// a production environment promotes them to its stack dir, rebuilds the
+/// executor and restarts the hub with a health deadline.
+fn sync_act(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<Option<ActionOutcome>> {
+    let env_path = ctx.workspace.host_root.join(".env");
+    if !env_path.is_file() {
+        bail!(
+            "sync_stack requires the generated .env at {} (run provision_stack first)",
+            env_path.display()
+        );
+    }
+    let values = read_run_env(&env_path)?;
+    for key in ["COMPOSE_PROJECT_NAME", "NGINX_HTTP_PORT", "NGINX_ALT_PORT"] {
+        let present = values
+            .get(key)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+        if !present {
+            bail!("generated .env is missing {key}; refusing to sync incomplete artifacts");
+        }
+    }
+    match resolve_sync_target(ctx)? {
+        SyncTarget::Local => sync_local(ctx, &values, parts),
+        SyncTarget::Production(stack_dir) => {
+            sync_production(ctx, &stack_dir, &values, parts)?;
+            Ok(None)
+        }
+    }
 }
 
 fn persist_failure(
@@ -2233,7 +2811,9 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
     };
 
     if action == BuiltinAction::SyncStack {
-        ensure_sync_destination(ctx)?;
+        // Validate the destination before the act runs (same decision the
+        // act consumes): a local run may only target its own run root.
+        resolve_sync_target(ctx)?;
     }
 
     let sections = section_labels(action, &ctx.sections);
@@ -2424,6 +3004,9 @@ pub struct SeamPlan {
     /// nginx base and anime flag travel from the manifest to the engine
     /// here, resolved by [`resolve_profile_execution`] at plan time.
     pub profile: Profile,
+    /// `stack_dir` of the selected environment: the production sync
+    /// destination. `None` keeps `SyncStack` local (run root only).
+    pub environment_stack_dir: Option<PathBuf>,
 }
 
 pub fn resolve_seam_plan(
@@ -2467,6 +3050,7 @@ pub fn resolve_seam_plan(
     // transport for ANY builtin action (provision, sync, verify).
     resolve_profile_execution(resolved.product, &profile)?;
     let environment = environment_name.and_then(|name| spec.environments.get(name));
+    let environment_stack_dir = environment.and_then(|environment| environment.stack_dir.clone());
     Ok(SeamPlan {
         project_name: crate::run_workspace::project_name_for(environment, run_id),
         http_preference: spec.execution.ports.http.preferred.unwrap_or(80),
@@ -2476,6 +3060,7 @@ pub fn resolve_seam_plan(
         product: resolved.product,
         lan_domain: resolved.lan_domain,
         profile,
+        environment_stack_dir,
     })
 }
 

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
-    ComposeOutput, ComposeRequest, ComposeTransport, PublishedPortSource, StackInspector,
+    CommandRequest, ComposeOutput, ComposeRequest, ComposeTransport, PublishedPortSource,
+    ServiceHealthProbe, SiblingCommandRunner, StackInspector,
 };
 use nervature::provision_engine::{
     builtin_action_for_command, execute_builtin, execute_for_command, redact_tail,
@@ -184,6 +185,8 @@ fn make_ctx(
         cloner: None,
         argv_runner: Some(Arc::new(FakeArgvRunner::succeeding())),
         teardown: None,
+        sibling_runner: None,
+        service_health: None,
     }
 }
 
@@ -2058,12 +2061,19 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
             .map(|policy| policy.scope.as_deref()),
         Some(Some("containers_only"))
     );
+    // The production sync destination comes from the selected environment.
+    assert_eq!(
+        planned.environment_stack_dir,
+        Some(PathBuf::from("/opt/stacks/anime2"))
+    );
 
     // Without an environment: Task 2 local name, manifest prefs still apply.
     let local =
         resolve_seam_plan(&spec, None, 7, &inputs, std::path::Path::new("/workdir")).unwrap();
     assert_eq!(local.project_name, "media-stack-7");
     assert_eq!(local.http_preference, 18080);
+    // No environment: no production destination (SyncStack stays local).
+    assert_eq!(local.environment_stack_dir, None);
 
     // The STACK alias resolves the product through the manifest rules.
     let mut stack_inputs = BTreeMap::new();
@@ -2722,4 +2732,388 @@ fn relative_bind_escape_is_refused_and_creates_nothing_outside() {
     assert!(fake.requests.lock().unwrap().is_empty());
     assert!(!root.path().join("escape").exists(), "nothing created outside the run root");
     assert!(root.path().join("ws/.provision-failure.json").exists());
+}
+
+// ---------------------------------------------------------------------------
+// Production sync: destination via environment, backup/rollback, rebuild
+// and restart through typed seams (no Docker daemon, no real stack dir).
+// ---------------------------------------------------------------------------
+
+struct FakeSiblingRunner {
+    calls: Arc<Mutex<Vec<CommandRequest>>>,
+    exit_code: i64,
+}
+
+impl SiblingCommandRunner for FakeSiblingRunner {
+    fn run(&self, request: &CommandRequest) -> anyhow::Result<ComposeOutput> {
+        self.calls.lock().unwrap().push(request.clone());
+        Ok(ComposeOutput {
+            exit_code: self.exit_code,
+            stdout: "sibling output".to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
+struct FixedHealthProbe {
+    calls: Arc<Mutex<Vec<String>>>,
+    healthy: bool,
+}
+
+impl ServiceHealthProbe for FixedHealthProbe {
+    fn healthy(&self, container: &str) -> bool {
+        self.calls.lock().unwrap().push(container.to_string());
+        self.healthy
+    }
+}
+
+fn write_fixture_file(path: &Path, content: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+struct ProductionSyncHarness {
+    requests: Arc<Mutex<Vec<ComposeRequest>>>,
+    build_calls: Arc<Mutex<Vec<CommandRequest>>>,
+    health_calls: Arc<Mutex<Vec<String>>>,
+}
+
+/// Run root artifacts (`run_root`) and the pre-existing destination stack
+/// (`stack`). The stack seeds every replaced file with an OLD marker plus a
+/// file outside the allowlist that must never be touched.
+fn seed_production_sync(root: &Path, stack: &Path) {
+    write_fixture_file(
+        &root.join(".env"),
+        "COMPOSE_PROJECT_NAME=media-stack-42\nNGINX_HTTP_PORT=18080\nNGINX_ALT_PORT=18081\nNAME_PREFIX=media-stack-42-\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n",
+    );
+    write_fixture_file(&root.join("executor/scripts/run.sh"), "new run\n");
+    write_fixture_file(&root.join("executor/scripts/nested/lib.sh"), "new lib\n");
+    write_fixture_file(&root.join("docker-compose.hub.yml"), "new hub compose\n");
+    write_fixture_file(&root.join("events.json"), "NEW-EVENTS\n");
+    write_fixture_file(&root.join("nginx/nginx.generated.conf"), "NEW-NGINX\n");
+    write_fixture_file(
+        &root.join("transmission/config/settings.json"),
+        "NEW-SETTINGS\n",
+    );
+    // Not in the allowlist: must never be promoted.
+    write_fixture_file(&root.join("notes.txt"), "NOT-PROMOTED\n");
+    write_fixture_file(&root.join("nginx/nginx.custom.conf"), "NOT-PROMOTED\n");
+
+    write_fixture_file(&stack.join(".env"), "OLD-ENV\n");
+    write_fixture_file(&stack.join("events.json"), "OLD-EVENTS\n");
+    write_fixture_file(&stack.join("docker-compose.hub.yml"), "OLD-HUB\n");
+    write_fixture_file(&stack.join("nginx/nginx.generated.conf"), "OLD-NGINX\n");
+    write_fixture_file(&stack.join("transmission/config/settings.json"), "OLD-SETTINGS\n");
+    write_fixture_file(&stack.join("keep.txt"), "KEEP\n");
+}
+
+fn production_sync_ctx(
+    root: &Path,
+    stack: &Path,
+    build_exit: i64,
+    healthy: bool,
+) -> (BuiltinCtx, ProductionSyncHarness) {
+    seed_production_sync(root, stack);
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    let build_calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.sibling_runner = Some(Arc::new(FakeSiblingRunner {
+        calls: Arc::clone(&build_calls),
+        exit_code: build_exit,
+    }));
+    let health_calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.service_health = Some(Arc::new(FixedHealthProbe {
+        calls: Arc::clone(&health_calls),
+        healthy,
+    }));
+    (
+        ctx,
+        ProductionSyncHarness {
+            requests,
+            build_calls,
+            health_calls,
+        },
+    )
+}
+
+fn read_manifest(root: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(root.join(".provision-sync-backup.json"))
+        .expect("production sync must write the backup manifest");
+    serde_json::from_str(&text).expect("manifest must be valid JSON")
+}
+
+fn sha256(text: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+}
+
+#[test]
+fn production_sync_promotes_allowlist_with_backup_and_restarts_hub() {
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+
+    // ANTES: destination holds the OLD markers, no executor tree, no marker.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!stack.path().join("executor").exists());
+    assert!(!root.path().join(".provision-synced.json").exists());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DEPOIS: repo copy + allowlist promoted byte for byte.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("executor/scripts/run.sh")).unwrap(),
+        "new run\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("executor/scripts/nested/lib.sh")).unwrap(),
+        "new lib\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("docker-compose.hub.yml")).unwrap(),
+        "new hub compose\n"
+    );
+    for (rel, expected) in [
+        (".env", "COMPOSE_PROJECT_NAME=media-stack-42\n"),
+        ("events.json", "NEW-EVENTS\n"),
+        ("nginx/nginx.generated.conf", "NEW-NGINX\n"),
+        ("transmission/config/settings.json", "NEW-SETTINGS\n"),
+    ] {
+        let promoted = std::fs::read_to_string(stack.path().join(rel)).unwrap();
+        assert!(
+            promoted.starts_with(expected),
+            "{rel} not promoted: {promoted:?}"
+        );
+    }
+    // Absence: files outside the allowlist never travel.
+    assert!(!stack.path().join("notes.txt").exists());
+    assert!(!stack.path().join("nginx/nginx.custom.conf").exists());
+    // A destination file outside the write set is untouched.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+
+    // Backup: the OLD contents live under backup/<timestamp>, the manifest
+    // carries pre/post sha256 and the backup path per replaced file.
+    let manifest = read_manifest(root.path());
+    assert_eq!(manifest["run_id"], 42);
+    assert_eq!(manifest["project_name"], "media-stack-42");
+    assert_eq!(
+        manifest["stack_dir"].as_str(),
+        Some(stack.path().to_string_lossy().as_ref())
+    );
+    let backup_dir = PathBuf::from(manifest["backup_dir"].as_str().unwrap());
+    assert!(backup_dir.starts_with(root.path().join("backup")));
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join(".env")).unwrap(),
+        "OLD-ENV\n",
+        "the replaced .env must be backed up before the promotion"
+    );
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join("events.json")).unwrap(),
+        "OLD-EVENTS\n"
+    );
+    let files = manifest["files"].as_array().expect("files array");
+    let entry = |rel: &str| {
+        files
+            .iter()
+            .find(|entry| entry["path"] == rel)
+            .unwrap_or_else(|| panic!("manifest missing {rel}"))
+    };
+    assert_eq!(entry(".env")["existed_before"], true);
+    assert_eq!(entry(".env")["sha256_before"], sha256("OLD-ENV\n"));
+    assert_eq!(
+        entry(".env")["sha256_after"],
+        sha256(&std::fs::read_to_string(stack.path().join(".env")).unwrap())
+    );
+    assert_eq!(
+        entry("executor/scripts/run.sh")["existed_before"],
+        false,
+        "a new file has no backup"
+    );
+    assert_eq!(entry("executor/scripts/run.sh")["backup"], serde_json::Value::Null);
+    // Every recorded post hash matches the file now in the destination.
+    for entry in files {
+        let destination = PathBuf::from(entry["destination"].as_str().unwrap());
+        let bytes = std::fs::read_to_string(&destination).unwrap();
+        assert_eq!(
+            entry["sha256_after"],
+            sha256(&bytes),
+            "sha256_after diverged for {}",
+            destination.display()
+        );
+    }
+
+    // Rebuild argv and restart argv captured through the typed seams.
+    {
+        let builds = harness.build_calls.lock().unwrap();
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0].workdir, stack.path());
+        assert_eq!(
+            builds[0].argv,
+            [
+                "build".to_string(),
+                "-t".to_string(),
+                "hub-executor:local".to_string(),
+                stack.path().join("executor").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+    {
+        let requests = harness.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "only the hub restart compose call");
+        assert_eq!(requests[0].workspace_host, stack.path());
+        assert_eq!(requests[0].project_name, "media-stack-42");
+        assert_eq!(
+            requests[0].args,
+            ["up", "-d", "--no-deps", "--force-recreate", "hub"]
+        );
+        assert_eq!(
+            requests[0].files,
+            [
+                PathBuf::from("docker-compose.yml"),
+                PathBuf::from("docker-compose.hub.yml"),
+            ],
+            "restart uses the promoted COMPOSE_FILE"
+        );
+        assert!(!requests[0].env.keys().any(|key| key.contains("TOKEN")));
+    }
+    // Health first candidate is the generated NAME_PREFIX + hub.
+    assert_eq!(
+        *harness.health_calls.lock().unwrap(),
+        ["media-stack-42-hub".to_string()]
+    );
+    // Marker records the production destination.
+    let marker: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.path().join(".provision-synced.json")).unwrap())
+            .unwrap();
+    assert_eq!(marker["synced"], true);
+    assert_eq!(
+        marker["stack_dir"].as_str(),
+        Some(stack.path().to_string_lossy().as_ref())
+    );
+    assert!(!root.path().join(".provision-failure.json").exists());
+}
+
+#[test]
+fn production_sync_restores_replaced_files_when_a_later_step_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    // Build fails after the promotion: everything written must roll back.
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 1, true);
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("hub-executor:local") && err.contains("exited 1"),
+        "error must name the failed rebuild: {err}"
+    );
+    assert!(
+        err.contains("rollback restored"),
+        "error must report the rollback outcome: {err}"
+    );
+
+    // Replaced files are back to their pre-sync bytes.
+    for (rel, old) in [
+        (".env", "OLD-ENV\n"),
+        ("events.json", "OLD-EVENTS\n"),
+        ("docker-compose.hub.yml", "OLD-HUB\n"),
+        ("nginx/nginx.generated.conf", "OLD-NGINX\n"),
+        ("transmission/config/settings.json", "OLD-SETTINGS\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(stack.path().join(rel)).unwrap(),
+            old,
+            "{rel} must be restored from the backup"
+        );
+    }
+    // Files this sync created did not exist before: rollback removes them.
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(!stack.path().join("executor/scripts/nested/lib.sh").exists());
+    // The untouched destination file and the backup tree stay.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+    assert!(root.path().join("backup").is_dir());
+    assert!(root.path().join(".provision-sync-backup.json").is_file());
+    // The restart never ran on a failed build; the marker never appeared.
+    assert!(harness.requests.lock().unwrap().is_empty());
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn production_sync_refuses_a_source_symlink_that_escapes() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let outside = outer.path().join("outside-secret.txt");
+    write_fixture_file(&outside, "OUTSIDE\n");
+    std::os::unix::fs::symlink(&outside, root.path().join("executor/scripts/escape")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the source root"),
+        "error must name the escaped symlink: {err}"
+    );
+    // Fail before the first write: destination untouched, no backup tree,
+    // no manifest, no build/restart, and the outside file intact.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!stack.path().join("executor").exists());
+    assert!(!root.path().join("backup").exists());
+    assert!(!root.path().join(".provision-sync-backup.json").exists());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "OUTSIDE\n");
+}
+
+#[test]
+fn production_sync_names_the_health_deadline_and_rolls_back() {
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, false);
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("did not become healthy within 0s") && err.contains("deadline hub-health"),
+        "timeout must be named with the deadline: {err}"
+    );
+    assert!(
+        err.contains("rollback restored"),
+        "timeout must roll the promotion back: {err}"
+    );
+    // The build and the restart did run; the promotion is restored.
+    assert_eq!(harness.build_calls.lock().unwrap().len(), 1);
+    assert_eq!(harness.requests.lock().unwrap().len(), 1);
+    assert!(!harness.health_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(!root.path().join(".provision-synced.json").exists());
 }

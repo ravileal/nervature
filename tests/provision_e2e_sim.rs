@@ -421,6 +421,8 @@ fn sim_ctx(
         cloner: Some(Arc::new(SimCloner)),
         argv_runner: Some(Arc::new(SimArgvRunner::succeeding())),
         teardown,
+        sibling_runner: None,
+        service_health: None,
     }
 }
 
