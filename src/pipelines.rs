@@ -1168,6 +1168,7 @@ async fn attempt_stage(
                                                 profile,
                                                 env: builtin_env,
                                                 published_ports: std::collections::BTreeSet::new(),
+                                                media_net_subnet: None,
                                                 stack_inspector: Some(std::sync::Arc::new(
                                                     crate::docker_adapter::DockerStackInspector::new(
                                                         socket_path.clone(),
@@ -1192,6 +1193,15 @@ async fn attempt_stage(
                                         crate::provision_engine::apply_published_ports(
                                             &mut builtin_ctx,
                                             &crate::docker_adapter::DockerPublishedPorts::new(
+                                                socket_path.clone(),
+                                            ),
+                                        )?;
+                                        // Fail closed before the plan: the per-run media
+                                        // network subnet is carved from the daemon's view
+                                        // of existing Docker subnets.
+                                        crate::provision_engine::apply_media_net_subnet(
+                                            &mut builtin_ctx,
+                                            &crate::docker_adapter::DockerNetworkSubnets::new(
                                                 socket_path,
                                             ),
                                         )?;

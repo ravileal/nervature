@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use nervature::destinations::command::LiveSink;
 use nervature::docker_adapter::{
-    ComposeOutput, ComposeRequest, ComposeTransport, PortAllocator, StackInspector,
+    CidrV4, ComposeOutput, ComposeRequest, ComposeTransport, PortAllocator, StackInspector,
 };
 use nervature::provision_engine::{
     execute_builtin, load_seam_plan, read_run_env, write_run_env, ArgvOutput, ArgvRunner,
@@ -191,6 +191,8 @@ struct UpSnapshot {
     settings_has_whitelist: bool,
     media_dir_is_dir: bool,
     download_dir_is_dir: bool,
+    download_complete_is_dir: bool,
+    download_incomplete_is_dir: bool,
 }
 
 impl UpSnapshot {
@@ -206,6 +208,8 @@ impl UpSnapshot {
             settings_has_whitelist: true,
             media_dir_is_dir: true,
             download_dir_is_dir: true,
+            download_complete_is_dir: true,
+            download_incomplete_is_dir: true,
         }
     }
 }
@@ -256,6 +260,19 @@ impl ComposeTransport for SimTransport {
                 };
                 !raw.is_empty() && resolved.is_dir()
             };
+            let env_dir_child_is_dir = |key: &str, child: &str| {
+                let raw = env_text
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                    .unwrap_or("");
+                let path = Path::new(raw);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    root.join(path)
+                };
+                !raw.is_empty() && resolved.join(child).is_dir()
+            };
             self.up_snapshots.lock().unwrap().push(UpSnapshot {
                 events_is_file: root.join("events.json").is_file(),
                 hub_data_is_dir: root.join("hub-data").is_dir(),
@@ -271,6 +288,8 @@ impl ComposeTransport for SimTransport {
                     && settings_text.contains(&whitelist),
                 media_dir_is_dir: env_dir_is_dir("MEDIA_DIR"),
                 download_dir_is_dir: env_dir_is_dir("DOWNLOAD_DIR"),
+                download_complete_is_dir: env_dir_child_is_dir("DOWNLOAD_DIR", "complete"),
+                download_incomplete_is_dir: env_dir_child_is_dir("DOWNLOAD_DIR", "incomplete"),
             });
         }
         self.requests.lock().unwrap().push(req.clone());
@@ -404,6 +423,7 @@ fn sim_ctx(
         profile: plan.profile.clone(),
         env,
         published_ports: BTreeSet::new(),
+        media_net_subnet: Some(CidrV4::parse("172.28.1.0/24").unwrap()),
         stack_inspector: inspector,
         argv_runner: Some(Arc::new(SimArgvRunner::succeeding())),
         teardown,
@@ -580,6 +600,17 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o755, "bind-source dirs are created 0755");
+        for child in ["complete", "incomplete"] {
+            let dir = media_dir.join("downloads").join(child);
+            assert!(dir.is_dir(), "transmission {} dir must exist", child);
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o755,
+                "transmission {} dir must be 0755",
+                child
+            );
+        }
     }
 
     // DURANTE/DEPOIS do provision: progress, published image, structured env.
@@ -625,7 +656,17 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     assert!(!values.contains_key("ANIME_REPO"));
     assert_eq!(values["ANIME_DATA"], "custom-anime-data");
     assert!(root.join("custom-anime-data").is_dir());
-    assert!(values["WHITELIST"].starts_with("127.0.0.1,::1,172.*"));
+    assert_eq!(values["MEDIA_NET_SUBNET"], "172.28.1.0/24");
+    assert!(
+        values["WHITELIST"].starts_with("127.0.0.1,::1,172.28.*"),
+        "allocated subnet prefix must replace the generic 172.*: {}",
+        values["WHITELIST"]
+    );
+    assert!(
+        !values["WHITELIST"].contains(",172.*"),
+        "generic 172.* must not survive an allocated subnet: {}",
+        values["WHITELIST"]
+    );
     assert!(!values.contains_key("GITHUB_TOKEN"));
     // Transmission settings + generated nginx conf exist before up, fully
     // substituted (no placeholders, generated whitelist, vpn upstream).
@@ -656,6 +697,13 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
             &PathBuf::from("docker-compose.nginx-conf.yml"),
             "nginx-conf overlay is last in the profile fileset"
         );
+        for request in recorded.iter() {
+            assert_eq!(
+                request.env.get("MEDIA_NET_SUBNET").map(String::as_str),
+                Some("172.28.1.0/24"),
+                "compose requests must carry the allocated subnet"
+            );
+        }
         assert_no_secret_in_requests(&recorded);
     }
     // Still no sync marker and no summary after provision alone.

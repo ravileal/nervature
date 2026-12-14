@@ -54,8 +54,9 @@ use serde::Serialize;
 
 use crate::destinations::command::LiveSink;
 use crate::docker_adapter::{
-    CommandRequest, ComposeRequest, ComposeTransport, PortAllocator, PublishedPortSource,
-    ServiceHealthProbe, SiblingCommandRunner, StackInspector,
+    allocate_media_subnet, CidrV4, CommandRequest, ComposeRequest, ComposeTransport,
+    NetworkSubnetSource, PortAllocator, PublishedPortSource, ServiceHealthProbe,
+    SiblingCommandRunner, StackInspector,
 };
 use crate::pipelines::redact_secrets;
 use crate::provision_spec::{
@@ -93,7 +94,9 @@ pub const EXECUTOR_BOOTSTRAP_DEFAULT: &str = "/var/lib/nervature/executor-bootst
 /// when absent, mirroring the setup's copy of `scripts/proxy.json`.
 pub const BIND_SOURCE_JSON_FILES: [&str; 1] = ["proxy.json"];
 /// Fallback Transmission RPC whitelist when no default route/LAN address
-/// can be proven (mirrors the setup's undetected-interface branch).
+/// can be proven (mirrors the setup's undetected-interface branch). Used
+/// only when no per-run subnet was allocated (paths that do not bring a
+/// Docker network up).
 pub const WHITELIST_FALLBACK: &str = "127.0.0.1,::1,172.*";
 
 /// One builtin provision action, parsed from a stage `action` name.
@@ -243,6 +246,10 @@ pub struct BuiltinCtx {
     /// Host ports another stack already published (via the Docker
     /// daemon); the allocator must skip them on top of local probes.
     pub published_ports: BTreeSet<u16>,
+    /// Per-run media network subnet allocated before the plan from the
+    /// Docker network list (`None` on paths that do not bring a network
+    /// up, keeping the documented whitelist fallback).
+    pub media_net_subnet: Option<CidrV4>,
     /// Real-stack inspector for verify (project container + published
     /// port). `None` falls back to the TCP prober.
     pub stack_inspector: Option<Arc<dyn StackInspector>>,
@@ -347,32 +354,65 @@ impl ArgvRunner for SystemArgvRunner {
     }
 }
 
+/// Whitelist prefix covering an allocated subnet: the first two octets of
+/// its network address plus `.*` (`172.28.5.0/24` -> `172.28.*`), matching
+/// the Transmission RPC whitelist wildcard syntax without broadening to
+/// the generic `172.*`.
+pub fn subnet_whitelist_prefix(subnet: &CidrV4) -> String {
+    let octets = subnet.addr().octets();
+    format!("{}.{}.*", octets[0], octets[1])
+}
+
 /// Pure whitelist derivation from `/proc/net/route` content plus the LAN
-/// address: the `a.b.c.*` LAN prefix is included only when a default
-/// route exists and a LAN address was proven; otherwise the documented
-/// fallback applies.
-pub fn derive_whitelist(route_table: &str, lan_ip: Option<Ipv4Addr>) -> String {
+/// address. With an allocated per-run subnet, its prefix replaces the
+/// generic `172.*` and the final list is
+/// `127.0.0.1,::1,<subnet prefix>[,<LAN /24 prefix>]`; without one the
+/// documented fallback keeps the historical `172.*` entry.
+pub fn derive_whitelist_for_subnet(
+    route_table: &str,
+    lan_ip: Option<Ipv4Addr>,
+    subnet: Option<&CidrV4>,
+) -> String {
     let has_default_route = route_table.lines().any(|line| {
         let mut fields = line.split_whitespace();
         let _iface = fields.next();
         fields.next() == Some("00000000")
     });
-    match (has_default_route, lan_ip) {
+    let lan_prefix = match (has_default_route, lan_ip) {
         (true, Some(ip)) => {
             let octets = ip.octets();
-            format!(
-                "127.0.0.1,::1,172.*,{}.{}.{}.*",
-                octets[0], octets[1], octets[2]
-            )
+            Some(format!("{}.{}.{}.*", octets[0], octets[1], octets[2]))
         }
-        _ => WHITELIST_FALLBACK.to_string(),
+        _ => None,
+    };
+    match subnet {
+        Some(subnet) => {
+            let mut entries = vec![
+                "127.0.0.1".to_string(),
+                "::1".to_string(),
+                subnet_whitelist_prefix(subnet),
+            ];
+            if let Some(lan) = lan_prefix {
+                entries.push(lan);
+            }
+            entries.join(",")
+        }
+        None => match lan_prefix {
+            Some(lan) => format!("127.0.0.1,::1,172.*,{lan}"),
+            None => WHITELIST_FALLBACK.to_string(),
+        },
     }
 }
 
+/// Whitelist derivation without an allocated subnet (legacy paths that do
+/// not bring a Docker network up): keeps the historical `172.*` entry.
+pub fn derive_whitelist(route_table: &str, lan_ip: Option<Ipv4Addr>) -> String {
+    derive_whitelist_for_subnet(route_table, lan_ip, None)
+}
+
 /// Whitelist for this run: explicit `WHITELIST` env override wins;
-/// otherwise derive from `/proc/net/route` and the UDP-probed LAN
-/// address (no `ip` binary assumed). Any failure degrades to the
-/// documented fallback.
+/// otherwise derive from `/proc/net/route`, the UDP-probed LAN address
+/// (no `ip` binary assumed) and the per-run allocated subnet when present.
 fn whitelist_for(ctx: &BuiltinCtx) -> String {
     if let Some(override_value) = ctx
         .env
@@ -393,7 +433,7 @@ fn whitelist_for(ctx: &BuiltinCtx) -> String {
             std::net::IpAddr::V4(ip) => Some(ip),
             _ => None,
         });
-    derive_whitelist(&route_table, lan_ip)
+    derive_whitelist_for_subnet(&route_table, lan_ip, ctx.media_net_subnet.as_ref())
 }
 
 /// Overlay rule shared by every profile: the declared base list, the two
@@ -670,6 +710,9 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
             }),
     );
     insert("WHITELIST", plan.whitelist.clone());
+    if let Some(subnet) = &ctx.media_net_subnet {
+        insert("MEDIA_NET_SUBNET", subnet.to_string());
+    }
     // The anime block is the AniDeck profile contract: it must not be
     // written for plex/jellyfin (their filesets carry no anime stack, and
     // ANIME=1 would stage services that do not exist there).
@@ -2420,7 +2463,19 @@ fn ensure_bind_sources(
         push_bind_dir(&mut dirs, run_root, media_dir, "MEDIA_DIR")?;
     }
     if let Some(download_dir) = values.get("DOWNLOAD_DIR") {
-        push_bind_dir(&mut dirs, run_root, download_dir, "DOWNLOAD_DIR")?;
+        let resolved = resolve_bind_dir(run_root, download_dir, "DOWNLOAD_DIR")?;
+        if !dirs.contains(&resolved) {
+            dirs.push(resolved.clone());
+        }
+        // Transmission writes completed/incomplete torrents into these
+        // subdirectories; they must exist as 0755 dirs before `up` or the
+        // daemon creates them root-owned and downloads never land.
+        for child in ["complete", "incomplete"] {
+            let child_dir = resolved.join(child);
+            if !dirs.contains(&child_dir) {
+                dirs.push(child_dir);
+            }
+        }
     }
     if let Some(anime_data) = values.get("ANIME_DATA") {
         push_bind_dir(&mut dirs, run_root, anime_data, "ANIME_DATA")?;
@@ -3111,6 +3166,27 @@ pub fn apply_published_ports(ctx: &mut BuiltinCtx, source: &dyn PublishedPortSou
         }
         Err(err) => Err(anyhow!(
             "listing Docker-published ports failed (failing closed, refusing to allocate without the daemon view): {}",
+            redact_secrets(&err.to_string(), &ctx.redactions)
+        )),
+    }
+}
+
+/// Allocate the per-run media network `/<prefix>` subnet before the plan,
+/// failing closed: a source error is a named failure before any plan or
+/// compose request (never a silent fallback that could collide with an
+/// existing Docker network).
+pub fn apply_media_net_subnet(
+    ctx: &mut BuiltinCtx,
+    source: &dyn NetworkSubnetSource,
+) -> Result<()> {
+    match source.existing_subnets() {
+        Ok(subnets) => {
+            let allocated = allocate_media_subnet(&subnets)?;
+            ctx.media_net_subnet = Some(allocated);
+            Ok(())
+        }
+        Err(err) => Err(anyhow!(
+            "listing Docker network subnets failed (failing closed, refusing to allocate MEDIA_NET_SUBNET without the daemon view): {}",
             redact_secrets(&err.to_string(), &ctx.redactions)
         )),
     }

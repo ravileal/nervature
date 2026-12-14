@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
-    build_command_sibling_config, build_sibling_config, collect_host_ports,
-    container_publishes_port, host_port_free, CommandRequest, ComposeOutput, ComposeRequest,
-    ComposeTransport, DockerComposeTransport, PortAllocator, DOCKER_SOCKET,
+    allocate_media_subnet, build_command_sibling_config, build_sibling_config,
+    collect_host_ports, container_publishes_port, host_port_free, CidrV4, CommandRequest,
+    ComposeOutput, ComposeRequest, ComposeTransport, DockerComposeTransport, PortAllocator,
+    DOCKER_SOCKET,
 };
 
 /// A definitely-free ephemeral port (probe-verified before use).
@@ -273,6 +274,49 @@ fn allocate_skips_docker_published_ports() {
         preferred + 2
     );
     assert!(allocator.taken.contains(&(preferred + 2)));
+}
+
+#[test]
+fn subnet_allocator_carves_free_slash_24_skipping_occupied() {
+    // Fake daemon view: the first two pool /24s occupied, a 192.168/20
+    // from the real run-32 failure outside the pool, plus a /23 that
+    // overlaps the 4th and 5th pool candidates.
+    let occupied = vec![
+        CidrV4::parse("172.28.0.0/24").unwrap(),
+        CidrV4::parse("172.28.1.0/24").unwrap(),
+        CidrV4::parse("192.168.48.0/20").unwrap(),
+        CidrV4::parse("172.28.4.0/23").unwrap(),
+    ];
+    let allocated = allocate_media_subnet(&occupied).unwrap();
+    assert_eq!(allocated.to_string(), "172.28.2.0/24");
+    // Positive/negative: the pick is in the pool and overlaps nothing.
+    assert!(occupied.iter().all(|net| !net.overlaps(&allocated)));
+
+    // With 2 and 3 also taken, the /23 at 4-5 must be skipped to 6.
+    let mut more = occupied.clone();
+    more.push(CidrV4::parse("172.28.2.0/24").unwrap());
+    more.push(CidrV4::parse("172.28.3.0/24").unwrap());
+    assert_eq!(
+        allocate_media_subnet(&more).unwrap().to_string(),
+        "172.28.6.0/24"
+    );
+
+    // A /16 occupying the whole pool exhausts it by name (no wrap-around).
+    let full = vec![CidrV4::parse("172.28.0.0/16").unwrap()];
+    let err = allocate_media_subnet(&full).unwrap_err().to_string();
+    assert!(err.contains("exhausted"), "exhaustion must be named: {err}");
+}
+
+#[test]
+fn cidr_parse_normalizes_and_overlap_is_bidirectional() {
+    let host_bits = CidrV4::parse("172.28.5.7/24").unwrap();
+    assert_eq!(host_bits.to_string(), "172.28.5.0/24");
+    let wide = CidrV4::parse("172.28.0.0/16").unwrap();
+    assert!(host_bits.overlaps(&wide));
+    assert!(wide.overlaps(&host_bits));
+    let outside = CidrV4::parse("192.168.48.0/20").unwrap();
+    assert!(!host_bits.overlaps(&outside));
+    assert!(CidrV4::parse("172.28.5.0").is_err());
 }
 
 #[test]
