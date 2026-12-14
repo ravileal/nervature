@@ -9,8 +9,9 @@
 //! (typed `git clone` argv, never shell; an existing checkout is never
 //! touched), writes the run `.env` as structured data (ordered map,
 //! atomic tmp+rename, absent optionals omitted — never an unbound
-//! variable), defaults the VPN to warp/gluetun while preserving a
-//! supplied `.conf`, derives the Transmission whitelist from the default
+//! variable), renders `events.json` and guarantees the fileset bind
+//! sources plus the VPN warp config through the injectable argv runner
+//! before any compose call, derives the Transmission whitelist from the default
 //! route without assuming an `ip` binary, and validates the profile
 //! fileset through the compose transport. `SyncStack` writes only inside
 //! the run root (production destinations refused outside the production
@@ -54,6 +55,22 @@ pub const ANIDECK_REPO_DEFAULT: &str = "https://github.com/ravileal/AniDeck.git"
 pub const ANIDECK_DIR_NAME: &str = "anideck";
 /// Default WireGuard config path inside the run root (warp).
 pub const VPN_CONF_DEFAULT: &str = "vpn/warp.conf";
+/// Shell flavor of the AniDeck (headless) profile, mirroring the setup's
+/// `STACK=headless` chain: the events render is filtered for this stack.
+pub const EVENTS_SHELL_FLAVOR: &str = "headless";
+/// Bind-source directories the current AniDeck fileset needs to exist as
+/// real directories before `up` (`${HUB_DATA:-./hub-data}` in the hub
+/// overlay, `${ANIME_DATA:-./anime-data}` in the anime overlay, `./vpn`
+/// in the gluetun overlay). Derived from the profile fileset
+/// (`anideck_compose_files`); listed explicitly because the compose
+/// interpolation (`${VAR:-./dir}`) makes a textual volume scan unreliable.
+/// Without them the daemon creates empty directories at those paths —
+/// the failure mode of the real runs 21/22.
+pub const BIND_SOURCE_DIRS: [&str; 3] = ["hub-data", "anime-data", "vpn"];
+/// Bind-source JSON files of the fileset that must exist as regular files
+/// before `up` (`./proxy.json`, read by the hub proxy). Created with `{}`
+/// when absent, mirroring the setup's copy of `scripts/proxy.json`.
+pub const BIND_SOURCE_JSON_FILES: [&str; 1] = ["proxy.json"];
 /// Fallback Transmission RPC whitelist when no default route/LAN address
 /// can be proven (mirrors the setup's undetected-interface branch).
 pub const WHITELIST_FALLBACK: &str = "127.0.0.1,::1,172.*";
@@ -204,6 +221,10 @@ pub struct BuiltinCtx {
     pub stack_inspector: Option<Arc<dyn StackInspector>>,
     /// AniDeck clone seam. `None` uses the production git cloner.
     pub cloner: Option<Arc<dyn AniDeckCloner>>,
+    /// Pre-`up` argv seam (events render, WARP registration). `None` uses
+    /// the production [`SystemArgvRunner`]; tests inject a fake so no real
+    /// `python3` runs.
+    pub argv_runner: Option<Arc<dyn ArgvRunner>>,
     /// Manifest teardown policy; `None` never tears down.
     pub teardown: Option<TeardownPolicy>,
 }
@@ -278,6 +299,65 @@ impl AniDeckCloner for GitAniDeckCloner {
             );
         }
         Ok(())
+    }
+}
+
+/// Output of one typed argv invocation: exit code plus captured streams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgvOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Injectable argv runner — the generalization of the [`AniDeckCloner`]
+/// seam (trait + production impl, argv never shell) to any program: one
+/// program, its argv pieces, a working directory and an env map. The
+/// pre-`up` artifacts (`events.json` render, WARP registration) run
+/// through this seam so tests fake them without a real `python3`.
+/// `GitAniDeckCloner` keeps its credential-env specialization against
+/// the same pattern.
+pub trait ArgvRunner: Send + Sync {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<ArgvOutput>;
+}
+
+/// Production argv runner: `Command` argv in `cwd`, never a shell string.
+/// A spawn failure is a named error naming the program.
+pub struct SystemArgvRunner;
+
+impl ArgvRunner for SystemArgvRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<ArgvOutput> {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .envs(env.iter())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| {
+                format!(
+                    "spawning {program} in {} (is {program} installed and on PATH?)",
+                    cwd.display()
+                )
+            })?;
+        Ok(ArgvOutput {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
 
@@ -1067,8 +1147,315 @@ fn compose_request_env(ctx: &BuiltinCtx) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Provision act: checkout (preserved when present) → VPN dir/default →
-/// structured `.env` → compose config validation of the profile fileset.
+/// Create `path` as a directory with mode 0755 when absent. An existing
+/// directory is preserved untouched; an existing non-directory is a named
+/// refusal (never clobbered).
+fn ensure_dir_0755(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => bail!(
+            "bind source {} exists but is not a directory; refusing to overwrite it",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path)
+                .with_context(|| format!("creating bind-source dir {}", path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                    .with_context(|| format!("setting mode 0755 on {}", path.display()))?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err).with_context(|| format!("inspecting bind source {}", path.display())),
+    }
+}
+
+/// Create `path` as a regular JSON file containing `{}` when absent. An
+/// existing regular file is preserved untouched. An existing empty
+/// directory (the artifact a previous failed `up` leaves behind when the
+/// daemon creates the bind source) is removed and replaced; a non-empty
+/// directory is a named refusal.
+fn ensure_json_file(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(metadata) if metadata.is_dir() => {
+            let empty = std::fs::read_dir(path)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if !empty {
+                bail!(
+                    "bind source {} exists as a non-empty directory; refusing to replace it with a file",
+                    path.display()
+                );
+            }
+            std::fs::remove_dir(path)
+                .with_context(|| format!("removing empty bind-source dir {}", path.display()))?;
+            write_empty_json(path)
+        }
+        Ok(_) => bail!(
+            "bind source {} exists but is neither a regular file nor a directory; refusing to overwrite it",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => write_empty_json(path),
+        Err(err) => Err(err).with_context(|| format!("inspecting bind source {}", path.display())),
+    }
+}
+
+fn write_empty_json(path: &Path) -> Result<()> {
+    std::fs::write(path, "{}")
+        .with_context(|| format!("writing empty JSON bind source {}", path.display()))
+}
+
+/// The `_events_extra` flags of the setup shell (`setup.sh:833-855`),
+/// mirrored for the AniDeck profile: `PTBR_SUBS=1` adds the translator
+/// subscriber, the ANIME=1 block (always on for this profile — the
+/// generated `.env` writes `ANIME=1`) adds `--with anideck --anime
+/// --without sonarr`, and `DEPLOY_AUTO=1` adds the deploy pipeline block.
+fn events_render_extra_args(ctx: &BuiltinCtx) -> Vec<String> {
+    let mut extra: Vec<String> = Vec::new();
+    if env_value(ctx, &["PTBR_SUBS"]) == Some("1") {
+        extra.push("--with".to_string());
+        extra.push("translator".to_string());
+    }
+    extra.push("--with".to_string());
+    extra.push("anideck".to_string());
+    extra.push("--anime".to_string());
+    extra.push("--without".to_string());
+    extra.push("sonarr".to_string());
+    if env_value(ctx, &["DEPLOY_AUTO"]) == Some("1") {
+        let flavors = env_value(ctx, &["PIPELINE_FLAVORS"])
+            .unwrap_or("anideck,media-stack,event-hub")
+            .to_string();
+        extra.push("--deploy".to_string());
+        extra.push("--pipelines".to_string());
+        extra.push(flavors);
+    }
+    extra
+}
+
+/// Render `./events.json` through the typed argv runner, mirroring
+/// `setup.sh:856` (`python3 scripts/events-render.py scripts/events.json
+/// ./events.json --stack <flavor> <extra>`). `python3` availability is
+/// pre-checked by name; a stale empty `events.json` directory from a
+/// previous failed run is removed first (the script cannot write over a
+/// directory — the daemon-created-directory failure of runs 21/22).
+fn ensure_events_rendered(
+    ctx: &BuiltinCtx,
+    runner: &dyn ArgvRunner,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let events_path = run_root.join("events.json");
+    if events_path.is_dir() {
+        let empty = std::fs::read_dir(&events_path)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            bail!(
+                "events.json at {} exists as a non-empty directory; refusing to replace it, remove it manually",
+                events_path.display()
+            );
+        }
+        std::fs::remove_dir(&events_path).with_context(|| {
+            format!(
+                "removing stale empty events.json directory {}",
+                events_path.display()
+            )
+        })?;
+    }
+    let empty_env: BTreeMap<String, String> = BTreeMap::new();
+    let version_args = vec!["--version".to_string()];
+    match runner.run("python3", &version_args, run_root, &empty_env) {
+        Ok(output) if output.exit_code == 0 => {}
+        Ok(output) => bail!(
+            "python3 is required to render events.json but `python3 --version` exited {}: {}",
+            output.exit_code,
+            output.stderr.trim()
+        ),
+        Err(err) => bail!("python3 is required to render events.json but is not available: {err}"),
+    }
+    let mut args = vec![
+        "scripts/events-render.py".to_string(),
+        "scripts/events.json".to_string(),
+        "./events.json".to_string(),
+        "--stack".to_string(),
+        EVENTS_SHELL_FLAVOR.to_string(),
+    ];
+    args.extend(events_render_extra_args(ctx));
+    let output = runner
+        .run("python3", &args, run_root, &empty_env)
+        .with_context(|| {
+            "rendering events.json via python3 scripts/events-render.py".to_string()
+        })?;
+    if output.exit_code != 0 {
+        bail!(
+            "rendering events.json via python3 scripts/events-render.py --stack {EVENTS_SHELL_FLAVOR} failed (exit {}): {}",
+            output.exit_code,
+            output.stderr.trim()
+        );
+    }
+    if !events_path.is_file() {
+        bail!(
+            "events render reported success but {} is not a regular file afterwards",
+            events_path.display()
+        );
+    }
+    parts.push(format!(
+        "events.json rendered (stack {EVENTS_SHELL_FLAVOR}) at {}",
+        events_path.display()
+    ));
+    Ok(())
+}
+
+/// Guarantee the fileset's relative bind sources exist with the right
+/// kind before `up` (see [`BIND_SOURCE_DIRS`]/[`BIND_SOURCE_JSON_FILES`]):
+/// directories created 0755 when absent, JSON files created with `{}`
+/// when absent; anything already present with the right kind is preserved.
+fn ensure_bind_sources(run_root: &Path, parts: &mut Vec<String>) -> Result<()> {
+    for rel in BIND_SOURCE_DIRS {
+        ensure_dir_0755(&run_root.join(rel))?;
+    }
+    for rel in BIND_SOURCE_JSON_FILES {
+        ensure_json_file(&run_root.join(rel))?;
+    }
+    parts.push(format!(
+        "bind sources ready ({}, {})",
+        BIND_SOURCE_DIRS.join(", "),
+        BIND_SOURCE_JSON_FILES.join(", ")
+    ));
+    Ok(())
+}
+
+fn is_default_vpn_conf(value: &str) -> bool {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Path::new(value).components().collect();
+    if matches!(parts.first(), Some(Component::CurDir)) {
+        parts.remove(0);
+    }
+    parts.len() == 2
+        && matches!(&parts[0], Component::Normal(part) if *part == "vpn")
+        && matches!(&parts[1], Component::Normal(part) if *part == "warp.conf")
+}
+
+/// Guarantee `vpn/warp.conf` before `up` (gluetun profile only), mirroring
+/// `setup.sh:1221-1236` and `:1019-1058`: an existing `.conf` is never
+/// overwritten; with the default `VPN_CONF` a fresh WARP identity is
+/// registered through the argv runner; with a custom `VPN_CONF` the named
+/// file (absolute, or relative to the run root) must exist and is copied
+/// in without its content ever reaching argv, requests or output.
+fn ensure_vpn_warp_conf(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    runner: &dyn ArgvRunner,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    if !plan.vpn_enabled {
+        return Ok(());
+    }
+    let run_root = &ctx.workspace.host_root;
+    let dest = run_root.join(VPN_CONF_DEFAULT);
+    if dest.is_file() {
+        parts.push(format!(
+            "{} already present; preserving it untouched",
+            VPN_CONF_DEFAULT
+        ));
+        return Ok(());
+    }
+    if dest.exists() {
+        bail!(
+            "{} exists at {} but is not a regular file; refusing to overwrite it",
+            VPN_CONF_DEFAULT,
+            dest.display()
+        );
+    }
+    ensure_dir_0755(&run_root.join("vpn"))?;
+    let conf_value = plan.vpn_conf.trim();
+    if !is_default_vpn_conf(conf_value) {
+        let source = PathBuf::from(conf_value);
+        let source_path = if source.is_absolute() {
+            source
+        } else {
+            run_root.join(source)
+        };
+        if !source_path.is_file() {
+            bail!(
+                "VPN_CONF={conf_value:?} does not exist (expected an existing WireGuard .conf, absolute or relative to the run root); refusing to start gluetun without a VPN config"
+            );
+        }
+        std::fs::copy(&source_path, &dest).with_context(|| {
+            format!(
+                "copying VPN_CONF source {} into {}",
+                source_path.display(),
+                dest.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+        }
+        parts.push(format!(
+            "vpn config copied from VPN_CONF source into {}",
+            dest.display()
+        ));
+        return Ok(());
+    }
+    let empty_env: BTreeMap<String, String> = BTreeMap::new();
+    let args = vec![
+        "scripts/warp-register.py".to_string(),
+        "--out".to_string(),
+        VPN_CONF_DEFAULT.to_string(),
+    ];
+    let output = runner
+        .run("python3", &args, run_root, &empty_env)
+        .with_context(|| {
+            "registering WARP identity via python3 scripts/warp-register.py".to_string()
+        })?;
+    if output.exit_code != 0 {
+        bail!(
+            "registering WARP identity via python3 scripts/warp-register.py --out {VPN_CONF_DEFAULT} failed (exit {}): {}",
+            output.exit_code,
+            output.stderr.trim()
+        );
+    }
+    if !dest.is_file() {
+        bail!(
+            "WARP registration reported success but {} was not created at {}",
+            VPN_CONF_DEFAULT,
+            dest.display()
+        );
+    }
+    parts.push(format!(
+        "{VPN_CONF_DEFAULT} registered via scripts/warp-register.py (gluetun)"
+    ));
+    Ok(())
+}
+
+/// The pre-`up` artifacts the setup shell generated before bringing the
+/// stack up, now owned by the engine: events render, bind sources, VPN
+/// config — in this order, all before `config --quiet` and `up -d`. Any
+/// failure is a named error before any compose call.
+fn provision_pre_up_artifacts(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let default_runner = SystemArgvRunner;
+    let runner: &dyn ArgvRunner = ctx
+        .argv_runner
+        .as_deref()
+        .map(|runner| runner as &dyn ArgvRunner)
+        .unwrap_or(&default_runner);
+    ensure_events_rendered(ctx, runner, parts)?;
+    ensure_bind_sources(&ctx.workspace.host_root, parts)?;
+    ensure_vpn_warp_conf(ctx, plan, runner, parts)
+}
+
+/// Provision act: checkout (preserved when present) → pre-`up` artifacts
+/// (events render, bind sources, VPN config) → structured `.env` →
+/// compose config validation of the profile fileset → `up -d`.
 fn provision_act(
     ctx: &BuiltinCtx,
     plan: &AniDeckPlan,
@@ -1083,12 +1470,12 @@ fn provision_act(
     let checkout = checkout_anideck(cloner, &ctx.workspace.host_root, &repo, &credential_env)?;
     parts.push(format!("anideck checkout ready at {}", checkout.display()));
 
-    // VPN default warp: a supplied .conf in the run is preserved untouched;
-    // when absent the generated env records the default (registration of a
-    // fresh warp identity stays the operator/script step, never prompted).
-    let vpn_dir = ctx.workspace.host_root.join("vpn");
-    std::fs::create_dir_all(&vpn_dir)
-        .with_context(|| format!("creating vpn dir {}", vpn_dir.display()))?;
+    // Pre-up artifacts (events render, bind sources, VPN config) — the
+    // setup shell generated these before `up`; without them the daemon
+    // creates empty directories at the bind paths and the stack dies in
+    // a restart loop (real runs 21/22). Any failure names the step and
+    // aborts before `config`/`up` below.
+    provision_pre_up_artifacts(ctx, plan, parts)?;
 
     let values = build_anideck_env(ctx, plan)?;
     write_run_env(&ctx.workspace.host_root, &values)?;

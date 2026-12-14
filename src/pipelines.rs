@@ -1136,6 +1136,7 @@ async fn attempt_stage(
                                                     ),
                                                 )),
                                                 cloner: None,
+                                                argv_runner: None,
                                                 teardown,
                                             };
                                         // Fail closed: without the daemon's published-port

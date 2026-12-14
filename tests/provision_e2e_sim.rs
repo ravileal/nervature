@@ -17,8 +17,8 @@ use nervature::docker_adapter::{
     ComposeOutput, ComposeRequest, ComposeTransport, PortAllocator, StackInspector,
 };
 use nervature::provision_engine::{
-    execute_builtin, load_seam_plan, read_run_env, write_run_env, AniDeckCloner, BuiltinAction,
-    BuiltinCtx, SeamPlan,
+    execute_builtin, load_seam_plan, read_run_env, write_run_env, AniDeckCloner, ArgvOutput,
+    ArgvRunner, BuiltinAction, BuiltinCtx, SeamPlan,
 };
 use nervature::provision_spec::{ProvisionSpec, TeardownPolicy};
 use nervature::run_workspace::RunWorkspace;
@@ -104,6 +104,88 @@ impl AniDeckCloner for SimCloner {
     }
 }
 
+/// Fake pre-`up` argv runner: on invocation it creates the artifacts the
+/// real scripts would — a regular `events.json` for the render and a stub
+/// `vpn/warp.conf` for the WARP registration. `fail_render` makes the
+/// render exit non-zero without creating anything.
+struct SimArgvRunner {
+    calls: Arc<Mutex<Vec<(String, Vec<String>, PathBuf)>>>,
+    fail_render: bool,
+}
+
+impl SimArgvRunner {
+    fn succeeding() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            fail_render: false,
+        }
+    }
+}
+
+impl ArgvRunner for SimArgvRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        _env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<ArgvOutput> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((program.to_string(), args.to_vec(), cwd.to_path_buf()));
+        let ok = |stdout: &str| ArgvOutput {
+            exit_code: 0,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        };
+        if args.iter().any(|arg| arg == "--version") {
+            return Ok(ok("Python 3.12.0\n"));
+        }
+        if args.iter().any(|arg| arg.contains("events-render.py")) {
+            if self.fail_render {
+                return Ok(ArgvOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "render boom".to_string(),
+                });
+            }
+            std::fs::write(cwd.join("events.json"), "{\"rendered\":true}\n")?;
+            return Ok(ok("rendered\n"));
+        }
+        if args.iter().any(|arg| arg.contains("warp-register.py")) {
+            std::fs::create_dir_all(cwd.join("vpn"))?;
+            std::fs::write(cwd.join("vpn/warp.conf"), "STUB-WARP-CONF\n")?;
+            return Ok(ok("registered\n"));
+        }
+        Ok(ok(""))
+    }
+}
+
+/// Pre-`up` artifact kinds observed at the instant of the `up` call:
+/// the transport asserts the setup-shell artifacts already exist with
+/// the right kinds before the stack comes up, not just after it returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpSnapshot {
+    events_is_file: bool,
+    hub_data_is_dir: bool,
+    anime_data_is_dir: bool,
+    proxy_is_file: bool,
+    warp_conf_is_file: bool,
+}
+
+impl UpSnapshot {
+    fn all_ready() -> Self {
+        Self {
+            events_is_file: true,
+            hub_data_is_dir: true,
+            anime_data_is_dir: true,
+            proxy_is_file: true,
+            warp_conf_is_file: true,
+        }
+    }
+}
+
 struct SimTransport {
     requests: Arc<Mutex<Vec<ComposeRequest>>>,
     fail_on_up: bool,
@@ -112,6 +194,8 @@ struct SimTransport {
     /// sync `config` validation is running, not just before/after.
     marker_path: Option<PathBuf>,
     marker_seen_at_call: Arc<Mutex<Vec<bool>>>,
+    /// Artifact snapshot taken at each `up` call (parallel to its requests).
+    up_snapshots: Arc<Mutex<Vec<UpSnapshot>>>,
 }
 
 impl ComposeTransport for SimTransport {
@@ -121,6 +205,16 @@ impl ComposeTransport for SimTransport {
                 .lock()
                 .unwrap()
                 .push(marker.exists());
+        }
+        if req.args.iter().any(|arg| arg == "up") {
+            let root = &req.workspace_host;
+            self.up_snapshots.lock().unwrap().push(UpSnapshot {
+                events_is_file: root.join("events.json").is_file(),
+                hub_data_is_dir: root.join("hub-data").is_dir(),
+                anime_data_is_dir: root.join("anime-data").is_dir(),
+                proxy_is_file: root.join("proxy.json").is_file(),
+                warp_conf_is_file: root.join("vpn/warp.conf").is_file(),
+            });
         }
         self.requests.lock().unwrap().push(req.clone());
         if self.fail_on_up && req.args.iter().any(|arg| arg == "up") {
@@ -207,6 +301,7 @@ fn sim_ctx(
         published_ports: BTreeSet::new(),
         stack_inspector: inspector,
         cloner: Some(Arc::new(SimCloner)),
+        argv_runner: Some(Arc::new(SimArgvRunner::succeeding())),
         teardown,
     }
 }
@@ -275,11 +370,13 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
 
     let requests = Arc::new(Mutex::new(Vec::new()));
     let marker_seen = Arc::new(Mutex::new(Vec::new()));
+    let up_snapshots = Arc::new(Mutex::new(Vec::new()));
     let transport: Arc<dyn ComposeTransport> = Arc::new(SimTransport {
         requests: Arc::clone(&requests),
         fail_on_up: false,
         marker_path: Some(root.join(".provision-synced.json")),
         marker_seen_at_call: Arc::clone(&marker_seen),
+        up_snapshots: Arc::clone(&up_snapshots),
     });
     let inspector_calls = Arc::new(Mutex::new(Vec::new()));
     let inspector: Arc<dyn StackInspector> = Arc::new(SimInspector {
@@ -287,15 +384,20 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     });
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
 
-    // ANTES: fresh workspace — no env, no summary, no sync marker, no calls.
+    // ANTES: fresh workspace — no env, no summary, no sync marker, no calls,
+    // and none of the pre-up artifacts the setup shell used to generate.
     assert!(!root.join(".env").exists());
     assert!(!root.join(".provision-failure.json").exists());
     assert!(!root.join(".provision-synced.json").exists());
+    assert!(!root.join("events.json").exists());
+    assert!(!root.join("hub-data").exists());
+    assert!(!root.join("vpn/warp.conf").exists());
     assert!(requests.lock().unwrap().is_empty());
     assert!(root.join("provision.yaml").exists(), "source was copied in");
 
     // PROVISION
-    let ctx = sim_ctx(
+    let runner_calls = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = sim_ctx(
         workspace.clone(),
         Arc::clone(&transport),
         Some(tx),
@@ -306,10 +408,61 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         Some(Arc::clone(&inspector)),
         plan.teardown.clone(),
     );
+    ctx.argv_runner = Some(Arc::new(SimArgvRunner {
+        calls: Arc::clone(&runner_calls),
+        fail_render: false,
+    }));
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
     assert_eq!(outcome.summary_path, None);
     assert!(!outcome.output.contains(SECRET));
+
+    // DURANTE o `up`: the transport snapshot taken at the up call proves
+    // the pre-up artifacts already existed with the right kinds then.
+    assert_eq!(
+        *up_snapshots.lock().unwrap(),
+        [UpSnapshot::all_ready()],
+        "events.json regular file, hub-data/anime-data directories, proxy.json file and vpn/warp.conf must exist at up time"
+    );
+    {
+        let calls = runner_calls.lock().unwrap();
+        let render = calls
+            .iter()
+            .find(|(_, args, _)| args.iter().any(|arg| arg.contains("events-render.py")))
+            .expect("events render must run through the argv runner");
+        assert_eq!(render.0, "python3");
+        assert_eq!(render.2, root, "render runs with cwd at the run root");
+        for expected in ["--stack", "headless", "--anime"] {
+            assert!(
+                render.1.iter().any(|arg| arg == expected),
+                "render argv must carry {expected}: {:?}",
+                render.1
+            );
+        }
+        assert!(
+            calls
+                .iter()
+                .any(|(_, args, _)| args.iter().any(|arg| arg.contains("warp-register.py"))),
+            "WARP registration must run through the argv runner when no conf exists"
+        );
+    }
+    assert!(root.join("events.json").is_file());
+    assert!(root.join("hub-data").is_dir());
+    assert!(root.join("anime-data").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(root.join("proxy.json")).unwrap(),
+        "{}"
+    );
+    assert!(root.join("vpn/warp.conf").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(root.join("hub-data"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755, "bind-source dirs are created 0755");
+    }
 
     // DURANTE/DEPOIS do provision: progress, checkout, structured env.
     let progress: Vec<String> = {
@@ -480,11 +633,13 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
 
     let requests = Arc::new(Mutex::new(Vec::new()));
     let marker_seen = Arc::new(Mutex::new(Vec::new()));
+    let up_snapshots = Arc::new(Mutex::new(Vec::new()));
     let transport: Arc<dyn ComposeTransport> = Arc::new(SimTransport {
         requests: Arc::clone(&requests),
         fail_on_up: true,
         marker_path: Some(root.join(".provision-synced.json")),
         marker_seen_at_call: Arc::clone(&marker_seen),
+        up_snapshots: Arc::clone(&up_snapshots),
     });
     // Failure policy for this simulation: containers_only drains on failure.
     let teardown = Some(TeardownPolicy {
@@ -550,5 +705,274 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
         marker_seen.lock().unwrap().iter().all(|seen| !seen),
         "sync marker must never exist on the failure path"
     );
+    // Even on the up-failure path the artifacts existed at up time.
+    assert_eq!(*up_snapshots.lock().unwrap(), [UpSnapshot::all_ready()]);
     assert_no_secret_in_run_files(&root);
+}
+
+#[test]
+fn simulated_render_failure_never_reaches_up() {
+    let parent = tempfile::tempdir().unwrap();
+    let base = parent.path().join("base");
+    let (source, media_dir, plan, http_port, alt_port) = setup_source(parent.path());
+
+    let workspace = RunWorkspace::prepare(&source, &base, RUN_ID, &plan.project_name).unwrap();
+    let root = workspace.host_root.clone();
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let up_snapshots = Arc::new(Mutex::new(Vec::new()));
+    let transport: Arc<dyn ComposeTransport> = Arc::new(SimTransport {
+        requests: Arc::clone(&requests),
+        fail_on_up: false,
+        marker_path: None,
+        marker_seen_at_call: Arc::new(Mutex::new(Vec::new())),
+        up_snapshots: Arc::clone(&up_snapshots),
+    });
+    let mut ctx = sim_ctx(
+        workspace,
+        Arc::clone(&transport),
+        None,
+        &plan,
+        &media_dir,
+        http_port,
+        alt_port,
+        None,
+        None,
+    );
+    ctx.argv_runner = Some(Arc::new(SimArgvRunner {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        fail_render: true,
+    }));
+
+    // ANTES: no rendered events yet.
+    assert!(!root.join("events.json").exists());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("rendering events.json"),
+        "failure must name the render step: {err}"
+    );
+    assert!(
+        err.contains("events-render.py"),
+        "failure must name the render script: {err}"
+    );
+
+    // DEPOIS: no compose call at all (no config, no up), no snapshot, and
+    // the named failure summary was persisted.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "render failure must abort before any compose call"
+    );
+    assert!(up_snapshots.lock().unwrap().is_empty());
+    assert!(!root.join("events.json").is_file());
+    let text = std::fs::read_to_string(root.join(".provision-failure.json"))
+        .expect("failure summary must be persisted");
+    assert!(
+        text.contains("rendering events.json"),
+        "summary must name the render failure: {text}"
+    );
+    let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(summary["action"], "provision_stack");
+    assert_eq!(summary["section"], "act");
+}
+
+const CUSTOM_CONF_CONTENT: &str = "CUSTOM-VPN-CONF-CONTENT-SECRET\n";
+
+/// Run one provision against a fresh workspace with the given transport
+/// and a ctx tweaked by `customize`; returns (root, media_dir, plan,
+/// outcome-result string). Shared scaffolding for the VPN_CONF scenarios.
+fn provision_scenario(
+    parent: &Path,
+    transport: Arc<dyn ComposeTransport>,
+    customize: impl FnOnce(&mut BuiltinCtx, &Path),
+) -> (
+    PathBuf,
+    PathBuf,
+    SeamPlan,
+    Result<nervature::provision_engine::ActionOutcome, String>,
+) {
+    let base = parent.join("base");
+    let (source, media_dir, plan, http_port, alt_port) = setup_source(parent);
+    let workspace = RunWorkspace::prepare(&source, &base, RUN_ID, &plan.project_name).unwrap();
+    let root = workspace.host_root.clone();
+    let mut ctx = sim_ctx(
+        workspace, transport, None, &plan, &media_dir, http_port, alt_port, None, None,
+    );
+    customize(&mut ctx, &root);
+    let result =
+        execute_builtin(BuiltinAction::ProvisionStack, &ctx).map_err(|err| err.to_string());
+    (root, media_dir, plan, result)
+}
+
+fn sim_transport_succeeding(
+    requests: Arc<Mutex<Vec<ComposeRequest>>>,
+) -> Arc<dyn ComposeTransport> {
+    Arc::new(SimTransport {
+        requests,
+        fail_on_up: false,
+        marker_path: None,
+        marker_seen_at_call: Arc::new(Mutex::new(Vec::new())),
+        up_snapshots: Arc::new(Mutex::new(Vec::new())),
+    })
+}
+
+#[test]
+fn simulated_custom_vpn_conf_is_copied_without_leaking_content() {
+    let parent = tempfile::tempdir().unwrap();
+    let custom_source = parent.path().join("proton.conf");
+    std::fs::write(&custom_source, CUSTOM_CONF_CONTENT).unwrap();
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport = sim_transport_succeeding(Arc::clone(&requests));
+    let runner_calls = Arc::new(Mutex::new(Vec::new()));
+
+    let (root, _media_dir, _plan, result) =
+        provision_scenario(parent.path(), transport, |ctx, _root| {
+            ctx.env.insert(
+                "VPN_CONF".to_string(),
+                custom_source.to_string_lossy().into_owned(),
+            );
+            ctx.argv_runner = Some(Arc::new(SimArgvRunner {
+                calls: Arc::clone(&runner_calls),
+                fail_render: false,
+            }));
+        });
+    let outcome = result.unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // The copy landed at vpn/warp.conf with the source content; the
+    // source file itself is untouched.
+    assert_eq!(
+        std::fs::read_to_string(root.join("vpn/warp.conf")).unwrap(),
+        CUSTOM_CONF_CONTENT
+    );
+    assert_eq!(
+        std::fs::read_to_string(&custom_source).unwrap(),
+        CUSTOM_CONF_CONTENT
+    );
+    // No WARP registration ran: the custom conf path copies instead.
+    assert!(
+        !runner_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, args, _)| args.iter().any(|arg| arg.contains("warp-register.py"))),
+        "custom VPN_CONF must copy, never register"
+    );
+
+    // The content leaked nowhere else: not in the outcome, not in any
+    // compose request, not in .env, and vpn/warp.conf is the only run
+    // file carrying it.
+    assert!(!outcome.output.contains("CUSTOM-VPN-CONF-CONTENT-SECRET"));
+    {
+        let recorded = requests.lock().unwrap();
+        assert!(!recorded.is_empty(), "provision must have reached compose");
+        for req in recorded.iter() {
+            assert!(
+                !req.args.iter().any(|arg| arg.contains("CUSTOM-VPN-CONF")),
+                "conf content leaked into compose argv"
+            );
+            assert!(
+                !req.env
+                    .values()
+                    .any(|value| value.contains("CUSTOM-VPN-CONF")),
+                "conf content leaked into compose env"
+            );
+        }
+    }
+    assert!(
+        !std::fs::read_to_string(root.join(".env"))
+            .unwrap()
+            .contains("CUSTOM-VPN-CONF"),
+        "conf content leaked into the generated .env"
+    );
+    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(&path, found);
+            } else if entry.file_type().unwrap().is_file() {
+                found.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    let carriers: Vec<&PathBuf> = files
+        .iter()
+        .filter(|file| {
+            std::fs::read_to_string(file)
+                .unwrap_or_default()
+                .contains("CUSTOM-VPN-CONF-CONTENT-SECRET")
+        })
+        .collect();
+    assert_eq!(
+        carriers.len(),
+        1,
+        "exactly one run file may carry the custom conf content: {carriers:?}"
+    );
+    assert!(
+        *carriers[0] == root.join("vpn/warp.conf"),
+        "vpn/warp.conf must be the only run file carrying the custom conf content"
+    );
+}
+
+#[test]
+fn simulated_existing_warp_conf_is_never_overwritten() {
+    let parent = tempfile::tempdir().unwrap();
+    let custom_source = parent.path().join("other.conf");
+    std::fs::write(&custom_source, "OTHER-CONF\n").unwrap();
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport = sim_transport_succeeding(Arc::clone(&requests));
+
+    // The scenario helper prepares the workspace inside customize's run
+    // root already; a pre-existing warp.conf is seeded by the closure.
+    let (root, _media_dir, _plan, result) =
+        provision_scenario(parent.path(), transport, |ctx, root| {
+            std::fs::create_dir_all(root.join("vpn")).unwrap();
+            std::fs::write(root.join("vpn/warp.conf"), "ORIGINAL-WARP-CONF\n").unwrap();
+            ctx.env.insert(
+                "VPN_CONF".to_string(),
+                custom_source.to_string_lossy().into_owned(),
+            );
+        });
+    let outcome = result.unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        std::fs::read_to_string(root.join("vpn/warp.conf")).unwrap(),
+        "ORIGINAL-WARP-CONF\n",
+        "an existing .conf must never be overwritten"
+    );
+}
+
+#[test]
+fn simulated_missing_custom_vpn_conf_fails_before_up() {
+    let parent = tempfile::tempdir().unwrap();
+    let missing = parent.path().join("does-not-exist.conf");
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport = sim_transport_succeeding(Arc::clone(&requests));
+
+    let (root, _media_dir, _plan, result) =
+        provision_scenario(parent.path(), transport, |ctx, _root| {
+            ctx.env.insert(
+                "VPN_CONF".to_string(),
+                missing.to_string_lossy().into_owned(),
+            );
+        });
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("VPN_CONF") && err.contains("does not exist"),
+        "failure must name the missing custom conf: {err}"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "missing custom conf must abort before any compose call"
+    );
+    assert!(!root.join("vpn/warp.conf").exists());
+    assert!(root.join(".provision-failure.json").exists());
 }

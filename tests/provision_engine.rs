@@ -5,15 +5,15 @@
 //! (see `.superpowers/sdd/provision-engine-runtime/report.md`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
     ComposeOutput, ComposeRequest, ComposeTransport, PublishedPortSource, StackInspector,
 };
 use nervature::provision_engine::{
-    builtin_action_for_command, execute_builtin, execute_for_command, redact_tail, BuiltinAction,
-    BuiltinCtx,
+    builtin_action_for_command, execute_builtin, execute_for_command, redact_tail, ArgvOutput,
+    ArgvRunner, BuiltinAction, BuiltinCtx,
 };
 use nervature::run_workspace::RunWorkspace;
 
@@ -48,6 +48,63 @@ impl ComposeTransport for FakeTransport {
     }
 }
 
+/// Fake pre-`up` argv runner: `--version` ok, events render writes a stub
+/// `events.json`, WARP registration writes a stub `vpn/warp.conf` — the
+/// happy-path artifacts, without a real `python3`.
+struct FakeArgvRunner {
+    calls: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    fail_render: bool,
+}
+
+impl FakeArgvRunner {
+    fn succeeding() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            fail_render: false,
+        }
+    }
+}
+
+impl ArgvRunner for FakeArgvRunner {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        _env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<ArgvOutput> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((program.to_string(), args.to_vec()));
+        let ok = |stdout: &str| ArgvOutput {
+            exit_code: 0,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        };
+        if args.iter().any(|arg| arg == "--version") {
+            return Ok(ok("Python 3.12.0\n"));
+        }
+        if args.iter().any(|arg| arg.contains("events-render.py")) {
+            if self.fail_render {
+                return Ok(ArgvOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "render boom".to_string(),
+                });
+            }
+            std::fs::write(cwd.join("events.json"), "{\"rendered\":true}\n")?;
+            return Ok(ok("rendered\n"));
+        }
+        if args.iter().any(|arg| arg.contains("warp-register.py")) {
+            std::fs::create_dir_all(cwd.join("vpn"))?;
+            std::fs::write(cwd.join("vpn/warp.conf"), "STUB-WARP-CONF\n")?;
+            return Ok(ok("registered\n"));
+        }
+        Ok(ok(""))
+    }
+}
+
 fn make_ctx(
     host_root: PathBuf,
     transport: Arc<dyn ComposeTransport>,
@@ -76,6 +133,7 @@ fn make_ctx(
         published_ports: BTreeSet::new(),
         stack_inspector: None,
         cloner: None,
+        argv_runner: Some(Arc::new(FakeArgvRunner::succeeding())),
         teardown: None,
     }
 }
@@ -139,6 +197,101 @@ fn provision_stack_emits_ordered_progress_and_writes_no_summary() {
     assert!(!outcome.output.contains("claim-secret"));
     assert!(outcome.output.contains("***"));
     assert!(!root.path().join(".provision-failure.json").exists());
+    // Pre-up artifacts exist with the right kinds (fake runner rendered
+    // events.json and registered warp; bind sources were created).
+    assert!(
+        root.path().join("events.json").is_file(),
+        "events.json must be a regular file before up"
+    );
+    assert!(root.path().join("hub-data").is_dir());
+    assert!(root.path().join("anime-data").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("proxy.json")).unwrap(),
+        "{}"
+    );
+    assert!(
+        root.path().join("vpn/warp.conf").is_file(),
+        "vpn/warp.conf must exist before up"
+    );
+}
+
+#[test]
+fn provision_render_failure_aborts_before_any_compose_call() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: "compose ok".to_string(),
+        },
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.argv_runner = Some(Arc::new(FakeArgvRunner {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        fail_render: true,
+    }));
+    seed_checkout(root.path());
+
+    // ANTES: no rendered events, no compose call yet.
+    assert!(!root.path().join("events.json").exists());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("rendering events.json"),
+        "failure must name the render step: {err}"
+    );
+
+    // DEPOIS: zero compose calls (no config, no up), named summary persisted.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "render failure must abort before any compose call"
+    );
+    assert!(!root.path().join("events.json").is_file());
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json"))
+        .expect("failure summary must be persisted");
+    assert!(
+        text.contains("rendering events.json"),
+        "summary must name the render failure: {text}"
+    );
+}
+
+#[test]
+fn provision_replaces_stale_empty_events_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: "compose ok".to_string(),
+        },
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    seed_checkout(root.path());
+    // The daemon-created artifact of a previous failed run: an empty
+    // directory where the render output file belongs.
+    std::fs::create_dir_all(root.path().join("events.json")).unwrap();
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(
+        root.path().join("events.json").is_file(),
+        "stale empty dir must be replaced by the rendered file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("events.json")).unwrap(),
+        "{\"rendered\":true}\n"
+    );
 }
 
 #[test]
@@ -477,10 +630,14 @@ fn provision_writes_structured_env_with_allocated_ports() {
     let raw = std::fs::read_to_string(root.path().join(".env")).unwrap();
     assert!(!raw.contains("tok-must-not-leak"));
     assert!(!outcome.output.contains("tok-must-not-leak"));
-    // VPN default warp is recorded; no credential file is fabricated.
+    // VPN default warp is recorded and registered before up (fake runner
+    // stub): gluetun would die without the endpoint config.
     assert_eq!(values["VPN"], "gluetun");
     assert_eq!(values["VPN_CONF"], "vpn/warp.conf");
-    assert!(!root.path().join("vpn/warp.conf").exists());
+    assert!(
+        root.path().join("vpn/warp.conf").is_file(),
+        "warp registration must land before up"
+    );
 }
 
 #[test]

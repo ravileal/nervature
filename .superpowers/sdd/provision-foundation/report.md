@@ -548,3 +548,37 @@ Correção em `src/docker_adapter.rs` (`build_sibling_config`): a raiz do run é
 Regressão pinada em `tests/docker_adapter.rs`: RED antes do fix (2 falhas — `sibling_spec_binds_only_host_paths_and_runs_argv` e `fake_transport_records_typed_request_without_shell` com workdir `/work` em vez do host root), GREEN depois. Asserções novas: bind source == target == host_root, workdir == host_root, `--project-directory` == host_root, `-f` no path absoluto do host, nenhum bind com alvo `/work` e fonte divergente, nenhum argv `/work...`. O fake transport (gravação da requisição) constrói o spec a partir da captura e asserta a forma identidade.
 
 Medido (cinco suítes focadas do engine, exit 0): `provision_spec` **19/0**, `run_workspace` **12/0**, `docker_adapter` **12/0**, `provision_engine` **38/0**, `provision_e2e_sim` **2/0** — total **83/0**. O E2E simulado não precisou de ajuste (o fake não monta o spec do sibling; as requisições tipadas não mudaram) e segue verde sem enfraquecer asserções de ordem. `rustfmt --check` limpo nos dois arquivos tocados. Sem push (gestor republica); sem merge/publish/deploy; media-stack intocado.
+
+## Rollout run real 22 — artefatos pré-up faltantes (contido aos 4 min)
+
+Com bind identidade o sibling já acerta os paths, mas o stack entra em restart loop: o workspace clonado não tem `events.json` (render do setup shell), `proxy.json` nem as pastas `hub-data`/`anime-data` — o daemon cria diretórios vazios nesses paths e o hub lê `/data/events.json` como diretório, AniDeck não abre o DB. Bônus: gluetun sem registro WARP (`endpoint IP is not set`) porque o engine não roda o equivalente a `scripts/warp-register.py`. Run contido (hub reiniciado, run interrompido, containers removidos, hub healthy). Fix: antes do `up`, renderizar `events.json` via argv tipado (`python3 scripts/events-render.py ...`), criar bind-sources (arquivo `{}` p/ `.json`, diretórios p/ demais), e garantir `vpn/warp.conf` (registro via `scripts/warp-register.py` ou cópia de `VPN_CONF` customizado), tudo atrás de runner injetável testável.
+
+## Regra de monitoramento do próximo run real (operador, 2026-12-14)
+
+Checks de 1 em 1 minuto durante qualquer run real: estado do stage + containers do projeto + logs dos que estiverem em restart. Qualquer loop/erro novo é inspecionado no primeiro minuto em que aparece; nada corre até timeout de 30 min.
+
+## Run 22 fix (executor, CPU cheia)
+
+Pré-`up` implementado no `ProvisionStack` (`src/provision_engine.rs`), antes de `config --quiet` e de `up -d`, atrás do seam generalizado do clone: novo trait `ArgvRunner` (`run(program, args, cwd, env)`, argv sem shell) + produção `SystemArgvRunner`; `BuiltinCtx.argv_runner: Option<_>` (`None` = produção, costura em `src/pipelines.rs:1140` segue `None`). O `GitAniDeckCloner` mantém a especialização de credencial no mesmo padrão trait+produção.
+
+Ordem e conteúdo, uma função por artefato:
+
+1. **Render (`ensure_events_rendered`):** pré-check `python3 --version` nomeado; diretório vazio stale em `events.json` removido (não-vazio = erro nomeado); argv `python3 scripts/events-render.py scripts/events.json ./events.json --stack headless <extra>` com cwd na raiz do run. `<extra>` espelha `setup.sh:833-855` lido no media-stack: `PTBR_SUBS=1` → `--with translator`; bloco ANIME=1 (sempre no perfil — o `.env` gerado grava `ANIME=1`) → `--with anideck --anime --without sonarr`; `DEPLOY_AUTO=1` → `--deploy --pipelines <PIPELINE_FLAVORS|default>`. Pós-condição: `events.json` arquivo regular, senão erro nomeado.
+2. **Bind-sources (`ensure_bind_sources`):** lista explícita mínima do fileset atual, documentada em `BIND_SOURCE_DIRS`/`BIND_SOURCE_JSON_FILES` (a interpolação `${VAR:-./dir}` torna a varredura textual dos `volumes` não-confiável): `hub-data`/`anime-data`/`vpn` criados 0755 se ausentes; `proxy.json` criado com `{}` se ausente (arquivo existente preservado; diretório vazio removido; tipo errado = erro nomeado).
+3. **VPN (`ensure_vpn_warp_conf`, só com gluetun ligado):** `vpn/warp.conf` existente nunca é sobrescrito. Default → `python3 scripts/warp-register.py --out vpn/warp.conf` pelo runner, falha ou ausência do arquivo = erro nomeado. `VPN_CONF` customizado (≠ default, comparação por componentes) → arquivo exigido (absoluto ou relativo à raiz do run; ausente = erro nomeado) e copiado para `vpn/warp.conf` (0600) sem o conteúdo aparecer em argv, requests, `.env` ou output.
+4. Falha em qualquer passo aborta o `provision_act` antes de qualquer chamada compose; o scaffolding persiste o summary nomeado (seção `act`).
+
+Testes (regressão pinada junto do fix):
+
+- `tests/provision_e2e_sim.rs`: `SimArgvRunner` cria `events.json`/`warp.conf` stub ao ser invocado; `SimTransport` tira snapshot no instante do `up` — caminho feliz assere os cinco artefatos prontos nesse instante, argv do render (`--stack headless --anime`, cwd na raiz), registro WARP e modo 0755. Novos: falha de render → zero chamadas compose + summary nomeado; `VPN_CONF` customizado copiado sem vazar o conteúdo (destino é o único arquivo do run com o marcador; requests/output/`.env` limpos; registro não roda); conf existente preservado; conf customizado ausente → erro nomeado sem compose.
+- `tests/provision_engine.rs`: `FakeArgvRunner` no `make_ctx`; novos casos de falha de render (zero compose + summary) e de diretório vazio stale substituído; a asserção antiga "nenhum arquivo de credencial é fabricado" foi invertida para o contrato novo (warp registrado antes do `up`).
+
+Medido (pós-rustfmt dos arquivos do engine; `rustfmt --check` limpo, `git diff --check` limpo):
+
+`/home/ravi/.cargo/bin/cargo test --test provision_spec --test run_workspace --test docker_adapter --test provision_engine --test provision_e2e_sim` → **EXIT=0 — 89 passed / 0 failed** (`docker_adapter` 12, `provision_e2e_sim` 6, `provision_engine` 40, `provision_spec` 19, `run_workspace` 12). Baseline pré-fix das cinco suítes: 83/0 (a falha nova de RED foi a asserção do contrato antigo no `provision_engine`, invertida junto do comportamento).
+
+Concerns para o gestor:
+
+- Fora do diagnóstico do run 22: `nginx/nginx.generated.conf` também é bind-source de arquivo do fileset (`docker-compose.nginx-conf.yml`, gerado pelo passo 5b do setup) e continua não garantido pelo engine — se o run 23 tropeçar nele, é o mesmo padrão de fix.
+- Conf customizado com destino já existente: o engine preserva o existente em silêncio (nunca sobrescreve); o `setup.sh` aborta quando o conteúdo diverge. Escolha deliberada, registrada aqui para o reviewer.
+- Sem push/merge/publish/deploy; media-stack intocado (leitura apenas).
