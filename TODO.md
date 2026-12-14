@@ -1242,8 +1242,8 @@ R1-6. [done] Verificacao final: `git diff --check` exit 0, re-run `--bin` 58/0 e
 Spec: `docs/superpowers/specs/2026-12-14-hub-smooth-deploy-design.md`
 Plano: `docs/superpowers/plans/2026-12-14-hub-smooth-deploy.md`
 
-HD-N1. [in progress] Task 1 do plano — recovery de activity orfa no boot (`recover_orphaned_activity_runs`) + teste RED/GREEN. Prova pendente: executor escreve o teste, mas NAO compila/roda (operador mandou compilar so apos todas as tasks revisadas) — contagens medidas pelo gestor no gate final.
-HD-N2. [pending] Task 2 — `GET /ready` gate de prontidade real + teste.
-HD-N3. [pending] Task 3 — backup com sha256 ao lado (`<arquivo>.sha256`) + teste.
-HD-N4. [pending] Task 4 (parte nervature) — template `deploy/nervature.service` com `TimeoutStopUSec=90s`.
-HD-N5. [pending] Fechamento do repo: reviewer separado por task; suite completa + `cargo clean` so no gate final do gestor.
+HD-N1. [done] Task 1 — recovery de activity orfa no boot + teste (3 cenarios). Prova do gestor (pos-reviewer PASS): `cargo test --test hub_smooth_deploy_activity_recovery` = 3 passed/0 failed; suíte completa da lane 1257 passed/5 failed, as 5 identicas no develop 93213da limpo (pre-existentes, alheias a lane).
+HD-N2. [done] Task 2 — `GET /ready` + teste (1 passed/0 failed no gate do gestor).
+HD-N3. [done] Task 3 — backup com sha256 ao lado + teste (2 passed/0 failed no gate do gestor).
+HD-N4. [done] Task 4 (nervature) — template `deploy/nervature.service` criado (revisado). Provisorio: contagens de status no `/status` (HSD-5) tambem done — `cargo test --test status_run_counts` = 1 passed/0 failed.
+HD-N5. [done] Fechamento: reviewers PASS nas duas lanes (nervature: 2 rodadas; contagens: PASS); suite completa medida (1257/5 pre-existentes); `cargo clean` executado ao fim. Sem merge/push/deploy — branch `feat/hub-smooth-deploy` nas worktrees, aguardando ok do operador.
