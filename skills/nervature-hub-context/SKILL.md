@@ -61,6 +61,47 @@ Proof: previous digest running, health green. If the cookbook files
 (config, env) changed, restore both — partial restores are how split
 states happen.
 
+## Case: smooth-deploy the hub itself
+
+Deploying a new hub binary/image (the hub that runs the pipelines) is
+NOT the generic service case above: use `hub-deploy.sh`
+(`executor/scripts/hub-deploy.sh` in media-server-stack; live copies in
+`/opt/stacks/anime2/executor/scripts/` and
+`/opt/stacks/plex/executor/scripts/`).
+
+1. Build the image (record digest/expected identity — containers
+   REQUIRE `EXPECT_IMAGE`) or the host binary (record its sha256), then:
+   `hub-deploy.sh gate <host|plex|anime2>` →
+   `hub-deploy.sh snapshot <instance>` →
+   `hub-deploy.sh apply <instance>`.
+2. Gate is fail-closed on exact `/status` counts (`pipelines` /
+   `activity_runs` objects): exit 10 = work running, defer and retry —
+   never force past a running pipeline/activity (a running pipeline
+   interrupted by a swap does not resume). Exit 11 = drift
+   (container/binary fingerprint diverged) — stop and report, never
+   apply over unexplained drift.
+3. After-gate: `/ready` 200 AND identity match (image-id or binary
+   sha) — a bare `/ready` never passes alone. Red after-gate rolls
+   back automatically (previous reference + sha256-checked snapshot):
+   exit 12 = rolled back clean, exit 13 = rollback failed, manual
+   recovery from the snapshot in `<data>/backups/manual-*` (host:
+   `~/.local/state/nervature/backups/`).
+4. Fleet: `hub-deploy.sh fleet <desired-version>` prechecks every node
+   before publishing, then applies members first and the leader last.
+   A mid-fleet abort leaves already-swapped nodes swapped (documented;
+   no automatic compensation).
+5. Surfaces: the host gate works from the host; container gates need
+   the executor network (DNS names `hub`/`anime2-hub` only resolve
+   there) — from the host, prove the same facts by container IP
+   (`/ready`, `/status` counts). Stop ceilings are already live
+   (90s: compose `stop_grace_period`, unit `TimeoutStopSec` in
+   `[Service]` — `TimeoutStopUSec` is ignored by systemd 262).
+Proof: gate exit 0 → apply exit 0 → `/ready` 200 + counts present +
+boot log with no stuck/orphaned recoveries + one traced request or
+route probe through the new version. Runbook and evidence:
+`docs/superpowers/specs/2026-12-14-hub-smooth-deploy-design.md` and
+the HD sections of both repos' `TODO.md`.
+
 ## Case: read one request end to end (trace)
 
 1. Get the trace id (from the run/event you are debugging, or inject
