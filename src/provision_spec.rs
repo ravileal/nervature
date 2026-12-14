@@ -240,6 +240,12 @@ pub struct Profile {
     pub nginx_base: Option<String>,
     #[serde(default)]
     pub image: Option<String>,
+    /// Operator-facing host label for the profile's app (e.g. `anime`):
+    /// the engine builds LAN URLs as `<access_label>.<lan_domain>:<port>`
+    /// for SONARR_BASE and the verify lines instead of loopback when both
+    /// are declared/present. Absent keeps the historical 127.0.0.1 forms.
+    #[serde(default)]
+    pub access_label: Option<String>,
 }
 
 /// The execution triple a profile resolves to, plus the anime flag the
@@ -254,6 +260,7 @@ pub struct ProfileExecution {
     pub nginx_base: PathBuf,
     pub anime: bool,
     pub image: Option<String>,
+    pub access_label: Option<String>,
 }
 
 /// One port preference in the canonical manifest shape: the preferred

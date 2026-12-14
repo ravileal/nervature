@@ -687,6 +687,53 @@ fn provision_writes_structured_env_with_allocated_ports() {
 }
 
 #[test]
+fn access_label_and_lan_domain_shape_sonarr_base_and_verify_lines() {
+    // Frente K symptom 2: with a manifest-declared access label and a LAN
+    // domain in context, SONARR_BASE and the verify lines carry the LAN name
+    // (http://anime.test:<port>/), never 127.0.0.1. Without them the loopback
+    // defaults above stay byte-identical.
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.profile.access_label = Some("anime".to_string());
+    ctx.env
+        .insert("EVENT_HUB_INPUT_LAN_DOMAIN".to_string(), "test".to_string());
+
+    let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    let values = build_anideck_env(&ctx, &plan).unwrap();
+    assert_eq!(values["SONARR_BASE"], "http://anime.test:8081");
+
+    let mut env_values = BTreeMap::new();
+    env_values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    env_values.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
+    env_values.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
+    write_run_env(root.path(), &env_values).unwrap();
+    let prober = FakeProber {
+        urls: Arc::new(Mutex::new(Vec::new())),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(
+        outcome.output.contains("http://anime.test:8080/"),
+        "verify line should carry the LAN URL: {}",
+        outcome.output
+    );
+    assert!(
+        !outcome.output.contains("127.0.0.1"),
+        "verify lines must not fall back to loopback: {}",
+        outcome.output
+    );
+}
+
+#[test]
 fn missing_optional_vars_do_not_break_env_generation() {
     // Regression (run 6 class): absent optional registry vars must not
     // fail generation — they are omitted or defaulted, never unbound.
@@ -960,6 +1007,7 @@ fn plex_profile() -> Profile {
         stack_flavor: Some("plex".to_string()),
         nginx_base: Some("nginx/nginx.plex.conf".to_string()),
         image: None,
+        access_label: None,
     }
 }
 
@@ -1397,6 +1445,7 @@ fn jellyfin_profile() -> Profile {
         stack_flavor: Some("jellyfin".to_string()),
         nginx_base: Some("nginx/nginx.conf.jellyfin".to_string()),
         image: None,
+        access_label: None,
     }
 }
 

@@ -516,6 +516,12 @@ fn resolve_profile_execution(product: Product, profile: &Profile) -> Result<Prof
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        access_label: profile
+            .access_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
     })
 }
 
@@ -552,6 +558,12 @@ impl AniDeckPlan {
     /// explicit context override can supply it; see `build_anideck_env`).
     pub fn image(&self) -> Option<&str> {
         self.execution.image.as_deref()
+    }
+
+    /// Operator-facing LAN label declared by the profile (see
+    /// `build_anideck_env` for how it shapes SONARR_BASE/verify URLs).
+    pub fn access_label(&self) -> Option<&str> {
+        self.execution.access_label.as_deref()
     }
 }
 
@@ -684,7 +696,19 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
     insert("COMPOSE_PROJECT_NAME", plan.project_name.clone());
     insert("NGINX_HTTP_PORT", plan.http_port.to_string());
     insert("NGINX_ALT_PORT", plan.alt_port.to_string());
-    insert("SONARR_BASE", format!("http://127.0.0.1:{}", plan.alt_port));
+    // SONARR_BASE: explicit context override wins (same pattern as
+    // TRANSMISSION_URL below); else the LAN form when the profile declares
+    // an access label and a LAN domain is in context (operator-facing links
+    // must not come back as loopback); else the historical loopback form.
+    let sonarr_base = env_value(ctx, &["SONARR_BASE"])
+        .map(str::to_string)
+        .or_else(|| {
+            let lan = env_value(ctx, &["EVENT_HUB_INPUT_LAN_DOMAIN", "LAN_DOMAIN"])?;
+            let label = plan.access_label()?;
+            Some(format!("http://{label}.{lan}:{}", plan.alt_port))
+        })
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", plan.alt_port));
+    insert("SONARR_BASE", sonarr_base);
     insert(
         "TRANSMISSION_HOST",
         env_value(ctx, &["TRANSMISSION_HOST"])
@@ -948,6 +972,24 @@ fn verify_impl(ctx: &BuiltinCtx, check: &dyn Fn(&str, u16) -> bool) -> Result<Ac
     let http_port = parse_port("NGINX_HTTP_PORT")?;
     let alt_port = parse_port("NGINX_ALT_PORT")?;
 
+    // Operator-facing URL per port: the LAN form when the profile declares
+    // an access label and a LAN domain is in context (same derivation as
+    // SONARR_BASE in `build_anideck_env`); the loopback probe URL otherwise.
+    // The health CHECK itself is unchanged (project/port through the
+    // injected source), only the reported line changes.
+    let lan_url = |port: u16| -> String {
+        let label = ctx
+            .profile
+            .access_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let lan = env_value(ctx, &["EVENT_HUB_INPUT_LAN_DOMAIN", "LAN_DOMAIN"]);
+        match (label, lan) {
+            (Some(label), Some(lan)) => format!("http://{label}.{lan}:{port}/"),
+            _ => format!("http://127.0.0.1:{port}/"),
+        }
+    };
     let mut lines: Vec<String> = Vec::new();
     let mut all_healthy = true;
     for port in [http_port, alt_port] {
@@ -956,8 +998,9 @@ fn verify_impl(ctx: &BuiltinCtx, check: &dyn Fn(&str, u16) -> bool) -> Result<Ac
             all_healthy = false;
         }
         lines.push(format!(
-            "{} http://127.0.0.1:{port}/",
-            if healthy { "ok" } else { "FAIL" }
+            "{} {}",
+            if healthy { "ok" } else { "FAIL" },
+            lan_url(port)
         ));
     }
     let output = redact_secrets(&lines.join("\n"), &ctx.redactions);
