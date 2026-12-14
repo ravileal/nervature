@@ -4,10 +4,11 @@
 //!
 //! Section scaffolding runs preflight → plan → act → verify hooks with
 //! `PROGRESS n/total label` lines emitted through the existing live
-//! output sink (`destinations::command::LiveSink`). `ProvisionStack`
-//! checks the AniDeck repo out inside the run root for profiles that run
-//! the anime stack (typed `git clone` argv, never shell; an existing
-//! checkout is never touched), writes the run `.env` as structured data
+//! output sink (`destinations::command::LiveSink`). `ProvisionStack` runs
+//! every profile from published images only: the app image comes from the
+//! profile `image` declaration (or an explicit context override) and is
+//! written as `ANIME_IMAGE`; no app repository is cloned and no app image
+//! is built inside the run. It writes the run `.env` as structured data
 //! (ordered map, atomic tmp+rename, absent optionals omitted — never an
 //! unbound variable), renders `events.json` and guarantees the fileset
 //! bind sources plus the VPN warp config through the injectable argv
@@ -63,10 +64,6 @@ use crate::provision_spec::{
 };
 use crate::run_workspace::{assert_destination_allowed, normalize_lexical, RunWorkspace};
 
-/// Default AniDeck repository (mirrors the setup's `ANIME_REPO` default).
-pub const ANIDECK_REPO_DEFAULT: &str = "https://github.com/ravileal/AniDeck.git";
-/// Checkout directory name inside the run root.
-pub const ANIDECK_DIR_NAME: &str = "anideck";
 /// Default WireGuard config path inside the run root (warp).
 pub const VPN_CONF_DEFAULT: &str = "vpn/warp.conf";
 /// Shell flavor of the AniDeck (headless) profile, mirroring the setup's
@@ -249,8 +246,6 @@ pub struct BuiltinCtx {
     /// Real-stack inspector for verify (project container + published
     /// port). `None` falls back to the TCP prober.
     pub stack_inspector: Option<Arc<dyn StackInspector>>,
-    /// AniDeck clone seam. `None` uses the production git cloner.
-    pub cloner: Option<Arc<dyn AniDeckCloner>>,
     /// Pre-`up` argv seam (events render, WARP registration). `None` uses
     /// the production [`SystemArgvRunner`]; tests inject a fake so no real
     /// `python3` runs.
@@ -295,51 +290,6 @@ fn emit(ctx: &BuiltinCtx, parts: &mut Vec<String>, line: String) {
 // AniDeck semantics (Task 6)
 // ---------------------------------------------------------------------------
 
-/// Typed AniDeck clone seam. Implementations receive the credential env
-/// (`GIT_CONFIG_*` extraheader entries) separately from argv; the token
-/// must never appear in argv, logs or errors.
-pub trait AniDeckCloner: Send + Sync {
-    fn clone(
-        &self,
-        repo: &str,
-        dest: &Path,
-        credential_env: &BTreeMap<String, String>,
-    ) -> Result<()>;
-}
-
-/// Production cloner: `git clone --depth 1 --branch main` as argv, never
-/// a shell. Credentials travel only via the `GIT_CONFIG_*` environment.
-pub struct GitAniDeckCloner;
-
-impl AniDeckCloner for GitAniDeckCloner {
-    fn clone(
-        &self,
-        repo: &str,
-        dest: &Path,
-        credential_env: &BTreeMap<String, String>,
-    ) -> Result<()> {
-        let output = std::process::Command::new("git")
-            .args(["clone", "--quiet", "--depth", "1", "--branch", "main"])
-            .arg("--")
-            .arg(repo)
-            .arg(dest)
-            .envs(credential_env.iter())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .with_context(|| format!("spawning git clone of {repo} into {}", dest.display()))?;
-        if !output.status.success() {
-            bail!(
-                "git clone of {repo} into {} failed: {}",
-                dest.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        Ok(())
-    }
-}
-
 /// Output of one typed argv invocation: exit code plus captured streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArgvOutput {
@@ -348,13 +298,11 @@ pub struct ArgvOutput {
     pub stderr: String,
 }
 
-/// Injectable argv runner — the generalization of the [`AniDeckCloner`]
-/// seam (trait + production impl, argv never shell) to any program: one
-/// program, its argv pieces, a working directory and an env map. The
-/// pre-`up` artifacts (`events.json` render, WARP registration) run
-/// through this seam so tests fake them without a real `python3`.
-/// `GitAniDeckCloner` keeps its credential-env specialization against
-/// the same pattern.
+/// Injectable argv runner (trait + production impl, argv never shell) to
+/// any program: one program, its argv pieces, a working directory and an
+/// env map. The pre-`up` artifacts (`events.json` render, WARP
+/// registration) run through this seam so tests fake them without a real
+/// `python3`.
 pub trait ArgvRunner: Send + Sync {
     fn run(
         &self,
@@ -397,137 +345,6 @@ impl ArgvRunner for SystemArgvRunner {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
-}
-
-/// The only repo host the GitHub token may authenticate to.
-pub const EXPECTED_REPO_HOST: &str = "github.com";
-
-/// Extract the host from an https/http URL or an scp-style `git@host:path`
-/// remote. `None` for shapes without an identifiable host.
-pub fn repo_host(repo: &str) -> Option<String> {
-    let trimmed = repo.trim();
-    for scheme in ["https://", "http://"] {
-        if let Some(rest) = trimmed.strip_prefix(scheme) {
-            let authority = rest.split('/').next().unwrap_or("");
-            let host_port = authority.rsplit('@').next().unwrap_or(authority);
-            let host = host_port.split(':').next().unwrap_or("");
-            return (!host.is_empty()).then(|| host.to_ascii_lowercase());
-        }
-    }
-    // scp-like: [user@]host:path (a colon before any slash).
-    let (before_colon, _) = trimmed.split_once(':')?;
-    if before_colon.contains('/') {
-        return None;
-    }
-    let host = before_colon.rsplit('@').next().unwrap_or(before_colon);
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
-/// Credential env for the clone of `repo` with an optional token. The
-/// token is attached only when the repo host is the expected one
-/// (`github.com`), as a host-scoped `http.<scheme>://<host>.extraheader`
-/// entry; any other host clones without credential by design. Terminal
-/// prompts are always off so a missing credential fails fast instead of
-/// hanging a headless run.
-pub fn build_git_credential_env(repo: &str, token: Option<&str>) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
-    let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) else {
-        return env;
-    };
-    let Some(host) = repo_host(repo) else {
-        return env;
-    };
-    if !host.eq_ignore_ascii_case(EXPECTED_REPO_HOST) {
-        return env;
-    }
-    let scheme = if repo.trim().starts_with("http://") {
-        "http"
-    } else {
-        "https"
-    };
-    env.insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
-    env.insert(
-        "GIT_CONFIG_KEY_0".to_string(),
-        format!("http.{scheme}://{host}.extraheader"),
-    );
-    env.insert(
-        "GIT_CONFIG_VALUE_0".to_string(),
-        format!("Authorization: Bearer {token}"),
-    );
-    env
-}
-
-fn git_credential_env(ctx: &BuiltinCtx, repo: &str) -> BTreeMap<String, String> {
-    build_git_credential_env(repo, ctx.env.get("GITHUB_TOKEN").map(String::as_str))
-}
-
-/// Ensure the AniDeck checkout inside the run root. An existing checkout
-/// (`.git` present) is preserved untouched — it is a working tree, never
-/// reset. A missing checkout is cloned into a sibling staging directory
-/// (`anideck.cloning`, mirroring the setup) and promoted by rename only
-/// on success; on any failure the staging tree is removed and no partial
-/// destination ever appears. A non-empty directory without `.git` is a
-/// named refusal (never overwritten).
-pub fn checkout_anideck(
-    cloner: &dyn AniDeckCloner,
-    workspace: &Path,
-    repo: &str,
-    credential_env: &BTreeMap<String, String>,
-) -> Result<PathBuf> {
-    let dest = workspace.join(ANIDECK_DIR_NAME);
-    if dest.join(".git").exists() {
-        return Ok(dest);
-    }
-    if dest.exists() {
-        let empty = dest.is_dir()
-            && std::fs::read_dir(&dest)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false);
-        if empty {
-            std::fs::remove_dir(&dest)
-                .with_context(|| format!("removing empty checkout dir {}", dest.display()))?;
-        } else {
-            bail!(
-                "anideck checkout dir {} exists, is not empty and has no .git; refusing to overwrite it",
-                dest.display()
-            );
-        }
-    }
-    std::fs::create_dir_all(workspace)
-        .with_context(|| format!("creating run workspace {}", workspace.display()))?;
-    let staging = workspace.join(format!("{ANIDECK_DIR_NAME}.cloning"));
-    remove_path_if_exists(&staging)?;
-    if let Err(err) = cloner.clone(repo, &staging, credential_env) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&staging, &dest) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(anyhow!(
-            "promoting anideck checkout staging {} into {} failed: {err}",
-            staging.display(),
-            dest.display()
-        ));
-    }
-    Ok(dest)
-}
-
-fn remove_path_if_exists(path: &Path) -> Result<()> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("inspecting stale staging path {}", path.display()));
-        }
-    };
-    if metadata.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
-    .with_context(|| format!("removing stale staging path {}", path.display()))
 }
 
 /// Pure whitelist derivation from `/proc/net/route` content plus the LAN
@@ -650,6 +467,15 @@ fn resolve_profile_execution(product: Product, profile: &Profile) -> Result<Prof
         stack_flavor,
         nginx_base,
         anime: profile.anime,
+        // The published app image is manifest data, never derived. The
+        // requirement is enforced where the anime block is written
+        // (`build_anideck_env`), after a context override is considered.
+        image: profile
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
     })
 }
 
@@ -665,7 +491,6 @@ pub struct AniDeckPlan {
     pub vpn_enabled: bool,
     pub vpn_conf: String,
     pub whitelist: String,
-    pub checkout_dir: PathBuf,
     pub product: Product,
     pub execution: ProfileExecution,
 }
@@ -681,6 +506,12 @@ impl AniDeckPlan {
 
     pub fn nginx_base(&self) -> &Path {
         &self.execution.nginx_base
+    }
+
+    /// Published app image declared by the profile (`None` means only an
+    /// explicit context override can supply it; see `build_anideck_env`).
+    pub fn image(&self) -> Option<&str> {
+        self.execution.image.as_deref()
     }
 }
 
@@ -795,7 +626,6 @@ pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> 
         vpn_enabled,
         vpn_conf,
         whitelist,
-        checkout_dir: ctx.workspace.host_root.join(ANIDECK_DIR_NAME),
         product,
         execution,
     })
@@ -849,22 +679,21 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
             bail!("ANIME_IMPORT_MODE must be copy, hardlink or auto (got {import_mode:?})");
         }
         insert("ANIME", "1".to_string());
-        insert(
-            "ANIME_IMAGE",
-            env_value(ctx, &["ANIME_IMAGE"])
-                .unwrap_or("anideck-api:local")
-                .to_string(),
-        );
-        insert(
-            "ANIME_DIR",
-            plan.checkout_dir.to_string_lossy().into_owned(),
-        );
-        insert(
-            "ANIME_REPO",
-            env_value(ctx, &["ANIME_REPO"])
-                .unwrap_or(ANIDECK_REPO_DEFAULT)
-                .to_string(),
-        );
+        // Published image precedence (single owner: this resolver):
+        // explicit context override (`EVENT_HUB_INPUT_ANIME_IMAGE` from the
+        // stage inputs, then the direct `ANIME_IMAGE`) > profile `image`
+        // declaration > named refusal. There is no local build fallback:
+        // the engine never clones or builds an app image inside the run.
+        let image = env_value(ctx, &["EVENT_HUB_INPUT_ANIME_IMAGE", "ANIME_IMAGE"])
+            .map(str::to_string)
+            .or_else(|| plan.image().map(str::to_string))
+            .ok_or_else(|| {
+                anyhow!(
+                    "profile {} requires an image: declare `image` in the manifest or set ANIME_IMAGE",
+                    plan.product.as_str()
+                )
+            })?;
+        insert("ANIME_IMAGE", image);
         insert(
             "ANIME_DATA",
             env_value(ctx, &["ANIME_DATA"])
@@ -2208,8 +2037,7 @@ fn compose_env_values(values: &BTreeMap<String, String>) -> BTreeMap<String, Str
 /// present, otherwise the context env — in both cases with every
 /// secret-looking key stripped (the generated file is secret-free by
 /// construction, but a hand-edited one must not smuggle a token through
-/// this path either). Credentials such as `GITHUB_TOKEN` travel only to
-/// the git clone extraheader, never to compose.
+/// this path either). Tokens such as `GITHUB_TOKEN` never reach compose.
 fn compose_request_env(ctx: &BuiltinCtx) -> BTreeMap<String, String> {
     if let Ok(values) = read_run_env(&ctx.workspace.host_root.join(".env")) {
         if !values.is_empty() {
@@ -2960,31 +2788,16 @@ fn provision_pre_up_artifacts(
     ensure_nginx_conf(ctx, plan, runner, parts)
 }
 
-/// Provision act: checkout (anime profiles only, preserved when present)
-/// → pre-`up` artifacts (events render, bind sources, VPN config) →
-/// structured `.env` → compose config validation of the profile fileset
-/// → `up -d`.
+/// Provision act: published-image resolution + pre-`up` artifacts (events
+/// render, bind sources, VPN config) → structured `.env` → compose config
+/// validation of the profile fileset → `up -d`. No app checkout happens:
+/// the app image comes from the manifest (or a context override), so the
+/// compose siblings pull it instead of building it.
 fn provision_act(
     ctx: &BuiltinCtx,
     plan: &AniDeckPlan,
     parts: &mut Vec<String>,
 ) -> Result<Option<ActionOutcome>> {
-    if plan.anime() {
-        let repo = env_value(ctx, &["ANIME_REPO"])
-            .unwrap_or(ANIDECK_REPO_DEFAULT)
-            .to_string();
-        let credential_env = git_credential_env(ctx, &repo);
-        let default_cloner = GitAniDeckCloner;
-        let cloner: &dyn AniDeckCloner = ctx.cloner.as_deref().unwrap_or(&default_cloner);
-        let checkout = checkout_anideck(cloner, &ctx.workspace.host_root, &repo, &credential_env)?;
-        parts.push(format!("anideck checkout ready at {}", checkout.display()));
-    } else {
-        parts.push(format!(
-            "{} profile runs without an anideck checkout",
-            plan.product.as_str()
-        ));
-    }
-
     // Effective env values first (bind sources resolve from them), then
     // the pre-up artifacts — the setup shell generated these before `up`;
     // without them the daemon creates empty directories at the bind paths
@@ -2992,6 +2805,12 @@ fn provision_act(
     // names the step and aborts before `config`/`up` below. The `.env`
     // file itself is written only after the artifacts pass.
     let values = build_anideck_env(ctx, plan)?;
+    if plan.anime() {
+        parts.push(format!(
+            "anideck image {} (published registry image)",
+            values["ANIME_IMAGE"]
+        ));
+    }
     provision_pre_up_artifacts(ctx, plan, &values, parts)?;
 
     write_run_env(&ctx.workspace.host_root, &values)?;
@@ -3001,7 +2820,7 @@ fn provision_act(
     ));
 
     // Only the generated values reach compose — never the raw ctx env
-    // (which may carry the clone credential).
+    // (which may carry a caller-provided token).
     let config_req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
         project_name: ctx.project_name.clone(),
@@ -3118,7 +2937,7 @@ pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Action
 }
 
 fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<ActionOutcome> {
-    // The clone credential and the Plex claim token join the local
+    // Caller secrets (GitHub token, Plex claim) join the local
     // redactions, so no output, summary, plan or error from this execution
     // can leak them even if a child echoes the value back.
     let mut owned_ctx;

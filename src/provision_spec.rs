@@ -216,6 +216,13 @@ impl Default for SpecInputs {
 /// falls back to its historical values when they are absent, every other
 /// product must declare them (named "profile incomplete in manifest"
 /// refusal at execution, before any side effect).
+///
+/// `image` is the published app image the profile runs (a registry
+/// reference, e.g. `ghcr.io/ravileal/anideck-api:latest`). The engine
+/// writes it as `ANIME_IMAGE` and never builds the app from source; a
+/// context override outranks it, and the anime profile without either is
+/// a named refusal before any compose call. Profiles whose app image
+/// already lives in their compose files (plex, jellyfin) do not use it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -231,11 +238,14 @@ pub struct Profile {
     pub stack_flavor: Option<String>,
     #[serde(default)]
     pub nginx_base: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 /// The execution triple a profile resolves to, plus the anime flag the
-/// engine reads for the checkout and the `--anime` render flag. Resolved
-/// by `provision_engine::resolve_profile_execution` (single owner of the
+/// engine reads for the `--anime` render flag and the published app image
+/// an anime profile runs. Resolved by
+/// `provision_engine::resolve_profile_execution` (single owner of the
 /// AniDeck historical fallback and of the incompleteness refusal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileExecution {
@@ -243,6 +253,7 @@ pub struct ProfileExecution {
     pub stack_flavor: String,
     pub nginx_base: PathBuf,
     pub anime: bool,
+    pub image: Option<String>,
 }
 
 /// One port preference in the canonical manifest shape: the preferred
@@ -459,6 +470,23 @@ impl ProvisionSpec {
                     Path::new(base),
                     &format!("profile {:?} nginx_base", product.as_str()),
                 )?;
+            }
+            if let Some(image) = &profile.image {
+                // A registry reference, never a path or a build context:
+                // blank/padded values and anything shaped like a filesystem
+                // path fail here, before any run can write `ANIME_IMAGE`.
+                if image.trim().is_empty() || image != image.trim() {
+                    bail!(
+                        "profile {:?} image must be a non-empty trimmed value, got {image:?}",
+                        product.as_str()
+                    );
+                }
+                if image.contains(char::is_whitespace) {
+                    bail!(
+                        "profile {:?} image must not contain whitespace, got {image:?}",
+                        product.as_str()
+                    );
+                }
             }
         }
 

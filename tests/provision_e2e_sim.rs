@@ -1,7 +1,8 @@
 //! Simulated end-to-end provision flow (no real Docker, no network):
-//! canonical manifest parse → input resolution → per-run workspace → fake
-//! AniDeck clone → structured `.env` → fake compose (`config` + `up -d`) →
-//! sync marker → verify from the generated `.env` → teardown.
+//! canonical manifest parse → input resolution → per-run workspace →
+//! published app image resolved into a structured `.env` → fake compose
+//! (`config` + `up -d`) → sync marker → verify from the generated `.env` →
+//! teardown.
 //!
 //! This proves the engine's integration contracts only. It does NOT prove
 //! the real Docker daemon, the real sibling container, or the real
@@ -17,8 +18,8 @@ use nervature::docker_adapter::{
     ComposeOutput, ComposeRequest, ComposeTransport, PortAllocator, StackInspector,
 };
 use nervature::provision_engine::{
-    execute_builtin, load_seam_plan, read_run_env, write_run_env, AniDeckCloner, ArgvOutput,
-    ArgvRunner, BuiltinAction, BuiltinCtx, SeamPlan,
+    execute_builtin, load_seam_plan, read_run_env, write_run_env, ArgvOutput, ArgvRunner,
+    BuiltinAction, BuiltinCtx, SeamPlan,
 };
 use nervature::provision_spec::{ProvisionSpec, TeardownPolicy};
 use nervature::run_workspace::RunWorkspace;
@@ -50,6 +51,7 @@ profiles:
   anideck:
     media_server: anideck
     anime: true
+    image: ghcr.io/ravileal/anideck-api:latest
   plex:
     media_server: plex
     anime: false
@@ -88,21 +90,6 @@ stages:
     action: verify_stack
     timeout_ms: 300000
 "#;
-
-struct SimCloner;
-
-impl AniDeckCloner for SimCloner {
-    fn clone(
-        &self,
-        _repo: &str,
-        dest: &Path,
-        _credential_env: &BTreeMap<String, String>,
-    ) -> anyhow::Result<()> {
-        std::fs::create_dir_all(dest.join(".git"))?;
-        std::fs::write(dest.join("README.sim"), "stub anideck checkout\n")?;
-        Ok(())
-    }
-}
 
 /// Fake pre-`up` argv runner: on invocation it creates the artifacts the
 /// real scripts would — a regular `events.json` for the render and a stub
@@ -418,7 +405,6 @@ fn sim_ctx(
         env,
         published_ports: BTreeSet::new(),
         stack_inspector: inspector,
-        cloner: Some(Arc::new(SimCloner)),
         argv_runner: Some(Arc::new(SimArgvRunner::succeeding())),
         teardown,
         sibling_runner: None,
@@ -596,7 +582,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         assert_eq!(mode & 0o777, 0o755, "bind-source dirs are created 0755");
     }
 
-    // DURANTE/DEPOIS do provision: progress, checkout, structured env.
+    // DURANTE/DEPOIS do provision: progress, published image, structured env.
     let progress: Vec<String> = {
         let mut lines = Vec::new();
         while let Ok(line) = rx.try_recv() {
@@ -613,14 +599,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
             "PROGRESS 4/4 verify"
         ]
     );
-    assert!(
-        root.join("anideck/.git").exists(),
-        "fake clone landed in the run root"
-    );
-    assert!(
-        !root.join("anideck.cloning").exists(),
-        "staging was promoted away"
-    );
+    assert_no_checkout(&root);
     let values = read_run_env(&root.join(".env")).unwrap();
     assert_eq!(values["COMPOSE_PROJECT_NAME"], "media-stack-99");
     assert_eq!(
@@ -638,6 +617,12 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         format!("http://127.0.0.1:{alt_port}")
     );
     assert_eq!(values["ANIME"], "1");
+    assert_eq!(
+        values["ANIME_IMAGE"], "ghcr.io/ravileal/anideck-api:latest",
+        "the env carries the image the manifest declares, never a local build"
+    );
+    assert!(!values.contains_key("ANIME_DIR"));
+    assert!(!values.contains_key("ANIME_REPO"));
     assert_eq!(values["ANIME_DATA"], "custom-anime-data");
     assert!(root.join("custom-anime-data").is_dir());
     assert!(values["WHITELIST"].starts_with("127.0.0.1,::1,172.*"));
@@ -822,14 +807,11 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
     assert!(err.contains("up boom"), "primary error preserved: {err}");
     assert!(!err.contains(SECRET), "error leaked the secret: {err}");
 
-    // DURANTE/DEPOIS da falha: env + checkout existiam, up falhou, summary
-    // persistiu com seção/ação/projeto/portas e cauda redigida.
+    // DURANTE/DEPOIS da falha: env existia, up falhou, summary persistiu
+    // com seção/ação/projeto/portas e cauda redigida — e nenhum checkout
+    // de app nasceu no caminho.
     assert!(root.join(".env").exists(), "env was written before up ran");
-    assert!(
-        root.join("anideck/.git").exists(),
-        "clone succeeded before up"
-    );
-    assert!(!root.join("anideck.cloning").exists());
+    assert_no_checkout(&root);
     assert!(!root.join(".provision-synced.json").exists());
     let text = std::fs::read_to_string(root.join(".provision-failure.json"))
         .expect("failure summary must be persisted");
@@ -1282,6 +1264,7 @@ profiles:
   anideck:
     media_server: anideck
     anime: true
+    image: ghcr.io/ravileal/anideck-api:latest
   plex:
     media_server: plex
     anime: false

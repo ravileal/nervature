@@ -1173,7 +1173,6 @@ async fn attempt_stage(
                                                         socket_path.clone(),
                                                     ),
                                                 )),
-                                                cloner: None,
                                                 argv_runner: None,
                                                 teardown,
                                                 sibling_runner: Some(std::sync::Arc::new(
