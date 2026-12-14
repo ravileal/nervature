@@ -423,7 +423,7 @@ fn sim_ctx(
         profile: plan.profile.clone(),
         env,
         published_ports: BTreeSet::new(),
-        media_net_subnet: Some(CidrV4::parse("172.28.1.0/24").unwrap()),
+        media_net_subnet: Some(CidrV4::parse("172.19.0.0/16").unwrap()),
         stack_inspector: inspector,
         argv_runner: Some(Arc::new(SimArgvRunner::succeeding())),
         teardown,
@@ -656,9 +656,9 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     assert!(!values.contains_key("ANIME_REPO"));
     assert_eq!(values["ANIME_DATA"], "custom-anime-data");
     assert!(root.join("custom-anime-data").is_dir());
-    assert_eq!(values["MEDIA_NET_SUBNET"], "172.28.1.0/24");
+    assert_eq!(values["MEDIA_NET_SUBNET"], "172.19.0.0/16");
     assert!(
-        values["WHITELIST"].starts_with("127.0.0.1,::1,172.28.*"),
+        values["WHITELIST"].starts_with("127.0.0.1,::1,172.19.*"),
         "allocated subnet prefix must replace the generic 172.*: {}",
         values["WHITELIST"]
     );
@@ -700,7 +700,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         for request in recorded.iter() {
             assert_eq!(
                 request.env.get("MEDIA_NET_SUBNET").map(String::as_str),
-                Some("172.28.1.0/24"),
+                Some("172.19.0.0/16"),
                 "compose requests must carry the allocated subnet"
             );
         }

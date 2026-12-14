@@ -1025,12 +1025,12 @@ fn whitelist_derivation_from_route_table() {
 fn whitelist_with_allocated_subnet_replaces_generic_172() {
     let with_default = "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\n";
     let lan = Some("192.168.1.10".parse().unwrap());
-    let subnet = CidrV4::parse("172.28.5.0/24").unwrap();
+    let subnet = CidrV4::parse("172.20.0.0/16").unwrap();
     let whitelist = derive_whitelist_for_subnet(with_default, lan, Some(&subnet));
-    // Positive: loopback + allocated subnet prefix + physical LAN /24 prefix.
+    // Positive: loopback + allocated /16 prefix + physical LAN /24 prefix.
     assert_eq!(
         whitelist,
-        "127.0.0.1,::1,172.28.*,192.168.1.*"
+        "127.0.0.1,::1,172.20.*,192.168.1.*"
     );
     // Negative: the generic 172.* is gone and the LAN is never widened to
     // a broad 192.168.*.
@@ -1042,7 +1042,7 @@ fn whitelist_with_allocated_subnet_replaces_generic_172() {
     // Without a proven LAN the allocated prefix still stands alone.
     assert_eq!(
         derive_whitelist_for_subnet(with_default, None, Some(&subnet)),
-        "127.0.0.1,::1,172.28.*"
+        "127.0.0.1,::1,172.20.*"
     );
     // Without an allocated subnet the legacy fallback stays untouched.
     assert_eq!(
@@ -1060,14 +1060,14 @@ fn provision_with_allocated_subnet_exports_it_and_derives_whitelist() {
         fake.clone() as Arc<dyn ComposeTransport>,
         None,
     );
-    let subnet = CidrV4::parse("172.28.9.0/24").unwrap();
+    let subnet = CidrV4::parse("172.21.0.0/16").unwrap();
     ctx.media_net_subnet = Some(subnet);
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
     let values = read_run_env(&root.path().join(".env")).unwrap();
-    assert_eq!(values["MEDIA_NET_SUBNET"], "172.28.9.0/24");
+    assert_eq!(values["MEDIA_NET_SUBNET"], "172.21.0.0/16");
     assert!(
-        values["WHITELIST"].starts_with("127.0.0.1,::1,172.28.*"),
+        values["WHITELIST"].starts_with("127.0.0.1,::1,172.21.*"),
         "allocated subnet prefix must lead the whitelist: {}",
         values["WHITELIST"]
     );
@@ -1085,7 +1085,7 @@ fn provision_with_allocated_subnet_exports_it_and_derives_whitelist() {
     for request in recorded.iter() {
         assert_eq!(
             request.env.get("MEDIA_NET_SUBNET").map(String::as_str),
-            Some("172.28.9.0/24")
+            Some("172.21.0.0/16")
         );
     }
 }
@@ -2565,13 +2565,14 @@ fn network_subnet_application_allocates_free_slash_24_from_fake_list() {
         None,
     );
     let source = FakeNetworkSubnets(vec![
-        CidrV4::parse("172.28.0.0/24").unwrap(),
+        CidrV4::parse("172.16.0.0/16").unwrap(),
+        CidrV4::parse("172.17.5.0/24").unwrap(),
         CidrV4::parse("192.168.48.0/20").unwrap(),
     ]);
     apply_media_net_subnet(&mut ctx, &source).unwrap();
     assert_eq!(
         ctx.media_net_subnet.map(|net| net.to_string()),
-        Some("172.28.1.0/24".to_string())
+        Some("172.18.0.0/16".to_string())
     );
 }
 
