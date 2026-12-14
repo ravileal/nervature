@@ -313,9 +313,28 @@ impl StackInspector for SimInspector {
 }
 
 fn setup_source(parent: &Path) -> (PathBuf, PathBuf, SeamPlan, u16, u16) {
+    setup_source_with(parent, MANIFEST_YAML, &[], None, None)
+}
+
+/// Build the source tree from an explicit manifest and seed the extra
+/// files it names (nginx bases). Same fixtures as the canonical manifest.
+fn setup_source_with(
+    parent: &Path,
+    manifest: &str,
+    extra_files: &[(&str, &str)],
+    product: Option<&str>,
+    claim: Option<&str>,
+) -> (PathBuf, PathBuf, SeamPlan, u16, u16) {
     let source = parent.join("source");
     std::fs::create_dir_all(&source).unwrap();
-    std::fs::write(source.join("provision.yaml"), MANIFEST_YAML).unwrap();
+    std::fs::write(source.join("provision.yaml"), manifest).unwrap();
+    for (rel, content) in extra_files {
+        let path = source.join(rel);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+    }
     // Media-stack inputs the pre-up artifacts render from (copied into
     // the run workspace by prepare, like the real clone would carry).
     std::fs::create_dir_all(source.join("transmission")).unwrap();
@@ -340,7 +359,13 @@ fn setup_source(parent: &Path) -> (PathBuf, PathBuf, SeamPlan, u16, u16) {
         media_dir.to_string_lossy().into_owned(),
     );
     inputs.insert("LAN_DOMAIN".to_string(), String::new());
-    let spec = ProvisionSpec::parse(MANIFEST_YAML).unwrap();
+    if let Some(product) = product {
+        inputs.insert("product".to_string(), product.to_string());
+    }
+    if let Some(claim) = claim {
+        inputs.insert("plex_claim".to_string(), claim.to_string());
+    }
+    let spec = ProvisionSpec::parse(manifest).unwrap();
     let _ = &spec;
     let plan = load_seam_plan(&source, None, RUN_ID, &inputs).unwrap();
 
@@ -389,6 +414,7 @@ fn sim_ctx(
         alt_port,
         sections: Vec::new(),
         compose_files: Vec::new(),
+        profile: plan.profile.clone(),
         env,
         published_ports: BTreeSet::new(),
         stack_inspector: inspector,
@@ -1222,4 +1248,314 @@ fn simulated_headless_render_failure_aborts_before_up_with_summary() {
         .expect("headless failure must persist a summary");
     assert!(text.contains("headless"), "summary must name the step: {text}");
     assert!(text.contains("provision_stack"), "summary action: {text}");
+}
+
+// ---------------------------------------------------------------------------
+// Per-profile simulation (plex / jellyfin run from manifest data only)
+// ---------------------------------------------------------------------------
+
+/// Same canonical shape, with the per-profile execution triple declared
+/// for plex and jellyfin; AniDeck keeps its fields absent to exercise the
+/// engine's historical fallback.
+const PROFILE_MANIFEST_YAML: &str = r#"schema: provision/v1
+inputs:
+  media_dir:
+    type: text
+    required: true
+    default: $cwd
+  product:
+    type: select
+    required: true
+    default: anideck
+    options: [anideck, plex, jellyfin]
+  lan_domain:
+    type: text
+    required: false
+  plex_claim:
+    type: secret
+    required: false
+    when: product=plex
+profiles:
+  anideck:
+    media_server: anideck
+    anime: true
+  plex:
+    media_server: plex
+    anime: false
+    requires_secret: plex_claim
+    # setup.sh flavor plex: COMPOSE_F="-f docker-compose.yml" mais o
+    # overlay do hub (HUB=1); nenhum overlay de media server.
+    compose_files:
+      - docker-compose.yml
+      - docker-compose.hub.yml
+    stack_flavor: plex
+    nginx_base: nginx/nginx.plex.conf
+  jellyfin:
+    media_server: jellyfin
+    anime: false
+    # setup.sh flavor jellyfin: o base REPLACE o default
+    # (COMPOSE_F="-f docker-compose.jellyfin.yml"), nunca soma com ele;
+    # docker-compose.hub.yml entra como no plex.
+    compose_files:
+      - docker-compose.jellyfin.yml
+      - docker-compose.hub.yml
+    stack_flavor: jellyfin
+    nginx_base: nginx/nginx.conf.jellyfin
+execution:
+  isolation: per-run
+  project_name: media-stack-{run_id}
+  ports:
+    http:
+      preferred: 80
+      fallback: next-free
+    alt:
+      preferred: 32560
+      fallback: next-free
+  teardown:
+    enabled: true
+    scope: per-run
+environments:
+  local:
+    stack_dir: null
+    project_name: null
+  anime2:
+    stack_dir: /opt/stacks/anime2
+    project_name: anime2
+stages:
+  - name: provision
+    action: provision_stack
+    timeout_ms: 1800000
+  - name: sync-stack
+    action: sync_stack
+    timeout_ms: 900000
+  - name: verify
+    action: verify_stack
+    timeout_ms: 300000
+"#;
+
+const PLEX_CLAIM: &str = "claim-plex-profile-secret";
+
+struct ProfileRun {
+    root: PathBuf,
+    plan: SeamPlan,
+    requests: Vec<ComposeRequest>,
+    argv: Vec<(String, Vec<String>, PathBuf)>,
+    status: Result<nervature::provision_engine::ActionOutcome, String>,
+}
+
+/// One provision of a non-anideck profile from the manifest alone: seam
+/// plan resolution (product + declared profile), workspace prepare, fake
+/// compose, fake argv runner. No Docker, no network, no real clone.
+fn run_profile(parent: &Path, profile: &str) -> ProfileRun {
+    let extra_files: Vec<(&str, &str)> = match profile {
+        "plex" => vec![("nginx/nginx.plex.conf", "plex-base-conf\n")],
+        "jellyfin" => vec![("nginx/nginx.conf.jellyfin", "jellyfin-base-conf\n")],
+        other => panic!("unexpected profile {other}"),
+    };
+    let claim = (profile == "plex").then_some(PLEX_CLAIM);
+    let (source, media_dir, plan, http_port, alt_port) = setup_source_with(
+        parent,
+        PROFILE_MANIFEST_YAML,
+        &extra_files,
+        Some(profile),
+        claim,
+    );
+    let base = parent.join("base");
+    let workspace = RunWorkspace::prepare(&source, &base, RUN_ID, &plan.project_name).unwrap();
+    let root = workspace.host_root.clone();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport: Arc<dyn ComposeTransport> = Arc::new(SimTransport {
+        requests: Arc::clone(&requests),
+        fail_on_up: false,
+        marker_path: None,
+        marker_seen_at_call: Arc::new(Mutex::new(Vec::new())),
+        up_snapshots: Arc::new(Mutex::new(Vec::new())),
+    });
+    let argv = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = sim_ctx(
+        workspace, transport, None, &plan, &media_dir, http_port, alt_port, None, None,
+    );
+    ctx.argv_runner = Some(Arc::new(SimArgvRunner {
+        calls: Arc::clone(&argv),
+        fail_render: false,
+        fail_headless: false,
+    }));
+    if let Some(claim) = claim {
+        // The seam exposes declared inputs as EVENT_HUB_INPUT_* (stage_env);
+        // the bare name is covered by the engine unit test.
+        ctx.env
+            .insert("EVENT_HUB_INPUT_PLEX_CLAIM".to_string(), claim.to_string());
+    }
+    let status =
+        execute_builtin(BuiltinAction::ProvisionStack, &ctx).map_err(|err| err.to_string());
+    let requests = requests.lock().unwrap().clone();
+    let argv = argv.lock().unwrap().clone();
+    ProfileRun {
+        root,
+        plan,
+        requests,
+        argv,
+        status,
+    }
+}
+
+fn assert_no_checkout(root: &Path) {
+    assert!(
+        !root.join("anideck").exists(),
+        "the anideck checkout must not exist for a non-anime profile"
+    );
+    assert!(
+        !root.join("anideck.cloning").exists(),
+        "no clone staging may be left behind"
+    );
+}
+
+fn events_render_args(argv: &[(String, Vec<String>, PathBuf)]) -> Vec<String> {
+    argv
+        .iter()
+        .find(|(_, args, _)| args.iter().any(|arg| arg.contains("events-render.py")))
+        .map(|(_, args, _)| args.clone())
+        .expect("events render must run through the argv runner")
+}
+
+#[test]
+fn simulated_plex_profile_runs_from_manifest_data_without_checkout() {
+    let parent = tempfile::tempdir().unwrap();
+    let ProfileRun {
+        root,
+        plan,
+        requests,
+        argv,
+        status,
+    } = run_profile(parent.path(), "plex");
+    let outcome = status.expect("plex provision must succeed");
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(plan.product, nervature::provision_spec::Product::Plex);
+    assert_no_checkout(&root);
+
+    // Events: manifest flavor, no anime block, no headless nginx render.
+    let render = events_render_args(&argv);
+    let stack_index = render.iter().position(|arg| arg == "--stack").unwrap();
+    assert_eq!(render[stack_index + 1], "plex");
+    assert!(!render.iter().any(|arg| arg == "--anime"));
+    assert!(!render.iter().any(|arg| arg == "--without"));
+    assert!(
+        !argv.iter().any(|(_, args, _)| args
+            .iter()
+            .any(|arg| arg.contains("headless-render-conf.py"))),
+        "plex must not run the headless nginx render"
+    );
+
+    // Exact fileset at every compose call: declared base, vpn overlays
+    // (the default VPN is gluetun), nginx-conf last.
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(
+            request.files,
+            [
+                PathBuf::from("docker-compose.yml"),
+                PathBuf::from("docker-compose.hub.yml"),
+                PathBuf::from("docker-compose.vpn-gluetun.yml"),
+                PathBuf::from("docker-compose.vpn-netns.yml"),
+                PathBuf::from("docker-compose.nginx-conf.yml"),
+            ]
+        );
+    }
+
+    // The claim lands in the run .env only.
+    let values = read_run_env(&root.join(".env")).unwrap();
+    assert_eq!(values["PLEX_TOKEN"], PLEX_CLAIM);
+    assert!(!values.contains_key("ANIME"));
+    assert!(!values.contains_key("ANIME_DATA"));
+    for request in &requests {
+        assert!(
+            !request.env.contains_key("PLEX_TOKEN"),
+            "the claim must not travel in the compose process env"
+        );
+        assert!(!request.env.values().any(|value| value.contains(PLEX_CLAIM)));
+        assert!(!request.args.iter().any(|arg| arg.contains(PLEX_CLAIM)));
+    }
+    assert!(!outcome.output.contains(PLEX_CLAIM));
+    // Scan every generated file: only the run .env may carry the claim.
+    let mut carriers: Vec<PathBuf> = Vec::new();
+    fn walk(dir: &Path, carriers: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(&path, carriers);
+            } else if entry.file_type().unwrap().is_file()
+                && std::fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .contains(PLEX_CLAIM)
+            {
+                carriers.push(path);
+            }
+        }
+    }
+    walk(&root, &mut carriers);
+    assert_eq!(carriers, [root.join(".env")]);
+
+    // nginx conf: the manifest base, no headless derivative.
+    assert_eq!(
+        std::fs::read_to_string(root.join("nginx/nginx.generated.conf")).unwrap(),
+        "plex-base-conf\n"
+    );
+    assert!(!root.join("nginx/nginx.headless.conf").exists());
+    assert!(!root.join(".provision-failure.json").exists());
+}
+
+#[test]
+fn simulated_jellyfin_profile_runs_from_manifest_data_without_checkout() {
+    let parent = tempfile::tempdir().unwrap();
+    let ProfileRun {
+        root,
+        plan,
+        requests,
+        argv,
+        status,
+    } = run_profile(parent.path(), "jellyfin");
+    let outcome = status.expect("jellyfin provision must succeed");
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(plan.product, nervature::provision_spec::Product::Jellyfin);
+    assert_no_checkout(&root);
+
+    let render = events_render_args(&argv);
+    let stack_index = render.iter().position(|arg| arg == "--stack").unwrap();
+    assert_eq!(render[stack_index + 1], "jellyfin");
+    assert!(!render.iter().any(|arg| arg == "--anime"));
+
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].files,
+        [
+            PathBuf::from("docker-compose.jellyfin.yml"),
+            PathBuf::from("docker-compose.hub.yml"),
+            PathBuf::from("docker-compose.vpn-gluetun.yml"),
+            PathBuf::from("docker-compose.vpn-netns.yml"),
+            PathBuf::from("docker-compose.nginx-conf.yml"),
+        ],
+        "the jellyfin base replaces the default compose file (setup.sh), it never sums with it"
+    );
+    assert!(
+        !requests[0]
+            .files
+            .contains(&PathBuf::from("docker-compose.yml")),
+        "adding the plex base would start plex and jellyfin together"
+    );
+    assert!(
+        !requests[0]
+            .files
+            .contains(&PathBuf::from("docker-compose.headless.yml")),
+        "jellyfin never carries the headless overlay"
+    );
+
+    let values = read_run_env(&root.join(".env")).unwrap();
+    assert!(!values.contains_key("PLEX_TOKEN"));
+    assert!(!values.contains_key("ANIME"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("nginx/nginx.generated.conf")).unwrap(),
+        "jellyfin-base-conf\n"
+    );
+    assert!(!root.join(".provision-failure.json").exists());
 }

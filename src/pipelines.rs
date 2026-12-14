@@ -1090,6 +1090,10 @@ async fn attempt_stage(
                                 let http_preference = seam_plan.http_preference;
                                 let alt_preference = seam_plan.alt_preference;
                                 let teardown = seam_plan.teardown.clone();
+                                // The selected profile travels as manifest
+                                // data: the engine derives the fileset base,
+                                // the events flavor and the nginx base from it.
+                                let profile = seam_plan.profile.clone();
                                 let transport: std::sync::Arc<
                                     dyn crate::docker_adapter::ComposeTransport,
                                 > = std::sync::Arc::new(
@@ -1152,6 +1156,7 @@ async fn attempt_stage(
                                                 alt_port: 0,
                                                 sections,
                                                 compose_files: Vec::new(),
+                                                profile,
                                                 env: builtin_env,
                                                 published_ports: std::collections::BTreeSet::new(),
                                                 stack_inspector: Some(std::sync::Arc::new(

@@ -1307,3 +1307,11 @@ PES1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-e2e-sim.md
    - [x] Step 2 (done): caminho de falha (`up` falhando → summary + teardown containers_only) verde medido no mesmo arquivo.
    - [x] Step 3 (done): suítes focadas verdes, commit explícito, report em `.superpowers/sdd/provision-e2e-sim/report.md` com contagens medidas (83/0 nas 5 suítes) e limites da simulação vs run real.
    - BAN-LIST: docker real/rede, push/merge/publish/deploy, media-stack (leitura apenas), `/opt/stacks`, imagens `hub-executor:*`, subagents.
+
+# Frente provision-profiles (branch `feat/provision-profiles`, worktree `.worktrees/nervature-provision-profiles`) — perfis plex/jellyfin executáveis, engine agnóstico
+
+PP1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-profiles.md`.
+   - [x] Step 1 (done): parser+gating por perfil a partir do manifesto (`compose_files`/`stack_flavor`/`nginx_base` opcionais, validação de shape, `resolve_profile_execution` com fallback histórico só anideck e recusa nomeada "profile incomplete in manifest") — provado em `tests/provision_spec.rs` (23 passed) e nos testes de efeito negativo do engine.
+   - [x] Step 2 (done): execução plex/jellyfin a partir do manifesto (sem checkout AniDeck, bloco ANIME ausente, `--stack` do perfil, nginx base sem render headless; `PLEX_TOKEN` só no `.env` do run) — provado em `tests/provision_engine.rs` e na simulação `tests/provision_e2e_sim.rs` (plex e jellyfin, fileset exato).
+   - [x] Step 3 (done): cinco suítes focadas verdes medidas (107 passed, 0 failed), commit com paths explícitos e report em `.superpowers/sdd/provision-profiles/report.md` (inclui a decisão sobre `--profile`/`compose_profiles` com evidência do `setup.sh`).
+   - BAN-LIST: push/merge/publish/deploy, media-stack (leitura apenas), `/opt/stacks`, segredo em log/argv, imagens `hub-executor:*`, subagents.
