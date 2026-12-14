@@ -1258,3 +1258,12 @@ PT71. [in progress] Tabela de paridade suite-a-suite + checklist de rollout (Ste
    - [x] First compile (done): `cargo check --tests` capado (CPUQuota=200%, jobs=2) EXIT=0 após corrigir os 7 erros medidos (bollard `ContainerCreateBody`/query-parameters, `summary.ports`, estado por enum, bounds do helper, flatten do timeout); 0 warnings dos módulos novos (20 pré-existentes de outros módulos). Testes não rodados pelo executor — gestor roda em seguida, capado.
    - [x] Test run 1 fix (done): as 3 falhas do `provision_engine` eram defeito de fixture dos testes (sync/verify sem `.env` semeado, preset de `compose_files` no `plan`, contagem pré-`up`); fixtures corrigidas sem enfraquecer asserções. Medido: 4 suítes focadas EXIT=0 — provision_engine 38/0, provision_spec 19/0, docker_adapter 12/0, run_workspace 12/0 (81 no total).
    - BAN-LIST: compilar/testar/docker agora, push/merge/publish/deploy, media-stack (leitura apenas), `/opt/stacks`, imagens `hub-executor:*`, subagents.
+
+# Frente provision-e2e-sim (mesma worktree/branch) — E2E simulado com fakes, sem stack real
+
+PES1. [in progress] Spec `docs/superpowers/specs/2026-12-13-provision-e2e-sim.md`.
+   - [x] Step 1 (done): `tests/provision_e2e_sim.rs` (caminho feliz provision→sync→verify→teardown) verde medido: 2 passed.
+   - [x] Step 2 (done): caminho de falha (`up` falhando → summary + teardown containers_only) verde medido no mesmo arquivo.
+   - [x] Step 3 (done): suítes focadas verdes, commit explícito, report em `.superpowers/sdd/provision-e2e-sim/report.md` com contagens medidas (83/0 nas 5 suítes) e limites da simulação vs run real.
+   - [ ] Step 3 (pending): suítes focadas verdes, commit explícito, report com contagens e limites da simulação.
+   - BAN-LIST: docker real/rede, push/merge/publish/deploy, media-stack (leitura apenas), `/opt/stacks`, imagens `hub-executor:*`, subagents.
