@@ -1400,6 +1400,82 @@ fn ensure_executor_bootstrap_dir(
     }
 }
 
+/// Create one bind dir under the lexical-containment rule plus its
+/// canonical counterpart: for paths lexically inside the run root,
+/// canonicalize the nearest existing ancestor and require it inside the
+/// canonical root *before* creating anything (an intermediate symlink
+/// pointing outside is a named refusal), then re-canonicalize the target
+/// after creation and remove the just-created dir if that check fails
+/// (defense in depth against a swap between check and create; pre-existing
+/// content is never removed). Absolute operator paths outside the root
+/// keep their existing policy and skip this check.
+fn ensure_bind_dir_contained(run_root: &Path, dir: &Path) -> Result<()> {
+    if !dir.starts_with(normalize_lexical(run_root)) {
+        return ensure_dir_0755(dir);
+    }
+    let canonical_root = std::fs::canonicalize(run_root)
+        .with_context(|| format!("canonicalizing run root {}", run_root.display()))?;
+    let mut ancestor = dir.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&ancestor) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !ancestor.pop() {
+                    bail!(
+                        "bind dir {} has no existing ancestor inside the run root {}; refusing to create it",
+                        dir.display(),
+                        run_root.display()
+                    );
+                }
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("inspecting bind dir ancestor {}", ancestor.display())
+                });
+            }
+        }
+    }
+    let canonical_ancestor = std::fs::canonicalize(&ancestor).with_context(|| {
+        format!(
+            "canonicalizing bind dir ancestor {} (cannot prove it stays inside the run root {})",
+            ancestor.display(),
+            run_root.display()
+        )
+    })?;
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        bail!(
+            "bind dir {} escapes the run root {} through existing ancestor {} (canonical {}); refusing to create it",
+            dir.display(),
+            run_root.display(),
+            ancestor.display(),
+            canonical_ancestor.display()
+        );
+    }
+    let created_here = match std::fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => false,
+        Ok(_) => return ensure_dir_0755(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting bind dir {}", dir.display()));
+        }
+    };
+    ensure_dir_0755(dir)?;
+    let canonical_target = std::fs::canonicalize(dir)
+        .with_context(|| format!("canonicalizing created bind dir {}", dir.display()))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        if created_here {
+            let _ = std::fs::remove_dir(dir);
+        }
+        bail!(
+            "bind dir {} escaped the run root {} after creation (canonical {}); refusing to accept it",
+            dir.display(),
+            run_root.display(),
+            canonical_target.display()
+        );
+    }
+    Ok(())
+}
+
 /// Guarantee every bind source of the AniDeck fileset exists with the
 /// right kind before `up`, resolved from the effective values (the
 /// generated `.env` map plus ctx fallbacks), never from a fixed list:
@@ -1437,7 +1513,7 @@ fn ensure_bind_sources(
     }
     push_bind_dir(&mut dirs, run_root, "vpn", "vpn")?;
     for dir in &dirs {
-        ensure_dir_0755(dir)?;
+        ensure_bind_dir_contained(run_root, dir)?;
     }
     for rel in BIND_SOURCE_JSON_FILES {
         ensure_json_file(&run_root.join(rel))?;

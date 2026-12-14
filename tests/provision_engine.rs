@@ -1929,6 +1929,57 @@ fn absolute_custom_anime_data_dir_is_created_before_up() {
 }
 
 #[test]
+#[cfg(unix)]
+fn relative_bind_through_escaping_symlink_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    // The escape target lives in a separate tempdir, truly outside the run root.
+    let outside_root = tempfile::tempdir().unwrap();
+    let outside = outside_root.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.path().join("link-out")).unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("ANIME_DATA".to_string(), "link-out/subdir".to_string());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the run root"),
+        "symlink escape must be refused by name: {err}"
+    );
+    assert!(!outside.join("subdir").exists(), "nothing may be created outside");
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(root.path().join(".provision-failure.json").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn relative_bind_through_internal_symlink_is_accepted() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let real = root.path().join("real-data");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, root.path().join("link-in")).unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("ANIME_DATA".to_string(), "link-in/sub".to_string());
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(real.join("sub").is_dir(), "created through the internal symlink");
+}
+
+#[test]
 fn custom_hub_data_and_bootstrap_are_written_and_prepared() {
     let root = tempfile::tempdir().unwrap();
     seed_checkout(root.path());

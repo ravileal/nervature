@@ -299,3 +299,31 @@ liberada.
 - **Medido:** cinco suítes EXIT=0 — **94 passed / 0 failed**
   (provision_engine 43, provision_spec 19, docker_adapter 12,
   run_workspace 12, provision_e2e_sim 8). `git diff --check` limpo.
+
+## Fix round 5 (re-review)
+
+1. Contenção lexical não basta: symlink intermediário dentro da raiz pode redirecionar `create_dir_all` para fora (`src/provision_engine.rs:1439-1441`). Antes de criar, canonicalizar o ancestral existente mais próximo e conferir contenção no root canônico; divergência = erro nomeado sem criar nada.
+
+## Fix round 5 (executor — medido)
+
+- **Contenção canônica em duas camadas** (`ensure_bind_dir_contained`, aplicada
+  a toda criação de bind-source lexicalmente dentro da raiz na passada —
+  relativos resolvidos e absolutos internos gerados; absolutos de operador
+  fora da raiz e o bootstrap check-only mantêm a política aprovada):
+  antes de criar, canonicaliza a raiz e o ancestral existente mais próximo
+  do alvo e exige `canonical_ancestor.starts_with(canonical_root)` —
+  divergência (incl. symlink intermediário para fora) é erro nomeado sem
+  criar nada; ancestral não canonicalizável (dangling) também recusa.
+  Depois do `create_dir_all`, canonicaliza o alvo final e reconfirma; em
+  escape pós-criação remove apenas o diretório que esta chamada criou
+  (conteúdo pré-existente intocado) e recusa nomeadamente.
+- **Testes:** symlink dentro da raiz apontando para tempdir externo +
+  `ANIME_DATA=link-out/subdir` → erro nomeado “escapes the run root”,
+  summary persistido, zero compose, nada criado fora; symlink interno
+  resolvendo dentro da raiz (`link-in/sub` → `real-data/sub`) aceito e
+  criado através dele. (A primeira versão do teste de escape colocou o
+  alvo *dentro* da raiz e passou — fixture corrigida para tempdir
+  separado, fora da raiz.)
+- **Medido:** cinco suítes EXIT=0 — **96 passed / 0 failed**
+  (provision_engine 45, provision_spec 19, docker_adapter 12,
+  run_workspace 12, provision_e2e_sim 8). `git diff --check` limpo.
