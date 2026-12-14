@@ -471,3 +471,34 @@ docker_adapter --test provision_engine --test provision_e2e_sim`):
 **EXIT=0 — 83 passed, 0 failed** (provision_engine 38,
 provision_spec 19, docker_adapter 12, run_workspace 12,
 provision_e2e_sim 2). Nenhuma mudança de comportamento: só formatação.
+
+## Rollout run real — bloqueio 1 (apply do manifesto)
+
+`nrv pipeline run setup-apply` no hub novo: HTTP 400 `invalid_manifest — missing field 'command' at line 63`. Causa: `StageConfig.command` continua `String` sem `#[serde(default)]` (`src/routes.rs:1265`); stage só com `action` não desserializa, então a validação exactly-one nunca roda. Fix mínimo: `#[serde(default)]` no campo (ausente vira "" e a validação existente rejeita nomeia ambos/nenhum) + teste de desserialização JSON dos três modos.
+
+### Bloqueio 1 — fix medido (executor)
+
+Checagem no código desta worktree: `StageConfig.command` **já** tem
+`#[serde(default)]` desde o commit `77c2884` (whole-branch fix, que
+adicionou o campo `action`) — conferido em `HEAD:src/routes.rs` e no
+histórico (`git log -S`). Ou seja: o binário publicado no hub é anterior
+a esse commit; o fonte atual já desserializa stage só-`action`. O que
+faltava é a prova pinada pela via real (JSON → `EventsConfig` →
+validação), que os testes anteriores não cobriam (construíam o struct
+direto em Rust):
+
+- Novo teste `routes::tests::stage_json_action_only_deserializes_missing_command`:
+  desserializa `EventsConfig` de JSON com stage só-`action` (asserindo
+  `command == ""` e validação ok), só-`command` (ok), ambos (erro
+  nomeado `both 'command' and 'action'`) e nenhum (erro nomeado
+  `neither`). Nenhuma mudança de produção foi necessária além do teste
+  (o default já existia); `db/pipelines.rs`/`api.rs` intocados — a
+  compilação não exigiu.
+- Medido: `cargo test --lib -- routes pipelines` → **EXIT=0, 41 passed /
+  0 failed**; cinco suítes do engine → **EXIT=0, 83 passed / 0 failed**
+  (38/19/12/12/2). `git diff --check` limpo.
+- **Ação para o gestor:** republicar o hub a partir do HEAD atual
+  (≥ `77c2884`, com este commit de regressão) — o binário anterior ao
+  whole-branch fix é o que rejeitou o manifesto com HTTP 400. Nenhum
+  outro bloqueio de desserialização é conhecido nesta via
+  (`RepoConfigFile → PipelineConfig → StageConfig`, mesmo tipo).

@@ -2076,6 +2076,52 @@ mod tests {
     }
 
     #[test]
+    fn stage_json_action_only_deserializes_missing_command() {
+        // Regression (rollout bloqueio 1): a stage declaring only `action`
+        // (as in the media-stack nerv.json) must deserialize — `command`
+        // defaults to "" — and the exactly-one validation decides.
+        fn config_with_stage_json(stage: serde_json::Value) -> EventsConfig {
+            let mut value: serde_json::Value =
+                serde_json::from_str(EXEMPLO_TOPICOS).expect("base config");
+            value
+                .as_object_mut()
+                .expect("base config object")
+                .insert(
+                    "pipelines".to_string(),
+                    serde_json::json!([{
+                        "slug": "setup-apply",
+                        "name": "Setup",
+                        "stages": [stage],
+                    }]),
+                );
+            serde_json::from_value(value).expect("config with staged pipeline must deserialize")
+        }
+
+        let only_action = config_with_stage_json(serde_json::json!({
+            "name": "provision", "action": "provision_stack"
+        }));
+        let stage = &only_action.pipelines[0].stages[0];
+        assert_eq!(stage.command, "");
+        assert_eq!(stage.action.as_deref(), Some("provision_stack"));
+        assert!(only_action.validate().is_ok(), "{:?}", only_action.validate().err());
+
+        let only_command = config_with_stage_json(serde_json::json!({
+            "name": "legacy", "command": "pipeline-provision-stack"
+        }));
+        assert!(only_command.validate().is_ok(), "{:?}", only_command.validate().err());
+
+        let both = config_with_stage_json(serde_json::json!({
+            "name": "both", "command": "true", "action": "provision_stack"
+        }));
+        let err = both.validate().expect_err("both must be refused");
+        assert!(err.contains("both `command` and `action`"), "mensagem: {err}");
+
+        let neither = config_with_stage_json(serde_json::json!({"name": "none"}));
+        let err = neither.validate().expect_err("neither must be refused");
+        assert!(err.contains("neither `command` nor `action`"), "mensagem: {err}");
+    }
+
+    #[test]
     fn validar_recusa_topic_citado_in_the_routes_e_missing() {
         let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.topics.remove("file.renamed");
