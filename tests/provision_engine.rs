@@ -3117,3 +3117,181 @@ fn production_sync_names_the_health_deadline_and_rolls_back() {
     assert!(!stack.path().join("executor/scripts/run.sh").exists());
     assert!(!root.path().join(".provision-synced.json").exists());
 }
+
+#[test]
+fn production_sync_refuses_a_hub_compose_symlink_that_escapes() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let outside = outer.path().join("outside-compose.yml");
+    write_fixture_file(&outside, "OUTSIDE-COMPOSE\n");
+    std::fs::remove_file(root.path().join("docker-compose.hub.yml")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.path().join("docker-compose.hub.yml")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the source root") && err.contains("docker-compose.hub.yml"),
+        "the hub compose symlink must be refused by name: {err}"
+    );
+    // Before any read/write: destination untouched, no backup, no seams.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!root.path().join("backup").exists());
+    assert!(!root.path().join(".provision-sync-backup.json").exists());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn production_sync_preserves_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    // The destination .env is restricted: the promotion must keep 0600
+    // instead of the umask default.
+    std::fs::set_permissions(stack.path().join(".env"), std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    // A new destination inherits the source permissions (0640).
+    std::fs::remove_file(stack.path().join("nginx/nginx.generated.conf")).unwrap();
+    std::fs::set_permissions(
+        root.path().join("nginx/nginx.generated.conf"),
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode(&stack.path().join(".env")),
+        0o600,
+        "the restricted destination .env must keep its mode"
+    );
+    assert_eq!(
+        mode(&stack.path().join("nginx/nginx.generated.conf")),
+        0o640,
+        "a new destination inherits the source mode"
+    );
+    // Negative: nothing leaked to the umask default (no world/group bits).
+    assert_eq!(mode(&stack.path().join(".env")) & 0o077, 0);
+}
+
+#[test]
+fn production_sync_rolls_back_when_a_later_source_read_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    // run.sh is collected after nested/lib.sh; make its read fail.
+    let unreadable = root.path().join("executor/scripts/run.sh");
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(
+        std::fs::read(&unreadable).is_err(),
+        "precondition: the file must be unreadable for this user"
+    );
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("run.sh") && err.contains("sync aborted at"),
+        "error must name the failed source: {err}"
+    );
+    // The first write (created nested/lib.sh) is rolled back; nothing from
+    // this sync remains and the old destination is intact.
+    assert!(!stack.path().join("executor/scripts/nested/lib.sh").exists());
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn production_sync_rolls_back_when_the_marker_write_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    // A directory at the marker path makes the final write fail.
+    std::fs::create_dir(root.path().join(".provision-synced.json")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("sync marker") && err.contains("rollback restored"),
+        "marker failure must name itself and the rollback: {err}"
+    );
+    // Everything after the writes is undone: replaced restored, created
+    // removed; build and restart did run before the marker.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert_eq!(harness.build_calls.lock().unwrap().len(), 1);
+    assert_eq!(harness.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn production_sync_refuses_a_destination_dir_symlink_that_escapes() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    // Replace the destination nginx dir with a symlink to an outside dir.
+    std::fs::remove_dir_all(stack.path().join("nginx")).unwrap();
+    std::os::unix::fs::symlink(outer.path(), stack.path().join("nginx")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the stack dir"),
+        "a destination dir symlink must be refused by name: {err}"
+    );
+    // Nothing was written through the symlink, and the writes applied
+    // before it (.env included) were rolled back.
+    assert!(!outer.path().join("nginx.generated.conf").exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+}
+
+#[test]
+fn production_sync_aborts_on_drift_named_by_file() {
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    // events.json is an alias of .env: .env is promoted first, so the
+    // recheck of events.json sees a different hash than the snapshot.
+    std::fs::remove_file(stack.path().join("events.json")).unwrap();
+    std::os::unix::fs::symlink(".env", stack.path().join("events.json")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("drift detected for events.json"),
+        "drift must abort naming the file: {err}"
+    );
+    // The drifted target was not overwritten and the earlier writes were
+    // rolled back.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+}

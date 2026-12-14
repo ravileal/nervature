@@ -122,3 +122,61 @@ preservados (testes antigos e a simulação E2E continuam verdes).
 - `tests/provision_engine.rs`, `tests/docker_adapter.rs`,
   `tests/provision_e2e_sim.rs` (campo novo do ctx), `TODO.md` (PPS1) e o
   spec `docs/superpowers/specs/2026-12-13-provision-prod-sync.md`.
+
+## Fix round 1 (review)
+
+1. FAIL cópia segura: `docker-compose.hub.yml` só passa por `is_file()` e é lido seguindo symlink externo (`src/provision_engine.rs:1334-1342,1398-1401`) — exigir fonte canônica contida na raiz do run, igual ao `executor/scripts`.
+2. PARTIAL permissões: `write_atomic` não preserva o modo do destino/fonte — `.env` restrito pode ficar legível pela umask. Preservar permissões da fonte (e do destino quando existir) no tmp antes do rename.
+3. FAIL rollback: erro de leitura de fonte/destino após escritas e falha ao gravar o marcador retornam sem restaurar. Qualquer erro após a primeira escrita ou criação de backup dispara rollback nomeado preservando o erro primário.
+4. BLOQUEANTE p/ sync real: symlink pré-existente no destino pode redirecionar escrita para fora do stack — conter pais canonicalizados dentro do stack_dir por arquivo; snapshot de drift dos alvos no início (sha256) com rechecagem antes de cada escrita e aborto nomeado em divergência.
+5. Higiene: linhas cruzadas no report da frente anterior ficam só registradas aqui, sem nova edição fora dos owners.
+
+## Fix round 1 (executor)
+
+Medido: cinco suítes focadas, um comando, EXIT=0 — **122 passed, 0
+failed** (`provision_engine` 64, `provision_spec` 23,
+`provision_e2e_sim` 10, `run_workspace` 12, `docker_adapter` 13).
+`git diff --check` limpo. Baseline 116 → delta +6 (todos no engine).
+
+1. **Fonte do hub compose contida:** `plan_production_sync` canonicaliza a
+   raiz do run e o `docker-compose.hub.yml` antes de qualquer leitura
+   (`canonical_source_inside`) e recusa symlink que escape com erro nomeado
+   (`escapes the source root ... docker-compose.hub.yml`), a mesma regra de
+   `executor/scripts`. Teste:
+   `production_sync_refuses_a_hub_compose_symlink_that_escapes` (destino
+   intacto, sem backup/manifesto/build/restart, arquivo de fora intacto).
+2. **Permissões preservadas:** `write_atomic` recebe as permissões e as
+   aplica ao temporário **antes** do rename; arquivo de destino existente
+   mantém o próprio modo, destino novo herda o da fonte. O rollback também
+   reaplica o modo registrado em `SyncWrite.permissions_before`. Teste:
+   `production_sync_preserves_file_permissions` (`.env` 0600 preservado,
+   arquivo novo com 0640 da fonte, zero bits de grupo/mundo).
+3. **Rollback em todo erro pós-escrita:** a promoção foi quebrada em
+   `write_sync_file` (uma unidade por arquivo, dona do rollback list) e o
+   laço de `apply_production_sync` converte qualquer erro em rollback
+   nomeado com o erro primário na mensagem (`sync aborted at <rel>`);
+   falha ao gravar o manifesto e falha ao gravar o marcador também
+   disparam rollback. A leitura da fonte e do destino acontece **antes**
+   daquele arquivo, então erro de leitura no meio restaura os anteriores.
+   Testes: `production_sync_rolls_back_when_a_later_source_read_fails`
+   (primeiro criado removido, destino antigo intacto) e
+   `production_sync_rolls_back_when_the_marker_write_fails` (build e
+   restart rodaram, promoção toda desfeita).
+4. **Symlink no destino + drift:** antes de escrever cada arquivo,
+   `ensure_destination_contained` canonicaliza o ancestral existente mais
+   próximo do pai e exige contenção no `stack_dir` canônico; no início do
+   sync `snapshot_destinations` guarda o sha256 de cada alvo (ou ausência)
+   e cada escrita recheca imediatamente antes de sobrescrever — divergência
+   aborta nomeando o arquivo e disparando rollback. Testes:
+   `production_sync_refuses_a_destination_dir_symlink_that_escapes` (nada
+   escrito no diretório de fora, `.env` restaurado) e
+   `production_sync_aborts_on_drift_named_by_file` (drift determinístico:
+   `events.json` é alias de `.env`, que é promovido antes; o erro nomeia
+   `drift detected for events.json` e não sobrescreve).
+5. **Higiene:** as linhas cruzadas do report da frente anterior
+   (`provision-profiles`) ficam apenas registradas aqui, sem nova edição
+   fora dos owner paths desta frente.
+
+Sem mudança de contrato do manifesto; nenhum campo novo. Continua fora
+desta rodada: daemon/compose/build reais, sync em `/opt/stacks/anime2` e
+snapshot de drift de containers (só arquivos).
