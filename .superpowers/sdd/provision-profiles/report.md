@@ -189,3 +189,30 @@ failed** (`provision_engine` 54, `provision_spec` 23,
    caller (usado como veio, sem overlay anexado). Em cada cenário o teste
    assere `plan.compose_files ==` o fileset do `config` do verify **e** do
    `down` do teardown, além da lista esperada por cenário.
+
+## Fix round 3 (re-review)
+
+1. Teste do resolvedor único (`tests/provision_engine.rs:811-818`) confirma duas chamadas e filesets iguais ao plano, mas não que são `config` e `down`; cenário Plex (`:748-750,801`) só exige lista não vazia. Assertar argumentos exatos das chamadas e a lista explícita esperada do manifesto Plex.
+
+## Fix round 3 (executor)
+
+Medido: cinco suítes focadas, um comando, EXIT=0 — **111 passed, 0
+failed** (`provision_engine` 54, `provision_spec` 23,
+`provision_e2e_sim` 10, `run_workspace` 12, `docker_adapter` 12).
+`git diff --check` limpo. Só teste mudou: nenhuma divergência de
+comportamento apareceu.
+
+1. **Argv exato:** `plan_verify_and_teardown_share_one_fileset_resolver`
+   agora assere o argv capturado por índice —
+   `[config, --quiet]` e depois `[down, --remove-orphans]` — antes de
+   comparar o fileset de cada chamada, então a prova não aceita duas
+   chamadas quaisquer.
+2. **Lista explícita por cenário:** o cenário Plex compara
+   `plan.compose_files` com a lista literal esperada
+   `[docker-compose.yml, docker-compose.hub.yml,
+   docker-compose.vpn-gluetun.yml, docker-compose.vpn-netns.yml,
+   docker-compose.nginx-conf.yml]` (base declarada + overlays vpn do
+   default gluetun + nginx-conf por último), na ordem; o legado AniDeck
+   compara com `anideck_compose_files(true)` (histórico completo) e o
+   override com a lista do caller exatamente como veio, sem overlay. A
+   asserção `!is_empty()` foi removida por ser redundante.

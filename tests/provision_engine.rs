@@ -745,24 +745,45 @@ fn plan_verify_and_teardown_share_one_fileset_resolver() {
         anime: true,
         ..Profile::default()
     };
-    let scenarios: Vec<(&str, Profile, Option<&str>, Vec<PathBuf>)> = vec![
-        // Declared list: the plex manifest triple.
-        ("manifest list", plex_profile(), Some("plex"), Vec::new()),
-        // Legacy AniDeck: no compose_files, the historical fallback applies.
-        ("legacy anideck", anideck_legacy.clone(), None, Vec::new()),
+    let compose = |names: &[&str]| -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    };
+    // (label, profile, product, caller override, expected fileset)
+    let scenarios: Vec<(&str, Profile, Option<&str>, Vec<PathBuf>, Vec<PathBuf>)> = vec![
+        // Declared plex list the manifest carries, plus the engine's
+        // overlays: vpn (default gluetun) and nginx-conf last.
+        (
+            "manifest list",
+            plex_profile(),
+            Some("plex"),
+            Vec::new(),
+            compose(&[
+                "docker-compose.yml",
+                "docker-compose.hub.yml",
+                "docker-compose.vpn-gluetun.yml",
+                "docker-compose.vpn-netns.yml",
+                "docker-compose.nginx-conf.yml",
+            ]),
+        ),
+        // Legacy AniDeck: no compose_files, the full historical fallback.
+        (
+            "legacy anideck",
+            anideck_legacy.clone(),
+            None,
+            Vec::new(),
+            nervature::provision_engine::anideck_compose_files(true),
+        ),
         // Explicit caller override: taken as given, no overlay appended.
         (
             "explicit override",
             anideck_legacy,
             None,
-            vec![
-                PathBuf::from("docker-compose.yml"),
-                PathBuf::from("docker-compose.custom.yml"),
-            ],
+            compose(&["docker-compose.yml", "docker-compose.custom.yml"]),
+            compose(&["docker-compose.yml", "docker-compose.custom.yml"]),
         ),
     ];
 
-    for (label, profile, product, override_files) in scenarios {
+    for (label, profile, product, override_files, expected) in scenarios {
         let root = tempfile::tempdir().unwrap();
         // verify reads project/ports from the generated .env.
         let mut values = BTreeMap::new();
@@ -798,7 +819,10 @@ fn plan_verify_and_teardown_share_one_fileset_resolver() {
         )
         .unwrap()
         .compose_files;
-        assert!(!planned.is_empty(), "{label}: plan fileset is empty");
+        assert_eq!(
+            planned, expected,
+            "{label}: the plan must carry the expected fileset, in order"
+        );
 
         let (fake, requests) = capturing_fake();
         let outcome = execute_builtin(
@@ -808,25 +832,20 @@ fn plan_verify_and_teardown_share_one_fileset_resolver() {
         .unwrap();
         assert_eq!(outcome.code, Some(0));
         let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 2, "{label}: verify config + teardown down");
-        for request in recorded.iter() {
+        let captured_args: Vec<Vec<String>> =
+            recorded.iter().map(|request| request.args.clone()).collect();
+        assert_eq!(
+            captured_args,
+            [
+                vec!["config".to_string(), "--quiet".to_string()],
+                vec!["down".to_string(), "--remove-orphans".to_string()],
+            ],
+            "{label}: verify config then teardown down, exact argv"
+        );
+        for (request, expected_argv) in recorded.iter().zip(["config", "down"]) {
             assert_eq!(
-                request.files, planned,
-                "{label}: {:?} must use the exact plan fileset",
-                request.args
-            );
-        }
-
-        if !override_files.is_empty() {
-            assert_eq!(
-                planned, override_files,
-                "{label}: the override is the whole fileset, as given"
-            );
-        } else if label == "legacy anideck" {
-            assert_eq!(
-                planned,
-                nervature::provision_engine::anideck_compose_files(true),
-                "{label}: the historical fallback is the full base+overlays list"
+                request.files, expected,
+                "{label}: {expected_argv} must use the expected fileset"
             );
         }
     }
