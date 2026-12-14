@@ -1120,6 +1120,15 @@ async fn attempt_stage(
                                     builtin_env
                                         .insert("LAN_DOMAIN".to_string(), lan_domain.clone());
                                 }
+                                // Production sync destination: the selected
+                                // environment's own stack_dir, resolved by the
+                                // manifest (never a hardcoded default).
+                                if let Some(stack_dir) = &seam_plan.environment_stack_dir {
+                                    builtin_env.insert(
+                                        "ENVIRONMENT_STACK_DIR".to_string(),
+                                        stack_dir.to_string_lossy().into_owned(),
+                                    );
+                                }
                                 let sections =
                                     crate::provision_engine::default_sections(action);
                                 // The stage timeout wraps the whole blocking unit (workspace
@@ -1167,6 +1176,17 @@ async fn attempt_stage(
                                                 cloner: None,
                                                 argv_runner: None,
                                                 teardown,
+                                                sibling_runner: Some(std::sync::Arc::new(
+                                                    crate::docker_adapter::DockerSiblingCommandRunner::new(
+                                                        socket_path.clone(),
+                                                    ),
+                                                )),
+                                                service_health: Some(std::sync::Arc::new(
+                                                    crate::docker_adapter::DockerServiceHealthProbe::new(
+                                                        socket_path.clone(),
+                                                    ),
+                                                )),
+                                                before_rename: None,
                                             };
                                         // Fail closed: without the daemon's published-port
                                         // view no port is allocated and no compose runs.

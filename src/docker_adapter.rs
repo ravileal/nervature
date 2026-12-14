@@ -411,6 +411,186 @@ pub fn build_sibling_config(req: &ComposeRequest, socket: &Path) -> Result<Conta
     })
 }
 
+/// One typed argv execution inside the CLI sibling (`docker:27-cli`):
+/// identity bind of `workdir` plus the Docker socket, never a shell
+/// string. The engine uses it for `docker build` (property: argv exact).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CommandRequest {
+    pub workdir: PathBuf,
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for CommandRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommandRequest")
+            .field("workdir", &self.workdir)
+            .field("argv", &self.argv)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Seam for one typed command in the Docker CLI sibling.
+pub trait SiblingCommandRunner: Send + Sync {
+    fn run(&self, request: &CommandRequest) -> Result<ComposeOutput>;
+}
+
+/// Pure sibling config for a command: same identity bind and socket mount
+/// as compose, argv passed verbatim as the container command.
+pub fn build_command_sibling_config(
+    req: &CommandRequest,
+    socket: &Path,
+) -> Result<ContainerCreateBody> {
+    if !req.workdir.is_absolute() {
+        bail!(
+            "command workdir {} must be an absolute host path",
+            req.workdir.display()
+        );
+    }
+    if req.argv.is_empty() {
+        bail!("sibling command argv must not be empty");
+    }
+    let workdir = req.workdir.to_string_lossy().into_owned();
+    let env_strings: Vec<String> = req
+        .env
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    let mounts = vec![
+        Mount {
+            typ: Some(MountTypeEnum::BIND),
+            source: Some(workdir.clone()),
+            target: Some(workdir.clone()),
+            read_only: Some(false),
+            ..Default::default()
+        },
+        Mount {
+            typ: Some(MountTypeEnum::BIND),
+            source: Some(socket.to_string_lossy().into_owned()),
+            target: Some(DOCKER_SOCKET.to_string()),
+            read_only: Some(false),
+            ..Default::default()
+        },
+    ];
+    let host_config = HostConfig {
+        auto_remove: Some(false),
+        mounts: Some(mounts),
+        ..Default::default()
+    };
+    Ok(ContainerCreateBody {
+        image: Some(SIBLING_IMAGE.to_string()),
+        cmd: Some(req.argv.clone()),
+        env: Some(env_strings),
+        working_dir: Some(workdir),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        host_config: Some(host_config),
+        ..Default::default()
+    })
+}
+
+/// Real command runner over bollard: same lifecycle as compose (create,
+/// start, wait, logs, force-remove).
+#[derive(Debug, Clone)]
+pub struct DockerSiblingCommandRunner {
+    pub socket: PathBuf,
+}
+
+impl DockerSiblingCommandRunner {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn with_default_socket() -> Self {
+        Self::new(PathBuf::from(DOCKER_SOCKET))
+    }
+}
+
+impl SiblingCommandRunner for DockerSiblingCommandRunner {
+    fn run(&self, request: &CommandRequest) -> Result<ComposeOutput> {
+        let config = build_command_sibling_config(request, &self.socket)?;
+        let socket = self.socket.clone();
+        let handle = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| anyhow!("cannot build sibling runtime: {err}"))?;
+            runtime.block_on(run_sibling(socket, config))
+        });
+        handle
+            .join()
+            .map_err(|_| anyhow!("sibling command thread panicked"))?
+    }
+}
+
+/// Health of one container (the hub service after a restart): running and,
+/// when the image declares a healthcheck, reporting `healthy`.
+pub trait ServiceHealthProbe: Send + Sync {
+    fn healthy(&self, container: &str) -> bool;
+}
+
+/// Real probe over bollard `inspect_container`.
+#[derive(Debug, Clone)]
+pub struct DockerServiceHealthProbe {
+    pub socket: PathBuf,
+}
+
+impl DockerServiceHealthProbe {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+
+    pub fn with_default_socket() -> Self {
+        Self::new(PathBuf::from(DOCKER_SOCKET))
+    }
+}
+
+impl ServiceHealthProbe for DockerServiceHealthProbe {
+    fn healthy(&self, container: &str) -> bool {
+        use bollard::models::HealthStatusEnum;
+        use bollard::query_parameters::InspectContainerOptionsBuilder;
+        let socket = self.socket.clone();
+        let container = container.to_string();
+        let inspected = block_on_in_thread(move || async move {
+            let socket_str = socket.to_str().ok_or_else(|| {
+                anyhow!(
+                    "docker socket path is not valid UTF-8: {}",
+                    socket.display()
+                )
+            })?;
+            let docker =
+                Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
+                    .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
+            let info = docker
+                .inspect_container(
+                    &container,
+                    Some(InspectContainerOptionsBuilder::new().build()),
+                )
+                .await
+                .map_err(|err| anyhow!("cannot inspect container {container}: {err}"))?;
+            let state = info.state.unwrap_or_default();
+            let running = state.running.unwrap_or(false);
+            // Mirrors the restart-hub check: a running container with no
+            // healthcheck (or an explicit `none`) counts as healthy;
+            // starting/unhealthy variants do not.
+            let healthy = match state.health.and_then(|health| health.status) {
+                Some(HealthStatusEnum::HEALTHY)
+                | Some(HealthStatusEnum::NONE)
+                | Some(HealthStatusEnum::EMPTY)
+                | None => true,
+                Some(_) => false,
+            };
+            Ok(running && healthy)
+        });
+        inspected.unwrap_or(false)
+    }
+}
+
 /// Real transport: creates the sibling container through bollard, waits
 /// for it, captures its combined output and always removes it.
 #[derive(Debug, Clone)]

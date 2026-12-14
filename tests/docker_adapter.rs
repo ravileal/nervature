@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
-    build_sibling_config, collect_host_ports, container_publishes_port, host_port_free,
-    ComposeOutput, ComposeRequest, ComposeTransport, DockerComposeTransport, PortAllocator,
-    DOCKER_SOCKET,
+    build_command_sibling_config, build_sibling_config, collect_host_ports,
+    container_publishes_port, host_port_free, CommandRequest, ComposeOutput, ComposeRequest,
+    ComposeTransport, DockerComposeTransport, PortAllocator, DOCKER_SOCKET,
 };
 
 /// A definitely-free ephemeral port (probe-verified before use).
@@ -343,4 +343,64 @@ fn compose_request_debug_redacts_env_values() {
         debug.contains("PLEX_CLAIM"),
         "Debug should show keys only: {debug}"
     );
+}
+
+#[test]
+fn command_sibling_spec_binds_workdir_and_runs_argv_verbatim() {
+    let workdir = PathBuf::from("/tmp/stacks/anime2");
+    let request = CommandRequest {
+        workdir: workdir.clone(),
+        argv: vec![
+            "build".to_string(),
+            "-t".to_string(),
+            "hub-executor:local".to_string(),
+            workdir.join("executor").to_string_lossy().into_owned(),
+        ],
+        env: BTreeMap::from([("PIPELINE_DOCKER".to_string(), "docker".to_string())]),
+    };
+    let config =
+        build_command_sibling_config(&request, Path::new(DOCKER_SOCKET)).expect("valid command");
+
+    assert_eq!(config.image.as_deref(), Some("docker:27-cli"));
+    let workdir_str = workdir.to_str().unwrap();
+    assert_eq!(config.working_dir.as_deref(), Some(workdir_str));
+    // argv verbatim, never a shell string.
+    assert_eq!(config.cmd, Some(request.argv.clone()));
+    assert!(!request.argv.iter().any(|arg| arg == "sh" || arg == "-c"));
+    assert_eq!(
+        config.env,
+        Some(vec!["PIPELINE_DOCKER=docker".to_string()])
+    );
+    let mounts = config
+        .host_config
+        .expect("host config")
+        .mounts
+        .expect("mounts");
+    assert!(
+        mounts.iter().any(|mount| {
+            mount.source.as_deref() == Some(workdir_str)
+                && mount.target.as_deref() == Some(workdir_str)
+        }),
+        "the workdir must be an identity bind"
+    );
+    assert!(
+        mounts.iter().any(|mount| {
+            mount.source.as_deref() == Some(DOCKER_SOCKET)
+                && mount.target.as_deref() == Some(DOCKER_SOCKET)
+        }),
+        "the sibling needs the docker socket"
+    );
+
+    // Forbidden transitions: relative workdir and empty argv are refused
+    // before any Docker contact.
+    let relative = CommandRequest {
+        workdir: PathBuf::from("relative/dir"),
+        ..request.clone()
+    };
+    assert!(build_command_sibling_config(&relative, Path::new(DOCKER_SOCKET)).is_err());
+    let empty = CommandRequest {
+        argv: Vec::new(),
+        ..request
+    };
+    assert!(build_command_sibling_config(&empty, Path::new(DOCKER_SOCKET)).is_err());
 }
