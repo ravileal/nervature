@@ -3185,17 +3185,24 @@ fn production_sync_preserves_file_permissions() {
 
 #[test]
 fn production_sync_rolls_back_when_a_later_source_read_fails() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
-    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
-    // run.sh is collected after nested/lib.sh; make its read fail.
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    // run.sh is collected after nested/lib.sh. The source is turned into a
+    // DIRECTORY between the first write and the second read: the read then
+    // fails with EISDIR for every user, root included (mode 0000 does not
+    // stop root), so the failure does not depend on the test runner's UID.
     let unreadable = root.path().join("executor/scripts/run.sh");
-    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
-    assert!(
-        std::fs::read(&unreadable).is_err(),
-        "precondition: the file must be unreadable for this user"
-    );
+    let source_path = unreadable.clone();
+    let swapped = Arc::new(Mutex::new(false));
+    let flag = Arc::clone(&swapped);
+    ctx.before_rename = Some(Arc::new(move |destination: &Path| {
+        if destination.ends_with("executor/scripts/nested/lib.sh") && !*flag.lock().unwrap() {
+            *flag.lock().unwrap() = true;
+            std::fs::remove_file(&source_path).unwrap();
+            std::fs::create_dir(&source_path).unwrap();
+        }
+    }));
 
     let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
         .unwrap_err()
@@ -3203,6 +3210,13 @@ fn production_sync_rolls_back_when_a_later_source_read_fails() {
     assert!(
         err.contains("run.sh") && err.contains("sync aborted at"),
         "error must name the failed source: {err}"
+    );
+    // Precondition proven after the run: the swapped source is a directory
+    // whose read fails even for root, so the fixture is UID-independent.
+    assert!(unreadable.is_dir());
+    assert!(
+        std::fs::read(&unreadable).is_err(),
+        "precondition: the swapped source must be unreadable for this user"
     );
     // The first write (created nested/lib.sh) is rolled back; nothing from
     // this sync remains and the old destination is intact.
@@ -3299,17 +3313,16 @@ fn production_sync_aborts_on_drift_named_by_file() {
 
 #[test]
 fn production_sync_checks_destination_containment_before_reading() {
-    use std::os::unix::fs::PermissionsExt;
     let outer = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
-    // The outside target behind the symlinked directory is UNREADABLE: if
-    // the snapshot read before checking containment, the error would be a
-    // permission failure instead of the named containment refusal.
+    // The outside target behind the symlinked directory is a DIRECTORY: the
+    // read fails with EISDIR for every user, root included, so a snapshot
+    // read before the containment gate would surface that I/O error instead
+    // of the named containment refusal.
     let outside = outer.path().join("nginx.generated.conf");
-    write_fixture_file(&outside, "OUTSIDE-UNREADABLE\n");
-    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::create_dir(&outside).unwrap();
     std::fs::remove_dir_all(stack.path().join("nginx")).unwrap();
     std::os::unix::fs::symlink(outer.path(), stack.path().join("nginx")).unwrap();
 
@@ -3321,7 +3334,7 @@ fn production_sync_checks_destination_containment_before_reading() {
         "the containment refusal must come first: {err}"
     );
     assert!(
-        !err.to_lowercase().contains("permission denied"),
+        !err.to_lowercase().contains("is a directory"),
         "the external target must never be opened: {err}"
     );
     // Nothing was written on either side: the snapshot gate runs before the
@@ -3334,13 +3347,10 @@ fn production_sync_checks_destination_containment_before_reading() {
     );
     assert!(harness.build_calls.lock().unwrap().is_empty());
     assert!(harness.requests.lock().unwrap().is_empty());
-    // The outside file still holds its content (readable again for the
-    // assertion only after the run).
-    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&outside).unwrap(),
-        "OUTSIDE-UNREADABLE\n"
-    );
+    // The outside path is still the untouched empty directory: nothing was
+    // written through the symlinked parent.
+    assert!(outside.is_dir());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
 #[test]
