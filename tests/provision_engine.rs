@@ -3020,6 +3020,57 @@ fn network_subnet_application_allocates_free_slash_24_from_fake_list() {
 }
 
 #[test]
+fn media_net_subnet_reuses_run_env_without_listing_or_allocating() {
+    use nervature::provision_engine::{apply_media_net_subnet, write_run_env};
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let mut values = BTreeMap::new();
+    values.insert("MEDIA_NET_SUBNET".to_string(), "172.19.0.0/16".to_string());
+    write_run_env(root.path(), &values).unwrap();
+    // A failing source proves the allocator/list is never touched on reuse.
+    apply_media_net_subnet(&mut ctx, &FailingNetworkSubnets).unwrap();
+    assert_eq!(
+        ctx.media_net_subnet.map(|net| net.to_string()),
+        Some("172.19.0.0/16".to_string())
+    );
+}
+
+#[test]
+fn media_net_subnet_allocates_when_run_env_has_no_subnet() {
+    use nervature::provision_engine::{apply_media_net_subnet, write_run_env};
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let mut values = BTreeMap::new();
+    values.insert("COMPOSE_PROJECT_NAME".to_string(), "media-stack-42".to_string());
+    write_run_env(root.path(), &values).unwrap();
+    let source = FakeNetworkSubnets(vec![CidrV4::parse("172.16.0.0/16").unwrap()]);
+    apply_media_net_subnet(&mut ctx, &source).unwrap();
+    assert_eq!(
+        ctx.media_net_subnet.map(|net| net.to_string()),
+        Some("172.17.0.0/16".to_string())
+    );
+}
+
+#[test]
+fn whitelist_prefix_follows_ten_pool_subnet() {
+    let with_default = "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t0101A8C0\t0003\n";
+    let subnet = CidrV4::parse("10.20.0.0/16").unwrap();
+    let whitelist = derive_whitelist_for_subnet(with_default, None, Some(&subnet));
+    assert_eq!(whitelist, "127.0.0.1,::1,10.20.*");
+    assert!(!whitelist.contains("172.*"), "generic 172.* must not appear: {whitelist}");
+}
+
+#[test]
 fn published_ports_failure_fails_closed_before_any_compose_call() {
     use nervature::provision_engine::apply_published_ports;
     let root = tempfile::tempdir().unwrap();

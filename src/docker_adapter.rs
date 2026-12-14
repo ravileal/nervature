@@ -175,6 +175,9 @@ impl PublishedPortSource for DockerPublishedPorts {
 /// network, so the allocation unit is the /16 itself (a /24 inside a busy
 /// /16 would always collide with the network that owns that /16).
 pub const MEDIA_NET_SUBNET_POOL: &str = "172.16.0.0/12";
+/// Fallback pool once [`MEDIA_NET_SUBNET_POOL`] is exhausted: /16
+/// candidates across the 10.0.0.0/8 private range (second octet 0..=255).
+pub const MEDIA_NET_SUBNET_FALLBACK_POOL: &str = "10.0.0.0/8";
 /// Prefix length of every allocated per-run media network.
 pub const MEDIA_NET_SUBNET_PREFIX: u8 = 16;
 
@@ -256,22 +259,30 @@ impl fmt::Display for CidrV4 {
 
 /// Pick the first /16 inside [`MEDIA_NET_SUBNET_POOL`] (`172.16.0.0/12`,
 /// second octet 16..=31) that does not overlap any occupied Docker
-/// network. Exhaustion (all 16 /16s taken) is a named error, never a
+/// network; when that pool is exhausted, fall back to the first free /16
+/// inside [`MEDIA_NET_SUBNET_FALLBACK_POOL`] (`10.0.0.0/8`, second octet
+/// 0..=255) that overlaps nothing (a /24 inside a candidate takes the
+/// whole /16 out). Exhaustion of both pools is a named error, never a
 /// wrap-around or an overlapping allocation.
 pub fn allocate_media_subnet(occupied: &[CidrV4]) -> Result<CidrV4> {
-    let pool = CidrV4::parse(MEDIA_NET_SUBNET_POOL)?;
-    let octets = pool.addr().octets();
-    for second in 16..=31u8 {
-        let candidate = CidrV4::new(
-            Ipv4Addr::new(octets[0], second, 0, 0),
-            MEDIA_NET_SUBNET_PREFIX,
-        )?;
-        if !occupied.iter().any(|network| network.overlaps(&candidate)) {
-            return Ok(candidate);
+    for pool_raw in [MEDIA_NET_SUBNET_POOL, MEDIA_NET_SUBNET_FALLBACK_POOL] {
+        let pool = CidrV4::parse(pool_raw)?;
+        let octets = pool.addr().octets();
+        for second in 0..=255u8 {
+            let candidate = CidrV4::new(
+                Ipv4Addr::new(octets[0], second, 0, 0),
+                MEDIA_NET_SUBNET_PREFIX,
+            )?;
+            if !pool.overlaps(&candidate) {
+                continue;
+            }
+            if !occupied.iter().any(|network| network.overlaps(&candidate)) {
+                return Ok(candidate);
+            }
         }
     }
     bail!(
-        "no free /{MEDIA_NET_SUBNET_PREFIX} subnet remains in the media network pool {MEDIA_NET_SUBNET_POOL} (exhausted)"
+        "no free /{MEDIA_NET_SUBNET_PREFIX} subnet remains in the media network pools {MEDIA_NET_SUBNET_POOL} and {MEDIA_NET_SUBNET_FALLBACK_POOL} (exhausted)"
     )
 }
 
