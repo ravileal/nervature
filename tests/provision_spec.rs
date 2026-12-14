@@ -35,6 +35,8 @@ profiles:
   anideck:
     media_server: anideck
     anime: true
+    # Published app image: the engine pulls it, it never builds the app.
+    image: ghcr.io/ravileal/anideck-api:latest
   plex:
     media_server: plex
     anime: false
@@ -108,10 +110,15 @@ fn approved_manifest_shape_parses_exactly() {
     assert_eq!(anideck.media_server.as_deref(), Some("anideck"));
     assert!(anideck.anime);
     assert_eq!(anideck.requires_secret, None);
+    assert_eq!(
+        anideck.image.as_deref(),
+        Some("ghcr.io/ravileal/anideck-api:latest")
+    );
     let plex = &spec.profiles[&Product::Plex];
     assert_eq!(plex.media_server.as_deref(), Some("plex"));
     assert!(!plex.anime);
     assert_eq!(plex.requires_secret.as_deref(), Some("plex_claim"));
+    assert_eq!(plex.image, None, "plex runs images from its compose files");
     // Execution carries nested ports and the teardown object.
     assert_eq!(spec.execution.ports.http.preferred, Some(80));
     assert_eq!(
@@ -170,6 +177,30 @@ fn unknown_input_type_and_bad_port_fallback_fail() {
         err.contains("next-free"),
         "error must name next-free: {err}"
     );
+}
+
+#[test]
+fn profile_image_is_optional_but_must_be_a_trimmed_registry_reference() {
+    // Optional: a manifest without `image` still parses (no profile is
+    // forced to declare it; the anime profile refuses at execution).
+    let without = VALID_YAML.replace("    image: ghcr.io/ravileal/anideck-api:latest\n", "");
+    let spec = ProvisionSpec::parse(&without).expect("image is optional");
+    assert_eq!(spec.profiles[&Product::Anideck].image, None);
+
+    // Blank, padded and whitespace-bearing values fail before any run.
+    for bad in ["''", "'  '", "' ghcr.io/x:1 '", "'ghcr.io/x 1:latest'"] {
+        let yaml = VALID_YAML.replace(
+            "image: ghcr.io/ravileal/anideck-api:latest",
+            &format!("image: {bad}"),
+        );
+        let err = ProvisionSpec::parse(&yaml)
+            .expect_err(&format!("image {bad} must be refused"))
+            .to_string();
+        assert!(
+            err.contains("image"),
+            "error must name the image field for {bad}: {err}"
+        );
+    }
 }
 
 #[test]

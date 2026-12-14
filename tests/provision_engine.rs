@@ -174,6 +174,7 @@ fn make_ctx(
         profile: Profile {
             media_server: Some("anideck".to_string()),
             anime: true,
+            image: Some(MANIFEST_IMAGE.to_string()),
             ..Profile::default()
         },
         env: BTreeMap::from([(
@@ -182,19 +183,12 @@ fn make_ctx(
         )]),
         published_ports: BTreeSet::new(),
         stack_inspector: None,
-        cloner: None,
         argv_runner: Some(Arc::new(FakeArgvRunner::succeeding())),
         teardown: None,
         sibling_runner: None,
         service_health: None,
         before_rename: None,
     }
-}
-
-/// Pre-seed an existing AniDeck checkout so provision semantics never
-/// invoke the real cloner in tests.
-fn seed_checkout(root: &std::path::Path) {
-    std::fs::create_dir_all(root.join("anideck/.git")).unwrap();
 }
 
 fn drain(rx: &mut tokio::sync::mpsc::Receiver<String>) -> Vec<String> {
@@ -225,7 +219,6 @@ fn provision_stack_emits_ordered_progress_and_writes_no_summary() {
     // ANTES: no summary, no transport call yet.
     assert!(!root.path().join(".provision-failure.json").exists());
     assert!(requests.lock().unwrap().is_empty());
-    seed_checkout(root.path());
 
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
 
@@ -287,7 +280,6 @@ fn provision_render_failure_aborts_before_any_compose_call() {
         calls: Arc::new(Mutex::new(Vec::new())),
         fail_render: true,
     }));
-    seed_checkout(root.path());
 
     // ANTES: no rendered events, no compose call yet.
     assert!(!root.path().join("events.json").exists());
@@ -330,7 +322,6 @@ fn provision_replaces_stale_empty_events_dir() {
         fake as Arc<dyn ComposeTransport>,
         None,
     );
-    seed_checkout(root.path());
     // The daemon-created artifact of a previous failed run: an empty
     // directory where the render output file belongs.
     std::fs::create_dir_all(root.path().join("events.json")).unwrap();
@@ -364,7 +355,6 @@ fn injected_failure_writes_redacted_summary_before_returning() {
         Some(tx),
     );
 
-    seed_checkout(root.path());
     let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
         .unwrap_err()
         .to_string();
@@ -559,7 +549,6 @@ fn default_scaffolding_contains_plan_for_every_action() {
         // No caller-provided sections: the per-action default scaffolding
         // must still run the full preflight -> plan -> act -> verify.
         ctx.sections.clear();
-        seed_checkout(root.path());
         // Sync/Verify legitimately require the artifacts a provision of
         // this same run generated: seed that state (this test pins the
         // scaffolding labels, not the missing-artifact failures, which
@@ -616,7 +605,6 @@ fn two_runs_same_source_get_distinct_roots_and_no_summary_leak() {
     );
     ctx.run_id = 7;
     ctx.project_name = "media-stack-7".to_string();
-    seed_checkout(&first.host_root);
     assert!(execute_builtin(BuiltinAction::ProvisionStack, &ctx).is_err());
     assert!(first.host_root.join(".provision-failure.json").exists());
 
@@ -635,9 +623,12 @@ fn two_runs_same_source_get_distinct_roots_and_no_summary_leak() {
 // ---------------------------------------------------------------------------
 
 use nervature::provision_engine::{
-    build_anideck_env, checkout_anideck, derive_whitelist, plan_anideck, read_run_env,
-    verify_stack_with, write_run_env, AniDeckCloner, HealthProber, WHITELIST_FALLBACK,
+    build_anideck_env, derive_whitelist, plan_anideck, read_run_env, verify_stack_with,
+    write_run_env, HealthProber, WHITELIST_FALLBACK,
 };
+
+/// Published app image the fixture profile declares (manifest-owned).
+const MANIFEST_IMAGE: &str = "ghcr.io/ravileal/anideck-api:latest";
 
 fn succeed_transport() -> Arc<FakeTransport> {
     Arc::new(FakeTransport {
@@ -651,7 +642,6 @@ fn succeed_transport() -> Arc<FakeTransport> {
 #[test]
 fn provision_writes_structured_env_with_allocated_ports() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     // ANTES: fresh workspace has no .env.
     assert!(!root.path().join(".env").exists());
     let fake = succeed_transport();
@@ -676,7 +666,9 @@ fn provision_writes_structured_env_with_allocated_ports() {
     assert_eq!(values["SONARR_BASE"], "http://127.0.0.1:8081");
     assert_eq!(values["TRANSMISSION_HOST"], "vpn");
     assert_eq!(values["ANIME"], "1");
-    assert!(values["ANIME_DIR"].ends_with("anideck"));
+    assert_eq!(values["ANIME_IMAGE"], MANIFEST_IMAGE);
+    assert!(!values.contains_key("ANIME_DIR"));
+    assert!(!values.contains_key("ANIME_REPO"));
     assert!(values["WHITELIST"].starts_with("127.0.0.1,::1,172.*"));
     assert!(!root.path().join(".env.tmp").exists());
     // Negative: the token never lands in the env file or the output.
@@ -713,7 +705,7 @@ fn missing_optional_vars_do_not_break_env_generation() {
         "SONARR_BASE",
         "TRANSMISSION_HOST",
         "WHITELIST",
-        "ANIME_DIR",
+        "ANIME_IMAGE",
         "COMPOSE_FILE",
         "HUB_EXECUTOR_NETWORK",
         "NAME_PREFIX",
@@ -966,6 +958,7 @@ fn plex_profile() -> Profile {
         ],
         stack_flavor: Some("plex".to_string()),
         nginx_base: Some("nginx/nginx.plex.conf".to_string()),
+        image: None,
     }
 }
 
@@ -1108,76 +1101,108 @@ fn verify_without_generated_env_fails_by_name() {
     );
 }
 
-struct FakeCloner {
-    calls: Arc<Mutex<Vec<(String, PathBuf, BTreeMap<String, String>)>>>,
-}
+#[test]
+fn provision_uses_the_published_image_and_creates_no_app_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
 
-impl AniDeckCloner for FakeCloner {
-    fn clone(
-        &self,
-        repo: &str,
-        dest: &std::path::Path,
-        credential_env: &BTreeMap<String, String>,
-    ) -> anyhow::Result<()> {
-        self.calls.lock().unwrap().push((
-            repo.to_string(),
-            dest.to_path_buf(),
-            credential_env.clone(),
-        ));
-        std::fs::create_dir_all(dest.join(".git"))?;
-        Ok(())
+    // ANTES: fresh run root, no checkout artifact, no env.
+    assert!(!root.path().join("anideck").exists());
+    assert!(!root.path().join(".env").exists());
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DEPOIS (positivo): the manifest image is the one compose interpolates.
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(values["ANIME"], "1");
+    assert_eq!(values["ANIME_IMAGE"], MANIFEST_IMAGE);
+    // DEPOIS (negativo): no checkout dir, no staging, no repo/dir keys.
+    assert!(!root.path().join("anideck").exists());
+    assert!(!root.path().join("anideck.cloning").exists());
+    assert!(!values.contains_key("ANIME_DIR"));
+    assert!(!values.contains_key("ANIME_REPO"));
+    assert!(!outcome.output.contains("checkout"));
+    // The published image means compose pulls: no build flag anywhere.
+    let recorded = fake.requests.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1].args, ["up", "-d"]);
+    for req in recorded.iter() {
+        assert!(
+            !req.args.iter().any(|arg| arg == "--build"),
+            "the engine must never pass --build: {:?}",
+            req.args
+        );
     }
 }
 
 #[test]
-fn checkout_clones_missing_and_preserves_existing() {
+fn context_image_override_wins_over_the_manifest_image() {
     let root = tempfile::tempdir().unwrap();
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let cloner = FakeCloner {
-        calls: Arc::clone(&calls),
-    };
-    let mut creds = BTreeMap::new();
-    creds.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
-
-    // Missing checkout -> cloned exactly once, into the run root.
-    let dest = checkout_anideck(
-        &cloner,
-        root.path(),
-        "https://example.invalid/AniDeck.git",
-        &creds,
-    )
-    .unwrap();
-    assert_eq!(dest, root.path().join("anideck"));
-    assert_eq!(calls.lock().unwrap().len(), 1);
-
-    // Existing checkout -> preserved untouched, cloner never called again.
-    calls.lock().unwrap().clear();
-    std::fs::write(dest.join("sentinel.txt"), "keep me\n").unwrap();
-    let again = checkout_anideck(
-        &cloner,
-        root.path(),
-        "https://example.invalid/AniDeck.git",
-        &creds,
-    )
-    .unwrap();
-    assert_eq!(again, dest);
-    assert!(calls.lock().unwrap().is_empty());
-    assert_eq!(
-        std::fs::read_to_string(dest.join("sentinel.txt")).unwrap(),
-        "keep me\n"
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        succeed_transport() as Arc<dyn ComposeTransport>,
+        None,
     );
+    assert_eq!(ctx.profile.image.as_deref(), Some(MANIFEST_IMAGE));
 
-    // Non-empty foreign directory without .git -> named refusal.
-    let other = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(other.path().join("anideck")).unwrap();
-    std::fs::write(other.path().join("anideck/file.txt"), "foreign\n").unwrap();
-    assert!(checkout_anideck(&cloner, other.path(), "repo", &creds).is_err());
+    // Direct override outranks the manifest declaration.
+    ctx.env.insert(
+        "ANIME_IMAGE".to_string(),
+        "ghcr.io/ravileal/anideck-api:pin-1".to_string(),
+    );
+    let plan = plan_anideck(&ctx, WHITELIST_FALLBACK.to_string()).unwrap();
+    assert_eq!(plan.image(), Some(MANIFEST_IMAGE));
+    let values = build_anideck_env(&ctx, &plan).unwrap();
+    assert_eq!(values["ANIME_IMAGE"], "ghcr.io/ravileal/anideck-api:pin-1");
+
+    // The pipeline input spelling outranks the direct one.
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_ANIME_IMAGE".to_string(),
+        "ghcr.io/ravileal/anideck-api:pin-2".to_string(),
+    );
+    let values = build_anideck_env(&ctx, &plan).unwrap();
+    assert_eq!(values["ANIME_IMAGE"], "ghcr.io/ravileal/anideck-api:pin-2");
+}
+
+#[test]
+fn anideck_without_image_or_override_fails_named_before_any_compose() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    // Manifest without `image`, context without override: no build fallback.
+    ctx.profile.image = None;
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("profile anideck requires an image"),
+        "error must name the missing image: {err}"
+    );
+    // ANTES/DURANTE: nothing reached compose, no env, no checkout.
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(!root.path().join(".env").exists());
+    assert!(!root.path().join("anideck").exists());
+    // The failure persists the named error in the run summary.
+    let text = std::fs::read_to_string(root.path().join(".provision-failure.json"))
+        .expect("the missing image must persist a summary");
+    assert!(text.contains("provision_stack"), "summary action: {text}");
+    assert!(text.contains("requires an image"), "summary tail: {text}");
 }
 
 #[test]
 fn existing_vpn_conf_is_preserved_by_provision() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     std::fs::create_dir_all(root.path().join("vpn")).unwrap();
     std::fs::write(root.path().join("vpn/warp.conf"), "private-key-material\n").unwrap();
     let fake = succeed_transport();
@@ -1275,7 +1300,6 @@ fn pipeline_input_product_wins_over_generic_product() {
         fake2.clone() as Arc<dyn ComposeTransport>,
         None,
     );
-    seed_checkout(root.path());
     ctx2.env.insert("PRODUCT".to_string(), "plex".to_string());
     ctx2.env
         .insert("EVENT_HUB_INPUT_PRODUCT".to_string(), "anideck".to_string());
@@ -1291,21 +1315,6 @@ fn pipeline_input_product_wins_over_generic_product() {
 }
 
 
-/// Cloner that fails the test if the engine ever tries to check the
-/// AniDeck repository out for a profile that does not run the anime stack.
-struct PanicCloner;
-
-impl AniDeckCloner for PanicCloner {
-    fn clone(
-        &self,
-        _repo: &str,
-        _dest: &std::path::Path,
-        _credential_env: &BTreeMap<String, String>,
-    ) -> anyhow::Result<()> {
-        panic!("plex/jellyfin profiles must not clone the anideck checkout");
-    }
-}
-
 fn jellyfin_profile() -> Profile {
     Profile {
         media_server: Some("jellyfin".to_string()),
@@ -1317,6 +1326,7 @@ fn jellyfin_profile() -> Profile {
         ],
         stack_flavor: Some("jellyfin".to_string()),
         nginx_base: Some("nginx/nginx.conf.jellyfin".to_string()),
+        image: None,
     }
 }
 
@@ -1365,7 +1375,6 @@ fn plex_profile_runs_without_checkout_and_keeps_the_claim_in_the_run_env() {
         None,
     );
     ctx.profile = plex_profile();
-    ctx.cloner = Some(Arc::new(PanicCloner));
     let calls = argv_calls(&mut ctx);
     ctx.env.insert("PRODUCT".to_string(), "plex".to_string());
     ctx.env
@@ -1477,7 +1486,6 @@ fn jellyfin_profile_uses_its_own_flavor_fileset_and_nginx_base() {
         None,
     );
     ctx.profile = jellyfin_profile();
-    ctx.cloner = Some(Arc::new(PanicCloner));
     let calls = argv_calls(&mut ctx);
     ctx.env.insert("PRODUCT".to_string(), "jellyfin".to_string());
     ctx.env.insert("VPN".to_string(), "none".to_string());
@@ -1536,7 +1544,6 @@ fn jellyfin_profile_uses_its_own_flavor_fileset_and_nginx_base() {
 #[test]
 fn anideck_declared_fileset_wins_over_the_historical_default() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     let fake = succeed_transport();
     let mut ctx = make_ctx(
         root.path().to_path_buf(),
@@ -1552,6 +1559,7 @@ fn anideck_declared_fileset_wins_over_the_historical_default() {
         ],
         stack_flavor: Some("custom-flavor".to_string()),
         nginx_base: Some("nginx/nginx.conf".to_string()),
+        image: Some(MANIFEST_IMAGE.to_string()),
         ..Profile::default()
     };
     let calls = argv_calls(&mut ctx);
@@ -1559,7 +1567,7 @@ fn anideck_declared_fileset_wins_over_the_historical_default() {
 
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
-    assert!(root.path().join("anideck/.git").exists());
+    assert!(!root.path().join("anideck").exists());
     {
         let recorded = fake.requests.lock().unwrap();
         assert_eq!(
@@ -1585,51 +1593,9 @@ fn anideck_declared_fileset_wins_over_the_historical_default() {
     }
 }
 
-struct FailingCloner;
-
-impl AniDeckCloner for FailingCloner {
-    fn clone(
-        &self,
-        _repo: &str,
-        dest: &std::path::Path,
-        _credential_env: &BTreeMap<String, String>,
-    ) -> anyhow::Result<()> {
-        std::fs::create_dir_all(dest)?;
-        std::fs::write(dest.join("partial.txt"), "half a clone\n")?;
-        Err(anyhow::anyhow!("clone boom"))
-    }
-}
-
-#[test]
-fn failed_clone_leaves_no_destination_and_no_staging() {
-    let root = tempfile::tempdir().unwrap();
-    let creds = BTreeMap::new();
-    let err = checkout_anideck(
-        &FailingCloner,
-        root.path(),
-        "https://example.invalid/AniDeck.git",
-        &creds,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("clone boom"), "error must propagate: {err}");
-    assert!(
-        root.path().join("anideck").symlink_metadata().is_err(),
-        "partial destination must never appear"
-    );
-    assert!(
-        root.path()
-            .join("anideck.cloning")
-            .symlink_metadata()
-            .is_err(),
-        "staging dir must be cleaned on failure"
-    );
-}
-
 #[test]
 fn compose_request_never_carries_the_git_credential() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let fake = Arc::new(FakeTransport {
         requests: Arc::clone(&requests),
@@ -1863,8 +1829,7 @@ fn sync_and_verify_requests_from_generated_env_carry_no_secret() {
 // ---------------------------------------------------------------------------
 
 use nervature::provision_engine::{
-    build_git_credential_env, builtin_action_for_stage, resolve_seam_plan, run_timed_blocking,
-    ActionOutcome,
+    builtin_action_for_stage, resolve_seam_plan, run_timed_blocking, ActionOutcome,
 };
 use nervature::provision_spec::{Product, ProvisionSpec, TeardownPolicy};
 
@@ -2137,31 +2102,6 @@ fn seam_plan_refuses_an_incomplete_profile_before_any_workspace() {
 }
 
 #[test]
-fn git_credential_is_scoped_to_the_expected_host() {
-    let env = build_git_credential_env("https://github.com/ravileal/AniDeck.git", Some("tok-1"));
-    assert_eq!(
-        env.get("GIT_CONFIG_KEY_0").map(String::as_str),
-        Some("http.https://github.com.extraheader")
-    );
-    assert_eq!(
-        env.get("GIT_CONFIG_VALUE_0").map(String::as_str),
-        Some("Authorization: Bearer tok-1")
-    );
-
-    // Foreign host: clones without credential by design.
-    let foreign = build_git_credential_env("https://example.com/repo.git", Some("tok-1"));
-    assert!(!foreign.contains_key("GIT_CONFIG_VALUE_0"));
-    assert!(!foreign.contains_key("GIT_CONFIG_KEY_0"));
-
-    // scp-style GitHub remote still gets the scoped https key.
-    let scp = build_git_credential_env("git@github.com:ravileal/AniDeck.git", Some("tok-1"));
-    assert_eq!(
-        scp.get("GIT_CONFIG_KEY_0").map(String::as_str),
-        Some("http.https://github.com.extraheader")
-    );
-}
-
-#[test]
 fn plan_is_read_only() {
     let root = tempfile::tempdir().unwrap();
     let fake = succeed_transport();
@@ -2224,37 +2164,6 @@ async fn timed_blocking_names_action_and_project_on_timeout() {
         "error must name the project: {err}"
     );
     assert!(err.contains("timed out"), "error must say timed out: {err}");
-}
-
-#[test]
-fn clone_failure_propagates_to_failure_summary() {
-    let root = tempfile::tempdir().unwrap();
-    let fake = succeed_transport();
-    let mut ctx = make_ctx(
-        root.path().to_path_buf(),
-        fake.clone() as Arc<dyn ComposeTransport>,
-        None,
-    );
-    ctx.cloner = Some(Arc::new(FailingCloner));
-    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("clone boom"),
-        "clone error must propagate: {err}"
-    );
-    let text = std::fs::read_to_string(root.path().join(".provision-failure.json"))
-        .expect("clone failure must persist a summary");
-    assert!(text.contains("provision_stack"), "summary action: {text}");
-    assert!(text.contains("clone boom"), "summary tail: {text}");
-    assert!(!root.path().join(".env").exists());
-    assert!(root.path().join("anideck").symlink_metadata().is_err());
-    assert!(root
-        .path()
-        .join("anideck.cloning")
-        .symlink_metadata()
-        .is_err());
-    assert!(fake.requests.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -2397,7 +2306,6 @@ fn legacy_anideck_sync_uses_the_full_historical_fileset() {
 #[test]
 fn failure_with_containers_only_teardown_preserves_primary_error() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let fake = Arc::new(FakeTransport {
         requests: Arc::clone(&requests),
@@ -2437,7 +2345,6 @@ fn failure_with_containers_only_teardown_preserves_primary_error() {
 #[test]
 fn provision_and_sync_success_do_not_teardown() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     let (fake, requests) = capturing_fake();
     let mut ctx = make_ctx(
         root.path().to_path_buf(),
@@ -2564,7 +2471,6 @@ fn published_ports_failure_fails_closed_before_any_compose_call() {
 #[test]
 fn absolute_custom_anime_data_dir_is_created_before_up() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     let custom_data = root.path().join("elsewhere/anime-data");
     let fake = succeed_transport();
     let mut ctx = make_ctx(
@@ -2592,7 +2498,6 @@ fn absolute_custom_anime_data_dir_is_created_before_up() {
 #[cfg(unix)]
 fn relative_bind_through_escaping_symlink_is_refused() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     // The escape target lives in a separate tempdir, truly outside the run root.
     let outside_root = tempfile::tempdir().unwrap();
     let outside = outside_root.path().join("outside");
@@ -2622,7 +2527,6 @@ fn relative_bind_through_escaping_symlink_is_refused() {
 #[cfg(unix)]
 fn relative_bind_through_internal_symlink_is_accepted() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     let real = root.path().join("real-data");
     std::fs::create_dir_all(&real).unwrap();
     std::os::unix::fs::symlink(&real, root.path().join("link-in")).unwrap();
@@ -2680,7 +2584,6 @@ fn cleanup_removes_only_recorded_missing_segments_deepest_first() {
 #[test]
 fn custom_hub_data_and_bootstrap_are_written_and_prepared() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     let bootstrap_abs = root.path().join("my-bootstrap");
     std::fs::create_dir_all(&bootstrap_abs).unwrap();
     let fake = succeed_transport();
@@ -2713,14 +2616,12 @@ fn custom_hub_data_and_bootstrap_are_written_and_prepared() {
 #[test]
 fn relative_bind_escape_is_refused_and_creates_nothing_outside() {
     let root = tempfile::tempdir().unwrap();
-    seed_checkout(root.path());
     let fake = succeed_transport();
     let mut ctx = make_ctx(
         root.path().join("ws"),
         fake.clone() as Arc<dyn ComposeTransport>,
         None,
     );
-    seed_checkout(&root.path().join("ws"));
     ctx.env
         .insert("ANIME_DATA".to_string(), "../escape".to_string());
     let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
