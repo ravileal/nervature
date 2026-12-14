@@ -15,6 +15,7 @@ use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, watch, Mutex};
@@ -143,6 +144,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(dashboard))
         .route("/status", get(status))
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
         .route(
@@ -832,6 +834,62 @@ pub(crate) fn json_status<T: Serialize>(
 
 async fn health() -> impl IntoResponse {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+}
+
+/// Process-wide readiness for `GET /ready`: flipped to `true` only after boot completes
+/// (scheduler armed, stream journal writer up, workers running) and back to `false` at the
+/// start of shutdown. A process static rather than an `AppState` field — readiness belongs
+/// to the process (one hub per process), and the dozens of test-built states stay untouched.
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// Marks the hub ready/not-ready for `GET /ready`. The binary calls this at boot completion
+/// and at shutdown start; tests call it to stand up a ready router.
+pub fn set_ready(ready: bool) {
+    READY.store(ready, Ordering::Relaxed);
+}
+
+/// Whether the hub currently reports itself ready (see [`set_ready`]).
+pub fn is_ready() -> bool {
+    READY.load(Ordering::Relaxed)
+}
+
+/// Readiness gate for smooth deploys: 200 only when boot completed (`set_ready(true)`, which
+/// implies scheduler/journal armed) and the pool answers `SELECT 1` within 1s; 503 with a
+/// `reason` otherwise. `/health` stays the constant liveness probe — this one is the
+/// "deploy finished, safe to send traffic" signal. No auth, same regime as `/health`.
+async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    if !is_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ready": false, "reason": "hub not ready" })),
+        )
+            .into_response();
+    }
+    let probe = tokio::time::timeout(
+        Duration::from_millis(900),
+        sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&state.pool),
+    )
+    .await;
+    match probe {
+        Ok(Ok(_)) => (
+            StatusCode::OK,
+            Json(json!({ "ready": true, "version": env!("CARGO_PKG_VERSION") })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ready": false,
+                "reason": format!("database unavailable: {e}"),
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ready": false, "reason": "database probe timed out" })),
+        )
+            .into_response(),
+    }
 }
 
 /// A pagina do dashboard (HTML unico, sem build de front). O JS dela chama `/status`.

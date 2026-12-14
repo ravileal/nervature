@@ -1056,8 +1056,13 @@ async fn main() -> Result<()> {
     let encerrar_http = encerrar_tx.clone();
     let shutdown = async move {
         wait_shutdown().await;
+        // Shutdown comecou: o /ready cai para 503 antes de qualquer drenagem.
+        api::set_ready(false);
         let _ = encerrar_http.send(true);
     };
+
+    // Boot completo (scheduler, journal e workers no ar): so agora o /ready pode dizer 200.
+    api::set_ready(true);
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
