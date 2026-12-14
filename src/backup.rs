@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
@@ -36,10 +37,15 @@ pub async fn run(pool: SqlitePool, dir: PathBuf, keep: usize) {
     }
 }
 
-/// Gera the unico backup of `pool` inside of `dir` and rotaciona mantendo the
-/// `keep` copias more recentes. Retorna the path gerado and quantos files
-/// foram removed.
-pub async fn backup_uma_vez(pool: &SqlitePool, dir: &Path, keep: usize) -> Result<(PathBuf, usize)> {
+/// Gera the unico backup of `pool` inside of `dir`, grava the sidecar `<arquivo>.sha256`
+/// (formato `sha256sum`: `<hex>  <nome>`) logo apos confirmar o arquivo do `VACUUM INTO`
+/// and rotaciona mantendo the `keep` copias more recentes. Retorna the path gerado and
+/// quantos files foram removed. Falha ao gravar o sidecar e' erro do backup.
+pub async fn backup_uma_vez(
+    pool: &SqlitePool,
+    dir: &Path,
+    keep: usize,
+) -> Result<(PathBuf, usize)> {
     let keep = keep.max(1);
     std::fs::create_dir_all(dir)
         .with_context(|| format!("criando diretorio of backup {}", dir.display()))?;
@@ -59,6 +65,8 @@ pub async fn backup_uma_vez(pool: &SqlitePool, dir: &Path, keep: usize) -> Resul
         bail!("VACUUM INTO not gerou o file {}", destination.display());
     }
 
+    escrever_sidecar_sha256(&destination)?;
+
     let removed = rotacionar(dir, keep)?;
     Ok((destination, removed))
 }
@@ -72,7 +80,15 @@ fn rotacionar(dir: &Path, keep: usize) -> Result<usize> {
     let mut removed = 0;
     for (path, _) in backups.into_iter().skip(keep) {
         match std::fs::remove_file(&path) {
-            Ok(()) => removed += 1,
+            Ok(()) => {
+                removed += 1;
+                let sidecar = caminho_sha256(&path);
+                if let Err(e) = std::fs::remove_file(&sidecar) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!("rotation: failure to remover {}: {}", sidecar.display(), e);
+                    }
+                }
+            }
             Err(e) => warn!("rotation: failure to remover {}: {}", path.display(), e),
         }
     }
@@ -117,6 +133,53 @@ fn proximo_path(dir: &Path) -> PathBuf {
 
 fn tamanho_em_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Path do sidecar sha256 de um arquivo de backup: `<arquivo>.sha256`.
+fn caminho_sha256(path: &Path) -> PathBuf {
+    let mut nome = path.as_os_str().to_owned();
+    nome.push(".sha256");
+    PathBuf::from(nome)
+}
+
+/// Grava `<arquivo>.sha256` com `<hex>  <nome>` (`sha256sum`-compativel). Falha de escrita
+/// remove o sidecar parcial e vira erro do backup: um par sem hash conferivel nao vale como
+/// snapshot para rollback.
+fn escrever_sidecar_sha256(path: &Path) -> Result<()> {
+    let hex = sha256_hex(path)?;
+    let nome = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sidecar = caminho_sha256(path);
+    match std::fs::write(&sidecar, format!("{hex}  {nome}\n")) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&sidecar);
+            Err(anyhow::Error::new(e)
+                .context(format!("writing sha256 sidecar {}", sidecar.display())))
+        }
+    }
+}
+
+/// Sha256 hex do arquivo, lido em streaming (backup nao precisa caber em memoria).
+fn sha256_hex(path: &Path) -> Result<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("opening backup for hashing {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let lidos = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading backup for hashing {}", path.display()))?;
+        if lidos == 0 {
+            break;
+        }
+        hasher.update(&buffer[..lidos]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn tamanho_readable(bytes: u64) -> String {

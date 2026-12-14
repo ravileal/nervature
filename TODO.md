@@ -8,8 +8,9 @@ HSD-1. [done] Task 1: `recover_orphaned_activity_runs` no boot (`src/db/activiti
 HSD-2. [done] Task 2: `GET /ready` em `src/api.rs` (200 pool são + flag de prontidão; 503 com `reason`), fiação em `src/main.rs`, teste novo (`tests/ready_api.rs`).
    - Escrito: handler `ready` ao lado de `/health` (intocado); flag de prontidão como `AtomicBool` estático do processo (`set_ready`/`is_ready` em `src/api.rs`) — `true` só após o boot completo em `src/main.rs`, `false` no início do shutdown; sonda `SELECT 1` com timeout de 900ms; sem auth. Desvio consciente: campo no `AppState` quebraria as 73 construções literais em ~35 arquivos de teste; o estático preserva a semântica boot/shutdown do contrato.
    - Prova declarada: teste único sequencial cobre flag baixa → 503 com `reason`; flag alta + pool são → 200 `ready:true` (+ `/health` inalterado); pool fechado → 503 com `reason` de banco; execução pendente gate do gestor. `git diff --check` EXIT=0; `rustfmt --check` sem diff novo nos arquivos tocados (os 3 diffs de `src/api.rs` já existem no HEAD).
-HSD-3. [pending] Task 3: sidecar `.sha256` em `src/backup.rs` (`backup_uma_vez` grava, `rotacionar` apaga junto), teste novo.
-   - Prova declarada: par `.db`+`.sha256` gerado, hash recalculado confere, rotação remove os dois; execução pendente gate do gestor.
+HSD-3. [done] Task 3: sidecar `.sha256` em `src/backup.rs` (`backup_uma_vez` grava, `rotacionar` apaga junto), teste novo (`tests/backup_sha256.rs`).
+   - Escrito: após confirmar o arquivo do `VACUUM INTO`, grava `<arquivo>.sha256` em formato `sha256sum` (`<hex>  <nome>`, hash em streaming via `sha2`); falha de escrita remove o sidecar parcial e retorna `Err`; rotação apaga o `.sha256` junto do `.db` (ausência tolerada, contagem segue só dos `.db`).
+   - Prova declarada: teste cobre par gerado com hash recalculado conferindo (hex minúsculo de 64 chars, basename correto) e rotação `keep=1` removendo `.db`+`.sha256` sem deixar órfão; execução pendente gate do gestor. `git diff --check` e `rustfmt --check` EXIT=0.
 HSD-4. [pending] Task 4 (só nervature): criar `deploy/nervature.service` espelhando a unit viva + `TimeoutStopUSec=90s`; nada instalado, `~/.config/systemd` intocado.
    - Prova declarada: arquivo no repo com os campos do vivo + teto de 90s; conferência por leitura pendente gate do gestor.
 
