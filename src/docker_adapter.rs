@@ -90,7 +90,9 @@ impl PortAllocator {
 
 /// Extract numeric host ports from Docker binding records (`None` and
 /// unparseable entries are skipped).
-pub fn collect_host_ports<'a>(host_ports: impl IntoIterator<Item = Option<&'a str>>) -> BTreeSet<u16> {
+pub fn collect_host_ports<'a>(
+    host_ports: impl IntoIterator<Item = Option<&'a str>>,
+) -> BTreeSet<u16> {
     host_ports
         .into_iter()
         .filter_map(|raw| raw.and_then(|raw| raw.trim().parse::<u16>().ok()))
@@ -222,12 +224,13 @@ impl StackInspector for DockerStackInspector {
     }
 }
 
-async fn list_all_containers(
-    socket: &Path,
-) -> Result<Vec<bollard::models::ContainerSummary>> {
-    let socket_str = socket
-        .to_str()
-        .ok_or_else(|| anyhow!("docker socket path is not valid UTF-8: {}", socket.display()))?;
+async fn list_all_containers(socket: &Path) -> Result<Vec<bollard::models::ContainerSummary>> {
+    let socket_str = socket.to_str().ok_or_else(|| {
+        anyhow!(
+            "docker socket path is not valid UTF-8: {}",
+            socket.display()
+        )
+    })?;
     let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
         .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
     docker
@@ -326,7 +329,10 @@ fn container_file_arg(file: &Path, ws: &RunWorkspace) -> Result<String> {
         )
     })?;
     if relative.as_os_str().is_empty() {
-        bail!("compose file {} is the workspace root itself", file.display());
+        bail!(
+            "compose file {} is the workspace root itself",
+            file.display()
+        );
     }
     Ok(Path::new(CONTAINER_ROOT)
         .join(relative)
@@ -338,10 +344,7 @@ fn container_file_arg(file: &Path, ws: &RunWorkspace) -> Result<String> {
 /// no Docker contact, no filesystem access beyond pathname translation.
 /// The resulting cmd is argv (`docker compose ...`), the workspace bind
 /// source is the host path, and no mount source is a container path.
-pub fn build_sibling_config(
-    req: &ComposeRequest,
-    socket: &Path,
-) -> Result<ContainerCreateBody> {
+pub fn build_sibling_config(req: &ComposeRequest, socket: &Path) -> Result<ContainerCreateBody> {
     let ws = workspace_for(req)?;
     let mut argv: Vec<String> = vec![
         "docker".to_string(),
@@ -443,9 +446,12 @@ impl ComposeTransport for DockerComposeTransport {
 }
 
 async fn run_sibling(socket: PathBuf, config: ContainerCreateBody) -> Result<ComposeOutput> {
-    let socket_str = socket
-        .to_str()
-        .ok_or_else(|| anyhow!("docker socket path is not valid UTF-8: {}", socket.display()))?;
+    let socket_str = socket.to_str().ok_or_else(|| {
+        anyhow!(
+            "docker socket path is not valid UTF-8: {}",
+            socket.display()
+        )
+    })?;
     let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
         .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
     let created = docker

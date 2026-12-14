@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use nervature::executor_bootstrap::BootstrapOutcome;
 use nervature::provision_spec::EnvironmentSpec;
 use nervature::run_workspace::{
-    assert_destination_allowed, classify_path, local_project_name, project_name_for, translate_for_bind,
-    PathKind, RunWorkspace, PRODUCTION_STACK_DIR,
+    assert_destination_allowed, classify_path, local_project_name, project_name_for,
+    translate_for_bind, PathKind, RunWorkspace, PRODUCTION_STACK_DIR,
 };
 
 fn source_tree(root: &Path) {
@@ -71,7 +71,10 @@ fn prepare_isolates_each_run_and_never_writes_the_source() {
 
     // DURANTE/DEPOIS (positive): the copied tree is complete in the workspace.
     let copied = first.host_root.join("executor/scripts/setup.sh");
-    assert_eq!(fs::read_to_string(&copied).unwrap(), "#!/bin/sh\necho setup\n");
+    assert_eq!(
+        fs::read_to_string(&copied).unwrap(),
+        "#!/bin/sh\necho setup\n"
+    );
     assert!(first.host_root.join("provision.yaml").exists());
 
     // DURANTE: run-local artifacts land only in the first workspace.
@@ -150,7 +153,10 @@ fn prepare_reuses_same_run_root_and_refuses_unmarked_non_empty() {
     let err = RunWorkspace::prepare(source.path(), base.path(), 9, "media-stack-9")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("media-stack-9"), "error names the run root: {err}");
+    assert!(
+        err.contains("media-stack-9"),
+        "error names the run root: {err}"
+    );
 
     // An existing but empty destination is allowed fresh preparation.
     let empty = base.path().join("runs/10-media-stack-10");
@@ -188,11 +194,17 @@ fn translate_for_bind_rejects_container_paths() {
     let err = translate_for_bind(Path::new("/work/executor/scripts"), &ws)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("/work"), "error must name the container path: {err}");
+    assert!(
+        err.contains("/work"),
+        "error must name the container path: {err}"
+    );
     assert!(translate_for_bind(Path::new("/work"), &ws).is_err());
 
     // Classification agrees with the rejection.
-    assert_eq!(classify_path(Path::new("/work/executor/scripts"), &ws), PathKind::Container);
+    assert_eq!(
+        classify_path(Path::new("/work/executor/scripts"), &ws),
+        PathKind::Container
+    );
     assert_eq!(classify_path(Path::new("/workfoo"), &ws), PathKind::Host);
 }
 
@@ -215,7 +227,10 @@ fn translate_for_bind_accepts_host_and_run_relative_paths() {
     // traversal out of the root is rejected (negative).
     let relative = translate_for_bind(Path::new("executor/scripts"), &ws).unwrap();
     assert_eq!(relative, host_root.join("executor/scripts"));
-    assert_eq!(classify_path(Path::new("executor/scripts"), &ws), PathKind::RunRoot);
+    assert_eq!(
+        classify_path(Path::new("executor/scripts"), &ws),
+        PathKind::RunRoot
+    );
     assert!(translate_for_bind(Path::new("../escape"), &ws).is_err());
     assert!(translate_for_bind(Path::new(""), &ws).is_err());
 
@@ -299,9 +314,15 @@ fn prepare_rejects_symlink_escaping_the_source() {
     let err = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("escape-link"), "error must name the link: {err}");
+    assert!(
+        err.contains("escape-link"),
+        "error must name the link: {err}"
+    );
     let copied_link = base.path().join("runs/7-media-stack-7/escape-link");
-    assert!(!copied_link.exists(), "the escaping link must not be copied");
+    assert!(
+        !copied_link.exists(),
+        "the escaping link must not be copied"
+    );
 
     // Relative escape (`../` out of the source root) fails closed too.
     let source2 = tempfile::tempdir().unwrap();
@@ -321,12 +342,11 @@ fn prepare_preserves_symlink_staying_inside_the_source() {
 
     let ws = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7").unwrap();
     let copied = ws.host_root.join("alias.yaml");
-    assert!(copied
-        .symlink_metadata()
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert_eq!(fs::read_to_string(&copied).unwrap(), "schema: provision/v1\n");
+    assert!(copied.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(
+        fs::read_to_string(&copied).unwrap(),
+        "schema: provision/v1\n"
+    );
 }
 
 #[cfg(unix)]
@@ -342,7 +362,10 @@ fn prepare_rejects_dangling_symlink_fail_closed() {
     let err = RunWorkspace::prepare(source.path(), base.path(), 7, "media-stack-7")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("dangling-link"), "error must name the link: {err}");
+    assert!(
+        err.contains("dangling-link"),
+        "error must name the link: {err}"
+    );
     let copied = base.path().join("runs/7-media-stack-7/dangling-link");
     assert!(
         copied.symlink_metadata().is_err(),

@@ -240,7 +240,12 @@ fn emit(ctx: &BuiltinCtx, parts: &mut Vec<String>, line: String) {
 /// (`GIT_CONFIG_*` extraheader entries) separately from argv; the token
 /// must never appear in argv, logs or errors.
 pub trait AniDeckCloner: Send + Sync {
-    fn clone(&self, repo: &str, dest: &Path, credential_env: &BTreeMap<String, String>) -> Result<()>;
+    fn clone(
+        &self,
+        repo: &str,
+        dest: &Path,
+        credential_env: &BTreeMap<String, String>,
+    ) -> Result<()>;
 }
 
 /// Production cloner: `git clone --depth 1 --branch main` as argv, never
@@ -420,7 +425,10 @@ pub fn derive_whitelist(route_table: &str, lan_ip: Option<Ipv4Addr>) -> String {
     match (has_default_route, lan_ip) {
         (true, Some(ip)) => {
             let octets = ip.octets();
-            format!("127.0.0.1,::1,172.*,{}.{}.{}.*", octets[0], octets[1], octets[2])
+            format!(
+                "127.0.0.1,::1,172.*,{}.{}.{}.*",
+                octets[0], octets[1], octets[2]
+            )
         }
         _ => WHITELIST_FALLBACK.to_string(),
     }
@@ -488,8 +496,12 @@ pub struct AniDeckPlan {
 }
 
 fn env_value<'a>(ctx: &'a BuiltinCtx, keys: &[&str]) -> Option<&'a str> {
-    keys.iter()
-        .find_map(|key| ctx.env.get(*key).map(|value| value.trim()).filter(|value| !value.is_empty()))
+    keys.iter().find_map(|key| {
+        ctx.env
+            .get(*key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    })
 }
 
 /// The product this execution targets. Precedence mirrors the pipeline
@@ -510,8 +522,8 @@ fn requested_product(ctx: &BuiltinCtx) -> String {
             "stack",
         ],
     )
-        .unwrap_or("anideck")
-        .to_ascii_lowercase()
+    .unwrap_or("anideck")
+    .to_ascii_lowercase()
 }
 
 /// Only the AniDeck profile is migrated. Plex/Jellyfin validate and plan
@@ -550,7 +562,9 @@ pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> 
         allocator.allocate(32560)?
     };
 
-    let vpn_setting = env_value(ctx, &["VPN"]).unwrap_or("gluetun").to_ascii_lowercase();
+    let vpn_setting = env_value(ctx, &["VPN"])
+        .unwrap_or("gluetun")
+        .to_ascii_lowercase();
     let vpn_enabled = match vpn_setting.as_str() {
         "gluetun" => true,
         "none" => false,
@@ -598,7 +612,13 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
         "TRANSMISSION_HOST",
         env_value(ctx, &["TRANSMISSION_HOST"])
             .map(str::to_string)
-            .unwrap_or_else(|| if plan.vpn_enabled { "vpn".to_string() } else { "transmission".to_string() }),
+            .unwrap_or_else(|| {
+                if plan.vpn_enabled {
+                    "vpn".to_string()
+                } else {
+                    "transmission".to_string()
+                }
+            }),
     );
     insert(
         "TRANSMISSION_URL",
@@ -616,16 +636,25 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
     insert("ANIME", "1".to_string());
     insert(
         "ANIME_IMAGE",
-        env_value(ctx, &["ANIME_IMAGE"]).unwrap_or("anideck-api:local").to_string(),
+        env_value(ctx, &["ANIME_IMAGE"])
+            .unwrap_or("anideck-api:local")
+            .to_string(),
     );
-    insert("ANIME_DIR", plan.checkout_dir.to_string_lossy().into_owned());
+    insert(
+        "ANIME_DIR",
+        plan.checkout_dir.to_string_lossy().into_owned(),
+    );
     insert(
         "ANIME_REPO",
-        env_value(ctx, &["ANIME_REPO"]).unwrap_or(ANIDECK_REPO_DEFAULT).to_string(),
+        env_value(ctx, &["ANIME_REPO"])
+            .unwrap_or(ANIDECK_REPO_DEFAULT)
+            .to_string(),
     );
     insert(
         "ANIME_DATA",
-        env_value(ctx, &["ANIME_DATA"]).unwrap_or("./anime-data").to_string(),
+        env_value(ctx, &["ANIME_DATA"])
+            .unwrap_or("./anime-data")
+            .to_string(),
     );
     insert("ANIME_IMPORT_MODE", import_mode.to_string());
     if let Some(indexers) = env_value(ctx, &["ANIME_INDEXERS"]) {
@@ -646,7 +675,11 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
     insert("NAME_PREFIX", format!("{}-", plan.project_name));
     insert(
         "VPN",
-        if plan.vpn_enabled { "gluetun".to_string() } else { "none".to_string() },
+        if plan.vpn_enabled {
+            "gluetun".to_string()
+        } else {
+            "none".to_string()
+        },
     );
     insert("VPN_CONF", plan.vpn_conf.clone());
     // MEDIA_DIR is always written resolved (pipeline input wins, then the
@@ -656,10 +689,7 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
     let media_dir = env_value(ctx, &["EVENT_HUB_INPUT_MEDIA_DIR", "MEDIA_DIR"])
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.workspace.host_root.join("media"));
-    insert(
-        "MEDIA_DIR",
-        media_dir.to_string_lossy().into_owned(),
-    );
+    insert("MEDIA_DIR", media_dir.to_string_lossy().into_owned());
     let download_dir = env_value(ctx, &["EVENT_HUB_INPUT_DOWNLOAD_DIR", "DOWNLOAD_DIR"])
         .map(str::to_string)
         .unwrap_or_else(|| media_dir.join("downloads").to_string_lossy().into_owned());
@@ -773,10 +803,7 @@ fn probe_http(url: &str, timeout: Duration) -> Result<bool> {
 /// both published ports through `check(project, port)`, and persist a
 /// failure summary on any unhealthy endpoint. A missing/unreadable
 /// `.env` is a named error before probing.
-fn verify_impl(
-    ctx: &BuiltinCtx,
-    check: &dyn Fn(&str, u16) -> bool,
-) -> Result<ActionOutcome> {
+fn verify_impl(ctx: &BuiltinCtx, check: &dyn Fn(&str, u16) -> bool) -> Result<ActionOutcome> {
     let env_path = ctx.workspace.host_root.join(".env");
     if !env_path.is_file() {
         bail!(
@@ -1079,7 +1106,13 @@ fn provision_act(
         args: vec!["config".to_string(), "--quiet".to_string()],
         env: values.clone(),
     };
-    if let Some(outcome) = run_act(BuiltinAction::ProvisionStack, ctx, &config_req, "act", parts)? {
+    if let Some(outcome) = run_act(
+        BuiltinAction::ProvisionStack,
+        ctx,
+        &config_req,
+        "act",
+        parts,
+    )? {
         return Ok(Some(outcome));
     }
     // The first local run actually brings the stack up after validating it.
@@ -1201,7 +1234,11 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
     let mut plan: Option<AniDeckPlan> = None;
     let mut acted = false;
     for (index, label) in sections.iter().enumerate() {
-        emit(ctx, &mut parts, format!("PROGRESS {}/{total} {label}", index + 1));
+        emit(
+            ctx,
+            &mut parts,
+            format!("PROGRESS {}/{total} {label}", index + 1),
+        );
         match label.as_str() {
             "plan" if action == BuiltinAction::ProvisionStack && plan.is_none() => {
                 plan = Some(plan_anideck(ctx, whitelist_for(ctx))?);
@@ -1233,20 +1270,15 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
                             }
                         }
                     }
-                    BuiltinAction::SyncStack => {
-                        match sync_act(ctx, &mut parts) {
-                            Ok(terminal) => terminal,
-                            Err(err) => {
-                                parts.push(err.to_string());
-                                let combined = parts.join("\n");
-                                persist_failure(ctx, action, label, &combined)?;
-                                return Err(anyhow!(redact_secrets(
-                                    &err.to_string(),
-                                    &ctx.redactions
-                                )));
-                            }
+                    BuiltinAction::SyncStack => match sync_act(ctx, &mut parts) {
+                        Ok(terminal) => terminal,
+                        Err(err) => {
+                            parts.push(err.to_string());
+                            let combined = parts.join("\n");
+                            persist_failure(ctx, action, label, &combined)?;
+                            return Err(anyhow!(redact_secrets(&err.to_string(), &ctx.redactions)));
                         }
-                    }
+                    },
                     BuiltinAction::VerifyStack => {
                         let req = ComposeRequest {
                             workspace_host: ctx.workspace.host_root.clone(),
@@ -1330,10 +1362,7 @@ pub fn builtin_action_for_stage(
 /// closed: a source error is a named failure before any port is
 /// allocated or any compose request is sent (never a silent empty set,
 /// which could hand out a port another stack already published).
-pub fn apply_published_ports(
-    ctx: &mut BuiltinCtx,
-    source: &dyn PublishedPortSource,
-) -> Result<()> {
+pub fn apply_published_ports(ctx: &mut BuiltinCtx, source: &dyn PublishedPortSource) -> Result<()> {
     match source.published_ports() {
         Ok(ports) => {
             ctx.published_ports = ports;
@@ -1393,9 +1422,12 @@ pub fn resolve_seam_plan(
     // The legacy STACK input name maps onto the canonical product key
     // when no product input was provided.
     let mut provided = inputs.clone();
-    let has_product_key = provided
-        .keys()
-        .any(|key| matches!(key.as_str(), "PRODUCT" | "product" | "EVENT_HUB_INPUT_PRODUCT"));
+    let has_product_key = provided.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "PRODUCT" | "product" | "EVENT_HUB_INPUT_PRODUCT"
+        )
+    });
     if !has_product_key {
         if let Some(stack) = provided.get("STACK").or_else(|| provided.get("stack")) {
             provided.insert("product".to_string(), stack.clone());

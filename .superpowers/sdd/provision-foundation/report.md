@@ -455,3 +455,19 @@ Resultado medido após o fix (CPU cheia, sem teto):
 docker_adapter **12/0**, run_workspace **12/0** (total 81 passed,
 0 failed). Reprodução pré-fix das três: 0 passed / 3 failed (mesmos
 panics do run do gestor).
+
+## rustfmt dos módulos novos do engine (executor)
+
+`rustfmt --edition 2021` aplicado **somente** aos 9 arquivos novos do
+engine (`src/provision_{spec,engine}.rs`, `src/run_workspace.rs`,
+`src/docker_adapter.rs` e os 5 arquivos de teste provision_*; arquivos
+legados tocados — routes/pipelines/command/mesh/bootstrap/lib — ficaram
+fora, com o drift pré-existente deles intacto). Diferença total da
+formatação: 645 inserções / 234 deleções nos 9 arquivos (reflow puro).
+
+Resultado medido logo após formatar, com o comando das cinco suítes
+focadas (`--test provision_spec --test run_workspace --test
+docker_adapter --test provision_engine --test provision_e2e_sim`):
+**EXIT=0 — 83 passed, 0 failed** (provision_engine 38,
+provision_spec 19, docker_adapter 12, run_workspace 12,
+provision_e2e_sim 2). Nenhuma mudança de comportamento: só formatação.

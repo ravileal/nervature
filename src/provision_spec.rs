@@ -42,7 +42,9 @@ pub fn is_builtin_action(action: &str) -> bool {
 /// Media-stack product profile. `headless` is deliberately not a variant:
 /// as a profile key it fails deserialization, as an input or option value
 /// it fails [`Product::parse_name`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Product {
     #[default]
@@ -65,9 +67,7 @@ impl Product {
             "anideck" => Ok(Product::Anideck),
             "plex" => Ok(Product::Plex),
             "jellyfin" => Ok(Product::Jellyfin),
-            other => bail!(
-                "unknown product {other:?} (expected anideck, plex or jellyfin)"
-            ),
+            other => bail!("unknown product {other:?} (expected anideck, plex or jellyfin)"),
         }
     }
 }
@@ -102,7 +102,10 @@ impl fmt::Debug for SecretValue {
 }
 
 impl Serialize for SecretValue {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         serializer.serialize_str("[redacted]")
     }
 }
@@ -356,9 +359,9 @@ impl ProvisionSpec {
                 other => bail!("input {name:?} has unknown type {other:?}"),
             }
             if let Some(when) = &decl.when {
-                let (key, value) = when
-                    .split_once('=')
-                    .ok_or_else(|| anyhow!("input {name:?} when condition {when:?} must be key=value"))?;
+                let (key, value) = when.split_once('=').ok_or_else(|| {
+                    anyhow!("input {name:?} when condition {when:?} must be key=value")
+                })?;
                 if key.trim() != "product" {
                     bail!("input {name:?} when condition {when:?} must key on product");
                 }
@@ -411,9 +414,7 @@ impl ProvisionSpec {
         // with the next-free fallback, per-run teardown scope.
         if let Some(isolation) = &self.execution.isolation {
             if isolation.trim() != "per-run" {
-                bail!(
-                    "execution isolation must be per-run, got {isolation:?}"
-                );
+                bail!("execution isolation must be per-run, got {isolation:?}");
             }
         }
         if let Some(name) = &self.execution.project_name {
@@ -447,9 +448,7 @@ impl ProvisionSpec {
             // `containers_only`: additionally drain the project containers
             // when the flow fails.
             if !matches!(scope.trim(), "per-run" | "containers_only") {
-                bail!(
-                    "execution teardown scope must be per-run or containers_only, got {scope:?}"
-                );
+                bail!("execution teardown scope must be per-run or containers_only, got {scope:?}");
             }
         }
 
@@ -568,11 +567,7 @@ pub fn resolve_inputs(
     let claim = provided_value(provided, &["plex_claim", "PLEX_CLAIM"])
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let claim_required = profile
-        .requires_secret
-        .as_deref()
-        .map(str::trim)
-        == Some("plex_claim");
+    let claim_required = profile.requires_secret.as_deref().map(str::trim) == Some("plex_claim");
     let plex_claim = if claim_required {
         let value = claim.ok_or_else(|| anyhow!("plex_claim is required when product is plex"))?;
         Some(SecretValue::new(value))

@@ -67,7 +67,10 @@ fn allocate_errors_on_exhaustion_and_zero() {
     // Everything from 65534 up is taken/out of range: no next-free exists.
     let mut allocator = PortAllocator::with_taken(BTreeSet::from([65534u16]));
     let err = allocator.allocate(65534).unwrap_err().to_string();
-    assert!(err.contains("65534"), "error must name the search start: {err}");
+    assert!(
+        err.contains("65534"),
+        "error must name the search start: {err}"
+    );
 
     let mut allocator = PortAllocator::new();
     assert!(allocator.allocate(0).is_err());
@@ -153,7 +156,9 @@ fn sibling_spec_binds_only_host_paths_and_runs_argv() {
     assert!(cmd.iter().any(|arg| arg == "/work/docker-compose.yml"));
     assert!(cmd.iter().any(|arg| arg == "config"));
     // Negative: no shell anywhere in argv.
-    assert!(!cmd.iter().any(|arg| arg == "sh" || arg == "-c" || arg.contains("&&")));
+    assert!(!cmd
+        .iter()
+        .any(|arg| arg == "sh" || arg == "-c" || arg.contains("&&")));
 
     // Mounts: workspace host path -> /work, socket -> socket. No mount
     // source is a container path.
@@ -215,7 +220,9 @@ fn allocate_skips_docker_published_ports() {
     // probe in this namespace would call them free.
     let published = BTreeSet::from([preferred, preferred + 1]);
     assert_eq!(
-        allocator.allocate_with_published(preferred, &published).unwrap(),
+        allocator
+            .allocate_with_published(preferred, &published)
+            .unwrap(),
         preferred + 2
     );
     assert!(allocator.taken.contains(&(preferred + 2)));
@@ -237,19 +244,56 @@ fn collect_host_ports_parses_bindings() {
 fn container_publishes_port_matches_project_running_and_port() {
     let names = vec!["/media-stack-7-nginx-1".to_string()];
     // Positive: right project, running, published port matches.
-    assert!(container_publishes_port(&names, "media-stack-7", true, &[8080], 8080));
+    assert!(container_publishes_port(
+        &names,
+        "media-stack-7",
+        true,
+        &[8080],
+        8080
+    ));
     // Negative: wrong port, stopped container, other project, no names.
-    assert!(!container_publishes_port(&names, "media-stack-7", true, &[8080], 9090));
-    assert!(!container_publishes_port(&names, "media-stack-7", false, &[8080], 8080));
-    assert!(!container_publishes_port(&names, "anime2", true, &[8080], 8080));
-    assert!(!container_publishes_port(&[], "media-stack-7", true, &[8080], 8080));
+    assert!(!container_publishes_port(
+        &names,
+        "media-stack-7",
+        true,
+        &[8080],
+        9090
+    ));
+    assert!(!container_publishes_port(
+        &names,
+        "media-stack-7",
+        false,
+        &[8080],
+        8080
+    ));
+    assert!(!container_publishes_port(
+        &names,
+        "anime2",
+        true,
+        &[8080],
+        8080
+    ));
+    assert!(!container_publishes_port(
+        &[],
+        "media-stack-7",
+        true,
+        &[8080],
+        8080
+    ));
 }
 
 #[test]
 fn compose_request_debug_redacts_env_values() {
     let mut req = request(PathBuf::from("/tmp/base/runs/media-stack-7"));
-    req.env.insert("PLEX_CLAIM".to_string(), "claim-must-not-print".to_string());
+    req.env
+        .insert("PLEX_CLAIM".to_string(), "claim-must-not-print".to_string());
     let debug = format!("{req:?}");
-    assert!(!debug.contains("claim-must-not-print"), "Debug leaked env: {debug}");
-    assert!(debug.contains("PLEX_CLAIM"), "Debug should show keys only: {debug}");
+    assert!(
+        !debug.contains("claim-must-not-print"),
+        "Debug leaked env: {debug}"
+    );
+    assert!(
+        debug.contains("PLEX_CLAIM"),
+        "Debug should show keys only: {debug}"
+    );
 }

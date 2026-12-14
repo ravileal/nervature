@@ -104,7 +104,10 @@ impl RunWorkspace {
             .join(format!("{run_id}-{project_name}"));
         if host_root.exists() {
             if !host_root.is_dir() {
-                bail!("run workspace {} exists and is not a directory", host_root.display());
+                bail!(
+                    "run workspace {} exists and is not a directory",
+                    host_root.display()
+                );
             }
             let marker = host_root.join(RUN_WORKSPACE_MARKER);
             if marker.is_file() {
@@ -149,17 +152,30 @@ fn read_workspace_marker(marker: &Path) -> Result<(i64, String)> {
     let text = std::fs::read_to_string(marker)
         .with_context(|| format!("reading run workspace marker {}", marker.display()))?;
     let value: serde_json::Value = serde_json::from_str(&text).with_context(|| {
-        format!("run workspace marker {} is not valid JSON; refusing to reuse the workspace", marker.display())
+        format!(
+            "run workspace marker {} is not valid JSON; refusing to reuse the workspace",
+            marker.display()
+        )
     })?;
     let run_id = value
         .get("run_id")
         .and_then(serde_json::Value::as_i64)
-        .ok_or_else(|| anyhow::anyhow!("run workspace marker {} has no run_id; refusing to reuse the workspace", marker.display()))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "run workspace marker {} has no run_id; refusing to reuse the workspace",
+                marker.display()
+            )
+        })?;
     let project_name = value
         .get("project_name")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("run workspace marker {} has no project_name; refusing to reuse the workspace", marker.display()))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "run workspace marker {} has no project_name; refusing to reuse the workspace",
+                marker.display()
+            )
+        })?;
     Ok((run_id, project_name))
 }
 
@@ -168,9 +184,7 @@ fn validate_project_name(project_name: &str) -> Result<()> {
     let mut components = path.components();
     match (components.next(), components.next()) {
         (Some(Component::Normal(_)), None) if !project_name.trim().is_empty() => Ok(()),
-        _ => bail!(
-            "invalid project name {project_name:?}: must be a single path component"
-        ),
+        _ => bail!("invalid project name {project_name:?}: must be a single path component"),
     }
 }
 
@@ -220,8 +234,8 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// does not exist all abort the copy before anything is recreated — the
 /// workspace copy must never smuggle host paths into a run root.
 fn checked_symlink_target(link: &Path, source_root: &Path) -> Result<PathBuf> {
-    let raw_target = std::fs::read_link(link)
-        .with_context(|| format!("reading symlink {}", link.display()))?;
+    let raw_target =
+        std::fs::read_link(link).with_context(|| format!("reading symlink {}", link.display()))?;
     let lexical = if raw_target.is_absolute() {
         normalize_lexical(&raw_target)
     } else {
@@ -272,9 +286,9 @@ fn copy_tree(source_root: &Path, source: &Path, dest: &Path) -> Result<()> {
     }
     entries.sort();
     for entry_path in entries {
-        let file_name = entry_path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("source entry {} has no file name", entry_path.display()))?;
+        let file_name = entry_path.file_name().ok_or_else(|| {
+            anyhow::anyhow!("source entry {} has no file name", entry_path.display())
+        })?;
         let target = dest.join(file_name);
         let file_type = std::fs::symlink_metadata(&entry_path)?.file_type();
         if file_type.is_symlink() {
@@ -283,12 +297,16 @@ fn copy_tree(source_root: &Path, source: &Path, dest: &Path) -> Result<()> {
             std::os::unix::fs::symlink(&link_target, &target)
                 .with_context(|| format!("creating symlink {}", target.display()))?;
             #[cfg(not(unix))]
-            bail!("symlink {} is not supported on this platform", entry_path.display());
+            bail!(
+                "symlink {} is not supported on this platform",
+                entry_path.display()
+            );
         } else if file_type.is_dir() {
             copy_tree(source_root, &entry_path, &target)?;
         } else if file_type.is_file() {
-            std::fs::copy(&entry_path, &target)
-                .with_context(|| format!("copying {} into the run workspace", entry_path.display()))?;
+            std::fs::copy(&entry_path, &target).with_context(|| {
+                format!("copying {} into the run workspace", entry_path.display())
+            })?;
         } else {
             bail!("unsupported file type at {}", entry_path.display());
         }

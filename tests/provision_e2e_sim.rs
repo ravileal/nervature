@@ -140,7 +140,10 @@ struct SimInspector {
 
 impl StackInspector for SimInspector {
     fn port_running(&self, project: &str, host_port: u16) -> bool {
-        self.calls.lock().unwrap().push((project.to_string(), host_port));
+        self.calls
+            .lock()
+            .unwrap()
+            .push((project.to_string(), host_port));
         true
     }
 }
@@ -154,7 +157,10 @@ fn setup_source(parent: &Path) -> (PathBuf, PathBuf, SeamPlan, u16, u16) {
 
     // Manifest + inputs -> seam plan (project, preferences, media, product).
     let mut inputs = BTreeMap::new();
-    inputs.insert("MEDIA_DIR".to_string(), media_dir.to_string_lossy().into_owned());
+    inputs.insert(
+        "MEDIA_DIR".to_string(),
+        media_dir.to_string_lossy().into_owned(),
+    );
     inputs.insert("LAN_DOMAIN".to_string(), String::new());
     let spec = ProvisionSpec::parse(MANIFEST_YAML).unwrap();
     let _ = &spec;
@@ -180,7 +186,10 @@ fn sim_ctx(
     teardown: Option<TeardownPolicy>,
 ) -> BuiltinCtx {
     let mut env = BTreeMap::new();
-    env.insert("MEDIA_DIR".to_string(), media_dir.to_string_lossy().into_owned());
+    env.insert(
+        "MEDIA_DIR".to_string(),
+        media_dir.to_string_lossy().into_owned(),
+    );
     env.insert("PRODUCT".to_string(), plan.product.as_str().to_string());
     env.insert("GITHUB_TOKEN".to_string(), SECRET.to_string());
     BuiltinCtx {
@@ -208,7 +217,10 @@ fn arg_sets(requests: &[ComposeRequest]) -> Vec<Vec<String>> {
 
 fn assert_no_secret_in_requests(requests: &[ComposeRequest]) {
     for req in requests {
-        assert!(!req.env.contains_key("GITHUB_TOKEN"), "token key reached compose");
+        assert!(
+            !req.env.contains_key("GITHUB_TOKEN"),
+            "token key reached compose"
+        );
         assert!(
             !req.env.values().any(|value| value.contains(SECRET)),
             "secret value reached compose env"
@@ -234,7 +246,10 @@ fn assert_no_secret_in_run_files(root: &Path) {
     }
     let mut files = Vec::new();
     walk(root, &mut files);
-    assert!(!files.is_empty(), "run root must contain generated files to scan");
+    assert!(
+        !files.is_empty(),
+        "run root must contain generated files to scan"
+    );
     for file in &files {
         let bytes = std::fs::read(file).unwrap();
         let text = String::from_utf8_lossy(&bytes);
@@ -254,8 +269,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     assert_eq!(plan.project_name, "media-stack-99");
     assert_ne!(http_port, alt_port);
 
-    let workspace =
-        RunWorkspace::prepare(&source, &base, RUN_ID, &plan.project_name).unwrap();
+    let workspace = RunWorkspace::prepare(&source, &base, RUN_ID, &plan.project_name).unwrap();
     let root = workspace.host_root.clone();
     assert_eq!(root, base.join("runs/99-media-stack-99"));
 
@@ -314,18 +328,30 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
             "PROGRESS 4/4 verify"
         ]
     );
-    assert!(root.join("anideck/.git").exists(), "fake clone landed in the run root");
-    assert!(!root.join("anideck.cloning").exists(), "staging was promoted away");
+    assert!(
+        root.join("anideck/.git").exists(),
+        "fake clone landed in the run root"
+    );
+    assert!(
+        !root.join("anideck.cloning").exists(),
+        "staging was promoted away"
+    );
     let values = read_run_env(&root.join(".env")).unwrap();
     assert_eq!(values["COMPOSE_PROJECT_NAME"], "media-stack-99");
-    assert_eq!(values["MEDIA_DIR"], media_dir.to_string_lossy().into_owned());
+    assert_eq!(
+        values["MEDIA_DIR"],
+        media_dir.to_string_lossy().into_owned()
+    );
     assert_eq!(
         values["DOWNLOAD_DIR"],
         media_dir.join("downloads").to_string_lossy().into_owned()
     );
     assert_eq!(values["NGINX_HTTP_PORT"], http_port.to_string());
     assert_eq!(values["NGINX_ALT_PORT"], alt_port.to_string());
-    assert_eq!(values["SONARR_BASE"], format!("http://127.0.0.1:{alt_port}"));
+    assert_eq!(
+        values["SONARR_BASE"],
+        format!("http://127.0.0.1:{alt_port}")
+    );
     assert_eq!(values["ANIME"], "1");
     assert!(values["WHITELIST"].starts_with("127.0.0.1,::1,172.*"));
     assert!(!values.contains_key("GITHUB_TOKEN"));
@@ -365,10 +391,17 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         [false, false, false],
         "sync marker must not exist during compose validation"
     );
-    assert!(root.join(".provision-synced.json").exists(), "marker after validation");
+    assert!(
+        root.join(".provision-synced.json").exists(),
+        "marker after validation"
+    );
     {
         let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 3, "sync adds exactly its config validation, no down yet");
+        assert_eq!(
+            recorded.len(),
+            3,
+            "sync adds exactly its config validation, no down yet"
+        );
         assert_no_secret_in_requests(&recorded);
     }
 
@@ -402,7 +435,11 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     );
     let outcome = execute_builtin(BuiltinAction::VerifyStack, &verify_ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
-    assert!(outcome.output.contains("teardown down ok"), "output: {}", outcome.output);
+    assert!(
+        outcome.output.contains("teardown down ok"),
+        "output: {}",
+        outcome.output
+    );
     assert_eq!(
         *inspector_calls.lock().unwrap(),
         [
@@ -438,8 +475,7 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
     let base = parent.path().join("base");
     let (source, media_dir, plan, http_port, alt_port) = setup_source(parent.path());
 
-    let workspace =
-        RunWorkspace::prepare(&source, &base, RUN_ID, &plan.project_name).unwrap();
+    let workspace = RunWorkspace::prepare(&source, &base, RUN_ID, &plan.project_name).unwrap();
     let root = workspace.host_root.clone();
 
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -479,7 +515,10 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
     // DURANTE/DEPOIS da falha: env + checkout existiam, up falhou, summary
     // persistiu com seção/ação/projeto/portas e cauda redigida.
     assert!(root.join(".env").exists(), "env was written before up ran");
-    assert!(root.join("anideck/.git").exists(), "clone succeeded before up");
+    assert!(
+        root.join("anideck/.git").exists(),
+        "clone succeeded before up"
+    );
     assert!(!root.join("anideck.cloning").exists());
     assert!(!root.join(".provision-synced.json").exists());
     let text = std::fs::read_to_string(root.join(".provision-failure.json"))
