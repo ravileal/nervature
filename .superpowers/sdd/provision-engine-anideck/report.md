@@ -267,3 +267,35 @@ liberada.
 
 1. Parcial: `set_permissions(0600)` do conf copiado tem erro ignorado (`src/provision_engine.rs:1410-1414`) — propagar erro nomeado.
 2. Needs fixes: bind-sources sem garantia — `MEDIA_DIR`/`DOWNLOAD_DIR` default `<run_root>/media[/downloads]` não criados pré-up (:765-776); `ANIME_DATA` customizado escapa da garantia fixa `./anime-data`; bind absoluto de bootstrap (`docker-compose.hub.yml:228`) não preparado/conferido pelo engine.
+
+## Fix round 4 (re-review)
+
+1. `HUB_DATA` customizado é criado da ctx mas não entra no `.env` gerado — compose usa o default `./hub-data`. Mesmo para `HUB_EXECUTOR_BOOTSTRAP_DIR` customizado.
+2. `resolve_bind_dir` não contém valores relativos: `..` escapa da raiz do run; a passada cria dirs absolutos/customizados fora dela sem política explícita.
+
+## Fix round 4 (executor — medido)
+
+- **Writer do `.env`:** `HUB_DATA` e `HUB_EXECUTOR_BOOTSTRAP_DIR`
+  customizados (ctx ou forma `EVENT_HUB_INPUT_*`) são gravados com o
+  valor exato no `.env` gerado, para o compose interpolar o mesmo path
+  que a passada de bind-sources preparou/conferiu. Sem customização,
+  ambas as chaves são omitidas e os defaults do compose valem. A passada
+  lê esses valores do mapa gerado primeiro (fonte única), com fallback
+  ao ctx/default.
+- **Contenção de relativos:** `resolve_bind_dir` passou a
+  `Result<PathBuf>` — relativo é normalizado lexicalmente
+  (`run_workspace::normalize_lexical`, agora `pub(crate)`) sobre
+  `run_root.join(rel)` e rejeitado nomeadamente se escapar da raiz, sem
+  criar nada; retorno é o path normalizado. Absolutos só passam pelas
+  chaves de operador documentadas no código (`MEDIA_DIR`,
+  `DOWNLOAD_DIR`, `ANIME_DATA`, `HUB_DATA`); o bootstrap absoluto segue
+  check-only (nunca criado), agora também contido se relativo.
+- **Testes:** unitário novo com ambos customizados (`.env` contém os
+  valores exatos; `custom-hub-data` criado na raiz, default `hub-data`
+  não criado, bootstrap conferido) e unitário de escape
+  (`ANIME_DATA=../escape` → erro nomeado, summary, zero compose, nada
+  criado fora da raiz). `MEDIA_DIR` absoluto em tempdir segue aceito
+  (testes preexistentes).
+- **Medido:** cinco suítes EXIT=0 — **94 passed / 0 failed**
+  (provision_engine 43, provision_spec 19, docker_adapter 12,
+  run_workspace 12, provision_e2e_sim 8). `git diff --check` limpo.

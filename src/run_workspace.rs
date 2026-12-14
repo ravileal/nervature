@@ -192,7 +192,7 @@ fn validate_project_name(project_name: &str) -> Result<()> {
 /// `..` components against preceding normal components. A leading `..` of
 /// a relative path is preserved (it still escapes); at the root of an
 /// absolute path `..` clamps, matching POSIX lexical resolution.
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut absolute = false;
     let mut parts: Vec<std::ffi::OsString> = Vec::new();
     for component in path.components() {

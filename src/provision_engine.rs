@@ -47,7 +47,7 @@ use crate::pipelines::redact_secrets;
 use crate::provision_spec::{
     is_builtin_action, resolve_inputs, Product, ProvisionSpec, TeardownPolicy, BUILTIN_ACTIONS,
 };
-use crate::run_workspace::{assert_destination_allowed, RunWorkspace};
+use crate::run_workspace::{assert_destination_allowed, normalize_lexical, RunWorkspace};
 
 /// Default AniDeck repository (mirrors the setup's `ANIME_REPO` default).
 pub const ANIDECK_REPO_DEFAULT: &str = "https://github.com/ravileal/AniDeck.git";
@@ -745,6 +745,22 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
             .collect::<Vec<_>>()
             .join(":"),
     );
+    // Custom bind paths are written resolved so compose interpolates the
+    // exact paths `ensure_bind_sources` prepared — never divergent. With
+    // no customization both keys stay absent and the compose defaults
+    // (`./hub-data`, the bootstrap default path) apply unchanged.
+    if let Some(hub_data) = env_value(ctx, &["EVENT_HUB_INPUT_HUB_DATA", "HUB_DATA"]) {
+        insert("HUB_DATA", hub_data.to_string());
+    }
+    if let Some(bootstrap_dir) = env_value(
+        ctx,
+        &[
+            "EVENT_HUB_INPUT_HUB_EXECUTOR_BOOTSTRAP_DIR",
+            "HUB_EXECUTOR_BOOTSTRAP_DIR",
+        ],
+    ) {
+        insert("HUB_EXECUTOR_BOOTSTRAP_DIR", bootstrap_dir.to_string());
+    }
     insert(
         "HUB_EXECUTOR_NETWORK",
         format!("{}_media_net", plan.project_name),
@@ -1306,30 +1322,66 @@ fn ensure_events_rendered(
     Ok(())
 }
 
-fn resolve_bind_dir(run_root: &Path, raw: &str) -> PathBuf {
+/// Resolve one bind-dir value. Absolute values are operator keys only
+/// (`MEDIA_DIR`, `DOWNLOAD_DIR`, `ANIME_DATA`, `HUB_DATA` — or the
+/// bootstrap dir, which is only ever checked, never created): they pass
+/// through as-is. Relative values resolve against the run root and must
+/// stay inside it after lexical normalization — an escape via `..` is a
+/// named refusal and nothing is created.
+fn resolve_bind_dir(run_root: &Path, raw: &str, key: &str) -> Result<PathBuf> {
     let path = Path::new(raw.trim());
     if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        run_root.join(path)
+        return Ok(path.to_path_buf());
     }
+    let normalized = normalize_lexical(&run_root.join(path));
+    if !normalized.starts_with(normalize_lexical(run_root)) {
+        bail!(
+            "bind dir {key}={raw:?} escapes the run root {} after normalization; refusing to create it",
+            run_root.display()
+        );
+    }
+    Ok(normalized)
+}
+
+fn push_bind_dir(
+    dirs: &mut Vec<PathBuf>,
+    run_root: &Path,
+    raw: &str,
+    key: &str,
+) -> Result<()> {
+    let resolved = resolve_bind_dir(run_root, raw, key)?;
+    if !dirs.contains(&resolved) {
+        dirs.push(resolved);
+    }
+    Ok(())
 }
 
 /// Pre-check the hub overlay's absolute bootstrap bind source: it must
 /// already exist as a directory on the host. Missing is a named pre-`up`
 /// error — the engine never creates directories outside the run root
 /// without permission and never leaves the daemon to create it blindly.
-fn ensure_executor_bootstrap_dir(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<()> {
+fn ensure_executor_bootstrap_dir(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
     let run_root = &ctx.workspace.host_root;
-    let raw = env_value(
-        ctx,
-        &[
-            "EVENT_HUB_INPUT_HUB_EXECUTOR_BOOTSTRAP_DIR",
-            "HUB_EXECUTOR_BOOTSTRAP_DIR",
-        ],
-    )
-    .unwrap_or(EXECUTOR_BOOTSTRAP_DEFAULT);
-    let path = resolve_bind_dir(run_root, raw);
+    // The generated value wins: it is the exact path written to `.env`
+    // for the compose interpolation, so check and bind can never diverge.
+    let raw = values
+        .get("HUB_EXECUTOR_BOOTSTRAP_DIR")
+        .map(String::as_str)
+        .or_else(|| {
+            env_value(
+                ctx,
+                &[
+                    "EVENT_HUB_INPUT_HUB_EXECUTOR_BOOTSTRAP_DIR",
+                    "HUB_EXECUTOR_BOOTSTRAP_DIR",
+                ],
+            )
+        })
+        .unwrap_or(EXECUTOR_BOOTSTRAP_DEFAULT);
+    let path = resolve_bind_dir(run_root, raw, "HUB_EXECUTOR_BOOTSTRAP_DIR")?;
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_dir() => {
             parts.push(format!("executor bootstrap dir present at {}", path.display()));
@@ -1364,32 +1416,33 @@ fn ensure_bind_sources(
 ) -> Result<()> {
     let run_root = &ctx.workspace.host_root;
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut push_dir = |raw: &str| {
-        let resolved = resolve_bind_dir(run_root, raw);
-        if !dirs.contains(&resolved) {
-            dirs.push(resolved);
-        }
-    };
     if let Some(media_dir) = values.get("MEDIA_DIR") {
-        push_dir(media_dir);
+        push_bind_dir(&mut dirs, run_root, media_dir, "MEDIA_DIR")?;
     }
     if let Some(download_dir) = values.get("DOWNLOAD_DIR") {
-        push_dir(download_dir);
+        push_bind_dir(&mut dirs, run_root, download_dir, "DOWNLOAD_DIR")?;
     }
     if let Some(anime_data) = values.get("ANIME_DATA") {
-        push_dir(anime_data);
+        push_bind_dir(&mut dirs, run_root, anime_data, "ANIME_DATA")?;
     }
-    push_dir(
-        env_value(ctx, &["EVENT_HUB_INPUT_HUB_DATA", "HUB_DATA"]).unwrap_or("./hub-data"),
-    );
-    push_dir("vpn");
+    // HUB_DATA: the generated value wins (it mirrors the ctx custom value
+    // when present); otherwise the ctx value or the compose default.
+    match values
+        .get("HUB_DATA")
+        .map(String::as_str)
+        .or_else(|| env_value(ctx, &["EVENT_HUB_INPUT_HUB_DATA", "HUB_DATA"]))
+    {
+        Some(hub_data) => push_bind_dir(&mut dirs, run_root, hub_data, "HUB_DATA")?,
+        None => push_bind_dir(&mut dirs, run_root, "./hub-data", "HUB_DATA")?,
+    }
+    push_bind_dir(&mut dirs, run_root, "vpn", "vpn")?;
     for dir in &dirs {
         ensure_dir_0755(dir)?;
     }
     for rel in BIND_SOURCE_JSON_FILES {
         ensure_json_file(&run_root.join(rel))?;
     }
-    ensure_executor_bootstrap_dir(ctx, parts)?;
+    ensure_executor_bootstrap_dir(ctx, values, parts)?;
     parts.push(format!(
         "bind sources ready ({} dirs, {} json files, executor bootstrap checked)",
         dirs.len(),

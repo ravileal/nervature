@@ -1927,3 +1927,61 @@ fn absolute_custom_anime_data_dir_is_created_before_up() {
     // The run-root default was not created instead.
     assert!(!root.path().join("anime-data").exists());
 }
+
+#[test]
+fn custom_hub_data_and_bootstrap_are_written_and_prepared() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let bootstrap_abs = root.path().join("my-bootstrap");
+    std::fs::create_dir_all(&bootstrap_abs).unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("HUB_DATA".to_string(), "custom-hub-data".to_string());
+    ctx.env.insert(
+        "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+        bootstrap_abs.to_string_lossy().into_owned(),
+    );
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    // The generated .env carries exactly the customized values compose
+    // will interpolate — the same paths the bind pass prepared.
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(values["HUB_DATA"], "custom-hub-data");
+    assert_eq!(
+        values["HUB_EXECUTOR_BOOTSTRAP_DIR"],
+        bootstrap_abs.to_string_lossy().into_owned()
+    );
+    assert!(root.path().join("custom-hub-data").is_dir());
+    assert!(!root.path().join("hub-data").exists());
+    assert!(bootstrap_abs.is_dir());
+}
+
+#[test]
+fn relative_bind_escape_is_refused_and_creates_nothing_outside() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().join("ws"),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    seed_checkout(&root.path().join("ws"));
+    ctx.env
+        .insert("ANIME_DATA".to_string(), "../escape".to_string());
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the run root"),
+        "escape must be refused by name: {err}"
+    );
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(!root.path().join("escape").exists(), "nothing created outside the run root");
+    assert!(root.path().join("ws/.provision-failure.json").exists());
+}
