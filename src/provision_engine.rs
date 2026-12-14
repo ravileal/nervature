@@ -355,7 +355,7 @@ impl ArgvRunner for SystemArgvRunner {
 }
 
 /// Whitelist prefix covering an allocated subnet: the first two octets of
-/// its network address plus `.*` (`172.28.5.0/24` -> `172.28.*`), matching
+/// its network address plus `.*` (`172.20.0.0/16` -> `172.20.*`), matching
 /// the Transmission RPC whitelist wildcard syntax without broadening to
 /// the generic `172.*`.
 pub fn subnet_whitelist_prefix(subnet: &CidrV4) -> String {

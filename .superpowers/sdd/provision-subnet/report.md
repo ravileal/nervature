@@ -122,3 +122,34 @@ As únicas ocorrências em runtime são o fallback nomeado
   `MEDIA_NET_SUBNET` no IPAM do compose; até o merge dela, o valor é
   exportado mas o compose antigo ignora.
 - Reviewer separado ainda não rodou (fora deste despacho).
+
+## Fix round 2 (run real 33 — pool esgotado)
+
+1. O pool fixo `172.28.0.0/16` estava inteiro tomado pela rede órfã `media-stack-15_media_net` (Docker atribui /16 por rede), então todo /24 candidato colidia e o run 33 falhou com "exhausted" antes de qualquer efeito. Redes órfãs removidas pelo gestor. Correção estrutural: alocar um `/16` livre dentro de `172.16.0.0/12` (segundo octeto 16..31, primeiro sem overlap), não /24s dentro de um único /16.
+
+### Resolução da rodada 2 (medida)
+
+- `MEDIA_NET_SUBNET_POOL` passou a `172.16.0.0/12` e `MEDIA_NET_SUBNET_PREFIX`
+  a `16`; `allocate_media_subnet` itera o segundo octeto `16..=31`
+  (`172.<n>.0.0/16`) e devolve o primeiro sem overlap com qualquer subnet
+  existente. Todos os 16 tomados = erro nomeado
+  `no free /16 subnet remains in the media network pool 172.16.0.0/12 (exhausted)`,
+  sem fallback.
+- `MEDIA_NET_SUBNET` agora carrega o `/16` alocado; o whitelist continua
+  derivando `<octeto1>.<octeto2>.*` da subnet alocada (sem `172.*` genérico
+  no caminho alocado).
+- Testes atualizados/medidos: `subnet_allocator_carves_free_slash_16_skipping_occupied`
+  (vizinhos `172.16/16` e `172.17/16` pulados → `172.18.0.0/16`; um único
+  `172.18.5.0/24` bloqueia o `/16` inteiro → `172.19.0.0/16`; `172.32.0.0/16`
+  fora do pool não bloqueia; só os 16 `/16` juntos esgotam, e com 15 ainda
+  aloca o livre); `whitelist_with_allocated_subnet_replaces_generic_172` com
+  `/16` `172.20.0.0/16` → `127.0.0.1,::1,172.20.*,192.168.1.*` (negativo
+  para `,172.*` e `192.168.*`); `provision_with_allocated_subnet_exports_it_and_derives_whitelist`
+  com `MEDIA_NET_SUBNET=172.21.0.0/16`; apply do engine com `/16` ocupado e
+  `/24` parcial → `172.18.0.0/16`; sim E2E com `MEDIA_NET_SUBNET=172.19.0.0/16`
+  e whitelist `172.19.*`.
+- Cinco suítes focadas, um comando, EXIT=0 — **131 passed, 0 failed**
+  (`provision_engine` 70/0, `provision_spec` 24/0, `provision_e2e_sim` 10/0,
+  `run_workspace` 12/0, `docker_adapter` 15/0). `git diff --check` EXIT=0.
+  Grep do ramo alocado (`subnet_whitelist_prefix`, `whitelist_for`, ramo
+  `Some(subnet)`) continua com 0 ocorrências de `172.*`.

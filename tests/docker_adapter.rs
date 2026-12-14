@@ -277,34 +277,50 @@ fn allocate_skips_docker_published_ports() {
 }
 
 #[test]
-fn subnet_allocator_carves_free_slash_24_skipping_occupied() {
-    // Fake daemon view: the first two pool /24s occupied, a 192.168/20
-    // from the real run-32 failure outside the pool, plus a /23 that
-    // overlaps the 4th and 5th pool candidates.
+fn subnet_allocator_carves_free_slash_16_skipping_occupied() {
+    // Fake daemon view: neighboring /16s occupied plus a 192.168/20 from
+    // the real run-32 failure outside the pool.
     let occupied = vec![
-        CidrV4::parse("172.28.0.0/24").unwrap(),
-        CidrV4::parse("172.28.1.0/24").unwrap(),
+        CidrV4::parse("172.16.0.0/16").unwrap(),
+        CidrV4::parse("172.17.0.0/16").unwrap(),
         CidrV4::parse("192.168.48.0/20").unwrap(),
-        CidrV4::parse("172.28.4.0/23").unwrap(),
     ];
     let allocated = allocate_media_subnet(&occupied).unwrap();
-    assert_eq!(allocated.to_string(), "172.28.2.0/24");
+    assert_eq!(allocated.to_string(), "172.18.0.0/16");
     // Positive/negative: the pick is in the pool and overlaps nothing.
     assert!(occupied.iter().all(|net| !net.overlaps(&allocated)));
 
-    // With 2 and 3 also taken, the /23 at 4-5 must be skipped to 6.
-    let mut more = occupied.clone();
-    more.push(CidrV4::parse("172.28.2.0/24").unwrap());
-    more.push(CidrV4::parse("172.28.3.0/24").unwrap());
+    // A single /24 inside 172.18 still makes the whole /16 unavailable:
+    // the allocator must skip to the next free /16, never offer 172.18.x.
+    let mut with_partial = occupied.clone();
+    with_partial.push(CidrV4::parse("172.18.5.0/24").unwrap());
     assert_eq!(
-        allocate_media_subnet(&more).unwrap().to_string(),
-        "172.28.6.0/24"
+        allocate_media_subnet(&with_partial).unwrap().to_string(),
+        "172.19.0.0/16"
     );
 
-    // A /16 occupying the whole pool exhausts it by name (no wrap-around).
-    let full = vec![CidrV4::parse("172.28.0.0/16").unwrap()];
+    // Subnets outside 172.16.0.0/12 never block the pool.
+    let outside = vec![CidrV4::parse("172.32.0.0/16").unwrap()];
+    assert_eq!(
+        allocate_media_subnet(&outside).unwrap().to_string(),
+        "172.16.0.0/16"
+    );
+
+    // Exhaustion only when all 16 /16s of 172.16.0.0/12 are taken.
+    let full: Vec<CidrV4> = (16..=31)
+        .map(|second| CidrV4::parse(&format!("172.{second}.0.0/16")).unwrap())
+        .collect();
     let err = allocate_media_subnet(&full).unwrap_err().to_string();
-    assert!(err.contains("exhausted"), "exhaustion must be named: {err}");
+    assert!(
+        err.contains("no free /16 subnet remains in the media network pool 172.16.0.0/12 (exhausted)"),
+        "exhaustion must be named: {err}"
+    );
+    // Negative: one /16 short of exhaustion still allocates the missing one.
+    let fifteen = &full[1..];
+    assert_eq!(
+        allocate_media_subnet(fifteen).unwrap().to_string(),
+        "172.16.0.0/16"
+    );
 }
 
 #[test]
