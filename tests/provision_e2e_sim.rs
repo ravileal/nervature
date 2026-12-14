@@ -341,6 +341,8 @@ fn setup_source_with(
         }
         std::fs::write(path, content).unwrap();
     }
+    // Real workspaces carry the executor scripts tree cloned from the repo.
+    std::fs::create_dir_all(source.join("executor/scripts")).unwrap();
     // Media-stack inputs the pre-up artifacts render from (copied into
     // the run workspace by prepare, like the real clone would carry).
     std::fs::create_dir_all(source.join("transmission")).unwrap();
@@ -405,6 +407,7 @@ fn sim_ctx(
     // before up, never created by the engine).
     let bootstrap_dir = workspace.host_root.join("executor-bootstrap");
     std::fs::create_dir_all(&bootstrap_dir).unwrap();
+    std::fs::create_dir_all(workspace.host_root.join("executor/scripts")).unwrap();
     env.insert(
         "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
         bootstrap_dir.to_string_lossy().into_owned(),

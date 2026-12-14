@@ -790,6 +790,28 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
         "HUB_EXECUTOR_NETWORK",
         format!("{}_media_net", plan.project_name),
     );
+    // The hub compose forwards HUB_SCRIPTS_DIR to the executor scripts mount
+    // (docker-compose.hub.yml: HUB_EXECUTOR_SCRIPTS=${HUB_SCRIPTS_DIR:-});
+    // without it the executor image ships no commands. The path must be an
+    // absolute host path (the Docker daemon resolves the bind mount, not the
+    // hub container), same rule as setup.sh. A missing scripts dir is a named
+    // refusal before `.env`/`up`: never bring a stack up without commands.
+    let scripts_dir = ctx.workspace.host_root.join(SYNC_REPO_SCRIPTS);
+    if !scripts_dir.is_dir() {
+        bail!(
+            "provision_stack requires the executor scripts directory {} at the run root; refusing to write .env or bring the stack up without scripts",
+            scripts_dir.display()
+        );
+    }
+    let scripts_dir_abs = if scripts_dir.is_absolute() {
+        normalize_lexical(&scripts_dir)
+    } else {
+        normalize_lexical(&std::env::current_dir()?.join(&scripts_dir))
+    };
+    insert(
+        "HUB_SCRIPTS_DIR",
+        scripts_dir_abs.to_string_lossy().into_owned(),
+    );
     insert("NAME_PREFIX", format!("{}-", plan.project_name));
     insert(
         "VPN",
@@ -1471,6 +1493,52 @@ fn recheck_before_rename(
     Ok(())
 }
 
+/// Absolute host scripts dir of the destination stack, the single owner of
+/// that value: the setup rule (`$(pwd)/executor/scripts`) applied to the
+/// production stack root.
+fn stack_hub_scripts_dir(stack_dir: &Path) -> String {
+    normalize_lexical(&stack_dir.join(SYNC_REPO_SCRIPTS))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Rewrite only `HUB_SCRIPTS_DIR` in the promoted `.env` to the destination
+/// stack's absolute scripts dir (never leak the disposable run workspace
+/// path into the real stack); every other key/line stays byte-identical.
+fn rewrite_env_hub_scripts_dir(env_text: &str, stack_dir: &Path) -> Result<String> {
+    let target = stack_hub_scripts_dir(stack_dir);
+    if target.contains('\n') || target.contains('\r') {
+        bail!("stack scripts dir for HUB_SCRIPTS_DIR contains a newline");
+    }
+    let mut out = String::new();
+    let mut replaced = false;
+    for line in env_text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let ending = if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        let key = body.split_once('=').map(|(key, _)| key.trim());
+        if key == Some("HUB_SCRIPTS_DIR") {
+            out.push_str(&format!("HUB_SCRIPTS_DIR={target}{ending}"));
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("HUB_SCRIPTS_DIR={target}\n"));
+    }
+    Ok(out)
+}
+
 /// Write one planned file after the containment, drift and backup gates.
 /// The caller owns the rollback list; this function appends the entry as
 /// soon as the destination is renamed, so a post-rename mismatch is rolled
@@ -1486,8 +1554,15 @@ fn write_sync_file(
     writes: &mut Vec<SyncWrite>,
 ) -> Result<()> {
     let source = run_root.join(rel);
-    let bytes = std::fs::read(&source)
+    let source_bytes = std::fs::read(&source)
         .with_context(|| format!("reading sync source {}", source.display()))?;
+    let bytes = if rel == Path::new(".env") {
+        let text = String::from_utf8(source_bytes)
+            .with_context(|| format!("generated .env {} is not valid UTF-8", source.display()))?;
+        rewrite_env_hub_scripts_dir(&text, stack_dir)?.into_bytes()
+    } else {
+        source_bytes
+    };
     let expected_after = sha256_hex(&bytes);
     let destination = stack_dir.join(rel);
     // Containment before inspecting (and before any read of the target).

@@ -1365,3 +1365,11 @@ SEP-1. [done] `stage_env` em `src/pipelines.rs`: não empurrar variável do proc
    - [done] Teste de regressão em `pipelines.rs`: nome com override vence processo, nome sem override segue vindo do processo, com isolamento/restauração de env. RED medido antes do fix: 1 teste, 0 passed/1 failed (`left: Some("from-hub-process")`, `right: Some("from-selected-environment")`).
    - [done] GREEN depois: `cargo test --lib pipelines::` = 22 passed/0 failed/196 filtered; suítes do provision engine (`provision` 12/0, `provision_e2e_sim` 10/0, `provision_engine` 70/0, `provision_spec` 24/0, `run_workspace` 12/0) = 128 passed/0 failed; `git diff --check` EXIT=0; rustfmt sem diff novo nas regiões tocadas; commit único com paths explícitos; report em `.superpowers/sdd/stage-env-precedence/report.md`.
    - BAN-LIST: push/merge/deploy, media-stack, `/opt/stacks`, subagents, `git add -A`.
+
+# Frente provision-executor-scripts (branch `fix/provision-executor-scripts`, worktree `.worktrees/nervature-provision-executor-scripts`) — seam transmission-add
+
+PES2. [done] Spec `docs/superpowers/specs/2026-12-13-provision-executor-scripts.md`.
+   - [x] Step 1 (done): gravar HUB_SCRIPTS_DIR absoluto no .env gerado (erro nomeado se scripts ausentes). Prova: RED 4/73 falharam no provision_engine antes do fix (`HUB_SCRIPTS_DIR` ausente e ProvisionStack subindo sem scripts); GREEN 73/0; testes novos provam path absoluto existente, lista fechada de chaves (só o acréscimo) e falha nomeada pré-up sem chamada compose nem `.env`.
+   - [x] Step 2 (done): promoção reescreve HUB_SCRIPTS_DIR para o destino real. Prova: teste de sync com destino com `.env` do run apontando o workspace; promovido tem `<stack_dir>/executor/scripts`, sem vazar path do run, demais chaves/lines byte-idênticas, backup preserva o `.env` antigo; caso sem a chave também grava o destino.
+   - [x] Step 3 (done): suítes focadas verdes — `provision` 12/0, `provision_e2e_sim` 10/0, `provision_engine` 73/0, `provision_spec` 24/0, `run_workspace` 12/0 (131 passed/0 failed, EXIT=0); `git diff --check` EXIT=0; rustfmt sem diff novo nas regiões tocadas; commit único com paths explícitos; report em `.superpowers/sdd/provision-executor-scripts/report.md`.
+   - BAN-LIST: push/merge/publish/deploy, media-stack, `/opt/stacks` real, imagens `hub-executor:*`, subagents.

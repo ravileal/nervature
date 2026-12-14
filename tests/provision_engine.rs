@@ -147,6 +147,8 @@ fn make_ctx(
     let bootstrap_dir = host_root.join("executor-bootstrap");
     std::fs::create_dir_all(&bootstrap_dir).unwrap();
     let bootstrap_env = bootstrap_dir.to_string_lossy().into_owned();
+    // Real run workspaces carry the cloned executor/scripts tree.
+    std::fs::create_dir_all(host_root.join("executor/scripts")).unwrap();
     BuiltinCtx {
         run_id: 42,
         project_name: "media-stack-42".to_string(),
@@ -683,6 +685,102 @@ fn provision_writes_structured_env_with_allocated_ports() {
     assert!(
         root.path().join("vpn/warp.conf").is_file(),
         "warp registration must land before up"
+    );
+}
+
+#[test]
+fn provision_env_records_absolute_hub_scripts_dir_and_no_other_key() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        succeed_transport() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let scripts_dir = root.path().join("executor/scripts");
+    assert!(scripts_dir.is_dir(), "fixture scripts dir must exist");
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    let recorded = values
+        .get("HUB_SCRIPTS_DIR")
+        .expect(".env must carry HUB_SCRIPTS_DIR");
+    assert_eq!(recorded, scripts_dir.to_string_lossy().as_ref());
+    assert!(
+        Path::new(recorded).is_absolute(),
+        "HUB_SCRIPTS_DIR must be an absolute host path: {recorded:?}"
+    );
+    assert!(
+        Path::new(recorded).is_dir(),
+        "HUB_SCRIPTS_DIR must point to an existing dir: {recorded:?}"
+    );
+
+    // Contract 3: the addition introduces no other env key.
+    let keys: Vec<&str> = values.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "ANIME",
+            "ANIME_DATA",
+            "ANIME_IMAGE",
+            "ANIME_IMPORT_MODE",
+            "COMPOSE_FILE",
+            "COMPOSE_PROJECT_NAME",
+            "DOWNLOAD_DIR",
+            "HUB_EXECUTOR_BOOTSTRAP_DIR",
+            "HUB_EXECUTOR_NETWORK",
+            "HUB_SCRIPTS_DIR",
+            "MEDIA_DIR",
+            "NAME_PREFIX",
+            "NGINX_ALT_PORT",
+            "NGINX_HTTP_PORT",
+            "SONARR_BASE",
+            "TRANSMISSION_HOST",
+            "TRANSMISSION_URL",
+            "VPN",
+            "VPN_CONF",
+            "WHITELIST",
+        ]
+    );
+    assert_eq!(values["COMPOSE_PROJECT_NAME"], "media-stack-42");
+    assert_eq!(values["NGINX_HTTP_PORT"], "8080");
+    assert_eq!(values["NGINX_ALT_PORT"], "8081");
+    assert_eq!(values["ANIME"], "1");
+    assert_eq!(values["ANIME_IMAGE"], MANIFEST_IMAGE);
+}
+
+#[test]
+fn provision_refuses_named_before_up_when_executor_scripts_dir_is_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let scripts_dir = root.path().join("executor/scripts");
+    std::fs::remove_dir_all(&scripts_dir).unwrap();
+    assert!(!scripts_dir.exists(), "ANTES: scripts dir absent");
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("executor scripts directory") && err.contains("executor/scripts"),
+        "missing scripts dir must fail by name: {err}"
+    );
+
+    // DURANTE/DEPOIS: no compose call, no .env (provision never reaches
+    // config/up), and the named failure is persisted in the summary.
+    assert!(fake.requests.lock().unwrap().is_empty());
+    assert!(!root.path().join(".env").exists());
+    assert!(!root.path().join(".env.tmp").exists());
+    let summary = std::fs::read_to_string(root.path().join(".provision-failure.json"))
+        .expect("the missing scripts dir must persist a failure summary");
+    assert!(
+        summary.contains("executor/scripts"),
+        "summary must name the missing scripts dir: {summary}"
     );
 }
 
@@ -2936,6 +3034,16 @@ fn production_sync_promotes_allowlist_with_backup_and_restarts_hub() {
     // Absence: files outside the allowlist never travel.
     assert!(!stack.path().join("notes.txt").exists());
     assert!(!stack.path().join("nginx/nginx.custom.conf").exists());
+    // The promoted .env carries the destination scripts dir even when the
+    // run-level file came without the key (legacy fixtures).
+    assert_eq!(
+        read_run_env(&stack.path().join(".env")).unwrap()["HUB_SCRIPTS_DIR"],
+        stack
+            .path()
+            .join("executor/scripts")
+            .to_string_lossy()
+            .into_owned()
+    );
     // A destination file outside the write set is untouched.
     assert_eq!(
         std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
@@ -3042,6 +3150,57 @@ fn production_sync_promotes_allowlist_with_backup_and_restarts_hub() {
         Some(stack.path().to_string_lossy().as_ref())
     );
     assert!(!root.path().join(".provision-failure.json").exists());
+}
+
+#[test]
+fn production_sync_rewrites_hub_scripts_dir_to_stack_without_touching_other_env_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let run_scripts = root.path().join("executor/scripts");
+    let run_env = format!(
+        "COMPOSE_PROJECT_NAME=media-stack-42\nNGINX_HTTP_PORT=18080\nNGINX_ALT_PORT=18081\nNAME_PREFIX=media-stack-42-\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\nHUB_SCRIPTS_DIR={}\nMEDIA_DIR=/host/media\n",
+        run_scripts.display()
+    );
+    std::fs::write(root.path().join(".env"), &run_env).unwrap();
+    let before = read_run_env(&root.path().join(".env")).unwrap();
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    let promoted_raw = std::fs::read_to_string(stack.path().join(".env")).unwrap();
+    let promoted = read_run_env(&stack.path().join(".env")).unwrap();
+    let expected = stack
+        .path()
+        .join("executor/scripts")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(promoted["HUB_SCRIPTS_DIR"], expected);
+    assert!(
+        !promoted_raw.contains(&run_scripts.to_string_lossy().into_owned()),
+        "the disposable run workspace path must not leak into the stack .env: {promoted_raw}"
+    );
+    // Only the HUB_SCRIPTS_DIR line changes: other keys keep exact values
+    // and the rest of the file is byte-identical.
+    let expected_line = format!("HUB_SCRIPTS_DIR={}\n", run_scripts.display());
+    let rewritten_line = format!("HUB_SCRIPTS_DIR={expected}\n");
+    assert_eq!(
+        promoted_raw,
+        run_env.replace(&expected_line, &rewritten_line)
+    );
+    let mut before_other = before.clone();
+    before_other.remove("HUB_SCRIPTS_DIR");
+    let mut promoted_other = promoted.clone();
+    promoted_other.remove("HUB_SCRIPTS_DIR");
+    assert_eq!(promoted_other, before_other);
+
+    // The pre-existing destination .env backup keeps its original bytes.
+    let manifest = read_manifest(root.path());
+    let backup_dir = PathBuf::from(manifest["backup_dir"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
 }
 
 #[test]
