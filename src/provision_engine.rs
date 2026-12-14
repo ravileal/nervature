@@ -1400,15 +1400,35 @@ fn ensure_executor_bootstrap_dir(
     }
 }
 
+/// Remove exactly the segments recorded as missing before creation,
+/// deepest first, with `remove_dir` only. `remove_dir` succeeds solely on
+/// empty directories, so content a concurrent actor (or a pre-existing
+/// tree) placed in one of those paths after the walk is never deleted —
+/// at worst the removal fails and is reported. Pre-existing segments are
+/// never in the list, so they are never candidates. Returns the cleanup
+/// failures as messages for the caller to fold into its primary error.
+pub fn remove_created_bind_segments(segments: &[PathBuf]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for segment in segments {
+        match std::fs::remove_dir(segment) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => errors.push(format!("{}: {err}", segment.display())),
+        }
+    }
+    errors
+}
+
 /// Create one bind dir under the lexical-containment rule plus its
 /// canonical counterpart: for paths lexically inside the run root,
 /// canonicalize the nearest existing ancestor and require it inside the
 /// canonical root *before* creating anything (an intermediate symlink
-/// pointing outside is a named refusal), then re-canonicalize the target
-/// after creation and remove the just-created dir if that check fails
-/// (defense in depth against a swap between check and create; pre-existing
-/// content is never removed). Absolute operator paths outside the root
-/// keep their existing policy and skip this check.
+/// pointing outside is a named refusal), record the exact missing
+/// segments, then re-canonicalize the target after creation; on a late
+/// escape only those recorded segments are removed (deepest first) and
+/// cleanup failures join the error message without masking it. Absolute
+/// operator paths outside the root keep their existing policy and skip
+/// this check.
 fn ensure_bind_dir_contained(run_root: &Path, dir: &Path) -> Result<()> {
     if !dir.starts_with(normalize_lexical(run_root)) {
         return ensure_dir_0755(dir);
@@ -1416,10 +1436,12 @@ fn ensure_bind_dir_contained(run_root: &Path, dir: &Path) -> Result<()> {
     let canonical_root = std::fs::canonicalize(run_root)
         .with_context(|| format!("canonicalizing run root {}", run_root.display()))?;
     let mut ancestor = dir.to_path_buf();
+    let mut missing_segments: Vec<PathBuf> = Vec::new();
     loop {
         match std::fs::symlink_metadata(&ancestor) {
             Ok(_) => break,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing_segments.push(ancestor.clone());
                 if !ancestor.pop() {
                     bail!(
                         "bind dir {} has no existing ancestor inside the run root {}; refusing to create it",
@@ -1451,23 +1473,24 @@ fn ensure_bind_dir_contained(run_root: &Path, dir: &Path) -> Result<()> {
             canonical_ancestor.display()
         );
     }
-    let created_here = match std::fs::symlink_metadata(dir) {
-        Ok(metadata) if metadata.is_dir() => false,
-        Ok(_) => return ensure_dir_0755(dir),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-        Err(err) => {
-            return Err(err).with_context(|| format!("inspecting bind dir {}", dir.display()));
-        }
-    };
+    if std::fs::symlink_metadata(dir).is_ok_and(|metadata| !metadata.is_dir()) {
+        return ensure_dir_0755(dir);
+    }
     ensure_dir_0755(dir)?;
     let canonical_target = std::fs::canonicalize(dir)
         .with_context(|| format!("canonicalizing created bind dir {}", dir.display()))?;
     if !canonical_target.starts_with(&canonical_root) {
-        if created_here {
-            let _ = std::fs::remove_dir(dir);
-        }
+        let cleanup_errors = remove_created_bind_segments(&missing_segments);
+        let cleanup_note = if cleanup_errors.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; cleanup of created segments also failed: {}",
+                cleanup_errors.join(", ")
+            )
+        };
         bail!(
-            "bind dir {} escaped the run root {} after creation (canonical {}); refusing to accept it",
+            "bind dir {} escaped the run root {} after creation (canonical {}){cleanup_note}; refusing to accept it",
             dir.display(),
             run_root.display(),
             canonical_target.display()

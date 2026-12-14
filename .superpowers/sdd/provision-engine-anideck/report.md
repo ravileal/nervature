@@ -327,3 +327,30 @@ liberada.
 - **Medido:** cinco suítes EXIT=0 — **96 passed / 0 failed**
   (provision_engine 45, provision_spec 19, docker_adapter 12,
   run_workspace 12, provision_e2e_sim 8). `git diff --check` limpo.
+
+## Fix round 6 (re-review)
+
+1. Pós-check de contenção remove só o diretório final e ignora erro de limpeza; diretórios aninhados criados pelo `create_dir_all` podem sobrar e um criador concorrente pode ter o diretório removido. Registrar exatamente os segmentos ausentes antes de criar e remover só esses (mais profundo primeiro, `remove_dir`); erro de limpeza entra na mensagem sem mascarar o erro primário.
+
+## Fix round 6 (executor — medido)
+
+- **Segmentos registrados antes de criar:** a caminhada ao ancestral
+  existente agora acumula a lista exata de segmentos ausentes
+  (mais profundo primeiro), que é a única lista candidata à limpeza —
+  nada pré-existente entra nela.
+- **Limpeza pós-escape precisa:** em escape tardio,
+  `remove_created_bind_segments` remove somente esses segmentos com
+  `remove_dir` (mais profundo primeiro); falhas de remoção (ex.:
+  diretório não vazio — inclusive conteúdo colocado por ator concorrente
+  depois da caminhada) entram na mensagem de erro de contenção sem
+  mascarar o erro primário, e nada além dos segmentos registrados é
+  tocado. O raciocínio (empty-only como proteção de conteúdo alheio)
+  está documentado na função.
+- **Testes:** unitário novo exercitando a limpeza registrada — dois
+  níveis aninhados removidos com o pai pré-existente intacto; segmento
+  pré-existente com conteúdo preservado enquanto os ausentes abaixo
+  dele somem; segmento não vazio reporta erro e o conteúdo alheio
+  sobrevive.
+- **Medido:** cinco suítes EXIT=0 — **97 passed / 0 failed**
+  (provision_engine 46, provision_spec 19, docker_adapter 12,
+  run_workspace 12, provision_e2e_sim 8). `git diff --check` limpo.

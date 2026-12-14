@@ -12,8 +12,8 @@ use nervature::docker_adapter::{
     ComposeOutput, ComposeRequest, ComposeTransport, PublishedPortSource, StackInspector,
 };
 use nervature::provision_engine::{
-    builtin_action_for_command, execute_builtin, execute_for_command, redact_tail, ArgvOutput,
-    ArgvRunner, BuiltinAction, BuiltinCtx,
+    builtin_action_for_command, execute_builtin, execute_for_command, redact_tail,
+    remove_created_bind_segments, ArgvOutput, ArgvRunner, BuiltinAction, BuiltinCtx,
 };
 use nervature::run_workspace::RunWorkspace;
 
@@ -1977,6 +1977,44 @@ fn relative_bind_through_internal_symlink_is_accepted() {
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
     assert!(real.join("sub").is_dir(), "created through the internal symlink");
+}
+
+#[test]
+fn cleanup_removes_only_recorded_missing_segments_deepest_first() {
+    let root = tempfile::tempdir().unwrap();
+    // Two nested levels recorded as missing before creation: both are
+    // removed (deepest first), their pre-existing parent stays.
+    let target = root.path().join("outside-target");
+    let level1 = target.join("level1");
+    let level2 = level1.join("level2");
+    std::fs::create_dir_all(&level2).unwrap();
+    let errors = remove_created_bind_segments(&[level2.clone(), level1.clone()]);
+    assert!(errors.is_empty(), "cleanup errors: {errors:?}");
+    assert!(!level2.exists() && !level1.exists());
+    assert!(target.exists(), "the pre-existing parent is never a candidate");
+
+    // A pre-existing segment on the path (not recorded) stays intact
+    // with its content, while the recorded missing ones below it go.
+    let pre = root.path().join("pre-existing");
+    std::fs::create_dir_all(pre.join("new1/new2")).unwrap();
+    std::fs::write(pre.join("keep.txt"), "keep me\n").unwrap();
+    let errors = remove_created_bind_segments(&[
+        pre.join("new1/new2"),
+        pre.join("new1"),
+    ]);
+    assert!(errors.is_empty(), "cleanup errors: {errors:?}");
+    assert!(pre.join("keep.txt").is_file());
+    assert!(!pre.join("new1").exists());
+
+    // Non-empty protection: remove_dir refuses, the failure is reported
+    // (not swallowed) and the foreign content survives.
+    let busy = root.path().join("busy");
+    std::fs::create_dir_all(&busy).unwrap();
+    std::fs::write(busy.join("foreign.txt"), "not ours to delete\n").unwrap();
+    let errors = remove_created_bind_segments(&[busy.clone()]);
+    assert_eq!(errors.len(), 1, "cleanup failure must be reported: {errors:?}");
+    assert!(errors[0].contains("busy"), "error names the segment: {}", errors[0]);
+    assert!(busy.join("foreign.txt").is_file());
 }
 
 #[test]
