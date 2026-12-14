@@ -1186,6 +1186,7 @@ async fn attempt_stage(
                                                         socket_path.clone(),
                                                     ),
                                                 )),
+                                                before_rename: None,
                                             };
                                         // Fail closed: without the daemon's published-port
                                         // view no port is allocated and no compose runs.

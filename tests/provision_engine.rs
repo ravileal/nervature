@@ -187,6 +187,7 @@ fn make_ctx(
         teardown: None,
         sibling_runner: None,
         service_health: None,
+        before_rename: None,
     }
 }
 
@@ -3340,4 +3341,114 @@ fn production_sync_checks_destination_containment_before_reading() {
         std::fs::read_to_string(&outside).unwrap(),
         "OUTSIDE-UNREADABLE\n"
     );
+}
+
+#[test]
+fn production_sync_detects_parent_escape_after_the_pre_rename_gate() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let stack_path = stack.path().to_path_buf();
+    let outer_path = outer.path().to_path_buf();
+    // The escaped write needs a tmp with the deterministic name on the far
+    // side; create it together with the redirect.
+    std::fs::write(
+        outer_path.join(".nginx.generated.conf.provision-tmp"),
+        "NEW-NGINX\n",
+    )
+    .unwrap();
+    let redirected = Arc::new(Mutex::new(false));
+    let flag = Arc::clone(&redirected);
+    let hook_stack = stack_path.clone();
+    let hook_outer = outer_path.clone();
+    ctx.before_rename = Some(Arc::new(move |destination: &Path| {
+        if destination.ends_with("nginx/nginx.generated.conf") {
+            let mut redirected = flag.lock().unwrap();
+            if !*redirected {
+                *redirected = true;
+                std::fs::remove_dir_all(hook_stack.join("nginx")).unwrap();
+                std::os::unix::fs::symlink(&hook_outer, hook_stack.join("nginx")).unwrap();
+            }
+        }
+    }));
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("drift detected for nginx/nginx.generated.conf after writing")
+            && err.contains("escaped the stack dir"),
+        "the post-rename containment must be named: {err}"
+    );
+    // The rename did land outside (that is the detected window), and the
+    // rollback refused to touch it: the escaped file is still there.
+    assert!(outer_path.join("nginx.generated.conf").is_file());
+    assert!(
+        err.contains("cleanup skipped"),
+        "the rollback must report the skipped cleanup: {err}"
+    );
+    // The contained writes were restored normally.
+    assert_eq!(
+        std::fs::read_to_string(stack_path.join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn rollback_skips_a_redirected_parent_and_keeps_the_primary_error() {
+    let outer = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    // Build fails after the promotion: the rollback runs.
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 1, true);
+    let stack_path = stack.path().to_path_buf();
+    let outer_path = outer.path().to_path_buf();
+    let decoy = outer_path.join("nginx.generated.conf");
+    std::fs::write(&decoy, "EXTERNAL-DECOY\n").unwrap();
+    let decoy_mtime = std::fs::metadata(&decoy).unwrap().modified().unwrap();
+    let redirected = Arc::new(Mutex::new(false));
+    let flag = Arc::clone(&redirected);
+    let hook_stack = stack_path.clone();
+    let hook_outer = outer_path.clone();
+    ctx.before_rename = Some(Arc::new(move |destination: &Path| {
+        if destination.ends_with("transmission/config/settings.json") {
+            let mut redirected = flag.lock().unwrap();
+            if !*redirected {
+                *redirected = true;
+                std::fs::remove_dir_all(hook_stack.join("nginx")).unwrap();
+                std::os::unix::fs::symlink(&hook_outer, hook_stack.join("nginx")).unwrap();
+            }
+        }
+    }));
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    // Primary error preserved; the skipped cleanup is a named secondary.
+    assert!(
+        err.contains("hub-executor:local") && err.contains("exited 1"),
+        "primary error must survive: {err}"
+    );
+    assert!(
+        err.contains("cleanup skipped") && err.contains("nginx.generated.conf"),
+        "the skipped cleanup must be named: {err}"
+    );
+    // The redirected parent was never touched: decoy content and mtime kept.
+    assert_eq!(
+        std::fs::read_to_string(&decoy).unwrap(),
+        "EXTERNAL-DECOY\n"
+    );
+    assert_eq!(
+        std::fs::metadata(&decoy).unwrap().modified().unwrap(),
+        decoy_mtime
+    );
+    // Contained restores still happened.
+    assert_eq!(
+        std::fs::read_to_string(stack_path.join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!stack_path.join("executor/scripts/run.sh").exists());
 }

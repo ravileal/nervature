@@ -423,6 +423,7 @@ fn sim_ctx(
         teardown,
         sibling_runner: None,
         service_health: None,
+        before_rename: None,
     }
 }
 

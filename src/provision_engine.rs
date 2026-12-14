@@ -261,6 +261,10 @@ pub struct BuiltinCtx {
     pub sibling_runner: Option<Arc<dyn SiblingCommandRunner>>,
     /// Container health source for the production hub restart wait.
     pub service_health: Option<Arc<dyn ServiceHealthProbe>>,
+    /// Test seam: runs after the pre-rename gate of a promoted file and
+    /// before its rename, so a test can simulate a concurrent actor moving
+    /// the destination parent. `None` in production.
+    pub before_rename: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
 }
 
 /// The full default scaffolding every action runs through:
@@ -1258,10 +1262,13 @@ fn write_atomic(
                 .with_context(|| format!("applying permissions to {}", tmp.display()));
         }
     }
-    // Last gate before the rename: the only window left after it is the
-    // rename itself. std has no openat2, so that residual TOCTOU cannot be
-    // eliminated (documented in the report); a change inside it is caught
-    // by the post-rename hash verification the caller performs.
+    // Last gate before the rename. What remains without openat2 is the
+    // rename itself: a parent redirected in that window makes the rename
+    // land outside the stack, and a content change at the destination is
+    // not visible to the gate. Both are detected right after the rename by
+    // the caller (containment of the parent, then hash of the written
+    // bytes against the source), and detected is not the same as prevented:
+    // the window still exists.
     if let Some(check) = pre_rename {
         if let Err(err) = check() {
             let _ = std::fs::remove_file(&tmp);
@@ -1456,11 +1463,21 @@ fn plan_production_sync(run_root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Restore every replaced destination file from its backup (bytes and
-/// permissions) and remove the ones this sync created (best effort, named
-/// failures returned).
-fn rollback_sync_writes(writes: &[SyncWrite]) -> Vec<String> {
+/// permissions) and remove the ones this sync created. Every touch goes
+/// through the same parent-containment gate as the promotion: without a
+/// proven contained parent the rollback skips the path (never restoring or
+/// removing through a redirected parent) and records the skipped cleanup
+/// as a named secondary error.
+fn rollback_sync_writes(canonical_stack: &Path, writes: &[SyncWrite]) -> Vec<String> {
     let mut failures = Vec::new();
     for write in writes.iter().rev() {
+        if let Err(err) = ensure_parent_contained(canonical_stack, &write.destination) {
+            failures.push(format!(
+                "{}: cleanup skipped (parent not contained): {err:#}",
+                write.rel.display()
+            ));
+            continue;
+        }
         let outcome = match &write.backup {
             Some(backup) => std::fs::read(backup)
                 .map_err(anyhow::Error::from)
@@ -1489,7 +1506,7 @@ fn rollback_note(failures: &[String]) -> String {
     if failures.is_empty() {
         "rollback restored every replaced file".to_string()
     } else {
-        format!("rollback also failed for: {}", failures.join(", "))
+        format!("rollback secondary errors: {}", failures.join(", "))
     }
 }
 
@@ -1593,6 +1610,7 @@ fn write_sync_file(
     backup_dir: &Path,
     rel: &Path,
     snapshot: &DriftSnapshot,
+    before_rename: Option<&dyn Fn(&Path)>,
     writes: &mut Vec<SyncWrite>,
 ) -> Result<()> {
     let source = run_root.join(rel);
@@ -1652,7 +1670,14 @@ fn write_sync_file(
             .map(|meta| meta.permissions())
             .with_context(|| format!("reading permissions of {}", source.display()))?,
     };
-    let pre_rename = || recheck_before_rename(canonical_stack, &destination, rel, snapshot);
+    let pre_rename = || {
+        recheck_before_rename(canonical_stack, &destination, rel, snapshot)?;
+        // Test seam: a concurrent actor can move the parent exactly here.
+        if let Some(hook) = before_rename {
+            hook(&destination);
+        }
+        Ok(())
+    };
     write_atomic(
         &destination,
         &bytes,
@@ -1669,6 +1694,15 @@ fn write_sync_file(
         sha256_before,
         sha256_after: expected_after.clone(),
     });
+    // Post-rename containment FIRST: if the parent was redirected between
+    // the gate and the rename, the bytes read back through the same path
+    // could look right while the write landed outside the stack.
+    ensure_parent_contained(canonical_stack, &destination).map_err(|err| {
+        anyhow!(
+            "drift detected for {} after writing: destination parent escaped the stack dir; {err:#}",
+            rel.display()
+        )
+    })?;
     let written = sha256_hex(
         &std::fs::read(&destination).with_context(|| {
             format!("reading back written destination {}", destination.display())
@@ -1691,6 +1725,7 @@ fn write_sync_file(
 fn apply_production_sync(
     ctx: &BuiltinCtx,
     stack_dir: &Path,
+    canonical_stack: &Path,
     rels: &[PathBuf],
     parts: &mut Vec<String>,
 ) -> Result<Vec<SyncWrite>> {
@@ -1698,10 +1733,9 @@ fn apply_production_sync(
     let backup_dir = run_root
         .join(SYNC_BACKUP_DIR)
         .join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string());
-    let canonical_stack = canonical_stack_dir(stack_dir)?;
     // Snapshot before anything else touches the destination (and before the
     // backup dir exists): containment + hash of every target.
-    let snapshot = snapshot_destinations(&canonical_stack, stack_dir, rels)?;
+    let snapshot = snapshot_destinations(canonical_stack, stack_dir, rels)?;
     // Created even when nothing is replaced, so the manifest's backup_dir
     // always names an existing directory of this attempt.
     std::fs::create_dir_all(&backup_dir)
@@ -1711,15 +1745,16 @@ fn apply_production_sync(
     for rel in rels {
         if let Err(err) = write_sync_file(
             run_root,
-            &canonical_stack,
+            canonical_stack,
             stack_dir,
             &backup_dir,
             rel,
             &snapshot,
+            ctx.before_rename.as_deref().map(|hook| hook as &dyn Fn(&Path)),
             &mut writes,
         )
         {
-            let failures = rollback_sync_writes(&writes);
+            let failures = rollback_sync_writes(canonical_stack, &writes);
             return Err(anyhow!(
                 "{err:#}\nsync aborted at {}; {}",
                 rel.display(),
@@ -1750,7 +1785,7 @@ fn apply_production_sync(
         None,
         None,
     ) {
-        let failures = rollback_sync_writes(&writes);
+        let failures = rollback_sync_writes(canonical_stack, &writes);
         return Err(anyhow!(
             "{err:#}\nwriting the sync backup manifest {}; {}",
             manifest_path.display(),
@@ -1959,14 +1994,15 @@ fn sync_production(
     parts: &mut Vec<String>,
 ) -> Result<()> {
     let rels = plan_production_sync(&ctx.workspace.host_root)?;
-    let writes = apply_production_sync(ctx, stack_dir, &rels, parts)?;
+    let canonical_stack = canonical_stack_dir(stack_dir)?;
+    let writes = apply_production_sync(ctx, stack_dir, &canonical_stack, &rels, parts)?;
     let mut finish = || -> Result<()> {
         rebuild_hub_executor(ctx, stack_dir, parts)?;
         restart_hub(ctx, stack_dir, values, parts)?;
         wait_for_hub_health(ctx, values, parts)
     };
     if let Err(err) = finish() {
-        let failures = rollback_sync_writes(&writes);
+        let failures = rollback_sync_writes(&canonical_stack, &writes);
         // Flatten the cause: the stage output and failure summary must name
         // which step failed, not only that the sync failed.
         return Err(anyhow!(
@@ -1986,7 +2022,7 @@ fn sync_production(
     if let Err(err) = std::fs::write(&marker, format!("{text}\n")) {
         // Even the final marker failing rolls the promotion back: the run
         // must not stay half-registered as synced.
-        let failures = rollback_sync_writes(&writes);
+        let failures = rollback_sync_writes(&canonical_stack, &writes);
         return Err(anyhow!(
             "{err:#}\nwriting sync marker {}; {}",
             marker.display(),

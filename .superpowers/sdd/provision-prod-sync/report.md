@@ -219,3 +219,47 @@ failed** (`provision_engine` 65, `provision_spec` 23,
    no comentário de `write_atomic` e aqui.
 3. O teste de drift existente continua sendo a prova do recheck (alias
    `events.json` → `.env`, promovido antes); nada mudou de contrato.
+
+## Fix round 3 (re-review)
+
+1. Verificação pós-rename só compara hash (`src/provision_engine.rs:1540-1578,1655-1685`): pai virando symlink para fora entre gate e rename escreve fora e a releitura pelo mesmo path encontra os bytes esperados sem detectar. Pós-rename deve re-checar contenção do pai + hash.
+2. Rollback escreve/remove pelo path sem gate de contenção (`:1461-1479`): se o pai seguir redirecionado, atua fora do stack. Toda escrita/remoção do rollback passa pela mesma contenção; sem contenção comprovada, não toca no path e a falha de limpeza entra como erro secundário nomeado sem mascarar o primário. Comentário de residual ajustado ao comportamento real.
+
+## Fix round 3 (executor)
+
+Medido: cinco suítes focadas, um comando, EXIT=0 — **125 passed, 0
+failed** (`provision_engine` 67, `provision_spec` 23,
+`provision_e2e_sim` 10, `run_workspace` 12, `docker_adapter` 13).
+`git diff --check` limpo. Baseline 123 → delta +2.
+
+1. **Verificação pós-rename completa:** depois do rename, `write_sync_file`
+   revalida primeiro a contenção do pai (`ensure_parent_contained` — se o
+   pai foi redirecionado entre o gate e o rename, o erro é
+   `drift detected for <rel> after writing: destination parent escaped the
+   stack dir`, mesmo que os bytes lidos pelo mesmo path coincidam) e só
+   então relê o destino e compara o sha256 com o da fonte. Teste:
+   `production_sync_detects_parent_escape_after_the_pre_rename_gate` — o
+   hook troca o pai por symlink externo exatamente no gate do
+   `nginx/nginx.generated.conf`; o rename cai fora, o erro é o drift
+   nomeado pós-rename e o rollback não toca o arquivo externo (ele
+   continua lá).
+2. **Rollback contido:** `rollback_sync_writes` recebe o `stack_dir`
+   canônico e, para cada entrada, roda `ensure_parent_contained` **antes**
+   de restaurar ou remover. Sem contenção comprovada, o path não é tocado e
+   a limpeza pulada entra na mensagem como erro secundário nomeado
+   (`rollback secondary errors: <rel>: cleanup skipped (parent not
+   contained): …`), sempre depois do erro primário. Teste:
+   `rollback_skips_a_redirected_parent_and_keeps_the_primary_error` — build
+   falha (erro primário preservado), o pai do `nginx.generated.conf` foi
+   redirecionado antes, e o decoy externo mantém conteúdo **e mtime**;
+   `.env` e os demais contidos são restaurados normalmente. O teste de
+   rollback normal (`production_sync_restores_replaced_files_when_a_later_step_fails`)
+   continua verde, cobrindo (c).
+3. **Residual documentado com precisão:** sem `openat2`, o que sobra é a
+   janela do próprio `rename`. Agora o que é **detectado** é exatamente:
+   (a) pai redirecionado nessa janela (contenção pós-rename) e (b)
+   conteúdo divergente no destino (hash pós-escrita contra a fonte). O que
+   **continua não eliminável**: o rename pode já ter caído fora do stack
+   antes da detecção — o rollback então recusa tocar no caminho e reporta
+   a limpeza pulada; não há como impedir o efeito físico sem `openat2`.
+   Comentário em `write_atomic` ajustado a esse comportamento.
