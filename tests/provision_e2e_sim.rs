@@ -202,6 +202,8 @@ struct UpSnapshot {
     nginx_upstream_vpn: bool,
     settings_without_placeholders: bool,
     settings_has_whitelist: bool,
+    media_dir_is_dir: bool,
+    download_dir_is_dir: bool,
 }
 
 impl UpSnapshot {
@@ -215,6 +217,8 @@ impl UpSnapshot {
             nginx_upstream_vpn: true,
             settings_without_placeholders: true,
             settings_has_whitelist: true,
+            media_dir_is_dir: true,
+            download_dir_is_dir: true,
         }
     }
 }
@@ -252,10 +256,23 @@ impl ComposeTransport for SimTransport {
                 .find_map(|line| line.strip_prefix("WHITELIST="))
                 .unwrap_or("")
                 .to_string();
+            let env_dir_is_dir = |key: &str| {
+                let raw = env_text
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{key}=")))
+                    .unwrap_or("");
+                let path = Path::new(raw);
+                let resolved = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    root.join(path)
+                };
+                !raw.is_empty() && resolved.is_dir()
+            };
             self.up_snapshots.lock().unwrap().push(UpSnapshot {
                 events_is_file: root.join("events.json").is_file(),
                 hub_data_is_dir: root.join("hub-data").is_dir(),
-                anime_data_is_dir: root.join("anime-data").is_dir(),
+                anime_data_is_dir: env_dir_is_dir("ANIME_DATA"),
                 proxy_is_file: root.join("proxy.json").is_file(),
                 warp_conf_is_file: root.join("vpn/warp.conf").is_file(),
                 nginx_upstream_vpn: nginx_text.contains("set $tr_upstream vpn:9091;")
@@ -265,6 +282,8 @@ impl ComposeTransport for SimTransport {
                     && !settings_text.contains("__VPN_PROXY__"),
                 settings_has_whitelist: !whitelist.is_empty()
                     && settings_text.contains(&whitelist),
+                media_dir_is_dir: env_dir_is_dir("MEDIA_DIR"),
+                download_dir_is_dir: env_dir_is_dir("DOWNLOAD_DIR"),
             });
         }
         self.requests.lock().unwrap().push(req.clone());
@@ -351,6 +370,14 @@ fn sim_ctx(
     );
     env.insert("PRODUCT".to_string(), plan.product.as_str().to_string());
     env.insert("GITHUB_TOKEN".to_string(), SECRET.to_string());
+    // Existing executor-bootstrap dir inside the run root (pre-checked
+    // before up, never created by the engine).
+    let bootstrap_dir = workspace.host_root.join("executor-bootstrap");
+    std::fs::create_dir_all(&bootstrap_dir).unwrap();
+    env.insert(
+        "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+        bootstrap_dir.to_string_lossy().into_owned(),
+    );
     BuiltinCtx {
         run_id: RUN_ID,
         project_name: plan.project_name.clone(),
@@ -459,6 +486,9 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     assert!(!root.join("vpn/warp.conf").exists());
     assert!(requests.lock().unwrap().is_empty());
     assert!(root.join("provision.yaml").exists(), "source was copied in");
+    // The engine must create the resolved MEDIA_DIR itself before up:
+    // remove the fixture dir so the snapshot at up time proves creation.
+    std::fs::remove_dir(&media_dir).unwrap();
 
     // PROVISION
     let runner_calls = Arc::new(Mutex::new(Vec::new()));
@@ -478,6 +508,10 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         fail_render: false,
         fail_headless: false,
     }));
+    // Custom relative ANIME_DATA: resolved against the run root and
+    // created before up (asserted via the snapshot + the env value).
+    ctx.env
+        .insert("ANIME_DATA".to_string(), "custom-anime-data".to_string());
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
     assert_eq!(outcome.summary_path, None);
@@ -514,7 +548,10 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     }
     assert!(root.join("events.json").is_file());
     assert!(root.join("hub-data").is_dir());
-    assert!(root.join("anime-data").is_dir());
+    // ANIME_DATA is custom here: the resolved custom dir is created, the
+    // run-root default is not.
+    assert!(root.join("custom-anime-data").is_dir());
+    assert!(!root.join("anime-data").exists());
     assert_eq!(
         std::fs::read_to_string(root.join("proxy.json")).unwrap(),
         "{}"
@@ -572,6 +609,8 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         format!("http://127.0.0.1:{alt_port}")
     );
     assert_eq!(values["ANIME"], "1");
+    assert_eq!(values["ANIME_DATA"], "custom-anime-data");
+    assert!(root.join("custom-anime-data").is_dir());
     assert!(values["WHITELIST"].starts_with("127.0.0.1,::1,172.*"));
     assert!(!values.contains_key("GITHUB_TOKEN"));
     // Transmission settings + generated nginx conf exist before up, fully
@@ -937,6 +976,15 @@ fn simulated_custom_vpn_conf_is_copied_without_leaking_content() {
         std::fs::read_to_string(root.join("vpn/warp.conf")).unwrap(),
         CUSTOM_CONF_CONTENT
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(root.join("vpn/warp.conf"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "copied VPN conf must be mode 0600");
+    }
     assert_eq!(
         std::fs::read_to_string(&custom_source).unwrap(),
         CUSTOM_CONF_CONTENT
@@ -1093,6 +1141,33 @@ fn simulated_missing_custom_vpn_conf_fails_before_up() {
         "missing custom conf must abort before any compose call"
     );
     assert!(!root.join("vpn/warp.conf").exists());
+    assert!(root.join(".provision-failure.json").exists());
+}
+
+#[test]
+fn simulated_missing_bootstrap_dir_aborts_before_compose() {
+    let parent = tempfile::tempdir().unwrap();
+    let missing_bootstrap = parent.path().join("no-such-bootstrap-dir");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport = sim_transport_succeeding(Arc::clone(&requests));
+
+    let (root, _media_dir, _plan, result) =
+        provision_scenario(parent.path(), transport, |ctx, _root| {
+            ctx.env.insert(
+                "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+                missing_bootstrap.to_string_lossy().into_owned(),
+            );
+        });
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("executor bootstrap") && err.contains("does not exist"),
+        "failure must name the missing bootstrap dir: {err}"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "missing bootstrap dir must abort before any compose call or allocation use"
+    );
+    assert!(!root.join(".env").exists(), "env is written only after artifacts pass");
     assert!(root.join(".provision-failure.json").exists());
 }
 

@@ -140,6 +140,11 @@ fn make_ctx(
         "set $tr_upstream transmission:9091;\n",
     )
     .unwrap();
+    // Existing executor-bootstrap dir inside the fixture root (the hub
+    // overlay bind source is pre-checked, never created by the engine).
+    let bootstrap_dir = host_root.join("executor-bootstrap");
+    std::fs::create_dir_all(&bootstrap_dir).unwrap();
+    let bootstrap_env = bootstrap_dir.to_string_lossy().into_owned();
     BuiltinCtx {
         run_id: 42,
         project_name: "media-stack-42".to_string(),
@@ -159,7 +164,10 @@ fn make_ctx(
             "verify".to_string(),
         ],
         compose_files: vec![PathBuf::from("docker-compose.yml")],
-        env: BTreeMap::new(),
+        env: BTreeMap::from([(
+            "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+            bootstrap_env,
+        )]),
         published_ports: BTreeSet::new(),
         stack_inspector: None,
         cloner: None,
@@ -1391,15 +1399,22 @@ fn stack_input_reaches_profile_gate_and_media_dir_reaches_env() {
         fake2 as Arc<dyn ComposeTransport>,
         None,
     );
+    // A tempdir media path (not a fictional absolute): the engine now
+    // creates the resolved MEDIA_DIR/DOWNLOAD_DIR before up.
+    let input_media = root.path().join("input-media");
     ctx2.env.insert(
         "EVENT_HUB_INPUT_MEDIA_DIR".to_string(),
-        "/data/media".to_string(),
+        input_media.to_string_lossy().into_owned(),
     );
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
     assert_eq!(outcome.code, Some(0));
     let values = read_run_env(&root.path().join(".env")).unwrap();
-    assert_eq!(values["MEDIA_DIR"], "/data/media");
-    assert_eq!(values["DOWNLOAD_DIR"], "/data/media/downloads");
+    assert_eq!(values["MEDIA_DIR"], input_media.to_string_lossy().into_owned());
+    assert_eq!(
+        values["DOWNLOAD_DIR"],
+        input_media.join("downloads").to_string_lossy().into_owned()
+    );
+    assert!(input_media.join("downloads").is_dir());
 }
 
 const SEAM_SPEC_YAML: &str = r#"schema: provision/v1
@@ -1884,4 +1899,31 @@ fn published_ports_failure_fails_closed_before_any_compose_call() {
     // Nothing was allocated or sent: the seam aborts before the transport.
     assert!(fake.requests.lock().unwrap().is_empty());
     assert!(ctx.published_ports.is_empty());
+}
+
+#[test]
+fn absolute_custom_anime_data_dir_is_created_before_up() {
+    let root = tempfile::tempdir().unwrap();
+    seed_checkout(root.path());
+    let custom_data = root.path().join("elsewhere/anime-data");
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "ANIME_DATA".to_string(),
+        custom_data.to_string_lossy().into_owned(),
+    );
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(custom_data.is_dir(), "absolute custom ANIME_DATA must be created");
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(
+        values["ANIME_DATA"],
+        custom_data.to_string_lossy().into_owned()
+    );
+    // The run-root default was not created instead.
+    assert!(!root.path().join("anime-data").exists());
 }

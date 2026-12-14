@@ -233,3 +233,37 @@ liberada.
   suítes focadas juntas **EXIT=0 — 90 passed / 0 failed**
   (provision_engine 40, provision_spec 19, docker_adapter 12,
   run_workspace 12, provision_e2e_sim 7). `git diff --check` limpo.
+
+## Fix round 3 (executor — medido)
+
+- **Permissão 0600 propagada:** erro de `set_permissions(0o600)` ao copiar
+  conf customizado vira erro nomeado do act (summary, zero compose) em vez
+  de `let _`. Teste de permissão final `0600` no conf copiado (unix) na
+  simulação.
+- **`ensure_bind_sources` refeita como passada única sobre valores
+  resolvidos** (o mapa do `.env` gerado, calculado antes dos artefatos):
+  `MEDIA_DIR`/`DOWNLOAD_DIR`/`ANIME_DATA` dos valores efetivos (relativos
+  resolvem contra a raiz), `HUB_DATA` do ctx ou default `./hub-data`,
+  `vpn`, JSON binds — sem lista fixa de nomes (constante
+  `BIND_SOURCE_DIRS` removida). Pré-up agora roda com os valores já
+  calculados e grava o `.env` só depois dos artefatos passarem.
+- **Bootstrap absoluto pré-checado:** `HUB_EXECUTOR_BOOTSTRAP_DIR` do ctx
+  ou default `/var/lib/nervature/executor-bootstrap` precisa existir como
+  diretório no host; ausente = erro nomeado pré-up (nunca criado fora da
+  raiz, nunca deixado ao daemon). Relativo resolve contra a raiz.
+- **Testes:** simulação assere no instante do `up` que
+  `MEDIA_DIR`/`DOWNLOAD_DIR` (removidos da fixture antes do provision:
+  quem cria é o engine) e o `ANIME_DATA` customizado relativo existem
+  como diretórios; bootstrap ausente (path injetado inexistente) aborta
+  nomeado com zero compose; unitário novo para `ANIME_DATA` absoluto
+  customizado. Um teste preexistente usava `/data/media` fictício como
+  input — com a criação real de diretórios ele passou a escrever fora do
+  tempdir; fixture corrigida para caminho no tempdir (asserções iguais).
+- **Medido:** cinco suítes EXIT=0 — **92 passed / 0 failed**
+  (provision_engine 41, provision_spec 19, docker_adapter 12,
+  run_workspace 12, provision_e2e_sim 8). `git diff --check` limpo.
+
+## Fix round 3 (re-review)
+
+1. Parcial: `set_permissions(0600)` do conf copiado tem erro ignorado (`src/provision_engine.rs:1410-1414`) — propagar erro nomeado.
+2. Needs fixes: bind-sources sem garantia — `MEDIA_DIR`/`DOWNLOAD_DIR` default `<run_root>/media[/downloads]` não criados pré-up (:765-776); `ANIME_DATA` customizado escapa da garantia fixa `./anime-data`; bind absoluto de bootstrap (`docker-compose.hub.yml:228`) não preparado/conferido pelo engine.

@@ -58,15 +58,12 @@ pub const VPN_CONF_DEFAULT: &str = "vpn/warp.conf";
 /// Shell flavor of the AniDeck (headless) profile, mirroring the setup's
 /// `STACK=headless` chain: the events render is filtered for this stack.
 pub const EVENTS_SHELL_FLAVOR: &str = "headless";
-/// Bind-source directories the current AniDeck fileset needs to exist as
-/// real directories before `up` (`${HUB_DATA:-./hub-data}` in the hub
-/// overlay, `${ANIME_DATA:-./anime-data}` in the anime overlay, `./vpn`
-/// in the gluetun overlay). Derived from the profile fileset
-/// (`anideck_compose_files`); listed explicitly because the compose
-/// interpolation (`${VAR:-./dir}`) makes a textual volume scan unreliable.
-/// Without them the daemon creates empty directories at those paths —
-/// the failure mode of the real runs 21/22.
-pub const BIND_SOURCE_DIRS: [&str; 3] = ["hub-data", "anime-data", "vpn"];
+/// Default executor-bootstrap bind source of the hub overlay
+/// (`${HUB_EXECUTOR_BOOTSTRAP_DIR:-/var/lib/nervature/executor-bootstrap}`,
+/// an absolute host path shared identity host==container). Pre-checked
+/// as an existing directory before `up` — never created here and never
+/// left for the daemon to create blindly.
+pub const EXECUTOR_BOOTSTRAP_DEFAULT: &str = "/var/lib/nervature/executor-bootstrap";
 /// Bind-source JSON files of the fileset that must exist as regular files
 /// before `up` (`./proxy.json`, read by the hub proxy). Created with `{}`
 /// when absent, mirroring the setup's copy of `scripts/proxy.json`.
@@ -1309,20 +1306,93 @@ fn ensure_events_rendered(
     Ok(())
 }
 
-/// Guarantee the fileset's relative bind sources exist with the right
-/// kind before `up` (see [`BIND_SOURCE_DIRS`]/[`BIND_SOURCE_JSON_FILES`]):
-/// directories created 0755 when absent, JSON files created with `{}`
-/// when absent; anything already present with the right kind is preserved.
-fn ensure_bind_sources(run_root: &Path, parts: &mut Vec<String>) -> Result<()> {
-    for rel in BIND_SOURCE_DIRS {
-        ensure_dir_0755(&run_root.join(rel))?;
+fn resolve_bind_dir(run_root: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw.trim());
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        run_root.join(path)
+    }
+}
+
+/// Pre-check the hub overlay's absolute bootstrap bind source: it must
+/// already exist as a directory on the host. Missing is a named pre-`up`
+/// error — the engine never creates directories outside the run root
+/// without permission and never leaves the daemon to create it blindly.
+fn ensure_executor_bootstrap_dir(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let raw = env_value(
+        ctx,
+        &[
+            "EVENT_HUB_INPUT_HUB_EXECUTOR_BOOTSTRAP_DIR",
+            "HUB_EXECUTOR_BOOTSTRAP_DIR",
+        ],
+    )
+    .unwrap_or(EXECUTOR_BOOTSTRAP_DEFAULT);
+    let path = resolve_bind_dir(run_root, raw);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => {
+            parts.push(format!("executor bootstrap dir present at {}", path.display()));
+            Ok(())
+        }
+        Ok(_) => bail!(
+            "executor bootstrap dir {} exists but is not a directory; refusing to continue",
+            path.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "executor bootstrap dir {} does not exist; refusing to let the daemon create it blindly (create it on the host or set HUB_EXECUTOR_BOOTSTRAP_DIR)",
+            path.display()
+        ),
+        Err(err) => Err(err)
+            .with_context(|| format!("inspecting executor bootstrap dir {}", path.display())),
+    }
+}
+
+/// Guarantee every bind source of the AniDeck fileset exists with the
+/// right kind before `up`, resolved from the effective values (the
+/// generated `.env` map plus ctx fallbacks), never from a fixed list:
+/// `MEDIA_DIR`/`DOWNLOAD_DIR`/`ANIME_DATA` from the generated values
+/// (relative values resolve against the run root), `HUB_DATA` from the
+/// ctx or its `./hub-data` default, `vpn`, the JSON bind files, and the
+/// absolute executor-bootstrap dir (pre-checked, not created). Directories
+/// are created 0755 when absent; anything present with the right kind is
+/// preserved.
+fn ensure_bind_sources(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let run_root = &ctx.workspace.host_root;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |raw: &str| {
+        let resolved = resolve_bind_dir(run_root, raw);
+        if !dirs.contains(&resolved) {
+            dirs.push(resolved);
+        }
+    };
+    if let Some(media_dir) = values.get("MEDIA_DIR") {
+        push_dir(media_dir);
+    }
+    if let Some(download_dir) = values.get("DOWNLOAD_DIR") {
+        push_dir(download_dir);
+    }
+    if let Some(anime_data) = values.get("ANIME_DATA") {
+        push_dir(anime_data);
+    }
+    push_dir(
+        env_value(ctx, &["EVENT_HUB_INPUT_HUB_DATA", "HUB_DATA"]).unwrap_or("./hub-data"),
+    );
+    push_dir("vpn");
+    for dir in &dirs {
+        ensure_dir_0755(dir)?;
     }
     for rel in BIND_SOURCE_JSON_FILES {
         ensure_json_file(&run_root.join(rel))?;
     }
+    ensure_executor_bootstrap_dir(ctx, parts)?;
     parts.push(format!(
-        "bind sources ready ({}, {})",
-        BIND_SOURCE_DIRS.join(", "),
+        "bind sources ready ({} dirs, {} json files, executor bootstrap checked)",
+        dirs.len(),
         BIND_SOURCE_JSON_FILES.join(", ")
     ));
     Ok(())
@@ -1410,7 +1480,13 @@ fn ensure_vpn_warp_conf(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| {
+                    format!(
+                        "setting mode 0600 on copied VPN conf {} (it holds a private key)",
+                        dest.display()
+                    )
+                })?;
         }
         parts.push(format!(
             "vpn config copied from VPN_CONF source into {}",
@@ -1641,6 +1717,7 @@ fn ensure_nginx_conf(
 fn provision_pre_up_artifacts(
     ctx: &BuiltinCtx,
     plan: &AniDeckPlan,
+    values: &BTreeMap<String, String>,
     parts: &mut Vec<String>,
 ) -> Result<()> {
     let default_runner = SystemArgvRunner;
@@ -1650,7 +1727,7 @@ fn provision_pre_up_artifacts(
         .map(|runner| runner as &dyn ArgvRunner)
         .unwrap_or(&default_runner);
     ensure_events_rendered(ctx, runner, parts)?;
-    ensure_bind_sources(&ctx.workspace.host_root, parts)?;
+    ensure_bind_sources(ctx, values, parts)?;
     ensure_vpn_warp_conf(ctx, plan, runner, parts)?;
     ensure_transmission_settings(ctx, plan, parts)?;
     ensure_nginx_conf(ctx, plan, runner, parts)
@@ -1673,14 +1750,15 @@ fn provision_act(
     let checkout = checkout_anideck(cloner, &ctx.workspace.host_root, &repo, &credential_env)?;
     parts.push(format!("anideck checkout ready at {}", checkout.display()));
 
-    // Pre-up artifacts (events render, bind sources, VPN config) — the
-    // setup shell generated these before `up`; without them the daemon
-    // creates empty directories at the bind paths and the stack dies in
-    // a restart loop (real runs 21/22). Any failure names the step and
-    // aborts before `config`/`up` below.
-    provision_pre_up_artifacts(ctx, plan, parts)?;
-
+    // Effective env values first (bind sources resolve from them), then
+    // the pre-up artifacts — the setup shell generated these before `up`;
+    // without them the daemon creates empty directories at the bind paths
+    // and the stack dies in a restart loop (real runs 21/22). Any failure
+    // names the step and aborts before `config`/`up` below. The `.env`
+    // file itself is written only after the artifacts pass.
     let values = build_anideck_env(ctx, plan)?;
+    provision_pre_up_artifacts(ctx, plan, &values, parts)?;
+
     write_run_env(&ctx.workspace.host_root, &values)?;
     parts.push(format!(
         "run env written (project {}, http {}, alt {})",
