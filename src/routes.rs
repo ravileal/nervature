@@ -1264,8 +1264,9 @@ pub struct StageConfig {
     pub name: String,
     /// Legacy executor command name. Exactly one of `command`/`action`
     /// must be declared (enforced in `EventsConfig` stage validation).
-    #[serde(default)]
-    pub command: String,
+    /// `None` (absent) is the action-only stage; legacy stages carry `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     /// Builtin provision-engine action (e.g. `provision_stack`). Takes
     /// dispatch precedence over `command` when declared.
     #[serde(default)]
@@ -1787,34 +1788,38 @@ impl EventsConfig {
                 }
                 // Exactly one execution declaration per stage: a legacy
                 // `command` or a builtin `action`, never both, never neither.
-                let declared_command = stage.command.trim();
+                let declared_command = stage
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty());
                 let declared_action = stage
                     .action
                     .as_deref()
                     .map(str::trim)
                     .filter(|action| !action.is_empty());
-                match (declared_command.is_empty(), declared_action) {
-                    (false, Some(_)) => {
+                match (declared_command, declared_action) {
+                    (Some(_), Some(_)) => {
                         return Err(format!(
                             "pipeline '{}' stage '{}': declares both `command` and `action` (declare exactly one)",
                             pipeline.slug, name
                         ));
                     }
-                    (true, None) => {
+                    (None, None) => {
                         return Err(format!(
                             "pipeline '{}' stage '{}': declares neither `command` nor `action` (declare exactly one)",
                             pipeline.slug, name
                         ));
                     }
-                    (false, None) => {
-                        if !comando_valido(declared_command) {
+                    (Some(command), None) => {
+                        if !comando_valido(command) {
                             return Err(format!(
                                 "pipeline '{}' stage '{}': command invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
                                 pipeline.slug, name
                             ));
                         }
                     }
-                    (true, Some(action)) => {
+                    (None, Some(action)) => {
                         if !comando_valido(action) {
                             return Err(format!(
                                 "pipeline '{}' stage '{}': action invalid (use 1..64 chars matching ^[a-z0-9][a-z0-9._-]*$)",
@@ -1992,7 +1997,7 @@ mod tests {
             description: None,
             stages: vec![StageConfig {
                 name: "s1".to_string(),
-                command: "true".to_string(),
+                command: Some("true".to_string()),
                 action: None,
                 timeout_ms: None,
                 docker: false,
@@ -2021,7 +2026,7 @@ mod tests {
             description: None,
             stages: vec![StageConfig {
                 name: "s1".to_string(),
-                command: command.to_string(),
+                command: Some(command.to_string()),
                 action: action.map(str::to_string),
                 timeout_ms: None,
                 docker: false,
@@ -2101,7 +2106,7 @@ mod tests {
             "name": "provision", "action": "provision_stack"
         }));
         let stage = &only_action.pipelines[0].stages[0];
-        assert_eq!(stage.command, "");
+        assert_eq!(stage.command, None);
         assert_eq!(stage.action.as_deref(), Some("provision_stack"));
         assert!(only_action.validate().is_ok(), "{:?}", only_action.validate().err());
 

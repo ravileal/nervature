@@ -104,7 +104,7 @@ async fn primeira_passada_cria_e_a_segunda_nao_mexe() {
 
     let capture = &anime.stages[0];
     assert_eq!(capture.name, "capture");
-    assert_eq!(capture.command, "pipeline-capture");
+    assert_eq!(capture.command.as_deref(), Some("pipeline-capture"));
     assert_eq!(capture.timeout_ms, Some(60000));
     assert!(!capture.docker);
     assert_eq!(
@@ -116,7 +116,7 @@ async fn primeira_passada_cria_e_a_segunda_nao_mexe() {
     );
 
     let deploy = &anime.stages[1];
-    assert_eq!(deploy.command, "deploy");
+    assert_eq!(deploy.command.as_deref(), Some("deploy"));
     assert!(deploy.docker, "docker flag must survive the round-trip");
     assert_eq!(deploy.env.len(), 3);
     assert_eq!(deploy.max_attempts, Some(3));
@@ -136,7 +136,7 @@ async fn stage_alterada_no_file_vira_um_update() {
         .iter_mut()
         .find(|p| p.slug == "anime-tracker")
         .expect("pipeline");
-    anime.stages[1].command = "deploy-v2".to_string();
+    anime.stages[1].command = Some("deploy-v2".to_string());
     anime.stages[1].env.push("DEPLOY_REGISTRY".to_string());
 
     let r = provision::aplicar(&pool, &cfg, false, false)
@@ -151,7 +151,7 @@ async fn stage_alterada_no_file_vira_um_update() {
         .iter()
         .find(|p| p.slug == "anime-tracker")
         .expect("anime-tracker");
-    assert_eq!(anime.stages[1].command, "deploy-v2");
+    assert_eq!(anime.stages[1].command.as_deref(), Some("deploy-v2"));
     assert!(anime.stages[1].env.contains(&"DEPLOY_REGISTRY".to_string()));
 
     // And the file that no longer moves is stable again.

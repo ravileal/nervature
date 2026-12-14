@@ -249,7 +249,16 @@ pub fn normalize_stages(stages: &[StageConfig]) -> Vec<StageConfig> {
         .map(|raw| {
             let mut stage = raw.clone();
             stage.name = stage.name.trim().to_string();
-            stage.command = stage.command.trim().to_string();
+            stage.command = stage
+                .command
+                .as_deref()
+                .map(|command| command.trim().to_string())
+                .filter(|command| !command.is_empty());
+            stage.action = stage
+                .action
+                .as_deref()
+                .map(|action| action.trim().to_string())
+                .filter(|action| !action.is_empty());
             stage.env = stage
                 .env
                 .iter()
@@ -611,7 +620,7 @@ pub async fn start_step(pool: &SqlitePool, run_id: i64, idx: usize) -> Result<St
     .bind(run_id)
     .bind(idx_db)
     .bind(&stage.name)
-    .bind(&stage.command)
+    .bind(stage.command.as_deref().unwrap_or(""))
     .bind(&now)
     .execute(pool)
     .await

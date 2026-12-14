@@ -502,3 +502,37 @@ direto em Rust):
   whole-branch fix é o que rejeitou o manifesto com HTTP 400. Nenhum
   outro bloqueio de desserialização é conhecido nesta via
   (`RepoConfigFile → PipelineConfig → StageConfig`, mesmo tipo).
+
+### Bloqueio 1 — eliminação da ambiguidade (medido)
+
+Diagnóstico do gestor: o binário publicado contém o código novo, mas a
+camada `COPY src` em cache de árvore anterior no build do pipeline
+serviu o `routes.rs` velho. Por instrução, a ambiguidade foi morta no
+tipo (além de forçar rebuild da camada):
+
+- `StageConfig.command: String` → `Option<String>` com
+  `#[serde(default, skip_serializing_if = "Option::is_none")]`.
+  Ausente desserializa `None`; serialização omite o campo. A validação
+  exactly-one existente decide os três modos (só-action ok, só-command
+  ok, ambos/nenhum = erro nomeado) — semântica inalterada.
+- Usos adaptados tratando `None` como vazio: validação em `routes.rs`,
+  `normalize_stages` e bind do step em `src/db/pipelines.rs` (com trim
+  também no `action`), dispatch e lista de comandos do bootstrap e
+  chamada legada em `src/pipelines.rs`. `destinations/command.rs`,
+  `provision_engine.rs`, `api.rs` e `api_pipelines.rs` **não precisaram**
+  de mudança (os usos ali são de outros structs — subscriber/run/step —
+  provado pela compilação do workspace inteiro).
+- Literais de teste adaptados: `src/routes.rs` (2), `src/mesh.rs` (1),
+  `tests/nerv_setup_manifest.rs` (4 asserções), `tests/pipelines_config.rs`
+  (4). O teste JSON de regressão agora assere `command == None` no modo
+  só-`action`.
+- Medido: `cargo check --tests` **EXIT=0** (workspace inteiro);
+  `cargo test --lib -- routes pipelines` **41/0 EXIT=0**;
+  `nerv_setup_manifest` **8/0** + `pipelines_config` **13/0**;
+  cinco suítes do engine **83/0 EXIT=0**. `git diff --check` limpo.
+- Republicar a partir deste commit força a camada `COPY src` nova
+  (hash do arquivo mudou junto do tipo) e elimina o modo de falha.
+
+## Rollout run real — bloqueio 1 (diagnóstico do gestor)
+
+O binário publicado (43d76290, hash conferido igual ao do hub local) contém o código novo (`provision_stack`, validação exactly-one), mas o hub rejeita stage só com `action` com `missing field 'command'` na linha 63 — perfil compatível com camada `COPY src` em cache de árvore anterior no build do pipeline. Correção: `StageConfig.command` vira `Option<String>` (default + skip_serializing_if none), o que muda o hash da camada e garante a semântica; republicar a partir da branch.

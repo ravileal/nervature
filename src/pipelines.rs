@@ -722,7 +722,7 @@ async fn execute_run(
                 .unwrap_or(None);
             let commands: Vec<String> = stages
                 .iter()
-                .map(|stage| stage.command.clone())
+                .filter_map(|stage| stage.command.clone())
                 .filter(|command| !command.trim().is_empty())
                 .collect();
             let bootstrap_dir = ctx.config.bootstrap_dir.clone();
@@ -1025,7 +1025,7 @@ async fn attempt_stage(
         // execution below untouched.
         let result = match crate::provision_engine::builtin_action_for_stage(
             stage.action.as_deref(),
-            &stage.command,
+            stage.command.as_deref().unwrap_or(""),
         ) {
             Ok(Some(action)) => {
                 let source_root = writable_override
@@ -1200,7 +1200,7 @@ async fn attempt_stage(
                 command::execute_with_access_redacted(
                     &ctx.executor,
                     &effective_config,
-                    &stage.command,
+                    stage.command.as_deref().unwrap_or(""),
                     &env,
                     timeout,
                     capture,
