@@ -50,6 +50,9 @@ recorded. Prefer the gated trigger tool/route over ad-hoc deploys.
 Proof: digest running + health green + one traced request through the
 new version. Rollback: redeploy the previous digest (or restore the
 timestamped compose backup and recreate only the affected service).
+Shipping a service version goes through its hub pipeline — load skill
+`hub-pipeline-deploy` for the pipeline trigger, gates, publish opt-in
+and proof checklist; never hand-run compose/build to deploy.
 
 ## Case: roll back a bad deploy
 
