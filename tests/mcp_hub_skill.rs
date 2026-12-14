@@ -9,7 +9,7 @@
 
 use nervature::mcp_hub_skill::{
     list_hub_skills, serve_hub_skill, HubSkillError, HUB_CONTEXT_SKILL_NAME,
-    HUB_CONTEXT_SKILL_SOURCE,
+    HUB_CONTEXT_SKILL_SOURCE, PIPELINE_DEPLOY_SKILL_NAME,
 };
 
 fn catalog_names() -> Vec<String> {
@@ -20,16 +20,21 @@ fn catalog_names() -> Vec<String> {
 }
 
 #[test]
-fn list_exposes_exactly_the_embedded_hub_context_skill() {
+fn list_exposes_exactly_the_two_embedded_skills() {
     // BEFORE
     let before = list_hub_skills();
-    // positive: exactly one descriptor, the embedded hub-context skill
-    assert_eq!(before.len(), 1);
+    // positive: exactly two descriptors — hub-context first, then
+    // pipeline-deploy, both under the shared embedded source
+    assert_eq!(before.len(), 2);
     assert_eq!(before[0].name, HUB_CONTEXT_SKILL_NAME);
     assert_eq!(HUB_CONTEXT_SKILL_NAME, "nervature-hub-context");
     assert_eq!(before[0].source, HUB_CONTEXT_SKILL_SOURCE);
     assert_eq!(HUB_CONTEXT_SKILL_SOURCE, "mcp_embedded");
     assert!(!before[0].description.trim().is_empty());
+    assert_eq!(before[1].name, PIPELINE_DEPLOY_SKILL_NAME);
+    assert_eq!(PIPELINE_DEPLOY_SKILL_NAME, "hub-pipeline-deploy");
+    assert_eq!(before[1].source, HUB_CONTEXT_SKILL_SOURCE);
+    assert!(!before[1].description.trim().is_empty());
     // negative: no other skill is advertised as embedded
     assert!(!catalog_names().contains(&"filesystem_fallback".to_string()));
 }

@@ -456,14 +456,14 @@ async fn embedded_skill_served_and_listed_with_empty_skills_dir() {
     assert_eq!(body["name"], json!("nervature-hub-context"), "{body}");
     assert_eq!(body["source"], json!("mcp_embedded"), "{body}");
     let content = body["content"].as_str().expect("content");
+    // Ancora do canal na forma atual da skill remodelada: os subcomandos
+    // aparecem como `nrv chat announce|send|wait`, nao um por linha.
     for anchor in [
         "manager-",
         "executor-",
         "operator-",
         "watcher-",
-        "nrv chat announce",
-        "nrv chat send",
-        "nrv chat wait",
+        "nrv chat announce|send|wait",
         "--since",
         "--token \"$TOK\"",
         "status.md",
@@ -477,12 +477,45 @@ async fn embedded_skill_served_and_listed_with_empty_skills_dir() {
         .expect("resposta");
     let body = tool_text(&resp);
     assert_eq!(body["source"], json!("filesystem_fallback"), "{body}");
-    assert_eq!(body["skills"], json!(["nervature-hub-context"]), "{body}");
+    // `skills` sai ordenada (composicao ordena depois de juntar o
+    // embutido); `embedded_skills` segue a ordem do catalogo embutido:
+    // hub-context primeiro, pipeline-deploy depois.
     assert_eq!(
-        body["embedded_skills"],
-        json!(["nervature-hub-context"]),
+        body["skills"],
+        json!(["hub-pipeline-deploy", "nervature-hub-context"]),
         "{body}"
     );
+    assert_eq!(
+        body["embedded_skills"],
+        json!(["nervature-hub-context", "hub-pipeline-deploy"]),
+        "{body}"
+    );
+
+    // skills.get da segunda embutida, com o diretorio ainda vazio.
+    let resp = handle_request(
+        &call_req(3, "skills.get", json!({"name": "hub-pipeline-deploy"})),
+        &cfg,
+        &http,
+    )
+    .await
+    .expect("resposta");
+    assert_eq!(resp["result"]["isError"], json!(false), "{resp}");
+    let body = tool_text(&resp);
+    assert_eq!(body["name"], json!("hub-pipeline-deploy"), "{body}");
+    assert_eq!(body["source"], json!("mcp_embedded"), "{body}");
+    let content = body["content"].as_str().expect("content");
+    for anchor in [
+        "hub-pipeline-deploy",
+        "nrv pipeline run",
+        "pipeline.trigger",
+        "pipeline.deploy",
+        "x-mesh-token",
+        "deploy: unchanged",
+        "PIPELINE_PUBLISH=1",
+        "hub-executor:trace-95538a3",
+    ] {
+        assert!(content.contains(anchor), "conteudo sem ancora {anchor:?}");
+    }
 
     // DEPOIS: skills continuam 100% fora da rede.
     assert_eq!(hub.count(), 0, "skills nao toca o hub: {:?}", hub.seen());
@@ -531,7 +564,7 @@ async fn embedded_skill_precedence_dedup_and_traversal_still_guarded() {
     let body = tool_text(&resp);
     assert_eq!(
         body["skills"],
-        json!(["alpha", "nervature-hub-context"]),
+        json!(["alpha", "hub-pipeline-deploy", "nervature-hub-context"]),
         "sem duplicacao: {body}"
     );
 

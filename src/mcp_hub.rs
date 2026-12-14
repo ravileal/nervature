@@ -3,7 +3,8 @@
 //!
 //! Protocolo newline JSON-RPC sobre stdio (`handle_line`/`handle_request`).
 //! As tools read-only do P1 mapeiam para GETs no hub e skills sao lidas do
-//! filesystem (fallback) ou servidas embutidas (`nervature-hub-context`).
+//! filesystem (fallback) ou servidas embutidas (`nervature-hub-context`,
+//! `hub-pipeline-deploy`).
 //! As escritas do P2 existem atras do gate de `mcp_gated` (env
 //! `NERV_MCP_ENABLE_WRITE_ACTIONS=1` + `confirm=true` por chamada): sem o
 //! gate, nenhuma escrita e montada nem enviada; `tools/list` so expoe as
@@ -16,7 +17,9 @@ use crate::mcp_gated::{
     execute as gated_execute, GateError, GatePolicy, GatedAction, GatedCall, GatedOutcome,
     HttpGateTransport, WRITE_ACTIONS_ENV,
 };
-use crate::mcp_hub_skill::{list_hub_skills, serve_hub_skill, HUB_CONTEXT_SKILL_NAME};
+use crate::mcp_hub_skill::{
+    list_hub_skills, serve_hub_skill, HUB_CONTEXT_SKILL_NAME, PIPELINE_DEPLOY_SKILL_NAME,
+};
 use crate::mcp_read::{plan_get, tool_definitions, ReadError as ReadPlanError, ResponseKind};
 
 pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -355,12 +358,12 @@ fn tools_list_with_write_actions(write_actions_enabled: bool) -> Value {
     let mut tools = vec![
         json!({
             "name": "skills.list",
-            "description": "List skills available in the local skills directory (filesystem fallback; the hub has no skills endpoint) plus the embedded nervature-hub-context skill. Read-only.",
+            "description": "List skills available in the local skills directory (filesystem fallback; the hub has no skills endpoint) plus the embedded nervature-hub-context and hub-pipeline-deploy skills. Read-only.",
             "inputSchema": schema(json!({}), &[])
         }),
         json!({
             "name": "skills.get",
-            "description": "Read one SKILL.md by name: the embedded nervature-hub-context skill takes precedence, otherwise the local skills directory (filesystem fallback). Read-only.",
+            "description": "Read one SKILL.md by name: the embedded nervature-hub-context and hub-pipeline-deploy skills take precedence, otherwise the local skills directory (filesystem fallback). Read-only.",
             "inputSchema": schema(json!({"name": {"type": "string"}}), &["name"])
         }),
         json!({
@@ -749,7 +752,7 @@ pub async fn call_tool(
                     "source": skill.source,
                     "content": skill.content,
                 })),
-                Err(e) if name == HUB_CONTEXT_SKILL_NAME => {
+                Err(e) if name == HUB_CONTEXT_SKILL_NAME || name == PIPELINE_DEPLOY_SKILL_NAME => {
                     Err(ToolError::new(e.code(), e.to_string()))
                 }
                 Err(_) => get_skill(&cfg.skills_dir, &name),

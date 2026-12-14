@@ -531,12 +531,17 @@ async fn skills_fallback_list_get_and_traversal_guard() {
     // nomeada no campo aditivo `embedded_skills`.
     assert_eq!(
         body["skills"],
-        json!(["alpha", "beta", "nervature-hub-context"]),
+        json!([
+            "alpha",
+            "beta",
+            "hub-pipeline-deploy",
+            "nervature-hub-context"
+        ]),
         "{body}"
     );
     assert_eq!(
         body["embedded_skills"],
-        json!(["nervature-hub-context"]),
+        json!(["nervature-hub-context", "hub-pipeline-deploy"]),
         "{body}"
     );
 
@@ -609,10 +614,14 @@ async fn skills_list_without_skills_dir_returns_embedded_only() {
         .await
         .expect("resposta");
     let body = tool_text(&resp);
-    assert_eq!(body["skills"], json!(["nervature-hub-context"]), "{body}");
+    assert_eq!(
+        body["skills"],
+        json!(["hub-pipeline-deploy", "nervature-hub-context"]),
+        "{body}"
+    );
     assert_eq!(
         body["embedded_skills"],
-        json!(["nervature-hub-context"]),
+        json!(["nervature-hub-context", "hub-pipeline-deploy"]),
         "{body}"
     );
 }

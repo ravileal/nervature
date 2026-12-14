@@ -1,14 +1,17 @@
-//! Embedded Nervature Hub context skill for the MCP server.
+//! Embedded Nervature Hub skills for the MCP server.
 //!
 //! The P1 MCP server already serves skills through `skills.list` /
 //! `skills.get`, reading `SKILL.md` files from the operator's skills
 //! directory (`source: "filesystem_fallback"`, `src/mcp_hub.rs` in P1).
-//! This module adds the one skill the hub itself ships with the server:
-//! the factual operating context of a hub run (roles, `nrv chat`
-//! announce/send/wait with a cursor, token via variable, run `status.md`).
-//! Its content is the repository file
-//! `skills/nervature-hub-context/SKILL.md`, embedded at compile time, so
-//! the MCP can serve it with no filesystem dependency and no operator
+//! This module adds the two skills the hub itself ships with the server:
+//! `nervature-hub-context`, the factual operating context of a hub run
+//! (roles, `nrv chat` announce/send/wait with a cursor, token via
+//! variable, run `status.md`), and `hub-pipeline-deploy`, the pipeline
+//! deploy path (trigger a hub pipeline run to green, never hand-run
+//! docker compose/build). Their contents are the repository files
+//! `skills/nervature-hub-context/SKILL.md` and
+//! `skills/hub-pipeline-deploy/SKILL.md`, embedded at compile time, so
+//! the MCP can serve them with no filesystem dependency and no operator
 //! directory to touch.
 //!
 //! Following the P2 cut (`src/mcp_gated.rs`), this is a pure module: no
@@ -41,6 +44,22 @@ pub const HUB_CONTEXT_SKILL_DESCRIPTION: &str = "Operational context of the Nerv
 /// The skill content, embedded from the repository file so the served
 /// text and the checked-in `SKILL.md` can never diverge.
 const HUB_CONTEXT_SKILL_CONTENT: &str = include_str!("../skills/nervature-hub-context/SKILL.md");
+
+/// Name of the embedded pipeline-deploy skill (its directory under
+/// `skills/` and the `name` in its frontmatter).
+pub const PIPELINE_DEPLOY_SKILL_NAME: &str = "hub-pipeline-deploy";
+
+/// Description of the embedded pipeline-deploy skill — the same text as
+/// the frontmatter `description` of
+/// `skills/hub-pipeline-deploy/SKILL.md` (the file is the single owner
+/// of the wording; this constant only mirrors it for listing before the
+/// content is fetched). Served with the same `source` as the hub-context
+/// skill ([`HUB_CONTEXT_SKILL_SOURCE`], `"mcp_embedded"`).
+pub const PIPELINE_DEPLOY_SKILL_DESCRIPTION: &str = "Use when deploying, shipping, releasing, or putting a new version of a service live on a stack (\"deploya\", \"coloca no ar\", \"sobe a nova versão\", publish a new image) — the deploy path is a hub pipeline run, never hand-run docker compose/build. Also use when a deploy failed mid-way or someone proposes manual compose/build/rollback shortcuts.";
+
+/// The pipeline-deploy skill content, embedded from the repository file
+/// so the served text and the checked-in `SKILL.md` can never diverge.
+const PIPELINE_DEPLOY_SKILL_CONTENT: &str = include_str!("../skills/hub-pipeline-deploy/SKILL.md");
 
 /// One skill advertised by [`list_hub_skills`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,13 +112,21 @@ impl fmt::Display for HubSkillError {
 
 impl std::error::Error for HubSkillError {}
 
-/// The embedded skills catalog: exactly the hub-context skill.
+/// The embedded skills catalog: the hub-context skill first, then the
+/// pipeline-deploy skill.
 pub fn list_hub_skills() -> Vec<HubSkillDescriptor> {
-    vec![HubSkillDescriptor {
-        name: HUB_CONTEXT_SKILL_NAME,
-        description: HUB_CONTEXT_SKILL_DESCRIPTION,
-        source: HUB_CONTEXT_SKILL_SOURCE,
-    }]
+    vec![
+        HubSkillDescriptor {
+            name: HUB_CONTEXT_SKILL_NAME,
+            description: HUB_CONTEXT_SKILL_DESCRIPTION,
+            source: HUB_CONTEXT_SKILL_SOURCE,
+        },
+        HubSkillDescriptor {
+            name: PIPELINE_DEPLOY_SKILL_NAME,
+            description: PIPELINE_DEPLOY_SKILL_DESCRIPTION,
+            source: HUB_CONTEXT_SKILL_SOURCE,
+        },
+    ]
 }
 
 /// Same name rule as P1's `valid_skill_name` (`src/mcp_hub.rs`): a
@@ -128,6 +155,12 @@ pub fn serve_hub_skill(name: &str) -> Result<ServedSkill, HubSkillError> {
             name: HUB_CONTEXT_SKILL_NAME,
             source: HUB_CONTEXT_SKILL_SOURCE,
             content: HUB_CONTEXT_SKILL_CONTENT,
+        })
+    } else if name == PIPELINE_DEPLOY_SKILL_NAME {
+        Ok(ServedSkill {
+            name: PIPELINE_DEPLOY_SKILL_NAME,
+            source: HUB_CONTEXT_SKILL_SOURCE,
+            content: PIPELINE_DEPLOY_SKILL_CONTENT,
         })
     } else {
         Err(HubSkillError::NotFound(name.to_string()))
