@@ -11,8 +11,8 @@ HSD-2. [done] Task 2: `GET /ready` em `src/api.rs` (200 pool são + flag de pron
 HSD-3. [done] Task 3: sidecar `.sha256` em `src/backup.rs` (`backup_uma_vez` grava, `rotacionar` apaga junto), teste novo (`tests/backup_sha256.rs`).
    - Escrito: após confirmar o arquivo do `VACUUM INTO`, grava `<arquivo>.sha256` em formato `sha256sum` (`<hex>  <nome>`, hash em streaming via `sha2`); falha de escrita remove o sidecar parcial e retorna `Err`; rotação apaga o `.sha256` junto do `.db` (ausência tolerada, contagem segue só dos `.db`).
    - Prova declarada: teste cobre par gerado com hash recalculado conferindo (hex minúsculo de 64 chars, basename correto) e rotação `keep=1` removendo `.db`+`.sha256` sem deixar órfão; execução pendente gate do gestor. `git diff --check` e `rustfmt --check` EXIT=0.
-HSD-4. [pending] Task 4 (só nervature): criar `deploy/nervature.service` espelhando a unit viva + `TimeoutStopUSec=90s`; nada instalado, `~/.config/systemd` intocado.
-   - Prova declarada: arquivo no repo com os campos do vivo + teto de 90s; conferência por leitura pendente gate do gestor.
+HSD-4. [done] Task 4 (só nervature): `deploy/nervature.service` criado espelhando a unit viva + `TimeoutStopUSec=90s`; nada instalado, `~/.config/systemd` intocado.
+   - Prova declarada: diff entre a unit viva (leitura) e o template = exatamente a linha `TimeoutStopUSec=90s` acrescida; commit só com o arquivo no repo. Parte media-stack da Task 4 (compose `stop_grace_period`) e' da outra lane, nao tocada aqui.
 
 # Frente pipeline-provision FASE 1 (branch `feat/pipeline-provision`, base `develop` e98e3e2, worktree `.worktrees/nervature-pipeline-provision`)
 

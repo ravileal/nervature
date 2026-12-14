@@ -1,0 +1,19 @@
+# Template versionado da unit do host (`host-hub`, mesh node).
+# A unit viva fica em ~/.config/systemd/user/nervature.service; este arquivo e' a fonte
+# versionada dela — a instalacao no vivo e' passo separado do deploy (gate final).
+[Unit]
+Description=Nervature host instance (mesh node host-hub)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/ravi/.local/state/nervature/run.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopUSec=90s
+StandardOutput=append:/home/ravi/.local/state/nervature/hub.log
+StandardError=append:/home/ravi/.local/state/nervature/hub.log
+
+[Install]
+WantedBy=default.target
