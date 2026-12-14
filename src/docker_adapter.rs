@@ -4,10 +4,15 @@
 //! The sibling is a `docker:27-cli` container created via `bollard`; it
 //! receives only argv (never a shell string), the run workspace bind
 //! translated from a host path (`translate_for_bind`, Task 2), the Docker
-//! socket, and `/work` as working directory. Compose files are passed as
-//! container paths under `/work`, while every bind source is a host path —
-//! a container path such as `/work/...` as a bind source is rejected
-//! before any Docker contact.
+//! socket, and the host root itself as working directory. The workspace
+//! bind is an identity bind — source and target are the same absolute
+//! host path — so the `docker compose` CLI inside the sibling resolves
+//! relative compose binds against `--project-directory <host_root>` and
+//! the daemon, which interprets those sources on the host, receives real
+//! host paths (`<host_root>/...`) instead of container-only ones. Compose
+//! files are passed at those same absolute paths, while every bind
+//! source is a host path — a container path such as `/work/...` as a
+//! bind source is rejected before any Docker contact.
 //!
 //! [`ComposeTransport`] is the sync seam the engine consumes; the real
 //! transport runs the async bollard lifecycle on a dedicated thread with
@@ -309,6 +314,9 @@ fn workspace_for(req: &ComposeRequest) -> Result<RunWorkspace> {
             req.workspace_host.display()
         );
     }
+    // `container_root` stays `/work` only as the rejected container-only
+    // prefix for `translate_for_bind`; the sibling spec below never uses
+    // it as a mount target or working directory (identity bind instead).
     let ws = RunWorkspace {
         host_root: req.workspace_host.clone(),
         container_root: PathBuf::from(CONTAINER_ROOT),
@@ -319,7 +327,10 @@ fn workspace_for(req: &ComposeRequest) -> Result<RunWorkspace> {
     Ok(ws)
 }
 
-fn container_file_arg(file: &Path, ws: &RunWorkspace) -> Result<String> {
+/// Compose file argument inside the sibling: the same absolute path the
+/// file has on the host (identity bind), never a `/work/...` rewrite.
+/// Rejects files outside the workspace, like before.
+fn sibling_file_arg(file: &Path, ws: &RunWorkspace) -> Result<String> {
     let host = translate_for_bind(file, ws)?;
     let relative = host.strip_prefix(&ws.host_root).map_err(|_| {
         anyhow!(
@@ -334,29 +345,29 @@ fn container_file_arg(file: &Path, ws: &RunWorkspace) -> Result<String> {
             file.display()
         );
     }
-    Ok(Path::new(CONTAINER_ROOT)
-        .join(relative)
-        .to_string_lossy()
-        .into_owned())
+    Ok(ws.host_root.join(relative).to_string_lossy().into_owned())
 }
 
 /// Build the sibling container config for one compose invocation. Pure:
 /// no Docker contact, no filesystem access beyond pathname translation.
 /// The resulting cmd is argv (`docker compose ...`), the workspace bind
-/// source is the host path, and no mount source is a container path.
+/// is an identity bind (source == target == host root, also the working
+/// directory and `--project-directory`), and no mount source is a
+/// container path.
 pub fn build_sibling_config(req: &ComposeRequest, socket: &Path) -> Result<ContainerCreateBody> {
     let ws = workspace_for(req)?;
+    let host_root = ws.host_root.to_string_lossy().into_owned();
     let mut argv: Vec<String> = vec![
         "docker".to_string(),
         "compose".to_string(),
         "--project-directory".to_string(),
-        CONTAINER_ROOT.to_string(),
+        host_root.clone(),
         "-p".to_string(),
         req.project_name.clone(),
     ];
     for file in &req.files {
         argv.push("-f".to_string());
-        argv.push(container_file_arg(file, &ws)?);
+        argv.push(sibling_file_arg(file, &ws)?);
     }
     argv.extend(req.args.iter().cloned());
 
@@ -369,8 +380,8 @@ pub fn build_sibling_config(req: &ComposeRequest, socket: &Path) -> Result<Conta
     let mounts = vec![
         Mount {
             typ: Some(MountTypeEnum::BIND),
-            source: Some(ws.host_root.to_string_lossy().into_owned()),
-            target: Some(CONTAINER_ROOT.to_string()),
+            source: Some(host_root.clone()),
+            target: Some(host_root.clone()),
             read_only: Some(false),
             ..Default::default()
         },
@@ -392,7 +403,7 @@ pub fn build_sibling_config(req: &ComposeRequest, socket: &Path) -> Result<Conta
         image: Some(SIBLING_IMAGE.to_string()),
         cmd: Some(argv),
         env: Some(env_strings),
-        working_dir: Some(CONTAINER_ROOT.to_string()),
+        working_dir: Some(host_root),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         host_config: Some(host_config),

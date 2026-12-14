@@ -136,6 +136,27 @@ fn fake_transport_records_typed_request_without_shell() {
     assert!(!req.workspace_host.starts_with("/work"));
     assert!(!req.args.iter().any(|arg| arg == "sh" || arg == "-c"));
     assert_eq!(req.project_name, "media-stack-7");
+
+    // The sibling spec built from the captured request identity-binds the
+    // run root (source == target == host root) with the host root as
+    // working directory — never a divergent `/work` target, so relative
+    // compose binds resolve to host paths in the daemon.
+    let config = build_sibling_config(req, Path::new(DOCKER_SOCKET)).expect("valid capture");
+    let workspace_str = workspace.to_str().unwrap();
+    assert_eq!(config.working_dir.as_deref(), Some(workspace_str));
+    let mounts = config
+        .host_config
+        .expect("host config")
+        .mounts
+        .expect("mounts");
+    assert!(mounts.iter().any(|mount| {
+        mount.source.as_deref() == Some(workspace_str)
+            && mount.target.as_deref() == Some(workspace_str)
+    }));
+    assert!(!mounts.iter().any(|mount| {
+        mount.target.as_deref() == Some("/work")
+            && mount.source.as_deref() != mount.target.as_deref()
+    }));
 }
 
 #[test]
@@ -145,23 +166,38 @@ fn sibling_spec_binds_only_host_paths_and_runs_argv() {
         .expect("valid request must build a sibling spec");
 
     assert_eq!(config.image.as_deref(), Some("docker:27-cli"));
-    assert_eq!(config.working_dir.as_deref(), Some("/work"));
+    let workspace_str = workspace.to_str().unwrap();
+    // Identity form: the sibling sees the run root at the same absolute
+    // path as the host, and that is its working directory.
+    assert_eq!(config.working_dir.as_deref(), Some(workspace_str));
 
-    // cmd is pure argv: docker compose with project/files translated.
+    // cmd is pure argv: docker compose with project/files translated to
+    // the same absolute paths, resolved against the host root.
     let cmd = config.cmd.clone().expect("cmd argv");
     assert_eq!(cmd[0], "docker");
     assert_eq!(cmd[1], "compose");
+    let project_dir = cmd
+        .iter()
+        .position(|arg| arg == "--project-directory")
+        .map(|pos| cmd[pos + 1].as_str());
+    assert_eq!(project_dir, Some(workspace_str));
     assert!(cmd.iter().any(|arg| arg == "-p"));
     assert!(cmd.iter().any(|arg| arg == "media-stack-7"));
-    assert!(cmd.iter().any(|arg| arg == "/work/docker-compose.yml"));
+    assert!(cmd
+        .iter()
+        .any(|arg| arg == &format!("{workspace_str}/docker-compose.yml")));
+    assert!(!cmd
+        .iter()
+        .any(|arg| arg == "/work" || arg.starts_with("/work/")));
     assert!(cmd.iter().any(|arg| arg == "config"));
     // Negative: no shell anywhere in argv.
     assert!(!cmd
         .iter()
         .any(|arg| arg == "sh" || arg == "-c" || arg.contains("&&")));
 
-    // Mounts: workspace host path -> /work, socket -> socket. No mount
-    // source is a container path.
+    // Mounts: workspace host path identity-bound (source == target ==
+    // host root), socket -> socket. No mount source is a container path
+    // and no bind targets `/work` with a divergent source.
     let host = config.host_config.expect("host config");
     let mounts = host.mounts.expect("mounts");
     assert_eq!(mounts.len(), 2);
@@ -169,7 +205,7 @@ fn sibling_spec_binds_only_host_paths_and_runs_argv() {
         .iter()
         .filter_map(|mount| mount.source.as_deref())
         .collect();
-    assert!(sources.contains(&workspace.to_str().unwrap()));
+    assert!(sources.contains(&workspace_str));
     assert!(sources.contains(&DOCKER_SOCKET));
     for mount in &mounts {
         let source = mount.source.as_deref().unwrap_or("");
@@ -178,12 +214,23 @@ fn sibling_spec_binds_only_host_paths_and_runs_argv() {
             "bind source must be a host path, never /work: {source}"
         );
         assert_eq!(mount.typ, Some(bollard::models::MountTypeEnum::BIND));
+        assert!(
+            !(mount.target.as_deref() == Some("/work")
+                && mount.source.as_deref() != mount.target.as_deref()),
+            "no bind may target /work with a divergent source"
+        );
     }
+    let workspace_mount = mounts
+        .iter()
+        .find(|mount| mount.source.as_deref() == Some(workspace_str))
+        .expect("workspace bind mount");
+    assert_eq!(workspace_mount.target.as_deref(), Some(workspace_str));
     let targets: Vec<&str> = mounts
         .iter()
         .filter_map(|mount| mount.target.as_deref())
         .collect();
-    assert!(targets.contains(&"/work"));
+    assert!(targets.contains(&workspace_str));
+    assert!(!targets.contains(&"/work"));
     assert!(targets.contains(&DOCKER_SOCKET));
 
     // Env travels as container env strings, not argv.
