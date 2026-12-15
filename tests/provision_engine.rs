@@ -189,7 +189,10 @@ fn make_ctx(
         argv_runner: Some(Arc::new(FakeArgvRunner::succeeding())),
         teardown: None,
         sibling_runner: None,
-        service_health: None,
+        service_health: Some(Arc::new(FakeServiceHealthProbe {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            healthy: true,
+        })),
         before_rename: None,
     }
 }
@@ -237,10 +240,15 @@ fn provision_stack_emits_ordered_progress_and_writes_no_summary() {
         ]
     );
     let recorded = requests.lock().unwrap();
-    // Act sequence: validate the fileset, then bring the stack up.
-    assert_eq!(recorded.len(), 2);
+    // Act sequence: validate the fileset, bring the stack up, then the
+    // single nginx recreate after the app service reports healthy.
+    assert_eq!(recorded.len(), 3);
     assert_eq!(recorded[0].args, ["config", "--quiet"]);
     assert_eq!(recorded[1].args, ["up", "-d"]);
+    assert_eq!(
+        recorded[2].args,
+        ["up", "-d", "--no-deps", "--force-recreate", "nginx"]
+    );
     assert_eq!(recorded[0].workspace_host, root.path());
     // Negative: secret redacted everywhere, and no summary on success.
     assert!(!outcome.output.contains("claim-secret"));
@@ -1521,9 +1529,9 @@ fn provision_with_allocated_subnet_exports_it_and_derives_whitelist() {
     let settings =
         std::fs::read_to_string(root.path().join("transmission/config/settings.json")).unwrap();
     assert!(settings.contains(&values["WHITELIST"]));
-    // Both compose calls carry MEDIA_NET_SUBNET in their env.
+    // All compose calls carry MEDIA_NET_SUBNET in their env.
     let recorded = fake.requests.lock().unwrap();
-    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded.len(), 3);
     for request in recorded.iter() {
         assert_eq!(
             request.env.get("MEDIA_NET_SUBNET").map(String::as_str),
@@ -1642,7 +1650,7 @@ fn provision_uses_the_published_image_and_creates_no_app_checkout() {
     assert!(!outcome.output.contains("checkout"));
     // The published image means compose pulls: no build flag anywhere.
     let recorded = fake.requests.lock().unwrap();
-    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded.len(), 3);
     assert_eq!(recorded[1].args, ["up", "-d"]);
     for req in recorded.iter() {
         assert!(
@@ -1818,9 +1826,13 @@ fn pipeline_input_product_wins_over_generic_product() {
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
     assert_eq!(outcome.code, Some(0));
     let recorded = fake2.requests.lock().unwrap();
-    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded.len(), 3);
     assert_eq!(recorded[0].args, ["config", "--quiet"]);
     assert_eq!(recorded[1].args, ["up", "-d"]);
+    assert_eq!(
+        recorded[2].args,
+        ["up", "-d", "--no-deps", "--force-recreate", "nginx"]
+    );
     assert!(recorded[0]
         .files
         .contains(&PathBuf::from("docker-compose.headless.yml")));
@@ -2127,8 +2139,8 @@ fn compose_request_never_carries_the_git_credential() {
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
     let recorded = requests.lock().unwrap();
-    // config + up: neither request carries the credential.
-    assert_eq!(recorded.len(), 2);
+    // config + up + nginx recreate: no request carries the credential.
+    assert_eq!(recorded.len(), 3);
     for req in recorded.iter() {
         assert!(!req.env.contains_key("GITHUB_TOKEN"));
         assert!(!req
@@ -2869,7 +2881,7 @@ fn provision_and_sync_success_do_not_teardown() {
         scope: Some("per-run".to_string()),
     });
 
-    // Provision success: config + up, and NO down (sync/verify still come).
+    // Provision success: config + up + nginx recreate, and NO down.
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
     {
@@ -2880,6 +2892,13 @@ fn provision_and_sync_success_do_not_teardown() {
             [
                 vec!["config".to_string(), "--quiet".to_string()],
                 vec!["up".to_string(), "-d".to_string()],
+                vec![
+                    "up".to_string(),
+                    "-d".to_string(),
+                    "--no-deps".to_string(),
+                    "--force-recreate".to_string(),
+                    "nginx".to_string(),
+                ],
             ]
         );
     }
@@ -4051,4 +4070,157 @@ fn rollback_skips_a_redirected_parent_and_keeps_the_primary_error() {
         "OLD-ENV\n"
     );
     assert!(!stack_path.join("executor/scripts/run.sh").exists());
+}
+
+struct FakeServiceHealthProbe {
+    calls: Arc<Mutex<Vec<String>>>,
+    healthy: bool,
+}
+
+impl ServiceHealthProbe for FakeServiceHealthProbe {
+    fn healthy(&self, container: &str) -> bool {
+        self.calls.lock().unwrap().push(container.to_string());
+        self.healthy
+    }
+}
+
+struct FailRecreateTransport {
+    requests: Arc<Mutex<Vec<ComposeRequest>>>,
+}
+
+impl ComposeTransport for FailRecreateTransport {
+    fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        self.requests.lock().unwrap().push(req.clone());
+        if req.args.iter().any(|a| a == "--force-recreate") {
+            return Ok(ComposeOutput {
+                exit_code: 3,
+                stdout: String::new(),
+                stderr: "recreate boom".to_string(),
+            });
+        }
+        Ok(ComposeOutput {
+            exit_code: 0,
+            stdout: "ok\n".to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn provision_recreates_nginx_once_after_app_healthy() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: "ok\n".to_string(),
+        },
+    });
+    let probe_calls = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
+        calls: Arc::clone(&probe_calls),
+        healthy: true,
+    }));
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+
+    assert_eq!(outcome.code, Some(0));
+    let recorded = requests.lock().unwrap();
+    let argv: Vec<Vec<String>> = recorded.iter().map(|r| r.args.clone()).collect();
+    assert_eq!(
+        argv,
+        [
+            vec!["config", "--quiet"],
+            vec!["up", "-d"],
+            vec!["up", "-d", "--no-deps", "--force-recreate", "nginx"],
+        ]
+    );
+    assert!(
+        outcome.output.contains("nginx recreated"),
+        "output must name the normalization: {}",
+        outcome.output
+    );
+    let probes = probe_calls.lock().unwrap();
+    assert!(!probes.is_empty());
+    assert!(
+        probes[0].contains("anideck"),
+        "primeiro probe e' o app: {probes:?}"
+    );
+    assert!(
+        probes.iter().any(|n| n.contains("nginx")),
+        "pos-recreate sonda o nginx: {probes:?}"
+    );
+}
+
+#[test]
+fn provision_app_never_healthy_fails_named_without_recreate() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: "ok\n".to_string(),
+        },
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        healthy: false,
+    }));
+    ctx.env.insert(
+        "NGINX_NORMALIZE_TIMEOUT_SECS".to_string(),
+        "1".to_string(),
+    );
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("anideck"), "error must name the service: {err}");
+    assert!(
+        err.contains("deadline nginx-normalize"),
+        "error must name the deadline: {err}"
+    );
+    let recorded = requests.lock().unwrap();
+    let argv: Vec<Vec<String>> = recorded.iter().map(|r| r.args.clone()).collect();
+    assert_eq!(argv, [vec!["config", "--quiet"], vec!["up", "-d"]]);
+    assert!(root.path().join(".provision-failure.json").exists());
+}
+
+#[test]
+fn provision_nginx_recreate_failure_is_named_fail() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FailRecreateTransport {
+        requests: Arc::clone(&requests),
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        healthy: true,
+    }));
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+
+    assert_eq!(outcome.code, Some(3));
+    assert!(outcome.summary_path.is_some());
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[2].args,
+        ["up", "-d", "--no-deps", "--force-recreate", "nginx"]
+    );
 }
