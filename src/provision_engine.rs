@@ -2775,11 +2775,15 @@ fn is_default_vpn_conf(value: &str) -> bool {
 }
 
 /// Guarantee `vpn/warp.conf` before `up` (gluetun profile only), mirroring
-/// `setup.sh:1221-1236` and `:1019-1058`: an existing `.conf` is never
-/// overwritten; with the default `VPN_CONF` a fresh WARP identity is
-/// registered through the argv runner; with a custom `VPN_CONF` the named
-/// file (absolute, or relative to the run root) must exist and is copied
-/// in without its content ever reaching argv, requests or output.
+/// `setup.sh:1221-1236` and `:1019-1058`: with the default `VPN_CONF` a
+/// fresh WARP identity is registered through the argv runner — a conf
+/// preserved from the clone is stale by definition of a fresh bootstrap
+/// and is removed first, so registration always produces the identity
+/// this run uses (a registration failure then fails named before `up`,
+/// instead of riding a stale conf into gluetun); with a custom
+/// `VPN_CONF` the named file (absolute, or relative to the run root)
+/// must exist and is copied in without its content ever reaching argv,
+/// requests or output.
 fn ensure_vpn_warp_conf(
     ctx: &BuiltinCtx,
     plan: &AniDeckPlan,
@@ -2860,13 +2864,18 @@ fn ensure_vpn_warp_conf(
         return Ok(());
     }
     if dest.is_file() {
+        std::fs::remove_file(&dest).with_context(|| {
+            format!(
+                "removing stale preserved {} at {} before fresh registration",
+                VPN_CONF_DEFAULT,
+                dest.display()
+            )
+        })?;
         parts.push(format!(
-            "{} already present; preserving it untouched",
+            "{} stale preserved conf removed; registering fresh WARP identity",
             VPN_CONF_DEFAULT
         ));
-        return Ok(());
-    }
-    if dest.exists() {
+    } else if dest.exists() {
         bail!(
             "{} exists at {} but is not a regular file; refusing to overwrite it",
             VPN_CONF_DEFAULT,
