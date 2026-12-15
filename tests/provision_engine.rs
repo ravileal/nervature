@@ -4349,3 +4349,40 @@ fn builder_player_input_invalid_fails_named_before_any_compose() {
     assert!(requests.lock().unwrap().is_empty());
     assert!(!root.path().join(".env").exists());
 }
+
+#[test]
+fn builder_declared_env_survives_up_and_recreate_invocation() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("EVENT_HUB_INPUT_PLAYER".to_string(), "0".to_string());
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_ANIME_IMAGE".to_string(),
+        "ghcr.io/example/custom-image:v1".to_string(),
+    );
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    for req in recorded.iter() {
+        assert_eq!(
+            req.env.get("PLAYER").map(String::as_str),
+            Some("0"),
+            "every compose invocation must carry the generated PLAYER: {:?}",
+            req.args
+        );
+        assert_eq!(
+            req.env.get("ANIME_IMAGE").map(String::as_str),
+            Some("ghcr.io/example/custom-image:v1"),
+            "generic declared neighbor must survive too: {:?}",
+            req.args
+        );
+    }
+}
