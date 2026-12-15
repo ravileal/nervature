@@ -8,4 +8,4 @@ Escopo: somente `sdk/test/` neste repo. Sem push/merge; commits locais convencio
 - [done] 3. Implementação `connect`/`scope`/`events`/`pipelines`/`traces` em TypeScript ESM (fetch nativo, token só de arquivo + header, erros com evidência) — prova: `node --check` do dist + testes verdes.
 - [done] 4. Build reproduzível da dist versionada (`pnpm install` + `pnpm build`, lockfile no repo, `private: true`) — prova: `dist/index.js` + `dist/index.d.ts` gerados e commitados.
 - [done] 5. Smoke leitura-only contra o hub local 8097 no `connect` — prova: teste gated `NERV_SDK_SMOKE=1` verde, nenhum evento publicado no hub real.
-- [in progress] 6. Contrato de interface e commits explícitos na branch — prova: `git show --stat` dos commits, retorno ao manager com exports/assinaturas/erros/entrypoint e justificativa do canal de consumo.
+- [done] 6. Contrato de interface e commits explícitos na branch — prova: `git show --stat` dos commits, retorno ao manager com exports/assinaturas/erros/entrypoint e justificativa do canal de consumo.
