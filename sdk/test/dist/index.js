@@ -2,7 +2,7 @@
 // do hub: connect validando saude/schema, eventos/entregas com deadline
 // nomeado, runs de pipeline e traces tipados, escopo com teardown do que o
 // SDK criou. Zero dependencia de runtime (fetch nativo do Node) e zero
-// dominio: nenhum termo de anime/download/flavor aqui dentro.
+// vocabulario de dominio aqui dentro.
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
