@@ -1,0 +1,28 @@
+{
+  "name": "@nerv/test-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "SDK fino de suporte a testes sobre a API HTTP do hub nerv (piloto v0: primitivas genericas, sem dominio).",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "5.6.3"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
