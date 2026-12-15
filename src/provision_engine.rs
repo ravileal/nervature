@@ -3303,22 +3303,21 @@ fn provision_act(
     )? {
         return Ok(Some(outcome));
     }
-    // With the tunnel up first (no dependents), wait for its own
-    // healthcheck loop to report healthy within the named deadline
-    // before the full `up` lets compose judge the dependency: compose
-    // otherwise aborts the whole stack at the first unhealthy
-    // declaration, while the tunnel process itself keeps retrying.
+    // With the tunnel up first, wait for its own healthcheck loop to
+    // report healthy within the named deadline before the full `up`
+    // lets compose judge the dependency: compose otherwise aborts the
+    // whole stack at the first unhealthy declaration, while the tunnel
+    // process itself keeps retrying. The pre-up deliberately carries
+    // no `--no-deps`: whatever the resolved compose declares as a
+    // dependency of the tunnel service must come up in this same
+    // invocation, or a tunnel that needs that peer to become healthy
+    // can never pass the wait below.
     if plan.vpn_enabled {
         let vpn_req = ComposeRequest {
             workspace_host: ctx.workspace.host_root.clone(),
             project_name: ctx.project_name.clone(),
             files: plan.compose_files.clone(),
-            args: vec![
-                "up".to_string(),
-                "-d".to_string(),
-                "--no-deps".to_string(),
-                "vpn".to_string(),
-            ],
+            args: vec!["up".to_string(), "-d".to_string(), "vpn".to_string()],
             env: compose_request_env(ctx),
         };
         if let Some(outcome) = run_act(BuiltinAction::ProvisionStack, ctx, &vpn_req, "act", parts)? {

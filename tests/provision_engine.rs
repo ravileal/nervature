@@ -256,7 +256,7 @@ fn provision_stack_emits_ordered_progress_and_writes_no_summary() {
     // service reports healthy.
     assert_eq!(recorded.len(), 4);
     assert_eq!(recorded[0].args, ["config", "--quiet"]);
-    assert_eq!(recorded[1].args, ["up", "-d", "--no-deps", "vpn"]);
+    assert_eq!(recorded[1].args, ["up", "-d", "vpn"]);
     assert_eq!(recorded[2].args, ["up", "-d"]);
     assert_eq!(
         recorded[3].args,
@@ -1846,7 +1846,7 @@ fn pipeline_input_product_wins_over_generic_product() {
         let recorded = fake.requests.lock().unwrap();
         assert_eq!(recorded.len(), 3);
         assert_eq!(recorded[0].args, ["config", "--quiet"]);
-        assert_eq!(recorded[1].args, ["up", "-d", "--no-deps", "vpn"]);
+        assert_eq!(recorded[1].args, ["up", "-d", "vpn"]);
         assert_eq!(recorded[2].args, ["up", "-d"]);
         assert_eq!(
             recorded[0].files,
@@ -1881,7 +1881,7 @@ fn pipeline_input_product_wins_over_generic_product() {
     let recorded = fake2.requests.lock().unwrap();
     assert_eq!(recorded.len(), 4);
     assert_eq!(recorded[0].args, ["config", "--quiet"]);
-    assert_eq!(recorded[1].args, ["up", "-d", "--no-deps", "vpn"]);
+    assert_eq!(recorded[1].args, ["up", "-d", "vpn"]);
     assert_eq!(recorded[2].args, ["up", "-d"]);
     assert_eq!(
         recorded[3].args,
@@ -2949,7 +2949,6 @@ fn provision_and_sync_success_do_not_teardown() {
                 vec![
                     "up".to_string(),
                     "-d".to_string(),
-                    "--no-deps".to_string(),
                     "vpn".to_string(),
                 ],
                 vec!["up".to_string(), "-d".to_string()],
@@ -4208,7 +4207,7 @@ fn provision_recreates_nginx_once_after_app_healthy() {
         argv,
         [
             vec!["config", "--quiet"],
-            vec!["up", "-d", "--no-deps", "vpn"],
+            vec!["up", "-d", "vpn"],
             vec!["up", "-d"],
             vec!["up", "-d", "--no-deps", "--force-recreate", "nginx"],
         ]
@@ -4275,7 +4274,7 @@ fn provision_app_never_healthy_fails_named_without_recreate() {
         argv,
         [
             vec!["config", "--quiet"],
-            vec!["up", "-d", "--no-deps", "vpn"],
+            vec!["up", "-d", "vpn"],
             vec!["up", "-d"],
         ]
     );
@@ -4453,7 +4452,7 @@ fn vpn_healthy_first_starts_vpn_then_full_up_without_remediation() {
         argv,
         [
             vec!["config", "--quiet"],
-            vec!["up", "-d", "--no-deps", "vpn"],
+            vec!["up", "-d", "vpn"],
             vec!["up", "-d"],
             vec!["up", "-d", "--no-deps", "--force-recreate", "nginx"],
         ]
@@ -4538,7 +4537,7 @@ fn vpn_never_healthy_fails_named_without_full_up() {
         argv,
         [
             vec!["config", "--quiet"],
-            vec!["up", "-d", "--no-deps", "vpn"],
+            vec!["up", "-d", "vpn"],
         ]
     );
     assert!(root.path().join(".provision-failure.json").exists());
@@ -4667,4 +4666,48 @@ fn extra_compose_files_missing_in_clone_fails_named_before_compose() {
         "error must name the missing overlay: {err}"
     );
     assert!(requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn vpn_preup_carries_declared_dependencies_without_no_deps() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("docker-compose.vpn-mock.yml"),
+        "services:\n  wg-mock:\n    image: alpine:latest\n",
+    )
+    .unwrap();
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_EXTRA_COMPOSE_FILES".to_string(),
+        "docker-compose.vpn-mock.yml".to_string(),
+    );
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    let recorded = requests.lock().unwrap();
+    // O pre-up nao exclui dependencias: o compose traz o par declarado
+    // na mesma invocacao, e o healthy e' esperado sobre esse par.
+    assert_eq!(recorded[1].args, ["up", "-d", "vpn"]);
+    assert!(
+        recorded[1]
+            .files
+            .contains(&PathBuf::from("docker-compose.vpn-mock.yml")),
+        "pre-up fileset must carry the declared dependency overlay: {:?}",
+        recorded[1].files
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|r| r.args.last().is_some_and(|a| a == "vpn"))
+            .count(),
+        1,
+        "exactly one tunnel pre-up invocation: {:?}",
+        recorded.iter().map(|r| r.args.clone()).collect::<Vec<_>>()
+    );
 }
