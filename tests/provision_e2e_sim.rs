@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use nervature::destinations::command::LiveSink;
 use nervature::docker_adapter::{
-    CidrV4, ComposeOutput, ComposeRequest, ComposeTransport, PortAllocator, StackInspector,
+    CidrV4, ComposeOutput, ComposeRequest, ComposeTransport, PortAllocator, ServiceHealthProbe,
+    StackInspector,
 };
 use nervature::provision_engine::{
     execute_builtin, load_seam_plan, read_run_env, write_run_env, ArgvOutput, ArgvRunner,
@@ -431,8 +432,18 @@ fn sim_ctx(
         argv_runner: Some(Arc::new(SimArgvRunner::succeeding())),
         teardown,
         sibling_runner: None,
-        service_health: None,
+        service_health: Some(Arc::new(SimServiceHealthProbe { healthy: true })),
         before_rename: None,
+    }
+}
+
+struct SimServiceHealthProbe {
+    healthy: bool,
+}
+
+impl ServiceHealthProbe for SimServiceHealthProbe {
+    fn healthy(&self, _container: &str) -> bool {
+        self.healthy
     }
 }
 
@@ -559,8 +570,8 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     // the pre-up artifacts already existed with the right kinds then.
     assert_eq!(
         *up_snapshots.lock().unwrap(),
-        [UpSnapshot::all_ready()],
-        "events.json regular file, hub-data/anime-data directories, proxy.json file and vpn/warp.conf must exist at up time"
+        [UpSnapshot::all_ready(), UpSnapshot::all_ready()],
+        "artifacts must exist at the initial up and still at the nginx recreate"
     );
     {
         let calls = runner_calls.lock().unwrap();
@@ -694,7 +705,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     );
     {
         let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 3);
         assert_eq!(
             recorded[0].files.last().unwrap(),
             &PathBuf::from("docker-compose.nginx-conf.yml"),
@@ -727,12 +738,12 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     );
     let outcome = execute_builtin(BuiltinAction::SyncStack, &sync_ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
-    // At the instant of every compose call so far — provision config/up
-    // and, critically, the sync `config` validation (index 2) — the
-    // marker did not exist yet; it appears only after sync returns.
+    // At the instant of every compose call so far — provision config/up,
+    // the nginx recreate, and critically the sync `config` validation
+    // (index 3) — the marker did not exist yet; it appears only after sync.
     assert_eq!(
         *marker_seen.lock().unwrap(),
-        [false, false, false],
+        [false, false, false, false],
         "sync marker must not exist during compose validation"
     );
     assert!(
@@ -743,7 +754,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         let recorded = requests.lock().unwrap();
         assert_eq!(
             recorded.len(),
-            3,
+            4,
             "sync adds exactly its config validation, no down yet"
         );
         assert_no_secret_in_requests(&recorded);
@@ -800,6 +811,13 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         [
             vec!["config".to_string(), "--quiet".to_string()],
             vec!["up".to_string(), "-d".to_string()],
+            vec![
+                "up".to_string(),
+                "-d".to_string(),
+                "--no-deps".to_string(),
+                "--force-recreate".to_string(),
+                "nginx".to_string(),
+            ],
             vec!["config".to_string(), "--quiet".to_string()],
             vec!["config".to_string(), "--quiet".to_string()],
             vec!["down".to_string(), "--remove-orphans".to_string()],

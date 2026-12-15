@@ -1265,6 +1265,9 @@ pub const SYNC_REPO_COMPOSE: &str = "docker-compose.hub.yml";
 pub const HUB_EXECUTOR_IMAGE: &str = "hub-executor:local";
 /// Default deadline of the hub health wait after the restart.
 pub const HUB_HEALTH_TIMEOUT_SECS: u64 = 120;
+/// Default deadline for the app-service health wait that gates the
+/// single nginx recreate in `provision_stack`.
+pub const NGINX_NORMALIZE_TIMEOUT_SECS: u64 = 180;
 const HUB_HEALTH_POLL: Duration = Duration::from_secs(1);
 
 /// One file written by a production sync, with everything rollback and the
@@ -1944,9 +1947,13 @@ fn restart_compose_files(
     Ok(files)
 }
 
-/// Candidate hub container names, most specific first: the generated
-/// `NAME_PREFIX` + `hub`, then the compose default of the project.
-fn hub_container_candidates(values: &BTreeMap<String, String>) -> Vec<String> {
+/// Candidate container names for one compose service, most specific
+/// first: the generated `NAME_PREFIX` + service, then the compose
+/// defaults of the project (`<project>-<service>-1`, `<project>-<service>`).
+fn service_container_candidates(
+    values: &BTreeMap<String, String>,
+    service: &str,
+) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
     let mut push = |name: String| {
         if !name.trim().is_empty() && !candidates.contains(&name) {
@@ -1958,17 +1965,57 @@ fn hub_container_candidates(values: &BTreeMap<String, String>) -> Vec<String> {
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
-        push(format!("{prefix}hub"));
+        push(format!("{prefix}{service}"));
     }
     if let Some(project) = values
         .get("COMPOSE_PROJECT_NAME")
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
     {
-        push(format!("{project}-hub-1"));
-        push(format!("{project}-hub"));
+        push(format!("{project}-{service}-1"));
+        push(format!("{project}-{service}"));
     }
     candidates
+}
+
+/// Wait for a service container to report healthy through the container
+/// health seam, with a named deadline. Timeout is a named error naming
+/// the service, the deadline label and every container tried.
+fn wait_for_service_health(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+    service: &str,
+    timeout: u64,
+    deadline_label: &str,
+    parts: &mut Vec<String>,
+) -> Result<String> {
+    let probe = ctx.service_health.as_deref().ok_or_else(|| {
+        anyhow!(
+            "{service} health wait requires the container health probe (service_health seam missing)"
+        )
+    })?;
+    let candidates = service_container_candidates(values, service);
+    if candidates.is_empty() {
+        bail!(
+            "cannot name the {service} container (no NAME_PREFIX or COMPOSE_PROJECT_NAME in the generated .env)"
+        );
+    }
+    let deadline = Duration::from_secs(timeout);
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(name) = candidates.iter().find(|name| probe.healthy(name)) {
+            parts.push(format!("{service} {name} healthy"));
+            return Ok(name.clone());
+        }
+        if started.elapsed() >= deadline {
+            bail!(
+                "{service} did not become healthy within {timeout}s (deadline {deadline_label}); containers tried: {}",
+                candidates.join(", ")
+            );
+        }
+        let remaining = deadline.saturating_sub(started.elapsed());
+        std::thread::sleep(HUB_HEALTH_POLL.min(remaining));
+    }
 }
 
 /// Wait for the hub container to report healthy, with a named deadline.
@@ -1978,37 +2025,14 @@ fn wait_for_hub_health(
     values: &BTreeMap<String, String>,
     parts: &mut Vec<String>,
 ) -> Result<()> {
-    let probe = ctx.service_health.as_deref().ok_or_else(|| {
-        anyhow!("production sync requires the container health probe (restart wait seam missing)")
-    })?;
     let timeout = match env_value(ctx, &["HUB_HEALTH_TIMEOUT_SECS"]) {
         Some(raw) => raw.parse::<u64>().map_err(|_| {
             anyhow!("HUB_HEALTH_TIMEOUT_SECS must be a whole number of seconds (got {raw:?})")
         })?,
         None => HUB_HEALTH_TIMEOUT_SECS,
     };
-    let candidates = hub_container_candidates(values);
-    if candidates.is_empty() {
-        bail!(
-            "production sync restart cannot name the hub container (no NAME_PREFIX or COMPOSE_PROJECT_NAME in the generated .env)"
-        );
-    }
-    let deadline = Duration::from_secs(timeout);
-    let started = std::time::Instant::now();
-    loop {
-        if let Some(name) = candidates.iter().find(|name| probe.healthy(name)) {
-            parts.push(format!("hub {name} healthy"));
-            return Ok(());
-        }
-        if started.elapsed() >= deadline {
-            bail!(
-                "hub did not become healthy within {timeout}s (deadline hub-health); containers tried: {}",
-                candidates.join(", ")
-            );
-        }
-        let remaining = deadline.saturating_sub(started.elapsed());
-        std::thread::sleep(HUB_HEALTH_POLL.min(remaining));
-    }
+    wait_for_service_health(ctx, values, "hub", timeout, "hub-health", parts)?;
+    Ok(())
 }
 
 /// Rebuild the executor image from the destination scripts through the
@@ -3076,6 +3100,66 @@ fn provision_pre_up_artifacts(
     ensure_nginx_conf(ctx, plan, runner, parts)
 }
 
+/// Single deterministic nginx normalization after the profile's app
+/// service reports healthy through the engine's own container health
+/// probe: recreate ONLY the `nginx` service once (`up -d --no-deps
+/// --force-recreate nginx`), then confirm the nginx container itself
+/// reports healthy/running through the same probe. No loop and no
+/// retry-until-it-passes: a health timeout or a failed recreate is a
+/// named failure with the act evidence, never swallowed. Runs inside
+/// `provision_act`, before the pipeline's `verify_stack` stage.
+fn normalize_nginx_after_app_healthy(
+    ctx: &BuiltinCtx,
+    plan: &AniDeckPlan,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<Option<ActionOutcome>> {
+    let timeout = match env_value(ctx, &["NGINX_NORMALIZE_TIMEOUT_SECS"]) {
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            anyhow!(
+                "NGINX_NORMALIZE_TIMEOUT_SECS must be a whole number of seconds (got {raw:?})"
+            )
+        })?,
+        None => NGINX_NORMALIZE_TIMEOUT_SECS,
+    };
+    let app_service = ctx
+        .profile
+        .media_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            anyhow!("nginx normalize requires the profile media_server service name")
+        })?;
+    let app_name = wait_for_service_health(
+        ctx,
+        values,
+        app_service,
+        timeout,
+        "nginx-normalize",
+        parts,
+    )?;
+    let req = ComposeRequest {
+        workspace_host: ctx.workspace.host_root.clone(),
+        project_name: ctx.project_name.clone(),
+        files: plan.compose_files.clone(),
+        args: vec![
+            "up".to_string(),
+            "-d".to_string(),
+            "--no-deps".to_string(),
+            "--force-recreate".to_string(),
+            "nginx".to_string(),
+        ],
+        env: compose_request_env(ctx),
+    };
+    if let Some(outcome) = run_act(BuiltinAction::ProvisionStack, ctx, &req, "act", parts)? {
+        return Ok(Some(outcome));
+    }
+    wait_for_service_health(ctx, values, "nginx", timeout, "nginx-normalize", parts)?;
+    parts.push(format!("nginx recreated once after {app_name} healthy"));
+    Ok(None)
+}
+
 /// Provision act: published-image resolution + pre-`up` artifacts (events
 /// render, bind sources, VPN config) → structured `.env` → compose config
 /// validation of the profile fileset → `up -d`. No app checkout happens:
@@ -3133,7 +3217,11 @@ fn provision_act(
         args: vec!["up".to_string(), "-d".to_string()],
         env: compose_request_env(ctx),
     };
-    run_act(BuiltinAction::ProvisionStack, ctx, &up_req, "act", parts)
+    let terminal = run_act(BuiltinAction::ProvisionStack, ctx, &up_req, "act", parts)?;
+    if terminal.is_some() || !plan.anime() {
+        return Ok(terminal);
+    }
+    normalize_nginx_after_app_healthy(ctx, plan, &values, parts)
 }
 
 /// Whether the manifest teardown policy fires for this action/outcome.

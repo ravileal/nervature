@@ -1386,3 +1386,11 @@ PSP1. [done] Spec `docs/superpowers/specs/2026-12-13-provision-subnet-pool.md`.
    - [x] Step 2 (done): alocador cai para /16 livre de 10.0.0.0/8 ao esgotar 172.16/12 (overlap parcial e exaustão total testados).
    - [x] Step 3 (done): suítes focadas verdes (docker_adapter 16/0, provision_e2e_sim 10/0, provision_engine 83/0, provision_spec 24/0, run_workspace 12/0; total 145 passed, 0 failed), commit explícito, report em `.superpowers/sdd/provision-subnet-pool/report.md`.
    - BAN-LIST: push/merge/publish/deploy, media-stack, `/opt/stacks` real, imagens `hub-executor:*`, subagents.
+
+# Frente nginx-normalize (branch `fix/nginx-recreate-after-anideck-healthy`, worktree `.worktrees/nervature-nginx-normalize`) — recreate do nginx apos o app healthy no provision_stack
+
+NN1. [in progress] Passo deterministico unico no act do provision_stack: apos o servico app healthy (probe interno ServiceHealthProbe do act), `up -d --no-deps --force-recreate nginx` uma vez, antes do verify_stack; sem loop/retry ate passar; falha de probe ou do recreate e FAIL nomeado com evidencia do act.
+   - [done] Step 1: RED no harness existente de tests/provision_engine.rs (FakeTransport + fake ServiceHealthProbe): recreate chamado exatamente 1x apos up quando app healthy; nenhuma chamada quando nunca healthy (timeout nomeado); falha do recreate nomeada. Prova: 3 testes novos falharam pelo motivo esperado (sem recreate, sem timeout nomeado) sobre 86 do modulo.
+   - [done] Step 2: implementacao em src/provision_engine.rs (helper generico de espera por servico reusando o padrao do hub; timeout NGINX_NORMALIZE_TIMEOUT_SECS default 180).
+   - [done] Step 3: suites focadas verdes medidas (provision_engine 86/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas (so o metodo pre-existente `plan.anime()`), cargo clean ao fim; commit explicito na branch fix, sem push/merge.
+   - BAN-LIST: push/merge/deploy, media-stack, sem mudar a semantica do verify raso, sem loop/retry-ate-passar.
