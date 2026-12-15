@@ -1394,3 +1394,11 @@ NN1. [in progress] Passo deterministico unico no act do provision_stack: apos o 
    - [done] Step 2: implementacao em src/provision_engine.rs (helper generico de espera por servico reusando o padrao do hub; timeout NGINX_NORMALIZE_TIMEOUT_SECS default 180).
    - [done] Step 3: suites focadas verdes medidas (provision_engine 86/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas (so o metodo pre-existente `plan.anime()`), cargo clean ao fim; commit explicito na branch fix, sem push/merge.
    - BAN-LIST: push/merge/deploy, media-stack, sem mudar a semantica do verify raso, sem loop/retry-ate-passar.
+
+# Frente bootstrap-warp (branch `fix/bootstrap-fresh-warp-registration`, worktree `.worktrees/nervature-bootstrap-warp`, base `e16a5c8`) — warp.conf fresco no bootstrap do clone
+
+BW1. [in progress] No `ensure_vpn_warp_conf` (branch default `vpn/warp.conf`), o conf preservado do clone nao e' mais mantido ate o up: e' removido antes do registro e a identidade WARP e' registrada fresca pela seam existente (scripts/warp-register.py), antes de config/up; falha do registro e erro nomeado pre-up, sem up com conf stale. Branch custom de `VPN_CONF` intocada.
+   - [done] Step 1: RED no harness existente — teste de warp preservado vira registro fresco (conteudo STUB do runner, nao o preservado); falha de registro com preservado presente nomeia o erro e nenhum compose e' chamado. Prova: 2 testes novos falharam pelo comportamento atual (conf preservado intacto ate o up).
+   - [done] Step 2: implementacao minima na seam interna do engine (sem hook de manifesto).
+   - [done] Step 3: suites focadas verdes medidas (provision_engine 87/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, cargo clean ao fim; commit explicito na branch, sem push/merge/deploy.
+   - BAN-LIST: push/merge/deploy, media-stack, remendo operacional no dual, retry ate janela saudavel.

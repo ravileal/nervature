@@ -56,6 +56,7 @@ impl ComposeTransport for FakeTransport {
 struct FakeArgvRunner {
     calls: Arc<Mutex<Vec<(String, Vec<String>)>>>,
     fail_render: bool,
+    fail_warp: bool,
 }
 
 impl FakeArgvRunner {
@@ -63,6 +64,7 @@ impl FakeArgvRunner {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
             fail_render: false,
+            fail_warp: false,
         }
     }
 }
@@ -99,6 +101,13 @@ impl ArgvRunner for FakeArgvRunner {
             return Ok(ok("rendered\n"));
         }
         if args.iter().any(|arg| arg.contains("warp-register.py")) {
+            if self.fail_warp {
+                return Ok(ArgvOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: "warp boom".to_string(),
+                });
+            }
             std::fs::create_dir_all(cwd.join("vpn"))?;
             std::fs::write(cwd.join("vpn/warp.conf"), "STUB-WARP-CONF\n")?;
             return Ok(ok("registered\n"));
@@ -290,6 +299,7 @@ fn provision_render_failure_aborts_before_any_compose_call() {
     ctx.argv_runner = Some(Arc::new(FakeArgvRunner {
         calls: Arc::new(Mutex::new(Vec::new())),
         fail_render: true,
+        fail_warp: false,
     }));
 
     // ANTES: no rendered events, no compose call yet.
@@ -1721,10 +1731,10 @@ fn anideck_without_image_or_override_fails_named_before_any_compose() {
 }
 
 #[test]
-fn existing_vpn_conf_is_preserved_by_provision() {
+fn preserved_default_vpn_conf_is_replaced_by_fresh_registration() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("vpn")).unwrap();
-    std::fs::write(root.path().join("vpn/warp.conf"), "private-key-material\n").unwrap();
+    std::fs::write(root.path().join("vpn/warp.conf"), "stale-preserved\n").unwrap();
     let fake = succeed_transport();
     let ctx = make_ctx(
         root.path().to_path_buf(),
@@ -1733,10 +1743,47 @@ fn existing_vpn_conf_is_preserved_by_provision() {
     );
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
+    // DEPOIS: o conf preservado do clone nao chega ao up — quem esta no
+    // disco e' a identidade fresca que o runner de registro escreveu.
     assert_eq!(
         std::fs::read_to_string(root.path().join("vpn/warp.conf")).unwrap(),
-        "private-key-material\n"
+        "STUB-WARP-CONF\n"
     );
+    assert!(
+        outcome.output.contains("stale"),
+        "output must name the stale removal: {}",
+        outcome.output
+    );
+}
+
+#[test]
+fn fresh_registration_failure_with_preserved_conf_fails_before_up() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("vpn")).unwrap();
+    std::fs::write(root.path().join("vpn/warp.conf"), "stale-preserved\n").unwrap();
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.argv_runner = Some(Arc::new(FakeArgvRunner {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        fail_render: false,
+        fail_warp: true,
+    }));
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        err.contains("warp-register.py") && err.contains("warp boom"),
+        "error must name the failed registration: {err}"
+    );
+    // Negativa: nenhum compose foi chamado (o stale nao sobe disfarcado).
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(!root.path().join("vpn/warp.conf").exists());
 }
 
 #[test]
@@ -1862,6 +1909,7 @@ fn argv_calls(
     ctx.argv_runner = Some(Arc::new(FakeArgvRunner {
         calls: Arc::clone(&calls),
         fail_render: false,
+        fail_warp: false,
     }));
     calls
 }
