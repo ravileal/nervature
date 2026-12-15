@@ -1402,3 +1402,11 @@ BW1. [in progress] No `ensure_vpn_warp_conf` (branch default `vpn/warp.conf`), o
    - [done] Step 2: implementacao minima na seam interna do engine (sem hook de manifesto).
    - [done] Step 3: suites focadas verdes medidas (provision_engine 87/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, cargo clean ao fim; commit explicito na branch, sem push/merge/deploy.
    - BAN-LIST: push/merge/deploy, media-stack, remendo operacional no dual, retry ate janela saudavel.
+
+# Frente builder-player (branch `fix/builder-player-env`, worktree `.worktrees/nervature-builder-player`, base `14710b1`) — input PLAYER declarado chega ao .env gerado
+
+BP1. [in progress] No `build_anideck_env`, o input declarado `PLAYER` (seam `EVENT_HUB_INPUT_PLAYER`, igual as demais chaves ja inseridas) e' inserido no `.env` gerado do bloco anime quando presente, validado 0/1 com erro nomeado fora disso; ausente, nenhuma chave (comportamento atual inalterado). O compose do consumidor deriva o recurso do player de `PLAYER`.
+   - [done] Step 1: RED no harness existente — PLAYER=0 e PLAYER=1 chegam ao .env gerado; ausente nao gera chave; valor invalido falha nomeado antes de qualquer compose. Prova: 2 testes falharam pelo motivo esperado (chave ausente no .env gerado) e o de ausente ja verde como pin de regressao.
+   - [done] Step 2: insercao minima em src/provision_engine.rs no padrao das chaves vizinhas validadas (ANIME_IMPORT_MODE).
+   - [done] Step 3: suites focadas verdes medidas (provision_engine 90/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, cargo clean; commit explicito na branch, sem push/merge/deploy.
+   - BAN-LIST: push/merge/deploy, media-stack, hook de manifesto novo, default silencioso novo.

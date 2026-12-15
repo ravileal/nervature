@@ -875,6 +875,16 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
         if let Some(indexers) = env_value(ctx, &["ANIME_INDEXERS"]) {
             insert("ANIME_INDEXERS", indexers.to_string());
         }
+        // Declared PLAYER input (seam EVENT_HUB_INPUT_* first, then the
+        // bare spelling for direct callers): when present it must reach
+        // the generated `.env` so compose can derive the player resource
+        // from it; absent, no key is written and behavior is unchanged.
+        if let Some(player) = env_value(ctx, &["EVENT_HUB_INPUT_PLAYER", "PLAYER"]) {
+            if !matches!(player, "0" | "1") {
+                bail!("PLAYER must be 0 or 1 (got {player:?})");
+            }
+            insert("PLAYER", player.to_string());
+        }
     }
     // The Plex claim token lands only in the run `.env` (compose reads it
     // from the project directory); no plan, output, summary, argv or
