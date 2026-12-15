@@ -570,8 +570,12 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     // the pre-up artifacts already existed with the right kinds then.
     assert_eq!(
         *up_snapshots.lock().unwrap(),
-        [UpSnapshot::all_ready(), UpSnapshot::all_ready()],
-        "artifacts must exist at the initial up and still at the nginx recreate"
+        [
+            UpSnapshot::all_ready(),
+            UpSnapshot::all_ready(),
+            UpSnapshot::all_ready()
+        ],
+        "artifacts must exist at the tunnel pre-up, the initial up and the nginx recreate"
     );
     {
         let calls = runner_calls.lock().unwrap();
@@ -705,7 +709,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     );
     {
         let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded.len(), 4);
         assert_eq!(
             recorded[0].files.last().unwrap(),
             &PathBuf::from("docker-compose.nginx-conf.yml"),
@@ -738,12 +742,12 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
     );
     let outcome = execute_builtin(BuiltinAction::SyncStack, &sync_ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
-    // At the instant of every compose call so far — provision config/up,
-    // the nginx recreate, and critically the sync `config` validation
-    // (index 3) — the marker did not exist yet; it appears only after sync.
+    // At the instant of every compose call so far — provision config,
+    // tunnel pre-up, up, the nginx recreate, and critically the sync
+    // `config` validation (index 4) — the marker did not exist yet.
     assert_eq!(
         *marker_seen.lock().unwrap(),
-        [false, false, false, false],
+        [false, false, false, false, false],
         "sync marker must not exist during compose validation"
     );
     assert!(
@@ -754,7 +758,7 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         let recorded = requests.lock().unwrap();
         assert_eq!(
             recorded.len(),
-            4,
+            5,
             "sync adds exactly its config validation, no down yet"
         );
         assert_no_secret_in_requests(&recorded);
@@ -810,6 +814,12 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
         arg_sets(&recorded),
         [
             vec!["config".to_string(), "--quiet".to_string()],
+            vec![
+                "up".to_string(),
+                "-d".to_string(),
+                "--no-deps".to_string(),
+                "vpn".to_string(),
+            ],
             vec!["up".to_string(), "-d".to_string()],
             vec![
                 "up".to_string(),
@@ -896,13 +906,18 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
     assert!(tail.contains("up boom"), "tail carries the failure: {tail}");
     assert!(tail.contains("***"), "tail is redacted: {tail}");
 
-    // Exactly one teardown down, after the failed up; nothing else ran.
+    // Exactly one teardown down, after the failed tunnel pre-up; nothing else ran.
     let recorded = requests.lock().unwrap();
     assert_eq!(
         arg_sets(&recorded),
         [
             vec!["config".to_string(), "--quiet".to_string()],
-            vec!["up".to_string(), "-d".to_string()],
+            vec![
+                "up".to_string(),
+                "-d".to_string(),
+                "--no-deps".to_string(),
+                "vpn".to_string(),
+            ],
             vec!["down".to_string(), "--remove-orphans".to_string()],
         ]
     );
@@ -1503,7 +1518,7 @@ fn simulated_plex_profile_runs_from_manifest_data_without_checkout() {
 
     // Exact fileset at every compose call: declared base, vpn overlays
     // (the default VPN is gluetun), nginx-conf last.
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     for request in &requests {
         assert_eq!(
             request.files,
@@ -1580,7 +1595,7 @@ fn simulated_jellyfin_profile_runs_from_manifest_data_without_checkout() {
     assert_eq!(render[stack_index + 1], "jellyfin");
     assert!(!render.iter().any(|arg| arg == "--anime"));
 
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     assert_eq!(
         requests[0].files,
         [

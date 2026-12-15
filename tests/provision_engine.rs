@@ -201,6 +201,8 @@ fn make_ctx(
         service_health: Some(Arc::new(FakeServiceHealthProbe {
             calls: Arc::new(Mutex::new(Vec::new())),
             healthy: true,
+            fail_first: 0,
+            unhealthy_services: Vec::new(),
         })),
         before_rename: None,
     }
@@ -249,13 +251,15 @@ fn provision_stack_emits_ordered_progress_and_writes_no_summary() {
         ]
     );
     let recorded = requests.lock().unwrap();
-    // Act sequence: validate the fileset, bring the stack up, then the
-    // single nginx recreate after the app service reports healthy.
-    assert_eq!(recorded.len(), 3);
+    // Act sequence: validate, start the tunnel and wait for it, bring
+    // the stack up, then the single nginx recreate after the app
+    // service reports healthy.
+    assert_eq!(recorded.len(), 4);
     assert_eq!(recorded[0].args, ["config", "--quiet"]);
-    assert_eq!(recorded[1].args, ["up", "-d"]);
+    assert_eq!(recorded[1].args, ["up", "-d", "--no-deps", "vpn"]);
+    assert_eq!(recorded[2].args, ["up", "-d"]);
     assert_eq!(
-        recorded[2].args,
+        recorded[3].args,
         ["up", "-d", "--no-deps", "--force-recreate", "nginx"]
     );
     assert_eq!(recorded[0].workspace_host, root.path());
@@ -1541,7 +1545,7 @@ fn provision_with_allocated_subnet_exports_it_and_derives_whitelist() {
     assert!(settings.contains(&values["WHITELIST"]));
     // All compose calls carry MEDIA_NET_SUBNET in their env.
     let recorded = fake.requests.lock().unwrap();
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), 4);
     for request in recorded.iter() {
         assert_eq!(
             request.env.get("MEDIA_NET_SUBNET").map(String::as_str),
@@ -1660,8 +1664,8 @@ fn provision_uses_the_published_image_and_creates_no_app_checkout() {
     assert!(!outcome.output.contains("checkout"));
     // The published image means compose pulls: no build flag anywhere.
     let recorded = fake.requests.lock().unwrap();
-    assert_eq!(recorded.len(), 3);
-    assert_eq!(recorded[1].args, ["up", "-d"]);
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[2].args, ["up", "-d"]);
     for req in recorded.iter() {
         assert!(
             !req.args.iter().any(|arg| arg == "--build"),
@@ -1840,8 +1844,10 @@ fn pipeline_input_product_wins_over_generic_product() {
     assert_eq!(outcome.code, Some(0));
     {
         let recorded = fake.requests.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 3);
         assert_eq!(recorded[0].args, ["config", "--quiet"]);
+        assert_eq!(recorded[1].args, ["up", "-d", "--no-deps", "vpn"]);
+        assert_eq!(recorded[2].args, ["up", "-d"]);
         assert_eq!(
             recorded[0].files,
             [
@@ -1873,11 +1879,12 @@ fn pipeline_input_product_wins_over_generic_product() {
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
     assert_eq!(outcome.code, Some(0));
     let recorded = fake2.requests.lock().unwrap();
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), 4);
     assert_eq!(recorded[0].args, ["config", "--quiet"]);
-    assert_eq!(recorded[1].args, ["up", "-d"]);
+    assert_eq!(recorded[1].args, ["up", "-d", "--no-deps", "vpn"]);
+    assert_eq!(recorded[2].args, ["up", "-d"]);
     assert_eq!(
-        recorded[2].args,
+        recorded[3].args,
         ["up", "-d", "--no-deps", "--force-recreate", "nginx"]
     );
     assert!(recorded[0]
@@ -2005,7 +2012,7 @@ fn plex_profile_runs_without_checkout_and_keeps_the_claim_in_the_run_env() {
     // gluetun), nginx-conf last.
     {
         let recorded = fake.requests.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 3);
         assert_eq!(
             recorded[0].files,
             [
@@ -2187,8 +2194,8 @@ fn compose_request_never_carries_the_git_credential() {
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
     let recorded = requests.lock().unwrap();
-    // config + up + nginx recreate: no request carries the credential.
-    assert_eq!(recorded.len(), 3);
+    // config + tunnel pre-up + up + nginx recreate: no credential.
+    assert_eq!(recorded.len(), 4);
     for req in recorded.iter() {
         assert!(!req.env.contains_key("GITHUB_TOKEN"));
         assert!(!req
@@ -2929,7 +2936,7 @@ fn provision_and_sync_success_do_not_teardown() {
         scope: Some("per-run".to_string()),
     });
 
-    // Provision success: config + up + nginx recreate, and NO down.
+    // Provision success: config + tunnel pre-up + up + recreate, NO down.
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
     {
@@ -2939,6 +2946,12 @@ fn provision_and_sync_success_do_not_teardown() {
             arg_sets,
             [
                 vec!["config".to_string(), "--quiet".to_string()],
+                vec![
+                    "up".to_string(),
+                    "-d".to_string(),
+                    "--no-deps".to_string(),
+                    "vpn".to_string(),
+                ],
                 vec!["up".to_string(), "-d".to_string()],
                 vec![
                     "up".to_string(),
@@ -4123,12 +4136,21 @@ fn rollback_skips_a_redirected_parent_and_keeps_the_primary_error() {
 struct FakeServiceHealthProbe {
     calls: Arc<Mutex<Vec<String>>>,
     healthy: bool,
+    fail_first: usize,
+    unhealthy_services: Vec<String>,
 }
 
 impl ServiceHealthProbe for FakeServiceHealthProbe {
     fn healthy(&self, container: &str) -> bool {
-        self.calls.lock().unwrap().push(container.to_string());
+        let mut calls = self.calls.lock().unwrap();
+        let prior = calls.iter().filter(|n| n.as_str() == container).count();
+        calls.push(container.to_string());
         self.healthy
+            && prior >= self.fail_first
+            && !self
+                .unhealthy_services
+                .iter()
+                .any(|svc| container.contains(svc.as_str()))
     }
 }
 
@@ -4173,6 +4195,8 @@ fn provision_recreates_nginx_once_after_app_healthy() {
     ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
         calls: Arc::clone(&probe_calls),
         healthy: true,
+        fail_first: 0,
+        unhealthy_services: Vec::new(),
     }));
 
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
@@ -4184,6 +4208,7 @@ fn provision_recreates_nginx_once_after_app_healthy() {
         argv,
         [
             vec!["config", "--quiet"],
+            vec!["up", "-d", "--no-deps", "vpn"],
             vec!["up", "-d"],
             vec!["up", "-d", "--no-deps", "--force-recreate", "nginx"],
         ]
@@ -4196,8 +4221,12 @@ fn provision_recreates_nginx_once_after_app_healthy() {
     let probes = probe_calls.lock().unwrap();
     assert!(!probes.is_empty());
     assert!(
-        probes[0].contains("anideck"),
-        "primeiro probe e' o app: {probes:?}"
+        probes[0].contains("vpn"),
+        "primeiro probe e' o tunnel: {probes:?}"
+    );
+    assert!(
+        probes.iter().any(|n| n.contains("anideck")),
+        "o app e' sondado antes do recreate: {probes:?}"
     );
     assert!(
         probes.iter().any(|n| n.contains("nginx")),
@@ -4222,7 +4251,9 @@ fn provision_app_never_healthy_fails_named_without_recreate() {
     );
     ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
         calls: Arc::new(Mutex::new(Vec::new())),
-        healthy: false,
+        healthy: true,
+        fail_first: 0,
+        unhealthy_services: vec!["anideck".to_string()],
     }));
     ctx.env.insert(
         "NGINX_NORMALIZE_TIMEOUT_SECS".to_string(),
@@ -4240,7 +4271,14 @@ fn provision_app_never_healthy_fails_named_without_recreate() {
     );
     let recorded = requests.lock().unwrap();
     let argv: Vec<Vec<String>> = recorded.iter().map(|r| r.args.clone()).collect();
-    assert_eq!(argv, [vec!["config", "--quiet"], vec!["up", "-d"]]);
+    assert_eq!(
+        argv,
+        [
+            vec!["config", "--quiet"],
+            vec!["up", "-d", "--no-deps", "vpn"],
+            vec!["up", "-d"],
+        ]
+    );
     assert!(root.path().join(".provision-failure.json").exists());
 }
 
@@ -4259,6 +4297,8 @@ fn provision_nginx_recreate_failure_is_named_fail() {
     ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
         calls: Arc::new(Mutex::new(Vec::new())),
         healthy: true,
+        fail_first: 0,
+        unhealthy_services: Vec::new(),
     }));
 
     let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
@@ -4266,9 +4306,9 @@ fn provision_nginx_recreate_failure_is_named_fail() {
     assert_eq!(outcome.code, Some(3));
     assert!(outcome.summary_path.is_some());
     let recorded = requests.lock().unwrap();
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), 4);
     assert_eq!(
-        recorded[2].args,
+        recorded[3].args,
         ["up", "-d", "--no-deps", "--force-recreate", "nginx"]
     );
 }
@@ -4370,7 +4410,7 @@ fn builder_declared_env_survives_up_and_recreate_invocation() {
     assert_eq!(outcome.code, Some(0));
 
     let recorded = requests.lock().unwrap();
-    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded.len(), 4);
     for req in recorded.iter() {
         assert_eq!(
             req.env.get("PLAYER").map(String::as_str),
@@ -4385,4 +4425,121 @@ fn builder_declared_env_survives_up_and_recreate_invocation() {
             req.args
         );
     }
+}
+
+#[test]
+fn vpn_healthy_first_starts_vpn_then_full_up_without_remediation() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let probe_calls = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
+        calls: Arc::clone(&probe_calls),
+        healthy: true,
+        fail_first: 0,
+        unhealthy_services: Vec::new(),
+    }));
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    let recorded = requests.lock().unwrap();
+    let argv: Vec<Vec<String>> = recorded.iter().map(|r| r.args.clone()).collect();
+    assert_eq!(
+        argv,
+        [
+            vec!["config", "--quiet"],
+            vec!["up", "-d", "--no-deps", "vpn"],
+            vec!["up", "-d"],
+            vec!["up", "-d", "--no-deps", "--force-recreate", "nginx"],
+        ]
+    );
+    let probes = probe_calls.lock().unwrap();
+    assert!(
+        probes[0].contains("vpn"),
+        "first internal probe must be the vpn service: {probes:?}"
+    );
+}
+
+#[test]
+fn vpn_transient_unhealthy_is_cured_by_the_named_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        healthy: true,
+        fail_first: 3,
+        unhealthy_services: Vec::new(),
+    }));
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    let recorded = requests.lock().unwrap();
+    let argv: Vec<Vec<String>> = recorded.iter().map(|r| r.args.clone()).collect();
+    assert_eq!(
+        argv.iter()
+            .filter(|args| args.iter().any(|a| a == "vpn"))
+            .count(),
+        1,
+        "exactly one pre-up vpn start, no remediation cycle: {argv:?}"
+    );
+    let vpn_healthy_at = outcome
+        .output
+        .lines()
+        .position(|l| l.contains("vpn") && l.contains("healthy"))
+        .expect("vpn healthy line");
+    let recreated_at = outcome
+        .output
+        .lines()
+        .position(|l| l.contains("nginx recreated"))
+        .expect("nginx recreated line");
+    assert!(vpn_healthy_at < recreated_at);
+}
+
+#[test]
+fn vpn_never_healthy_fails_named_without_full_up() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        healthy: false,
+        fail_first: 0,
+        unhealthy_services: Vec::new(),
+    }));
+    ctx.env
+        .insert("VPN_HEALTH_TIMEOUT_SECS".to_string(), "1".to_string());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        err.contains("vpn did not become healthy within 1s (deadline vpn-health)"),
+        "error must name the vpn deadline: {err}"
+    );
+    let recorded = requests.lock().unwrap();
+    let argv: Vec<Vec<String>> = recorded.iter().map(|r| r.args.clone()).collect();
+    assert_eq!(
+        argv,
+        [
+            vec!["config", "--quiet"],
+            vec!["up", "-d", "--no-deps", "vpn"],
+        ]
+    );
+    assert!(root.path().join(".provision-failure.json").exists());
 }

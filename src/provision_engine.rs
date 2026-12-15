@@ -1278,6 +1278,11 @@ pub const HUB_HEALTH_TIMEOUT_SECS: u64 = 120;
 /// Default deadline for the app-service health wait that gates the
 /// single nginx recreate in `provision_stack`.
 pub const NGINX_NORMALIZE_TIMEOUT_SECS: u64 = 180;
+/// Default deadline for the VPN service health wait before the full
+/// `up`: the tunnel's own healthcheck loop keeps retrying internally,
+/// so the act waits on that mechanism instead of letting compose abort
+/// the stack at the first unhealthy declaration.
+pub const VPN_HEALTH_TIMEOUT_SECS: u64 = 600;
 const HUB_HEALTH_POLL: Duration = Duration::from_secs(1);
 
 /// One file written by a production sync, with everything rollback and the
@@ -3119,6 +3124,27 @@ fn provision_pre_up_artifacts(
     ensure_nginx_conf(ctx, plan, runner, parts)
 }
 
+/// Wait for the VPN service container to report healthy before the
+/// full stack `up`, with a named deadline. The tunnel process already
+/// restarts its VPN on every failed healthcheck of its own, so this
+/// wait rides that mechanism: no re-registration cycle is layered on
+/// top, and a timeout here is a named failure before any dependent
+/// service is brought up.
+fn wait_for_vpn_health(
+    ctx: &BuiltinCtx,
+    values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let timeout = match env_value(ctx, &["VPN_HEALTH_TIMEOUT_SECS"]) {
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            anyhow!("VPN_HEALTH_TIMEOUT_SECS must be a whole number of seconds (got {raw:?})")
+        })?,
+        None => VPN_HEALTH_TIMEOUT_SECS,
+    };
+    wait_for_service_health(ctx, values, "vpn", timeout, "vpn-health", parts)?;
+    Ok(())
+}
+
 /// Single deterministic nginx normalization after the profile's app
 /// service reports healthy through the engine's own container health
 /// probe: recreate ONLY the `nginx` service once (`up -d --no-deps
@@ -3227,6 +3253,29 @@ fn provision_act(
         parts,
     )? {
         return Ok(Some(outcome));
+    }
+    // With the tunnel up first (no dependents), wait for its own
+    // healthcheck loop to report healthy within the named deadline
+    // before the full `up` lets compose judge the dependency: compose
+    // otherwise aborts the whole stack at the first unhealthy
+    // declaration, while the tunnel process itself keeps retrying.
+    if plan.vpn_enabled {
+        let vpn_req = ComposeRequest {
+            workspace_host: ctx.workspace.host_root.clone(),
+            project_name: ctx.project_name.clone(),
+            files: plan.compose_files.clone(),
+            args: vec![
+                "up".to_string(),
+                "-d".to_string(),
+                "--no-deps".to_string(),
+                "vpn".to_string(),
+            ],
+            env: compose_request_env(ctx),
+        };
+        if let Some(outcome) = run_act(BuiltinAction::ProvisionStack, ctx, &vpn_req, "act", parts)? {
+            return Ok(Some(outcome));
+        }
+        wait_for_vpn_health(ctx, &values, parts)?;
     }
     // The first local run actually brings the stack up after validating it.
     let up_req = ComposeRequest {
