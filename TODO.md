@@ -1410,3 +1410,13 @@ BP1. [in progress] No `build_anideck_env`, o input declarado `PLAYER` (seam `EVE
    - [done] Step 2: insercao minima em src/provision_engine.rs no padrao das chaves vizinhas validadas (ANIME_IMPORT_MODE).
    - [done] Step 3: suites focadas verdes medidas (provision_engine 90/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, cargo clean; commit explicito na branch, sem push/merge/deploy.
    - BAN-LIST: push/merge/deploy, media-stack, hook de manifesto novo, default silencioso novo.
+
+# Pendências técnicas registradas (2026-12-15, pós-garantia E2E do provisioner) — implementar depois
+
+PRE-1. [pending] Preflight do provision act: falhar nomeado e ANTES de qualquer compose quando a imagem sibling `docker:27-cli` (constante `SIBLING_IMAGE` em `src/docker_adapter.rs`) nao estiver presente no daemon. Hoje o 404 so aparece no meio do act (run 43 do dual: `cannot create sibling compose container: No such image: docker:27-cli`; a imagem tinha sido removida por prune alheio e o destrave foi pull manual operacional, nao codigo).
+   - Aceite: teste nos fakes existentes provando (a) imagem ausente -> erro nomeado de preflight com zero chamadas compose; (b) imagem presente -> segue o fluxo atual sem mudanca.
+   - Nota: o refresh do `vpn/warp.conf` stale ja esta resolvido no bootstrap (fix 14710b1); nao duplicar essa correcao aqui.
+
+TEL-1. [pending] Telemetria estruturada por container no act: registrar no detalhe da run a timeline por servico — `StartedAt`, instante do healthy por probe, IPs nas redes relevantes e recreates/restarts executados pelo act — consultavel pela API detalhe da run (mesma superficie que expoe steps/outputs).
+   - Aceite: uma run de provisionamento produz a matriz equivalente a reconstruida via sampler ad-hoc no diagnostico do 502 (runs 44-47/50: vpn healthy, anideck ouvindo, IPs, recreate do nginx e janela do gate por container), sem script externo em `/var/tmp`.
+   - Evidencia: a matriz que provou a corrida de endpoint foi montada por samplers descartaveis do executor (logs em `/var/tmp/pe2e-prov2-evidence/diag-sampler*.log`); o engine hoje nao expoe essa timeline estruturada.
