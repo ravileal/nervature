@@ -738,11 +738,55 @@ fn resolve_vpn_enabled(ctx: &BuiltinCtx) -> Result<bool> {
 /// AniDeck historical fallback applies to every action instead of only to
 /// the plan.
 fn resolved_compose_files(ctx: &BuiltinCtx, vpn_enabled: bool) -> Result<Vec<PathBuf>> {
-    if !ctx.compose_files.is_empty() {
-        return Ok(ctx.compose_files.clone());
+    let mut files = if !ctx.compose_files.is_empty() {
+        ctx.compose_files.clone()
+    } else {
+        let execution = execution_profile(ctx)?;
+        compose_fileset(&execution.compose_files, vpn_enabled)
+    };
+    // Declared extra overlays (consumer-named, comma-separated): appended
+    // before the nginx-conf overlay when the workspace clone carries the
+    // files; a missing file is a named refusal here, before any compose
+    // invocation, instead of a compose error downstream.
+    if let Some(extras_raw) =
+        env_value(ctx, &["EVENT_HUB_INPUT_EXTRA_COMPOSE_FILES", "EXTRA_COMPOSE_FILES"])
+    {
+        let extras: Vec<PathBuf> = extras_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        for extra in &extras {
+            if extra.is_absolute()
+                || extra
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                bail!(
+                    "extra compose file {} must be a workspace-relative path without '..'",
+                    extra.display()
+                );
+            }
+            if !ctx.workspace.host_root.join(extra).is_file() {
+                bail!(
+                    "extra compose file {} not found in workspace {} (declared via EXTRA_COMPOSE_FILES)",
+                    extra.display(),
+                    ctx.workspace.host_root.display()
+                );
+            }
+        }
+        let nginx_conf = PathBuf::from("docker-compose.nginx-conf.yml");
+        let insert_at = if files.last() == Some(&nginx_conf) {
+            files.len() - 1
+        } else {
+            files.len()
+        };
+        for (offset, extra) in extras.into_iter().enumerate() {
+            files.insert(insert_at + offset, extra);
+        }
     }
-    let execution = execution_profile(ctx)?;
-    Ok(compose_fileset(&execution.compose_files, vpn_enabled))
+    Ok(files)
 }
 
 /// Build the plan from the context. Ports come from the seam's
@@ -772,7 +816,7 @@ pub fn plan_anideck(ctx: &BuiltinCtx, whitelist: String) -> Result<AniDeckPlan> 
     };
 
     let vpn_enabled = resolve_vpn_enabled(ctx)?;
-    let vpn_conf = env_value(ctx, &["VPN_CONF"])
+    let vpn_conf = env_value(ctx, &["EVENT_HUB_INPUT_VPN_CONF", "VPN_CONF"])
         .unwrap_or(VPN_CONF_DEFAULT)
         .to_string();
 
@@ -974,6 +1018,11 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
     insert("DOWNLOAD_DIR", download_dir);
     if let Some(lan_domain) = env_value(ctx, &["LAN_DOMAIN"]) {
         insert("LAN_DOMAIN", lan_domain.to_string());
+    }
+    if let Some(wg_mock_dir) =
+        env_value(ctx, &["EVENT_HUB_INPUT_WG_MOCK_DIR", "WG_MOCK_DIR"])
+    {
+        insert("WG_MOCK_DIR", wg_mock_dir.to_string());
     }
     for key in ["PUID", "PGID", "TZ"] {
         if let Some(value) = env_value(ctx, &[key]) {
