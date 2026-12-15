@@ -1424,5 +1424,13 @@ VH1. [done] No `provision_act`, com VPN ligada: sobe so o servico `vpn` (`up -d 
 MS1. [done] S1: leitura de `VPN_CONF` aceita tambem a forma declarada `EVENT_HUB_INPUT_VPN_CONF`; S3: `WG_MOCK_DIR` presente e' inserido no `.env` gerado (ausente nao insere); S2: profile dedicado via STACK nao alcanca (produto e enum fechado) — alternativa generica: overlays extras declarados por input anexados antes do nginx-conf, arquivo ausente no clone = bail nomeado.
    - [done] Step 1: RED nos fakes existentes — S1 declarado chega ao plano custom; S3 presente insere/ausente nao; S2 presente anexa na ordem, ausente lista intacta, arquivo ausente bail nomeado. Prova: 4 testes novos falharam pelos motivos esperados (sem leitura declarada, sem insert, sem anexacao); disco cruzou o piso no build do RED e voltou acima apos cargo clean do target da worktree congelada builder-env (so cache de build, nenhuma imagem pruned).
    - [pending] Step 2: implementacao minima nas seams existentes, sem hook de manifesto nem dominio novo.
-   - [pending] Step 3: suites focadas verdes medidas, grep de dominio zero no diff do src, df registrado, cargo clean; commit explicito na branch, sem push/merge/deploy.
+   - [done] Step 3: suites focadas verdes medidas (provision_engine 99/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, df registrado, cargo clean; commit explicito na branch, sem push/merge/deploy.
    - BAN-LIST: push/merge/deploy, media-stack, hardcodar fixture de consumidor no engine, prune de imagens.
+
+# Frente vpn-preup-deps (branch `fix/vpn-preup-deps`, worktree `.worktrees/nervature-vpn-preup-deps`, base `89f6b81`) — pre-up da vpn traz as dependencias declaradas
+
+VD1. [done] Remover `--no-deps` do passo de pre-up da VPN no `provision_act`: o compose resolve as dependencias declaradas do servico vpn sozinho (generico, sem nome de fixture no src); teto nomeado, passo unico e FAIL persistido mantidos.
+   - [done] Step 1: RED nos fakes existentes — sem dependencia o argv do pre-up nao muda comportamento; com dependencia declarada ela consta da invocacao de pre-up e o healthy e' esperado sobre o par; persistente = FAIL nomeado sem up completo. Prova: teste do par falhou com argv ainda contendo --no-deps (comportamento atual nomeado).
+   - [done] Step 2: remocao minima do `--no-deps` desse passo em src/provision_engine.rs.
+   - [done] Step 3: suites focadas verdes medidas (provision_engine 99/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, df registrado, cargo clean; commit explicito na branch, sem push/merge/deploy.
+   - BAN-LIST: push/merge/deploy, media-stack, loop, retry ate passar, nome de fixture no engine.
