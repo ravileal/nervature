@@ -4272,3 +4272,80 @@ fn provision_nginx_recreate_failure_is_named_fail() {
         ["up", "-d", "--no-deps", "--force-recreate", "nginx"]
     );
 }
+
+#[test]
+fn builder_player_input_zero_and_one_reach_generated_env() {
+    for (input, expected_line) in [("0", "\nPLAYER=0\n"), ("1", "\nPLAYER=1\n")] {
+        let root = tempfile::tempdir().unwrap();
+        let (fake, requests) = capturing_fake();
+        let mut ctx = make_ctx(
+            root.path().to_path_buf(),
+            fake as Arc<dyn ComposeTransport>,
+            None,
+        );
+        ctx.env
+            .insert("EVENT_HUB_INPUT_PLAYER".to_string(), input.to_string());
+
+        let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+        assert_eq!(outcome.code, Some(0));
+
+        let generated = std::fs::read_to_string(root.path().join(".env")).unwrap();
+        assert!(
+            generated.contains(expected_line),
+            "generated .env must carry PLAYER={input}: {generated}"
+        );
+        // A derivacao no compose (`PLAYER_ENABLED` a partir de `PLAYER`) e'
+        // do repo consumidor; aqui o builder so' prova a chave no .env e no
+        // env do pedido de config.
+        let recorded = requests.lock().unwrap();
+        assert_eq!(
+            recorded[0].env.get("PLAYER").map(String::as_str),
+            Some(input),
+            "config request must carry PLAYER={input}"
+        );
+    }
+}
+
+#[test]
+fn builder_player_input_absent_leaves_generated_env_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    let generated = std::fs::read_to_string(root.path().join(".env")).unwrap();
+    assert!(
+        !generated.contains("\nPLAYER=") && !generated.starts_with("PLAYER="),
+        "absent input must not invent a PLAYER key: {generated}"
+    );
+}
+
+#[test]
+fn builder_player_input_invalid_fails_named_before_any_compose() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("EVENT_HUB_INPUT_PLAYER".to_string(), "2".to_string());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        err.contains("PLAYER must be 0 or 1"),
+        "error must name the validation: {err}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(!root.path().join(".env").exists());
+}
