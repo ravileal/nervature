@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
     allocate_media_subnet, build_command_sibling_config, build_sibling_config,
-    collect_host_ports, container_publishes_port, host_port_free, CidrV4, CommandRequest,
-    ComposeOutput, ComposeRequest, ComposeTransport, DockerComposeTransport, PortAllocator,
-    DOCKER_SOCKET,
+    collect_host_ports, container_publishes_port, host_port_free, ContainerSnapshot, CidrV4,
+    CommandRequest, ComposeOutput, ComposeRequest, ComposeTransport, DockerComposeTransport,
+    PortAllocator, ServiceHealthProbe, DOCKER_SOCKET,
 };
 
 /// A definitely-free ephemeral port (probe-verified before use).
@@ -498,4 +498,106 @@ fn command_sibling_spec_binds_workdir_and_runs_argv_verbatim() {
         ..request
     };
     assert!(build_command_sibling_config(&empty, Path::new(DOCKER_SOCKET)).is_err());
+}
+
+// --- TEL-1 snapshot mapping (RED first: spec/24 aceite 2, pins D4) ---
+
+fn inspect_from_wire(wire: serde_json::Value) -> bollard::models::ContainerInspectResponse {
+    serde_json::from_value(wire).expect("fixture must parse as ContainerInspectResponse")
+}
+
+#[test]
+fn snapshot_mapping_extracts_started_ips_labels_and_counts() {
+    let info = inspect_from_wire(serde_json::json!({
+        "Id": "abc123",
+        "Name": "/media-stack-42-nginx-1",
+        "RestartCount": 2,
+        "State": {
+            "Running": true,
+            "StartedAt": "2026-12-16T03:00:00.123456789Z",
+            "Health": { "Status": "healthy" }
+        },
+        "Config": { "Labels": {
+            "com.docker.compose.service": "nginx",
+            "com.docker.compose.project": "media-stack-42"
+        }},
+        "NetworkSettings": { "Networks": {
+            "media-stack-42_media-network": {
+                "IPAddress": "10.99.0.5",
+                "GlobalIPv6Address": "fd00::5",
+                "Gateway": "10.99.0.1",
+                "IPv6Gateway": "fd00::1"
+            },
+            "bridge": { "IPAddress": "172.18.0.5", "GlobalIPv6Address": "" }
+        }}
+    }));
+    let snap = ContainerSnapshot::from_inspect(&info);
+    assert_eq!(snap.name, "media-stack-42-nginx-1");
+    assert_eq!(snap.container_id.as_deref(), Some("abc123"));
+    assert_eq!(snap.service.as_deref(), Some("nginx"));
+    assert_eq!(snap.project.as_deref(), Some("media-stack-42"));
+    assert_eq!(
+        snap.started_at.as_deref(),
+        Some("2026-12-16T03:00:00.123456789Z")
+    );
+    assert_eq!(snap.restart_count, Some(2));
+    assert_eq!(snap.running, Some(true));
+    assert_eq!(snap.health_status.as_deref(), Some("healthy"));
+    // Positive: both networks the daemon reported, nothing invented.
+    assert_eq!(snap.networks.len(), 2);
+    let media = &snap.networks["media-stack-42_media-network"];
+    assert_eq!(media.ip_address.as_deref(), Some("10.99.0.5"));
+    assert_eq!(media.ipv6_address.as_deref(), Some("fd00::5"));
+    assert_eq!(media.gateway.as_deref(), Some("10.99.0.1"));
+    assert_eq!(media.ipv6_gateway.as_deref(), Some("fd00::1"));
+    // Negative: the daemon's empty IPv6 string is absence, not a value.
+    let bridge = &snap.networks["bridge"];
+    assert_eq!(bridge.ip_address.as_deref(), Some("172.18.0.5"));
+    assert_eq!(bridge.ipv6_address, None);
+    assert!(!snap.networks.contains_key("host"));
+}
+
+#[test]
+fn snapshot_mapping_normalizes_zero_time_and_empty_ips() {
+    // D4: a never-started container reports Docker's zero time and empty
+    // IP strings; both must become absence, never a phantom timeline.
+    let info = inspect_from_wire(serde_json::json!({
+        "Id": "never-started",
+        "Name": "/media-stack-42-transmission-1",
+        "State": {
+            "Running": false,
+            "StartedAt": "0001-01-01T00:00:00Z"
+        },
+        "NetworkSettings": { "Networks": {
+            "media-stack-42_media-network": { "IPAddress": "", "GlobalIPv6Address": "" }
+        }}
+    }));
+    let snap = ContainerSnapshot::from_inspect(&info);
+    assert_eq!(snap.started_at, None);
+    assert_eq!(snap.running, Some(false));
+    assert_eq!(snap.restart_count, None);
+    let net = &snap.networks["media-stack-42_media-network"];
+    assert_eq!(net.ip_address, None);
+    assert_eq!(net.ipv6_address, None);
+    assert_eq!(net.gateway, None);
+    // Negative: no phantom zero-time or empty-string value leaks through.
+    assert_ne!(snap.started_at.as_deref(), Some("0001-01-01T00:00:00Z"));
+}
+
+struct MinimalProbe;
+
+impl ServiceHealthProbe for MinimalProbe {
+    fn healthy(&self, _container: &str) -> bool {
+        true
+    }
+}
+
+#[test]
+fn probe_trait_defaults_absent_snapshot_for_legacy_impls() {
+    // Legacy fakes implement only healthy(): the TEL-1 defaults must
+    // report absence instead of breaking the impl or inventing data.
+    let probe = MinimalProbe;
+    assert_eq!(probe.snapshot("anything"), None);
+    assert!(probe.project_snapshots("media-stack-42").is_empty());
+    assert!(probe.healthy("anything"));
 }
