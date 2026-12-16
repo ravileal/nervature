@@ -4,13 +4,14 @@
 //! Written in the no-compile round — executed only after the operator
 //! releases CPU (see `.superpowers/sdd/provision-engine-runtime/report.md`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
     allocate_media_subnet, build_command_sibling_config, build_sibling_config,
-    collect_host_ports, container_publishes_port, host_port_free, CidrV4, CommandRequest,
+    collect_host_ports, container_publishes_port, container_publishes_port_with_labels,
+    host_port_free, CidrV4, CommandRequest,
     ComposeOutput, ComposeRequest, ComposeTransport, DockerComposeTransport, PortAllocator,
     DOCKER_SOCKET,
 };
@@ -417,6 +418,69 @@ fn container_publishes_port_matches_project_running_and_port() {
     ));
     assert!(!container_publishes_port(
         &[],
+        "media-stack-7",
+        true,
+        &[8080],
+        8080
+    ));
+}
+
+#[test]
+fn container_publishes_port_with_labels_matches_custom_name_prefix() {
+    // Inspector matcher (operator-approved additive permission): a
+    // container whose NAME_PREFIX-derived name diverges from
+    // /<project>-… still matches when its compose project label is
+    // the probed project, the port is published and it is running.
+    // Today (name-only matcher) the env2seed case is false at any
+    // timing — the run17/19 discriminator shape.
+    let names = vec!["/env2seed-nginx".to_string()];
+    let labels: HashMap<String, String> = HashMap::from([(
+        "com.docker.compose.project".to_string(),
+        "env2-e2e-temp".to_string(),
+    )]);
+    assert!(container_publishes_port_with_labels(
+        &names,
+        Some(&labels),
+        "env2-e2e-temp",
+        true,
+        &[18280, 18281],
+        18280
+    ));
+    // Negative: wrong project label (and name does not match either).
+    let wrong: HashMap<String, String> = HashMap::from([(
+        "com.docker.compose.project".to_string(),
+        "other-project".to_string(),
+    )]);
+    assert!(!container_publishes_port_with_labels(
+        &names,
+        Some(&wrong),
+        "env2-e2e-temp",
+        true,
+        &[18280, 18281],
+        18280
+    ));
+    // Negative: divergent published port.
+    assert!(!container_publishes_port_with_labels(
+        &names,
+        Some(&labels),
+        "env2-e2e-temp",
+        true,
+        &[18281],
+        18280
+    ));
+    // Negative: not running.
+    assert!(!container_publishes_port_with_labels(
+        &names,
+        Some(&labels),
+        "env2-e2e-temp",
+        false,
+        &[18280, 18281],
+        18280
+    ));
+    // Legacy by-name path preserved when labels are absent.
+    assert!(container_publishes_port_with_labels(
+        &["/media-stack-7-nginx-1".to_string()],
+        None,
         "media-stack-7",
         true,
         &[8080],

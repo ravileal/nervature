@@ -18,7 +18,7 @@
 //! transport runs the async bollard lifecycle on a dedicated thread with
 //! its own runtime, so callers never need a runtime context to block on.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -114,14 +114,35 @@ pub fn container_publishes_port(
     host_ports: &[u16],
     port: u16,
 ) -> bool {
+    container_publishes_port_with_labels(names, None, project, running, host_ports, port)
+}
+
+/// Matcher with compose labels: strictly additive over the name-only
+/// criterion above — a container also matches when its
+/// `com.docker.compose.project` label equals the probed project (the
+/// canonical identity compose stamps at create, independent of any
+/// custom `container_name`/`NAME_PREFIX` naming). Running state and
+/// the published port are always required; no match the name-only
+/// criterion accepts today can be lost.
+pub fn container_publishes_port_with_labels(
+    names: &[String],
+    labels: Option<&HashMap<String, String>>,
+    project: &str,
+    running: bool,
+    host_ports: &[u16],
+    port: u16,
+) -> bool {
     if !running {
         return false;
     }
     let prefix = format!("/{project}-");
-    let belongs = names
+    let by_name = names
         .iter()
         .any(|name| name == &format!("/{project}") || name.starts_with(&prefix));
-    belongs && host_ports.contains(&port)
+    let by_label = labels
+        .and_then(|labels| labels.get("com.docker.compose.project"))
+        .is_some_and(|label_project| label_project == project);
+    (by_name || by_label) && host_ports.contains(&port)
 }
 
 /// Source of host ports already published by any stack on this Docker
@@ -404,7 +425,14 @@ impl StackInspector for DockerStackInspector {
                             .collect()
                     })
                     .unwrap_or_default();
-                if container_publishes_port(&names, &project, running, &host_ports, host_port) {
+                if container_publishes_port_with_labels(
+                    &names,
+                    container.labels.as_ref(),
+                    &project,
+                    running,
+                    &host_ports,
+                    host_port,
+                ) {
                     return Ok(true);
                 }
             }
