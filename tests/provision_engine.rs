@@ -1717,8 +1717,8 @@ fn verify_never_healthy_fails_named_at_ceiling_with_bounded_probes() {
     assert_eq!(outcome.code, Some(1));
     assert!(outcome.output.contains("FAIL http://127.0.0.1:18080/"));
     assert!(outcome.output.contains("FAIL http://127.0.0.1:18081/"));
-    // Shared 1s deadline: http probes at t=0 and t~=1s (2 total), alt
-    // gets its guaranteed single probe after the deadline (1 total).
+    // Shared 1s deadline, round-robin: both ports probe at t=0 and at
+    // t~=1s (2 each) — neither port starves the other of the window.
     let urls = urls.lock().unwrap();
     assert_eq!(
         urls.iter()
@@ -1730,7 +1730,55 @@ fn verify_never_healthy_fails_named_at_ceiling_with_bounded_probes() {
         urls.iter()
             .filter(|url| url.as_str() == "http://127.0.0.1:18081/")
             .count(),
-        1
+        2
+    );
+}
+
+/// Prober that fails the first N probes per URL and records the exact
+/// probe order (the round-robin discriminator).
+struct RecordingFlakyProber {
+    fail_first: BTreeMap<String, usize>,
+    order: Arc<Mutex<Vec<String>>>,
+}
+
+impl HealthProber for RecordingFlakyProber {
+    fn healthy(&self, url: &str) -> bool {
+        let mut order = self.order.lock().unwrap();
+        order.push(url.to_string());
+        let seen = order.iter().filter(|seen| seen.as_str() == url).count();
+        seen > self.fail_first.get(url).copied().unwrap_or(0)
+    }
+}
+
+#[test]
+fn verify_probes_round_robin_until_both_ports_settle() {
+    // Timing v2: http needs 5 probes, alt needs 2, under one shared
+    // deadline. Round-robin order interleaves them (alt settles on
+    // round 2 and is never re-probed); sequential probing would drain
+    // the http loop first and only then touch alt.
+    let root = tempfile::tempdir().unwrap();
+    let ctx = verify_ctx_with_ports(root.path());
+    let http_url = "http://127.0.0.1:18080/".to_string();
+    let alt_url = "http://127.0.0.1:18081/".to_string();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let prober = RecordingFlakyProber {
+        fail_first: BTreeMap::from([(http_url.clone(), 4), (alt_url.clone(), 1)]),
+        order: Arc::clone(&order),
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        *order.lock().unwrap(),
+        [
+            http_url.clone(),
+            alt_url.clone(),
+            http_url.clone(),
+            alt_url.clone(),
+            http_url.clone(),
+            http_url.clone(),
+            http_url.clone(),
+        ],
+        "rounds interleave until each port settles exactly once"
     );
 }
 

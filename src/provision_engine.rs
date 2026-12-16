@@ -1273,12 +1273,14 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
     // > loopback. The displayed line is the URL actually probed/resolved.
     let access = resolve_access_base(ctx, &values)?;
     // Shared probe deadline across both ports (same env pattern as the
-    // sibling health waits): each port is re-probed on the poll
-    // interval until healthy or the deadline passes, always probing
-    // at least once per port. A port still recreating at stage start
-    // therefore has the whole window to come up instead of failing
-    // the stage on the first look; the happy path adds no latency
-    // (first probe green exits immediately).
+    // sibling health waits): the ports are probed round-robin on the
+    // poll interval — each round probes only the ports that have not
+    // settled yet — until both settle or the deadline passes, always
+    // probing at least once per port. Sequential per-port loops would
+    // let the first port burn the whole window while the second gets
+    // a single probe at expiry; round-robin gives every port the full
+    // window. The happy path adds no latency (first round green
+    // exits immediately).
     let verify_timeout_secs = match env_value(ctx, &["VERIFY_TIMEOUT_SECS"]) {
         Some(raw) => raw.parse::<u64>().map_err(|_| {
             anyhow!("VERIFY_TIMEOUT_SECS must be a whole number of seconds (got {raw:?})")
@@ -1288,22 +1290,37 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
     let deadline = std::time::Instant::now() + Duration::from_secs(verify_timeout_secs);
     let mut lines: Vec<String> = Vec::new();
     let mut all_healthy = true;
-    for port in [http_port, alt_port] {
-        let url = access.verify_url(port);
-        let healthy = loop {
-            if check(&project, port, &url, access.connect_host()) {
-                break true;
+    let mut settled = [false; 2];
+    let mut healthy_ports = [false; 2];
+    loop {
+        for (index, port) in [http_port, alt_port].iter().enumerate() {
+            if settled[index] {
+                continue;
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break false;
+            let url = access.verify_url(*port);
+            if check(&project, *port, &url, access.connect_host()) {
+                settled[index] = true;
+                healthy_ports[index] = true;
             }
-            std::thread::sleep(HUB_HEALTH_POLL.min(remaining));
-        };
-        if !healthy {
+        }
+        if settled.iter().all(|done| *done) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(HUB_HEALTH_POLL.min(remaining));
+    }
+    for (index, port) in [http_port, alt_port].iter().enumerate() {
+        if !healthy_ports[index] {
             all_healthy = false;
         }
-        lines.push(format!("{} {}", if healthy { "ok" } else { "FAIL" }, url));
+        lines.push(format!(
+            "{} {}",
+            if healthy_ports[index] { "ok" } else { "FAIL" },
+            access.verify_url(*port)
+        ));
     }
     // Operator-facing service URLs on the alt port (names, not only the
     // probed base): derived from the resolved access host suffix. The
