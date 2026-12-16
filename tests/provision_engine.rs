@@ -4374,6 +4374,98 @@ fn production_sync_refuses_a_nonempty_destination_directory_without_writing() {
     assert!(!root.path().join(".provision-synced.json").exists());
 }
 
+#[test]
+fn production_sync_creates_an_absent_nested_destination_on_first_install() {
+    // DEST-1: a named environment whose declared stack_dir does not
+    // exist yet (first installation) must be created by the sync
+    // (mkdir -p of the declared path itself) instead of failing at
+    // canonicalization.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = recording_ctx(root.path(), seed_stack.path(), true);
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("nested").join("media-stack-teste");
+    // ANTES: neither the destination nor its parents exist, no up yet.
+    assert!(!parent.path().join("nested").exists());
+    assert!(!stack.exists());
+    assert!(calls.lock().unwrap().is_empty());
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.clone(),
+        watch: vec![PathBuf::from("events.json")],
+    });
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DEPOIS: destination created as a directory, promoted file
+    // byte-equal to the run-root source, seed-only file absent.
+    assert!(stack.is_dir());
+    let source = std::fs::read(root.path().join("events.json")).unwrap();
+    assert_eq!(std::fs::read(stack.join("events.json")).unwrap(), source);
+    assert!(
+        !stack.join("keep.txt").exists(),
+        "seed-only file must not travel to the created destination"
+    );
+    assert!(root.path().join(".provision-synced.json").is_file());
+
+    // DURANTE: at the single up call the destination already existed and
+    // events.json was already the promoted regular file — creation and
+    // promotion precede the transport, never the reverse.
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "only the destination up compose call");
+    assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+    assert_eq!(
+        calls[0].request.workspace_host,
+        stack.canonicalize().unwrap(),
+        "up must run at the canonical destination"
+    );
+    let (kind, bytes) = &calls[0].binds[&PathBuf::from("events.json")];
+    assert_eq!(kind, "file");
+    assert_eq!(bytes.as_deref(), Some(source.as_slice()));
+}
+
+#[test]
+fn production_sync_refuses_a_regular_file_as_the_destination_without_up() {
+    // DEST-1 negative pin: an existing regular file at the declared
+    // stack_dir stays a named refusal with zero build/up calls.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), seed_stack.path(), 0, true);
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("media-stack-teste");
+    std::fs::write(&stack, "NOT-A-DIRECTORY\n").unwrap();
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    // ANTES: the destination path exists as a regular file.
+    assert!(stack.is_file());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&stack.to_string_lossy().into_owned()),
+        "refusal must name the destination path: {err}"
+    );
+
+    // DEPOIS: file untouched, nothing promoted, nothing built or
+    // brought up, no backup tree, no sync marker.
+    assert_eq!(
+        std::fs::read_to_string(&stack).unwrap(),
+        "NOT-A-DIRECTORY\n"
+    );
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+    assert!(!root.path().join("backup").exists());
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
 /// Bind-type snapshot taken inside the fake transport at call time:
 /// `(kind, bytes)` per watched relative path. The byte content is the
 /// (B2) lock: a guarantee that only creates empty placeholders fails
