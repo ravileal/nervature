@@ -3613,9 +3613,9 @@ fn normalize_nginx_after_app_healthy(
     Ok(None)
 }
 
-/// PRE-1 sibling-image preflight: every compose call of the provision
-/// and sync acts runs inside a `docker:27-cli` sibling, so the daemon
-/// must already carry that image. An absent (or unconfirmable) image refuses here —
+/// PRE-1 sibling-image preflight: every compose call of the provision,
+/// sync and verify acts runs inside a `docker:27-cli` sibling, so the
+/// daemon must already carry that image. An absent (or unconfirmable) image refuses here —
 /// named, with the pull next step — before any compose call, instead of
 /// surfacing as a bare 404 from sibling creation mid-act.
 fn preflight_sibling_image(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<()> {
@@ -3884,7 +3884,8 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         match label.as_str() {
             "preflight"
                 if action == BuiltinAction::ProvisionStack
-                    || action == BuiltinAction::SyncStack =>
+                    || action == BuiltinAction::SyncStack
+                    || action == BuiltinAction::VerifyStack =>
             {
                 match preflight_sibling_image(ctx, &mut parts) {
                     Ok(()) => sibling_preflighted = true,
@@ -3905,7 +3906,9 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
                 // still get the sibling-image check here, at the earliest
                 // point of the act — for the sync that means before
                 // sync_act writes anything or rebuilds through the sibling.
-                if (action == BuiltinAction::ProvisionStack || action == BuiltinAction::SyncStack)
+                if (action == BuiltinAction::ProvisionStack
+                    || action == BuiltinAction::SyncStack
+                    || action == BuiltinAction::VerifyStack)
                     && !sibling_preflighted
                 {
                     if let Err(err) = preflight_sibling_image(ctx, &mut parts) {
@@ -3988,10 +3991,12 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         // Caller-provided sections without an `act` label still run the
         // transport hook once, under the last section's name.
         let section = sections.last().map(String::as_str).unwrap_or("act");
-        // The provision/sync fallback still reaches compose through the
-        // sibling, so the PRE-1 check applies here too when neither the
-        // `preflight` label nor the act arm ran it.
-        if (action == BuiltinAction::ProvisionStack || action == BuiltinAction::SyncStack)
+        // The provision/sync/verify fallback still reaches compose
+        // through the sibling, so the PRE-1 check applies here too when
+        // neither the `preflight` label nor the act arm ran it.
+        if (action == BuiltinAction::ProvisionStack
+            || action == BuiltinAction::SyncStack
+            || action == BuiltinAction::VerifyStack)
             && !sibling_preflighted
         {
             if let Err(err) = preflight_sibling_image(ctx, &mut parts) {

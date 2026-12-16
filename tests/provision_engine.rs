@@ -5221,6 +5221,44 @@ fn provision_without_preflight_section_refuses_before_compose_when_sibling_image
     );
 }
 
+/// Recursive (relative path -> bytes) snapshot of a fixture tree, used
+/// to prove a refused sync wrote nothing at all.
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if path.is_file() {
+                out.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// After-state of a refused sync: the tree is byte-identical to the
+/// before snapshot (the persisted failure summary aside) and the sync
+/// marker was never written.
+fn assert_no_sync_writes(before: &BTreeMap<PathBuf, Vec<u8>>, root: &Path) {
+    let mut after = snapshot_tree(root);
+    after.remove(Path::new(".provision-failure.json"));
+    assert_eq!(after, *before, "refusal must not write any sync artifact");
+    assert!(
+        !root.join(".provision-synced.json").exists(),
+        "sync marker must not be written on refusal"
+    );
+}
+
 #[test]
 fn sync_preflight_refuses_named_before_any_compose_when_sibling_image_absent() {
     let root = tempfile::tempdir().unwrap();
@@ -5238,9 +5276,10 @@ fn sync_preflight_refuses_named_before_any_compose_when_sibling_image_absent() {
         None,
     );
 
-    // ANTES: no query and no compose call yet.
+    // ANTES: no query, no compose call and no sync write yet.
     assert!(queries.lock().unwrap().is_empty());
     assert!(requests.lock().unwrap().is_empty());
+    let before = snapshot_tree(root.path());
 
     let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
         .unwrap_err()
@@ -5256,11 +5295,12 @@ fn sync_preflight_refuses_named_before_any_compose_when_sibling_image_absent() {
         err.contains(SIBLING_IMAGE) && err.contains("pull"),
         "sync refusal must name the image and the pull step: {err}"
     );
-    // DEPOIS (negative): zero compose calls.
+    // DEPOIS (negative): zero compose calls and zero sync writes.
     assert!(
         requests.lock().unwrap().is_empty(),
         "absent sibling image must refuse the sync before any compose call"
     );
+    assert_no_sync_writes(&before, root.path());
 }
 
 #[test]
@@ -5281,9 +5321,10 @@ fn sync_without_preflight_section_refuses_before_writes_when_sibling_image_absen
     );
     ctx.sections = vec!["act".to_string(), "verify".to_string()];
 
-    // ANTES: no query and no compose call yet.
+    // ANTES: no query, no compose call and no sync write yet.
     assert!(queries.lock().unwrap().is_empty());
     assert!(requests.lock().unwrap().is_empty());
+    let before = snapshot_tree(root.path());
 
     let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
         .unwrap_err()
@@ -5299,11 +5340,12 @@ fn sync_without_preflight_section_refuses_before_writes_when_sibling_image_absen
         err.contains(SIBLING_IMAGE) && err.contains("pull"),
         "sync fallback refusal must name the image and the pull step: {err}"
     );
-    // DEPOIS (negative): zero compose calls.
+    // DEPOIS (negative): zero compose calls and zero sync writes.
     assert!(
         requests.lock().unwrap().is_empty(),
         "absent sibling image must refuse the sync before any compose call"
     );
+    assert_no_sync_writes(&before, root.path());
 }
 
 #[test]
@@ -5370,9 +5412,10 @@ fn sync_no_act_section_refuses_before_compose_when_sibling_image_absent() {
     // only point left before sync_act, its writes and its rebuild.
     ctx.sections = vec!["verify".to_string()];
 
-    // ANTES: no query and no compose call yet.
+    // ANTES: no query, no compose call and no sync write yet.
     assert!(queries.lock().unwrap().is_empty());
     assert!(requests.lock().unwrap().is_empty());
+    let before = snapshot_tree(root.path());
 
     let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
         .unwrap_err()
@@ -5387,11 +5430,12 @@ fn sync_no_act_section_refuses_before_compose_when_sibling_image_absent() {
         err.contains(SIBLING_IMAGE) && err.contains("pull"),
         "sync fallback refusal must name the image and the pull step: {err}"
     );
-    // DEPOIS (negative): zero compose calls.
+    // DEPOIS (negative): zero compose calls and zero sync writes.
     assert!(
         requests.lock().unwrap().is_empty(),
         "absent sibling image must refuse the sync before any compose call"
     );
+    assert_no_sync_writes(&before, root.path());
 }
 
 #[test]
@@ -5442,4 +5486,245 @@ fn provision_preflight_names_cause_when_image_query_fails() {
         requests.lock().unwrap().is_empty(),
         "unconfirmable sibling image must refuse before any compose call"
     );
+}
+
+#[test]
+fn sync_preflight_names_cause_when_image_query_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: true,
+        query_error: Some("daemon unreachable at /var/run/docker.sock".to_string()),
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    // ANTES: no query, no compose call and no sync write yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+    let before = snapshot_tree(root.path());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DURANTE: exactly one query, for the sibling image.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    // DEPOIS (positive): refusal names image, cause and pull step.
+    assert!(
+        err.contains(SIBLING_IMAGE),
+        "sync query failure must name the sibling image: {err}"
+    );
+    assert!(
+        err.contains("daemon unreachable"),
+        "sync query failure must name the cause: {err}"
+    );
+    assert!(
+        err.contains("pull"),
+        "sync query failure must name the next step (pull): {err}"
+    );
+    // DEPOIS (negative): zero compose calls and zero sync writes.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "unconfirmable sibling image must refuse the sync before any compose call"
+    );
+    assert_no_sync_writes(&before, root.path());
+}
+
+#[test]
+fn sync_present_follows_current_flow_when_sibling_image_present() {
+    let root = tempfile::tempdir().unwrap();
+    // Seed the generated .env the sync act validates (same fixture the
+    // existing sync happy-path tests use).
+    let mut generated = BTreeMap::new();
+    generated.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    generated.insert("NGINX_HTTP_PORT".to_string(), "8080".to_string());
+    generated.insert("NGINX_ALT_PORT".to_string(), "8081".to_string());
+    write_run_env(root.path(), &generated).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: true,
+        query_error: None,
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    // ANTES: no query and no compose call yet, no sync marker.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(!root.path().join(".provision-synced.json").exists());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+
+    // DEPOIS (positive): one query, the current sync flow unchanged (one
+    // config validation through the sibling, then the sync marker).
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    assert!(
+        outcome.output.contains(SIBLING_IMAGE),
+        "output must record the sibling image preflight: {}",
+        outcome.output
+    );
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].args, ["config", "--quiet"]);
+    assert!(
+        root.path().join(".provision-synced.json").is_file(),
+        "present image must keep the current sync marker write"
+    );
+}
+
+#[test]
+fn verify_preflight_refuses_named_before_any_compose_when_sibling_image_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: false,
+        query_error: None,
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::VerifyStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DURANTE: exactly one presence query.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    // DEPOIS (positive): named refusal with image and pull step.
+    assert!(
+        err.contains(SIBLING_IMAGE) && err.contains("pull"),
+        "verify refusal must name the image and the pull step: {err}"
+    );
+    // DEPOIS (negative): zero compose calls.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "absent sibling image must refuse the verify before any compose call"
+    );
+}
+
+#[test]
+fn verify_without_preflight_section_refuses_before_compose_when_sibling_image_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: false,
+        query_error: None,
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.sections = vec!["act".to_string(), "verify".to_string()];
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::VerifyStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DEPOIS (positive): the act-arm fallback queried once and refused
+    // by name before the verify config call.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    assert!(
+        err.contains(SIBLING_IMAGE) && err.contains("pull"),
+        "verify fallback refusal must name the image and the pull step: {err}"
+    );
+    // DEPOIS (negative): zero compose calls.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "absent sibling image must refuse the verify before any compose call"
+    );
+}
+
+#[test]
+fn verify_present_follows_current_flow_when_sibling_image_present() {
+    let root = tempfile::tempdir().unwrap();
+    let http_port = closed_port();
+    let mut alt_port = closed_port();
+    while alt_port == http_port {
+        alt_port = closed_port();
+    }
+    let mut generated = BTreeMap::new();
+    generated.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    generated.insert("NGINX_HTTP_PORT".to_string(), http_port.to_string());
+    generated.insert("NGINX_ALT_PORT".to_string(), alt_port.to_string());
+    write_run_env(root.path(), &generated).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: true,
+        query_error: None,
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let outcome = execute_builtin(BuiltinAction::VerifyStack, &ctx).unwrap();
+
+    // DEPOIS (positive): one query, then the current verify flow
+    // unchanged (one config call; closed ports keep the unhealthy
+    // outcome code 1 of the existing verify tests).
+    assert_eq!(outcome.code, Some(1));
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    let recorded = requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].args, ["config", "--quiet"]);
 }
