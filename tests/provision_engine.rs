@@ -5728,3 +5728,100 @@ fn verify_present_follows_current_flow_when_sibling_image_present() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].args, ["config", "--quiet"]);
 }
+
+#[test]
+fn verify_no_act_section_refuses_before_compose_when_sibling_image_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: false,
+        query_error: None,
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    // No `preflight` and no `act` label (and no `verify` label, whose
+    // probe would return before the fallback): the not-acted fallback
+    // is the only point left before its single config call.
+    ctx.sections = vec!["plan".to_string()];
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::VerifyStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DURANTE: exactly one presence query.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    // DEPOIS (positive): named refusal with image and pull step.
+    assert!(
+        err.contains(SIBLING_IMAGE) && err.contains("pull"),
+        "verify fallback refusal must name the image and the pull step: {err}"
+    );
+    // DEPOIS (negative): zero compose calls.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "absent sibling image must refuse the verify before any compose call"
+    );
+}
+
+#[test]
+fn verify_no_act_section_names_cause_when_image_query_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: true,
+        query_error: Some("daemon unreachable at /var/run/docker.sock".to_string()),
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.sections = vec!["plan".to_string()];
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::VerifyStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DURANTE: exactly one presence query.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    // DEPOIS (positive): refusal names image, cause and pull step.
+    assert!(
+        err.contains(SIBLING_IMAGE),
+        "verify query failure must name the sibling image: {err}"
+    );
+    assert!(
+        err.contains("daemon unreachable"),
+        "verify query failure must name the cause: {err}"
+    );
+    assert!(
+        err.contains("pull"),
+        "verify query failure must name the next step (pull): {err}"
+    );
+    // DEPOIS (negative): zero compose calls.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "unconfirmable sibling image must refuse the verify before any compose call"
+    );
+}
