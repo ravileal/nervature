@@ -1255,11 +1255,34 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
     // `build_anideck_env`): explicit override > profile label + LAN domain
     // > loopback. The displayed line is the URL actually probed/resolved.
     let access = resolve_access_base(ctx, &values)?;
+    // Shared probe deadline across both ports (same env pattern as the
+    // sibling health waits): each port is re-probed on the poll
+    // interval until healthy or the deadline passes, always probing
+    // at least once per port. A port still recreating at stage start
+    // therefore has the whole window to come up instead of failing
+    // the stage on the first look; the happy path adds no latency
+    // (first probe green exits immediately).
+    let verify_timeout_secs = match env_value(ctx, &["VERIFY_TIMEOUT_SECS"]) {
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            anyhow!("VERIFY_TIMEOUT_SECS must be a whole number of seconds (got {raw:?})")
+        })?,
+        None => VERIFY_TIMEOUT_SECS,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(verify_timeout_secs);
     let mut lines: Vec<String> = Vec::new();
     let mut all_healthy = true;
     for port in [http_port, alt_port] {
         let url = access.verify_url(port);
-        let healthy = check(&project, port, &url, access.connect_host());
+        let healthy = loop {
+            if check(&project, port, &url, access.connect_host()) {
+                break true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break false;
+            }
+            std::thread::sleep(HUB_HEALTH_POLL.min(remaining));
+        };
         if !healthy {
             all_healthy = false;
         }
@@ -1440,6 +1463,11 @@ pub const NGINX_NORMALIZE_TIMEOUT_SECS: u64 = 180;
 /// so the act waits on that mechanism instead of letting compose abort
 /// the stack at the first unhealthy declaration.
 pub const VPN_HEALTH_TIMEOUT_SECS: u64 = 600;
+/// Default shared deadline for verify probes: one window across both
+/// ports, so a port still recreating (its container not yet RUNNING
+/// publishing the port) is re-probed instead of failing the stage on
+/// the first look. Matches the nginx-ready precedent above.
+pub const VERIFY_TIMEOUT_SECS: u64 = 180;
 const HUB_HEALTH_POLL: Duration = Duration::from_secs(1);
 
 /// One file written by a production sync, with everything rollback and the

@@ -1655,6 +1655,104 @@ impl HealthProber for FakeProber {
     }
 }
 
+/// Prober that fails the first N probes per URL, then succeeds.
+struct FlakyProber {
+    fail_first: BTreeMap<String, usize>,
+    counts: Arc<Mutex<BTreeMap<String, usize>>>,
+}
+
+impl HealthProber for FlakyProber {
+    fn healthy(&self, url: &str) -> bool {
+        let mut counts = self.counts.lock().unwrap();
+        let entry = counts.entry(url.to_string()).or_insert(0);
+        *entry += 1;
+        let seen = *entry;
+        seen > self.fail_first.get(url).copied().unwrap_or(0)
+    }
+}
+
+fn verify_ctx_with_ports(root: &Path) -> BuiltinCtx {
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-99".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+    write_run_env(root, &values).unwrap();
+    let fake = succeed_transport();
+    make_ctx(root.to_path_buf(), fake as Arc<dyn ComposeTransport>, None)
+}
+
+#[test]
+fn verify_retries_each_port_until_healthy_within_shared_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = verify_ctx_with_ports(root.path());
+    let alt_url = "http://127.0.0.1:18081/".to_string();
+    let counts = Arc::new(Mutex::new(BTreeMap::new()));
+    let prober = FlakyProber {
+        fail_first: BTreeMap::from([(alt_url.clone(), 3)]),
+        counts: Arc::clone(&counts),
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let counts = counts.lock().unwrap();
+    assert_eq!(counts.get("http://127.0.0.1:18080/"), Some(&1));
+    assert_eq!(counts.get(&alt_url), Some(&4), "3 misses then healthy");
+    assert!(outcome.output.contains("ok http://127.0.0.1:18081/"));
+}
+
+#[test]
+fn verify_never_healthy_fails_named_at_ceiling_with_bounded_probes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ctx = verify_ctx_with_ports(root.path());
+    ctx.env
+        .insert("VERIFY_TIMEOUT_SECS".to_string(), "1".to_string());
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: false,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(1));
+    assert!(outcome.output.contains("FAIL http://127.0.0.1:18080/"));
+    assert!(outcome.output.contains("FAIL http://127.0.0.1:18081/"));
+    // Shared 1s deadline: http probes at t=0 and t~=1s (2 total), alt
+    // gets its guaranteed single probe after the deadline (1 total).
+    let urls = urls.lock().unwrap();
+    assert_eq!(
+        urls.iter()
+            .filter(|url| url.as_str() == "http://127.0.0.1:18080/")
+            .count(),
+        2
+    );
+    assert_eq!(
+        urls.iter()
+            .filter(|url| url.as_str() == "http://127.0.0.1:18081/")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn verify_invalid_timeout_env_bails_before_probing() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ctx = verify_ctx_with_ports(root.path());
+    ctx.env
+        .insert("VERIFY_TIMEOUT_SECS".to_string(), "abc".to_string());
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let err = verify_stack_with(&ctx, &prober).unwrap_err().to_string();
+    assert!(
+        err.contains("VERIFY_TIMEOUT_SECS"),
+        "invalid timeout must be named: {err}"
+    );
+    assert!(urls.lock().unwrap().is_empty(), "bail before any probe");
+}
+
 #[test]
 fn verify_reads_ports_from_generated_env() {
     let root = tempfile::tempdir().unwrap();
@@ -1668,11 +1766,15 @@ fn verify_reads_ports_from_generated_env() {
     write_run_env(root.path(), &values).unwrap();
 
     let fake = succeed_transport();
-    let ctx = make_ctx(
+    let mut ctx = make_ctx(
         root.path().to_path_buf(),
         fake as Arc<dyn ComposeTransport>,
         None,
     );
+    // Pin the retry window to zero: this test keeps asserting the
+    // single-probe semantics (exactly one probe per port).
+    ctx.env
+        .insert("VERIFY_TIMEOUT_SECS".to_string(), "0".to_string());
     let urls = Arc::new(Mutex::new(Vec::new()));
     let prober = FakeProber {
         urls: Arc::clone(&urls),
@@ -2475,7 +2577,9 @@ fn sync_and_verify_requests_from_generated_env_carry_no_secret() {
     // Verify over the generated env: closed ports -> unhealthy outcome 1,
     // with the captured request sanitized the same way.
     let (fake2, requests2) = capturing_fake();
-    let ctx2 = secret_ctx(root.path(), fake2 as Arc<dyn ComposeTransport>);
+    let mut ctx2 = secret_ctx(root.path(), fake2 as Arc<dyn ComposeTransport>);
+    ctx2.env
+        .insert("VERIFY_TIMEOUT_SECS".to_string(), "0".to_string());
     let outcome = execute_builtin(BuiltinAction::VerifyStack, &ctx2).unwrap();
     assert_eq!(outcome.code, Some(1));
     let recorded = requests2.lock().unwrap();
@@ -2926,6 +3030,50 @@ impl StackInspector for FakeInspector {
             .push((project.to_string(), host_port));
         self.running
     }
+}
+
+/// Inspector that reports a port not-running for its first N probes,
+/// then running (recreate window flapping through the shared retry).
+struct FlakyInspector {
+    fail_first_by_port: BTreeMap<u16, usize>,
+    calls: Arc<Mutex<Vec<(String, u16)>>>,
+}
+
+impl StackInspector for FlakyInspector {
+    fn port_running(&self, project: &str, host_port: u16) -> bool {
+        let mut calls = self.calls.lock().unwrap();
+        calls.push((project.to_string(), host_port));
+        let seen = calls.iter().filter(|(_, port)| *port == host_port).count();
+        seen > self
+            .fail_first_by_port
+            .get(&host_port)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[test]
+fn verify_inspector_retries_until_port_running_within_window() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = verify_ctx_with_ports(root.path());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let inspector = FlakyInspector {
+        fail_first_by_port: BTreeMap::from([(18081u16, 2)]),
+        calls: Arc::clone(&calls),
+    };
+    let outcome = verify_stack_with_inspector(&ctx, &inspector).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let calls = calls.lock().unwrap();
+    assert_eq!(
+        calls.iter().filter(|(_, port)| *port == 18080).count(),
+        1,
+        "http port probed once"
+    );
+    assert_eq!(
+        calls.iter().filter(|(_, port)| *port == 18081).count(),
+        3,
+        "alt port: 2 misses then running"
+    );
 }
 
 #[test]
@@ -6468,11 +6616,13 @@ fn verify_present_follows_current_flow_when_sibling_image_present() {
         present: true,
         query_error: None,
     });
-    let ctx = make_ctx(
+    let mut ctx = make_ctx(
         root.path().to_path_buf(),
         fake as Arc<dyn ComposeTransport>,
         None,
     );
+    ctx.env
+        .insert("VERIFY_TIMEOUT_SECS".to_string(), "0".to_string());
 
     // ANTES: no query and no compose call yet.
     assert!(queries.lock().unwrap().is_empty());
