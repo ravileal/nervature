@@ -1754,6 +1754,88 @@ fn verify_invalid_timeout_env_bails_before_probing() {
 }
 
 #[test]
+fn verify_ignores_stale_loopback_sonarr_base_with_old_port() {
+    // C-alpha RED: a preserved destination SONARR_BASE loopback whose
+    // port predates this destination's NGINX_ALT_PORT must not hijack
+    // verify_url for both probe lines — both probes derive from the
+    // .env ports, never the stale seed allocation number.
+    let root = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-99".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), "18280".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "18281".to_string());
+    values.insert(
+        "SONARR_BASE".to_string(),
+        "http://127.0.0.1:32565".to_string(),
+    );
+    write_run_env(root.path(), &values).unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        *urls.lock().unwrap(),
+        [
+            "http://127.0.0.1:18280/".to_string(),
+            "http://127.0.0.1:18281/".to_string()
+        ],
+        "stale override port must never be probed or displayed"
+    );
+}
+
+#[test]
+fn verify_keeps_loopback_sonarr_base_override_when_port_matches_alt() {
+    // C-alpha negative lock: a loopback SONARR_BASE whose port equals
+    // NGINX_ALT_PORT keeps today's verbatim override behavior.
+    let root = tempfile::tempdir().unwrap();
+    let mut values = BTreeMap::new();
+    values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-99".to_string(),
+    );
+    values.insert("NGINX_HTTP_PORT".to_string(), "18280".to_string());
+    values.insert("NGINX_ALT_PORT".to_string(), "18281".to_string());
+    values.insert(
+        "SONARR_BASE".to_string(),
+        "http://127.0.0.1:18281".to_string(),
+    );
+    write_run_env(root.path(), &values).unwrap();
+    let fake = succeed_transport();
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        *urls.lock().unwrap(),
+        [
+            "http://127.0.0.1:18281".to_string(),
+            "http://127.0.0.1:18281".to_string()
+        ],
+        "matching-port override stays verbatim for both lines"
+    );
+}
+
+#[test]
 fn verify_reads_ports_from_generated_env() {
     let root = tempfile::tempdir().unwrap();
     let mut values = BTreeMap::new();

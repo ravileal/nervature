@@ -630,6 +630,12 @@ fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
+fn url_port(url: &str) -> Option<u16> {
+    let rest = url.trim().strip_prefix("http://")?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority.rsplit_once(':')?.1.parse().ok()
+}
+
 /// Single owner of access URL resolution (see [`AccessBase`]).
 pub fn resolve_access_base(
     ctx: &BuiltinCtx,
@@ -663,6 +669,17 @@ pub fn resolve_access_base(
             // Stale loopback from an older run: current profile resolution wins.
             let host = lan_host.expect("checked is_some");
             (None, host, true)
+        } else if host == "127.0.0.1"
+            && values
+                .get("NGINX_ALT_PORT")
+                .and_then(|value| value.trim().parse::<u16>().ok())
+                .is_some_and(|alt_port| url_port(&url) != Some(alt_port))
+        {
+            // Stale loopback from a previous allocation (preserved in the
+            // destination .env across updates): the .env NGINX_* ports
+            // of THIS run are authoritative, so verify_url derives both
+            // lines from them instead of returning the override verbatim.
+            (None, "127.0.0.1".to_string(), false)
         } else {
             (Some(url), host, false)
         }
