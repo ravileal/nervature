@@ -4774,6 +4774,624 @@ fn production_sync_without_executor_context_keeps_the_named_rebuild_failure() {
     assert!(!root.path().join(".provision-synced.json").exists());
 }
 
+#[test]
+fn production_sync_seeds_fresh_destination_compose_fileset_and_binds() {
+    // DEST-3 (a): a destination absent before the sync is created empty
+    // (DEST-1) and the up then fails naming the missing
+    // docker-compose.yml (run 68). The sync must seed the run tree,
+    // minus the runtime exclusions, before rebuild/up.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _seed_calls) = recording_ctx(root.path(), seed_stack.path(), true);
+    let dockerfile = "FROM python:3.12-slim\nCOPY runner.py /runner.py\n";
+    let runner_py = "# executor runner (new)\n";
+    write_fixture_file(
+        &root.path().join("docker-compose.yml"),
+        "NEW-MAIN-COMPOSE\n",
+    );
+    write_fixture_file(
+        &root.path().join("docker-compose.headless.yml"),
+        "NEW-HEADLESS-COMPOSE\n",
+    );
+    write_fixture_file(
+        &root.path().join("translator/Dockerfile"),
+        "FROM python:3.12-slim\n# translator\n",
+    );
+    write_fixture_file(
+        &root.path().join("translator/app/main.py"),
+        "# translator app\n",
+    );
+    write_fixture_file(&root.path().join("proxy.json"), "{\"new\":true}\n");
+    write_fixture_file(
+        &root.path().join("transmission/on-torrent-done.sh"),
+        "#!/bin/sh\n# new hook\n",
+    );
+    write_fixture_file(&root.path().join("executor/Dockerfile"), dockerfile);
+    write_fixture_file(&root.path().join("executor/runner.py"), runner_py);
+    write_fixture_file(
+        &root.path().join(".git/config"),
+        "[core]\nrepositoryformatversion=0\n",
+    );
+    write_fixture_file(
+        &root.path().join("hub-data/nervature.db"),
+        "FAKE-DB-BYTES\n",
+    );
+    write_fixture_file(
+        &root.path().join("hub-data/events.json"),
+        "HUB-DATA-EVENTS\n",
+    );
+    write_fixture_file(&root.path().join("hub-data/proxy.json"), "{\"hub\":true}\n");
+    write_fixture_file(
+        &root.path().join("anime-data/tracker-state.json"),
+        "{\"state\":1}\n",
+    );
+    write_fixture_file(
+        &root.path().join("backup/20990101T000000Z/.env"),
+        "OLD-BACKUP\n",
+    );
+    write_fixture_file(
+        &root.path().join("node_modules/pkg/index.js"),
+        "module.exports = {};\n",
+    );
+    write_fixture_file(&root.path().join("target/debug/nervature"), "BINARY\n");
+    write_fixture_file(&root.path().join("translator/__pycache__/app.pyc"), "PYC\n");
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("nested").join("media-stack-teste");
+    let watch: Vec<PathBuf> = vec![
+        PathBuf::from("docker-compose.yml"),
+        PathBuf::from("docker-compose.headless.yml"),
+        PathBuf::from("translator/Dockerfile"),
+        PathBuf::from("proxy.json"),
+        PathBuf::from("transmission/on-torrent-done.sh"),
+        PathBuf::from("executor/Dockerfile"),
+        PathBuf::from("hub-data/events.json"),
+        PathBuf::from("hub-data/proxy.json"),
+    ];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.clone(),
+        watch: watch.clone(),
+    });
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    // ANTES: destination absent (the run 68 shape), no up yet.
+    assert!(!stack.exists());
+    assert!(calls.lock().unwrap().is_empty());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the single up, run at the canonical destination, every
+    // seeded file is already a regular byte-equal file there.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+        assert_eq!(
+            calls[0].request.workspace_host.canonicalize().unwrap(),
+            stack.canonicalize().unwrap(),
+            "up must run at the canonical destination"
+        );
+        for rel in &watch {
+            let (kind, bytes) = &calls[0].binds[rel];
+            assert_eq!(
+                kind,
+                "file",
+                "{} must be seeded before the up",
+                rel.display()
+            );
+            let source = std::fs::read(root.path().join(rel)).unwrap();
+            assert_eq!(
+                bytes.as_deref(),
+                Some(source.as_slice()),
+                "{} must be byte-equal at the up",
+                rel.display()
+            );
+        }
+    }
+
+    // DEPOIS: the whole stack tree is seeded byte-equal; the runtime
+    // exclusions never travel; the hub-data regular underlays do.
+    for rel in [
+        "docker-compose.yml",
+        "docker-compose.headless.yml",
+        "docker-compose.hub.yml",
+        "translator/Dockerfile",
+        "translator/app/main.py",
+        "proxy.json",
+        "transmission/on-torrent-done.sh",
+        "executor/Dockerfile",
+        "executor/runner.py",
+        "hub-data/events.json",
+        "hub-data/proxy.json",
+    ] {
+        assert!(
+            stack.join(rel).is_file(),
+            "{rel} must be seeded as a regular file"
+        );
+        assert_eq!(
+            std::fs::read(stack.join(rel)).unwrap(),
+            std::fs::read(root.path().join(rel)).unwrap(),
+            "{rel} must be byte-equal to the run root"
+        );
+    }
+    for rel in [
+        ".git/config",
+        "hub-data/nervature.db",
+        "anime-data/tracker-state.json",
+        "node_modules/pkg/index.js",
+        "target/debug/nervature",
+        "translator/__pycache__/app.pyc",
+    ] {
+        assert!(
+            !stack.join(rel).exists(),
+            "excluded runtime file {rel} must never be seeded"
+        );
+    }
+    assert!(!stack.join("backup").exists());
+    let manifest = read_manifest(root.path());
+    let files = manifest["files"].as_array().expect("files array");
+    for rel in [
+        "docker-compose.yml",
+        "translator/Dockerfile",
+        "executor/Dockerfile",
+    ] {
+        let entry = files
+            .iter()
+            .find(|entry| entry["path"] == rel)
+            .unwrap_or_else(|| panic!("manifest missing {rel}"));
+        assert_eq!(
+            entry["existed_before"], false,
+            "{rel} starts absent at a fresh destination"
+        );
+        assert_eq!(entry["backup"], serde_json::Value::Null);
+    }
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_partial_destination_gets_compose_and_file_binds() {
+    // DEST-3 (b): an existing but partial destination (no compose files
+    // besides the hub override, no file-bind sources) receives the
+    // root compose files and file-bind sources, and nothing else is
+    // touched.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    write_fixture_file(
+        &root.path().join("docker-compose.yml"),
+        "NEW-MAIN-COMPOSE\n",
+    );
+    write_fixture_file(
+        &root.path().join("docker-compose.headless.yml"),
+        "NEW-HEADLESS-COMPOSE\n",
+    );
+    write_fixture_file(&root.path().join("proxy.json"), "{\"new\":true}\n");
+    write_fixture_file(
+        &root.path().join("transmission/on-torrent-done.sh"),
+        "#!/bin/sh\n# new hook\n",
+    );
+    let watch: Vec<PathBuf> = vec![
+        PathBuf::from("docker-compose.yml"),
+        PathBuf::from("proxy.json"),
+        PathBuf::from("transmission/on-torrent-done.sh"),
+    ];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: watch.clone(),
+    });
+
+    // ANTES: partial destination — no compose file other than the hub
+    // override, no file-bind sources; keep.txt present.
+    assert!(!stack.path().join("docker-compose.yml").exists());
+    assert!(!stack.path().join("docker-compose.headless.yml").exists());
+    assert!(!stack.path().join("proxy.json").exists());
+    assert!(!stack
+        .path()
+        .join("transmission/on-torrent-done.sh")
+        .exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: the up already sees the promoted compose/binds.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        for rel in &watch {
+            let (kind, bytes) = &calls[0].binds[rel];
+            assert_eq!(
+                kind,
+                "file",
+                "{} must be promoted before the up",
+                rel.display()
+            );
+            let source = std::fs::read(root.path().join(rel)).unwrap();
+            assert_eq!(bytes.as_deref(), Some(source.as_slice()));
+        }
+    }
+
+    // DEPOIS: compose + file-binds promoted byte-equal, the rest of the
+    // partial destination untouched, selective plan preserved.
+    for rel in [
+        "docker-compose.yml",
+        "docker-compose.headless.yml",
+        "proxy.json",
+        "transmission/on-torrent-done.sh",
+    ] {
+        assert_eq!(
+            std::fs::read(stack.path().join(rel)).unwrap(),
+            std::fs::read(root.path().join(rel)).unwrap(),
+            "{rel} must be byte-equal to the run root"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n",
+        "keep.txt must stay untouched"
+    );
+    assert!(
+        !stack.path().join("notes.txt").exists(),
+        "an existing destination keeps the selective plan"
+    );
+    let manifest = read_manifest(root.path());
+    let files = manifest["files"].as_array().expect("files array");
+    for rel in [
+        "docker-compose.yml",
+        "docker-compose.headless.yml",
+        "proxy.json",
+        "transmission/on-torrent-done.sh",
+    ] {
+        let entry = files
+            .iter()
+            .find(|entry| entry["path"] == rel)
+            .unwrap_or_else(|| panic!("manifest missing {rel}"));
+        assert_eq!(
+            entry["existed_before"], false,
+            "{rel} was absent at the partial destination"
+        );
+    }
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_updates_existing_compose_files_with_backup() {
+    // DEST-3 (c): an existing destination with old compose/bind bytes
+    // receives the new root bytes, with the old bytes preserved in the
+    // backup tree and named in the manifest.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    write_fixture_file(
+        &root.path().join("docker-compose.yml"),
+        "NEW-MAIN-COMPOSE\n",
+    );
+    write_fixture_file(
+        &root.path().join("docker-compose.headless.yml"),
+        "NEW-HEADLESS-COMPOSE\n",
+    );
+    write_fixture_file(&root.path().join("proxy.json"), "{\"new\":true}\n");
+    write_fixture_file(
+        &root.path().join("transmission/on-torrent-done.sh"),
+        "#!/bin/sh\n# new hook\n",
+    );
+    write_fixture_file(
+        &stack.path().join("docker-compose.yml"),
+        "OLD-MAIN-COMPOSE\n",
+    );
+    write_fixture_file(
+        &stack.path().join("docker-compose.headless.yml"),
+        "OLD-HEADLESS-COMPOSE\n",
+    );
+    write_fixture_file(&stack.path().join("proxy.json"), "{\"old\":true}\n");
+    write_fixture_file(
+        &stack.path().join("transmission/on-torrent-done.sh"),
+        "#!/bin/sh\n# old hook\n",
+    );
+    let watch: Vec<PathBuf> = vec![
+        PathBuf::from("docker-compose.yml"),
+        PathBuf::from("docker-compose.headless.yml"),
+        PathBuf::from("proxy.json"),
+        PathBuf::from("transmission/on-torrent-done.sh"),
+    ];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: watch.clone(),
+    });
+
+    // ANTES: destination carries the OLD compose/bind bytes.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("docker-compose.yml")).unwrap(),
+        "OLD-MAIN-COMPOSE\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("proxy.json")).unwrap(),
+        "{\"old\":true}\n"
+    );
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the up, the promoted NEW compose/bind bytes are
+    // already regular files in the destination (never the OLD bytes).
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        for rel in &watch {
+            let (kind, bytes) = &calls[0].binds[rel];
+            assert_eq!(
+                kind,
+                "file",
+                "{} must be promoted before the up",
+                rel.display()
+            );
+            let source = std::fs::read(root.path().join(rel)).unwrap();
+            assert_eq!(bytes.as_deref(), Some(source.as_slice()));
+        }
+    }
+
+    // DEPOIS: new bytes in place, old bytes in the backup tree, the
+    // manifest records existed_before, keep.txt untouched.
+    for rel in [
+        "docker-compose.yml",
+        "docker-compose.headless.yml",
+        "proxy.json",
+        "transmission/on-torrent-done.sh",
+    ] {
+        assert_eq!(
+            std::fs::read(stack.path().join(rel)).unwrap(),
+            std::fs::read(root.path().join(rel)).unwrap(),
+            "{rel} must be updated byte-equal"
+        );
+    }
+    let manifest = read_manifest(root.path());
+    let backup_dir = PathBuf::from(manifest["backup_dir"].as_str().unwrap());
+    for (rel, old) in [
+        ("docker-compose.yml", "OLD-MAIN-COMPOSE\n"),
+        ("docker-compose.headless.yml", "OLD-HEADLESS-COMPOSE\n"),
+        ("proxy.json", "{\"old\":true}\n"),
+        ("transmission/on-torrent-done.sh", "#!/bin/sh\n# old hook\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(backup_dir.join(rel)).unwrap(),
+            old,
+            "backup of {rel} must keep the old bytes"
+        );
+        let files = manifest["files"].as_array().expect("files array");
+        let entry = files
+            .iter()
+            .find(|entry| entry["path"] == rel)
+            .unwrap_or_else(|| panic!("manifest missing {rel}"));
+        assert_eq!(
+            entry["existed_before"], true,
+            "{rel} existed at the destination before the sync"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+}
+
+#[test]
+fn production_sync_seeding_refuses_a_symlink_that_escapes_the_run_root() {
+    // DEST-3 negative: a symlink escaping the run root inside the
+    // seeded tree is a named refusal before any write — the absent
+    // destination is not even created.
+    let outer = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), seed_stack.path(), 0, true);
+    let outside = outer.path().join("outside-secret.txt");
+    write_fixture_file(&outside, "OUTSIDE\n");
+    write_fixture_file(
+        &root.path().join("translator/Dockerfile"),
+        "FROM python:3.12-slim\n# translator\n",
+    );
+    std::os::unix::fs::symlink(&outside, root.path().join("translator/escape-link")).unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("media-stack-teste");
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+
+    // ANTES: destination absent; the escaping symlink sits in the tree
+    // that seeding would copy.
+    assert!(!stack.exists());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("escapes the source root") && err.contains("escape-link"),
+        "error must name the escaped symlink: {err}"
+    );
+
+    // DEPOIS: nothing written — no destination created, no backup, no
+    // manifest, no build/up, outside file intact.
+    assert!(!stack.exists());
+    assert!(!root.path().join("backup").exists());
+    assert!(!root.path().join(".provision-sync-backup.json").exists());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "OUTSIDE\n");
+}
+
+#[test]
+fn production_sync_seeding_refuses_a_symlink_alias_to_an_excluded_file() {
+    // DEST-3 review B1: a symlink at an included path whose target
+    // resolves into an excluded runtime tree must not smuggle runtime
+    // bytes into the fresh destination under the alias name — named
+    // refusal before any write, like an escaping symlink.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), seed_stack.path(), 0, true);
+    write_fixture_file(&root.path().join("hub-data/nervature.db"), "RUNTIME-DB\n");
+    write_fixture_file(&root.path().join("notes/readme.txt"), "NOTES\n");
+    std::os::unix::fs::symlink(
+        root.path().join("hub-data/nervature.db"),
+        root.path().join("notes/link"),
+    )
+    .unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("media-stack-teste");
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+
+    // ANTES: destination absent; the alias sits at an included path
+    // but resolves into the excluded hub-data tree.
+    assert!(!stack.exists());
+    assert!(root.path().join("notes/link").exists());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("notes/link")
+            && err.contains("hub-data/nervature.db")
+            && err.contains("excluded"),
+        "error must name the alias and its excluded target: {err}"
+    );
+
+    // DEPOIS: clean snapshot — no destination created (no runtime bytes
+    // under any name), no backup, no manifest, no build/up.
+    assert!(!stack.exists());
+    assert!(!root.path().join("backup").exists());
+    assert!(!root.path().join(".provision-sync-backup.json").exists());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn production_sync_rolls_back_seeded_files_when_a_later_step_fails() {
+    // DEST-3 negative: a failure after seeding/up (hub health deadline)
+    // rolls the seeded creations back — existed_before=false files are
+    // removed and only manifest/rollback telemetry remains.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _seed_calls) = recording_ctx(root.path(), seed_stack.path(), false);
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+    write_fixture_file(
+        &root.path().join("docker-compose.yml"),
+        "NEW-MAIN-COMPOSE\n",
+    );
+    write_fixture_file(
+        &root.path().join("translator/Dockerfile"),
+        "FROM python:3.12-slim\n# translator\n",
+    );
+    write_fixture_file(
+        &root.path().join("executor/Dockerfile"),
+        "FROM python:3.12-slim\nCOPY runner.py /runner.py\n",
+    );
+    write_fixture_file(&root.path().join("executor/runner.py"), "# runner\n");
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("media-stack-teste");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.clone(),
+        watch: vec![
+            PathBuf::from("docker-compose.yml"),
+            PathBuf::from("executor/Dockerfile"),
+        ],
+    });
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    assert!(!stack.exists());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("rollback restored"),
+        "the failure must roll the seeding back: {err}"
+    );
+
+    // DURANTE: the first up saw the seeded files; the restore up (after
+    // rollback) no longer sees docker-compose.yml.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "first up + restore up");
+        let (kind, bytes) = &calls[0].binds[&PathBuf::from("docker-compose.yml")];
+        assert_eq!(kind, "file", "the first up must see the seeded compose");
+        assert_eq!(bytes.as_deref(), Some(b"NEW-MAIN-COMPOSE\n".as_slice()));
+        let (kind, _) = &calls[1].binds[&PathBuf::from("docker-compose.yml")];
+        assert_eq!(kind, "absent", "rollback removes the seeded compose");
+    }
+
+    // DEPOIS: seeded creations removed (existed_before=false), no marker.
+    assert!(!stack.join("docker-compose.yml").exists());
+    assert!(!stack.join("translator/Dockerfile").exists());
+    assert!(!stack.join("executor/Dockerfile").exists());
+    assert!(!stack.join(".env").exists());
+    assert!(!root.path().join(".provision-synced.json").exists());
+    let manifest = read_manifest(root.path());
+    let files = manifest["files"].as_array().expect("files array");
+    let entry = files
+        .iter()
+        .find(|entry| entry["path"] == "docker-compose.yml")
+        .expect("manifest must record the seeded compose");
+    assert_eq!(entry["existed_before"], false);
+    assert_eq!(entry["backup"], serde_json::Value::Null);
+}
+
+#[test]
+fn production_sync_seeding_skips_a_directory_at_a_hub_data_underlay_path() {
+    // DEST-3 negative: hub-data/events.json present as a directory in
+    // the run root is not seeded as a file; the regular proxy.json
+    // underlay still is, and the database never travels.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), seed_stack.path(), 0, true);
+    write_fixture_file(
+        &root.path().join("hub-data/events.json/nested.txt"),
+        "NESTED\n",
+    );
+    write_fixture_file(&root.path().join("hub-data/proxy.json"), "{\"hub\":true}\n");
+    write_fixture_file(
+        &root.path().join("hub-data/nervature.db"),
+        "FAKE-DB-BYTES\n",
+    );
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("media-stack-teste");
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    assert!(root.path().join("hub-data/events.json").is_dir());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    assert_eq!(
+        std::fs::read_to_string(stack.join("hub-data/proxy.json")).unwrap(),
+        "{\"hub\":true}\n",
+        "the regular proxy.json underlay must be seeded"
+    );
+    assert!(
+        !stack.join("hub-data/events.json").exists(),
+        "a directory at the underlay path must not be seeded as a file"
+    );
+    assert!(!stack.join("hub-data/nervature.db").exists());
+}
+
 /// Bind-type snapshot taken inside the fake transport at call time:
 /// `(kind, bytes)` per watched relative path. The byte content is the
 /// (B2) lock: a guarantee that only creates empty placeholders fails

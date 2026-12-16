@@ -1821,6 +1821,16 @@ pub const SYNC_REPO_COMPOSE: &str = "docker-compose.hub.yml";
 /// is not a full checkout still has a build context; a source without
 /// them keeps the current named rebuild failure.
 pub const SYNC_EXECUTOR_CONTEXT_FILES: [&str; 2] = ["executor/Dockerfile", "executor/runner.py"];
+/// File-bind sources the destination compose files mount from the stack
+/// root (`./proxy.json:/data/proxy.json:ro`,
+/// `./transmission/on-torrent-done.sh:/config/on-torrent-done.sh:ro`):
+/// a fresh destination has neither, so both are promoted on every sync
+/// when present as regular files in the run root.
+pub const SYNC_FILE_BIND_SOURCES: [&str; 2] = ["proxy.json", "transmission/on-torrent-done.sh"];
+/// Regular underlays inside the otherwise excluded `hub-data` tree
+/// (produced by the ephemeral run): the only `hub-data` files a fresh
+/// destination is seeded with.
+const SYNC_SEED_UNDERLAY_FILES: [&str; 2] = ["hub-data/events.json", "hub-data/proxy.json"];
 /// Image the production sync rebuilds from the destination executor dir.
 pub const HUB_EXECUTOR_IMAGE: &str = "hub-executor:local";
 /// Default deadline of the hub health wait after the restart.
@@ -2069,11 +2079,197 @@ fn collect_files_inner(
     Ok(())
 }
 
+fn push_unique_rel(rels: &mut Vec<PathBuf>, rel: PathBuf) {
+    if !rels.contains(&rel) {
+        rels.push(rel);
+    }
+}
+
+/// Regular `docker-compose*.yml` files present in the run root, in name
+/// order. A destination up consumes the whole `COMPOSE_FILE` list, so
+/// every root compose file travels on every sync; the hub override is
+/// already required above and deduped against it.
+fn root_compose_files(run_root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let entries = std::fs::read_dir(run_root)
+        .with_context(|| format!("listing sync source dir {}", run_root.display()))?;
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("reading sync source dir {}", run_root.display()))?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("docker-compose") && name.ends_with(".yml") && entry.path().is_file() {
+            files.push(PathBuf::from(name.into_owned()));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn rel_components(rel: &Path) -> Vec<String> {
+    rel.components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a directory in the seeded tree is pruned: the runtime trees
+/// at the run root (`.git`, the sync backup tree, tracker runtime and
+/// build output) and `node_modules`/`__pycache__` at any depth.
+/// `hub-data` is deliberately not pruned: its regular underlays are
+/// collected file by file.
+fn seed_dir_excluded(rel: &Path) -> bool {
+    let parts = rel_components(rel);
+    if parts
+        .iter()
+        .any(|part| matches!(part.as_str(), "node_modules" | "__pycache__"))
+    {
+        return true;
+    }
+    parts.len() == 1
+        && matches!(
+            parts.first().map(String::as_str),
+            Some(".git" | "backup" | "anime-data" | "target")
+        )
+}
+
+/// Whether a regular file in the seeded tree travels: runtime trees and
+/// `node_modules`/`__pycache__` never do; under `hub-data` only the
+/// regular underlays do.
+fn seed_file_included(rel: &Path) -> bool {
+    let parts = rel_components(rel);
+    if parts
+        .iter()
+        .any(|part| matches!(part.as_str(), "node_modules" | "__pycache__"))
+    {
+        return false;
+    }
+    match parts.first().map(String::as_str) {
+        Some(".git" | "backup" | "anime-data" | "target") => false,
+        Some("hub-data") => SYNC_SEED_UNDERLAY_FILES
+            .iter()
+            .any(|allowed| Path::new(*allowed) == rel),
+        _ => true,
+    }
+}
+
+/// Symlinks under an excluded tree (the `hub-data` underlay paths
+/// included: a symlink there is not the regular file seeding copies)
+/// are never followed or copied; any other symlink goes through the
+/// same escaping-target refusal as the selective promotes.
+fn seed_symlink_excluded(rel: &Path) -> bool {
+    let parts = rel_components(rel);
+    if parts
+        .iter()
+        .any(|part| matches!(part.as_str(), "node_modules" | "__pycache__"))
+    {
+        return true;
+    }
+    matches!(
+        parts.first().map(String::as_str),
+        Some(".git" | "backup" | "anime-data" | "target" | "hub-data")
+    )
+}
+
+/// Every file a fresh destination is seeded with: the run-root tree
+/// minus the runtime exclusions. Same source discipline as
+/// [`collect_files_under`] — an escaping symlink, a symlinked
+/// directory, or a symlink whose target resolves into an excluded
+/// tree is a named refusal before any write.
+fn collect_seed_files(run_root: &Path) -> Result<Vec<PathBuf>> {
+    let canonical_root = std::fs::canonicalize(run_root)
+        .with_context(|| format!("canonicalizing sync source {}", run_root.display()))?;
+    let mut out = Vec::new();
+    collect_seed_files_inner(run_root, run_root, &canonical_root, &mut out)?;
+    Ok(out)
+}
+
+fn collect_seed_files_inner(
+    root: &Path,
+    dir: &Path,
+    canonical_root: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("listing sync source dir {}", dir.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("reading sync source dir {}", dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .with_context(|| format!("relativizing sync source {}", path.display()))?
+            .to_path_buf();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspecting sync source {}", path.display()))?;
+        if file_type.is_symlink() {
+            if seed_symlink_excluded(&rel) {
+                continue;
+            }
+            let target = std::fs::canonicalize(&path)
+                .with_context(|| format!("resolving sync source symlink {}", path.display()))?;
+            if !target.starts_with(canonical_root) {
+                bail!(
+                    "sync source symlink {} escapes the source root {} (target {}); refusing to copy it",
+                    path.display(),
+                    root.display(),
+                    target.display()
+                );
+            }
+            // An alias at an included path must not smuggle excluded
+            // runtime bytes into the destination under another name:
+            // the resolved target itself must be seed-includable.
+            let resolved_rel = target
+                .strip_prefix(canonical_root)
+                .with_context(|| format!("relativizing sync source symlink {}", path.display()))?
+                .to_path_buf();
+            if !seed_file_included(&resolved_rel) {
+                bail!(
+                    "sync source symlink {} resolves to {} ({}), which is excluded from seeding; refusing to copy it",
+                    path.display(),
+                    resolved_rel.display(),
+                    target.display()
+                );
+            }
+            if target.is_dir() {
+                bail!(
+                    "sync source symlink {} points to a directory inside the source; refusing to recurse through it",
+                    path.display()
+                );
+            }
+            out.push(rel);
+        } else if file_type.is_dir() {
+            if seed_dir_excluded(&rel) {
+                continue;
+            }
+            collect_seed_files_inner(root, &path, canonical_root, out)?;
+        } else if file_type.is_file() {
+            if seed_file_included(&rel) {
+                out.push(rel);
+            }
+        } else {
+            bail!(
+                "sync source {} is neither a regular file, a directory nor a symlink; refusing to copy it",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Every relative path a production sync writes, computed (and validated)
 /// before the first write: repo scripts recursively, the hub compose
-/// override, the present executor build-context files, then the existing
-/// promoted artifacts in allowlist order.
-fn plan_production_sync(run_root: &Path) -> Result<Vec<PathBuf>> {
+/// override, every root compose file and the present file-bind sources,
+/// the present executor build-context files, then the existing promoted
+/// artifacts in allowlist order. A destination that did not exist
+/// before the sync additionally seeds the whole run tree (minus the
+/// runtime exclusions) — a selective promotion alone cannot bring a
+/// fresh stack up.
+fn plan_production_sync(run_root: &Path, destination_existed: bool) -> Result<Vec<PathBuf>> {
     let scripts = run_root.join(SYNC_REPO_SCRIPTS);
     if !scripts.is_dir() {
         bail!(
@@ -2095,6 +2291,13 @@ fn plan_production_sync(run_root: &Path) -> Result<Vec<PathBuf>> {
     // refusal before any read.
     canonical_source_inside(run_root, &compose)?;
     rels.push(PathBuf::from(SYNC_REPO_COMPOSE));
+    // Every other root compose file follows the same containment rule:
+    // the destination up consumes the whole `COMPOSE_FILE` list, so a
+    // missing or stale compose file breaks (or silently freezes) it.
+    for rel in root_compose_files(run_root)? {
+        canonical_source_inside(run_root, &run_root.join(&rel))?;
+        push_unique_rel(&mut rels, rel);
+    }
     // The executor build context follows the same source containment
     // rule as the compose override: present files only, and a symlink
     // escaping the run root is a named refusal before any write.
@@ -2105,9 +2308,27 @@ fn plan_production_sync(run_root: &Path) -> Result<Vec<PathBuf>> {
             rels.push(PathBuf::from(rel));
         }
     }
+    // The stack-root file-bind sources follow the same rule: a fresh or
+    // partial destination has neither, and an absent bind source makes
+    // the daemon create a directory where the file must be.
+    for rel in SYNC_FILE_BIND_SOURCES {
+        let source = run_root.join(rel);
+        if source.is_file() {
+            canonical_source_inside(run_root, &source)?;
+            push_unique_rel(&mut rels, PathBuf::from(rel));
+        }
+    }
     for rel in SYNC_PROMOTE_FILES {
         if run_root.join(rel).is_file() {
             rels.push(PathBuf::from(rel));
+        }
+    }
+    // Fresh destination: seed the run tree (minus runtime exclusions)
+    // through the same write/backup/rollback pipeline as every other
+    // rel; files already planned above keep their original position.
+    if !destination_existed {
+        for rel in collect_seed_files(run_root)? {
+            push_unique_rel(&mut rels, rel);
         }
     }
     Ok(rels)
@@ -3207,7 +3428,11 @@ fn sync_production(
     values: &BTreeMap<String, String>,
     parts: &mut Vec<String>,
 ) -> Result<()> {
-    let rels = plan_production_sync(&ctx.workspace.host_root)?;
+    // Absence is decided before `canonical_stack_dir` creates the
+    // declared destination (DEST-1): any existing entry (directory,
+    // regular file, symlink) keeps the selective plan.
+    let destination_existed = stack_dir.symlink_metadata().is_ok();
+    let rels = plan_production_sync(&ctx.workspace.host_root, destination_existed)?;
     let canonical_stack = canonical_stack_dir(stack_dir)?;
     let writes = apply_production_sync(ctx, stack_dir, &canonical_stack, &rels, parts)?;
     // The destination `.env` just promoted (already merged with the
