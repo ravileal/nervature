@@ -1444,3 +1444,11 @@ VD1. [done] Remover `--no-deps` do passo de pre-up da VPN no `provision_act`: o 
    - [done] Step 2: remocao minima do `--no-deps` desse passo em src/provision_engine.rs.
    - [done] Step 3: suites focadas verdes medidas (provision_engine 99/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, df registrado, cargo clean; commit explicito na branch, sem push/merge/deploy.
    - BAN-LIST: push/merge/deploy, media-stack, loop, retry ate passar, nome de fixture no engine.
+
+# Frente builder-env (branch `fix/builder-env-invocation`, worktree `.worktrees/nervature-builder-env`, base `99c3079`) — env gerado ate o container
+
+BE1. [in progress] Mapear a cadeia build_anideck_env -> .env do workspace -> sync/reescritas -> invocacao sibling do compose -> env do servico no render, com prova por elo; corrigir na seam existente generica para os declarados se a perda estiver no engine.
+   - [done] Step 1: sonda RED/GREEN nos fakes — PLAYER=0 declarado chega ao env dos pedidos de up/recreate do compose (nao so o de config); declarado vizinho generico tambem. Prova: teste-sonda verde no codigo atual (cadeia do engine integra); perda localizada no compose do clone `develop` do consumidor (literal pre-fix), desenho reportado ao manager antes de codar o passo de producao.
+   - [blocked] Step 2: correcao minima na seam honesta encontrada (invocacao le o .env gerado, ou reescrita preserva declarados), sem hook novo nem dominio novo — bloqueado no gate: cadeia completa reportada ao manager, decisao de desenho pendente.
+   - [pending] Step 3: suites focadas verdes medidas, grep de dominio zero no diff do src, cargo clean; commit explicito na branch, sem push/merge/deploy.
+   - BAN-LIST: push/merge/deploy, media-stack, mudar a derivacao do compose do consumidor.
