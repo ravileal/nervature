@@ -57,7 +57,7 @@ use crate::destinations::command::LiveSink;
 use crate::docker_adapter::{
     allocate_media_subnet, CidrV4, CommandRequest, ComposeRequest, ComposeTransport,
     NetworkSubnetSource, PortAllocator, PublishedPortSource, ServiceHealthProbe,
-    SiblingCommandRunner, StackInspector,
+    SiblingCommandRunner, StackInspector, SIBLING_IMAGE,
 };
 use crate::pipelines::redact_secrets;
 use crate::provision_spec::{
@@ -3613,6 +3613,31 @@ fn normalize_nginx_after_app_healthy(
     Ok(None)
 }
 
+/// PRE-1 sibling-image preflight: every compose call of the provision
+/// act runs inside a `docker:27-cli` sibling, so the daemon must already
+/// carry that image. An absent (or unconfirmable) image refuses here —
+/// named, with the pull next step — before any compose call, instead of
+/// surfacing as a bare 404 from sibling creation mid-act.
+fn preflight_sibling_image(ctx: &BuiltinCtx, parts: &mut Vec<String>) -> Result<()> {
+    match ctx.transport.image_present(SIBLING_IMAGE) {
+        Ok(true) => {
+            parts.push(format!(
+                "sibling image {SIBLING_IMAGE} present in daemon (preflight)"
+            ));
+            Ok(())
+        }
+        Ok(false) => bail!(
+            "preflight: sibling image {SIBLING_IMAGE} is missing from the Docker daemon; \
+             pull it first (`docker pull {SIBLING_IMAGE}`) — no compose call was made"
+        ),
+        Err(err) => bail!(
+            "preflight: cannot confirm sibling image {SIBLING_IMAGE} in the Docker daemon \
+             ({err}); pull it with `docker pull {SIBLING_IMAGE}` and retry — \
+             no compose call was made"
+        ),
+    }
+}
+
 /// Provision act: published-image resolution + pre-`up` artifacts (events
 /// render, bind sources, VPN config) → structured `.env` → compose config
 /// validation of the profile fileset → `up -d`. No app checkout happens:
@@ -3849,6 +3874,7 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
     let mut parts: Vec<String> = Vec::new();
     let mut plan: Option<AniDeckPlan> = None;
     let mut acted = false;
+    let mut sibling_preflighted = false;
     for (index, label) in sections.iter().enumerate() {
         emit(
             ctx,
@@ -3856,6 +3882,17 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
             format!("PROGRESS {}/{total} {label}", index + 1),
         );
         match label.as_str() {
+            "preflight" if action == BuiltinAction::ProvisionStack => {
+                match preflight_sibling_image(ctx, &mut parts) {
+                    Ok(()) => sibling_preflighted = true,
+                    Err(err) => {
+                        parts.push(err.to_string());
+                        let combined = parts.join("\n");
+                        persist_failure(ctx, action, label, &combined)?;
+                        return Err(anyhow!(redact_secrets(&err.to_string(), &ctx.redactions)));
+                    }
+                }
+            }
             "plan" if action == BuiltinAction::ProvisionStack && plan.is_none() => {
                 plan = Some(plan_anideck(ctx, whitelist_for(ctx))?);
             }
@@ -3873,6 +3910,21 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
                                 &plan_owned
                             }
                         };
+                        // Sections without a `preflight` label (caller-provided)
+                        // still get the sibling-image check here, at the
+                        // earliest point of the act, before any compose call.
+                        if !sibling_preflighted {
+                            if let Err(err) = preflight_sibling_image(ctx, &mut parts) {
+                                parts.push(err.to_string());
+                                let combined = parts.join("\n");
+                                persist_failure(ctx, action, label, &combined)?;
+                                return Err(anyhow!(redact_secrets(
+                                    &err.to_string(),
+                                    &ctx.redactions
+                                )));
+                            }
+                            sibling_preflighted = true;
+                        }
                         match provision_act(ctx, plan, &mut parts) {
                             Ok(terminal) => terminal,
                             Err(err) => {
@@ -3933,6 +3985,18 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         // Caller-provided sections without an `act` label still run the
         // transport hook once, under the last section's name.
         let section = sections.last().map(String::as_str).unwrap_or("act");
+        // The provision fallback still reaches compose through the
+        // sibling, so the PRE-1 check applies here too when neither the
+        // `preflight` label nor the act arm ran it.
+        if action == BuiltinAction::ProvisionStack && !sibling_preflighted {
+            if let Err(err) = preflight_sibling_image(ctx, &mut parts) {
+                parts.push(err.to_string());
+                let combined = parts.join("\n");
+                persist_failure(ctx, action, section, &combined)?;
+                return Err(anyhow!(redact_secrets(&err.to_string(), &ctx.redactions)));
+            }
+            sibling_preflighted = true;
+        }
         let vpn_enabled = resolve_vpn_enabled(ctx).unwrap_or(true);
         let req = ComposeRequest {
             workspace_host: ctx.workspace.host_root.clone(),
