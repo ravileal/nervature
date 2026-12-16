@@ -1420,3 +1420,11 @@ PRE-1. [pending] Preflight do provision act: falhar nomeado e ANTES de qualquer 
 TEL-1. [pending] Telemetria estruturada por container no act: registrar no detalhe da run a timeline por servico — `StartedAt`, instante do healthy por probe, IPs nas redes relevantes e recreates/restarts executados pelo act — consultavel pela API detalhe da run (mesma superficie que expoe steps/outputs).
    - Aceite: uma run de provisionamento produz a matriz equivalente a reconstruida via sampler ad-hoc no diagnostico do 502 (runs 44-47/50: vpn healthy, anideck ouvindo, IPs, recreate do nginx e janela do gate por container), sem script externo em `/var/tmp`.
    - Evidencia: a matriz que provou a corrida de endpoint foi montada por samplers descartaveis do executor (logs em `/var/tmp/pe2e-prov2-evidence/diag-sampler*.log`); o engine hoje nao expoe essa timeline estruturada.
+
+# Frente vpn-harden (branch `fix/vpn-warp-retry-on-dns-timeout`, worktree `.worktrees/nervature-vpn-harden`, base `971029da`) — espera nomeada pelo vpn healthy no act
+
+VH1. [done] No `provision_act`, com VPN ligada: sobe so o servico `vpn` (`up -d --no-deps vpn`), espera o healthy pela probe interna de servico com teto nomeado `VPN_HEALTH_TIMEOUT_SECS` (default 600s) e so entao o `up` completo; timeout vira erro nomeado persistido, sem ciclo de re-registro (o gluetun ja reinicia a VPN a cada healthcheck falho — re-registrar nao muda o mecanismo, provado nos logs accA2/accA2R).
+   - [done] Step 1: RED nos fakes existentes — healthy de primeira nao remedia; unhealthy transitorio cura na espera; persistente falha nomeada sem o up completo. Prova: 3 testes novos falharam pelo comportamento atual (sem pre-up do vpn; timeout caindo na espera do app).
+   - [done] Step 2: implementacao minima na seam interna do act (helper generico de espera existente), sem hook de manifesto.
+   - [done] Step 3: suites focadas verdes medidas (provision_engine 94/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, df registrado, cargo clean; commit explicito na branch, sem push/merge/deploy.
+   - BAN-LIST: push/merge/deploy, media-stack, loop infinito, prune de imagens etiquetadas ou hub-executor:*.
