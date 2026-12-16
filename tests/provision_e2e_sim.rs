@@ -817,7 +817,6 @@ fn simulated_full_flow_provision_sync_verify_teardown() {
             vec![
                 "up".to_string(),
                 "-d".to_string(),
-                "--no-deps".to_string(),
                 "vpn".to_string(),
             ],
             vec!["up".to_string(), "-d".to_string()],
@@ -915,7 +914,6 @@ fn simulated_up_failure_writes_summary_and_tears_down_once() {
             vec![
                 "up".to_string(),
                 "-d".to_string(),
-                "--no-deps".to_string(),
                 "vpn".to_string(),
             ],
             vec!["down".to_string(), "--remove-orphans".to_string()],
