@@ -5803,6 +5803,321 @@ fn production_sync_destination_subnet_listing_failure_writes_nothing() {
     assert!(!root.path().join(".provision-synced.json").exists());
 }
 
+const DEST_PORTS_EPHEMERAL_ENV: &str = "COMPOSE_PROJECT_NAME=media-stack-42\nNGINX_HTTP_PORT=18080\nNGINX_ALT_PORT=18081\nNAME_PREFIX=media-stack-42-\nSONARR_BASE=http://127.0.0.1:18081\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n";
+const DEST_PORTS_EPHEMERAL_HTTP: u16 = 18080;
+const DEST_PORTS_EPHEMERAL_ALT: u16 = 18081;
+
+fn destination_ports_ctx(
+    root: &Path,
+    stack: &Path,
+    seed_stack: &Path,
+    watch_stack: &Path,
+    published_ports: BTreeSet<u16>,
+) -> (
+    BuiltinCtx,
+    ProductionSyncHarness,
+    Arc<Mutex<Vec<RecordedCall>>>,
+) {
+    let (mut ctx, harness) = production_sync_ctx(root, seed_stack, 0, true);
+    write_fixture_file(&root.join(".env"), DEST_PORTS_EPHEMERAL_ENV);
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    ctx.published_ports = published_ports;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: watch_stack.to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("nginx/nginx.conf"),
+            PathBuf::from("docker-compose.hub.yml"),
+        ],
+    });
+    (ctx, harness, calls)
+}
+
+fn dest_ports_promoted(stack: &Path) -> (u16, u16) {
+    let promoted = read_run_env(&stack.join(".env")).unwrap();
+    (
+        promoted["NGINX_HTTP_PORT"].parse().unwrap(),
+        promoted["NGINX_ALT_PORT"].parse().unwrap(),
+    )
+}
+
+#[test]
+fn production_sync_allocates_destination_ports_for_fresh_destination() {
+    // DEST-5 (a): absent destination — today the promoted .env carries
+    // the ephemeral ports (18080/18081), still published by the live
+    // validation stack at the destination up (run 70 bind collision).
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("nested").join("media-stack-teste");
+    let (ctx, harness, calls) = destination_ports_ctx(
+        root.path(),
+        &stack,
+        seed_stack.path(),
+        &stack,
+        BTreeSet::from([DEST_PORTS_EPHEMERAL_HTTP, DEST_PORTS_EPHEMERAL_ALT]),
+    );
+    // ANTES: destination absent, generated artifacts carry the ephemeral
+    // ports published by the live validation stack, no up yet.
+    assert!(!stack.exists());
+    assert!(calls.lock().unwrap().is_empty());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DEPOIS (ports): allocated destination ports, distinct from the
+    // ephemeral published ones and from each other; the loopback
+    // SONARR_BASE follows the allocated ALT.
+    let (http_port, alt_port) = dest_ports_promoted(&stack);
+    assert_ne!(http_port, DEST_PORTS_EPHEMERAL_HTTP);
+    assert_ne!(alt_port, DEST_PORTS_EPHEMERAL_ALT);
+    assert_ne!(http_port, alt_port);
+    let promoted = read_run_env(&stack.join(".env")).unwrap();
+    assert_eq!(
+        promoted["SONARR_BASE"],
+        format!("http://127.0.0.1:{alt_port}")
+    );
+
+    // DURANTE: at the single up, the destination .env already carries
+    // the allocated ports/base — never the ephemeral ones.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+        let env_bytes = calls[0].binds[&PathBuf::from(".env")]
+            .1
+            .as_deref()
+            .expect("promoted .env at the up");
+        let env_text = String::from_utf8(env_bytes.to_vec()).unwrap();
+        assert!(
+            env_text.contains(&format!("NGINX_HTTP_PORT={http_port}")),
+            "allocated http port must be in the values at the up: {env_text}"
+        );
+        assert!(
+            env_text.contains(&format!("NGINX_ALT_PORT={alt_port}")),
+            "allocated alt port must be in the values at the up: {env_text}"
+        );
+        assert!(
+            env_text.contains(&format!("SONARR_BASE=http://127.0.0.1:{alt_port}")),
+            "loopback SONARR_BASE must carry the allocated alt at the up: {env_text}"
+        );
+        assert!(
+            !env_text.contains(&format!("NGINX_HTTP_PORT={DEST_PORTS_EPHEMERAL_HTTP}")),
+            "ephemeral http port must not reach the up: {env_text}"
+        );
+        assert!(
+            !env_text.contains(&format!("NGINX_ALT_PORT={DEST_PORTS_EPHEMERAL_ALT}")),
+            "ephemeral alt port must not reach the up: {env_text}"
+        );
+        assert!(
+            !env_text.contains(&format!("127.0.0.1:{DEST_PORTS_EPHEMERAL_ALT}")),
+            "ephemeral SONARR_BASE port must not reach the up: {env_text}"
+        );
+    }
+    assert_eq!(harness.build_calls.lock().unwrap().len(), 1);
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_destination_ports_reseed_when_dest_env_absent() {
+    // DEST-5 (b): partial destination left by a rolled-back attempt —
+    // the directory exists but has no .env, so today the selective plan
+    // runs and never re-seeds nginx/nginx.conf (the underlay of the
+    // nested nginx mount), and the up dies at the mountpoint (run 70).
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness, calls) = destination_ports_ctx(
+        root.path(),
+        stack.path(),
+        stack.path(),
+        stack.path(),
+        BTreeSet::from([DEST_PORTS_EPHEMERAL_HTTP, DEST_PORTS_EPHEMERAL_ALT]),
+    );
+    std::fs::remove_file(stack.path().join(".env")).unwrap();
+    // ANTES: the destination directory exists (partial) with no .env
+    // and no nginx/nginx.conf; the run root carries the conf to seed.
+    assert!(stack.path().is_dir());
+    assert!(!stack.path().join(".env").exists());
+    assert!(!stack.path().join("nginx/nginx.conf").exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the single up, nginx/nginx.conf and the compose file
+    // are already regular seeded files in the destination.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        for rel in ["nginx/nginx.conf", "docker-compose.hub.yml"] {
+            let (kind, bytes) = &calls[0].binds[&PathBuf::from(rel)];
+            assert_eq!(kind, "file", "{rel} must be a regular file at the up");
+            let source = std::fs::read(root.path().join(rel)).unwrap();
+            assert_eq!(
+                bytes.as_deref(),
+                Some(source.as_slice()),
+                "{rel} must be byte-equal at the up"
+            );
+        }
+    }
+
+    // DEPOIS: seeded conf/compose byte-equal, allocated ports stamped
+    // (no .env at the start), and the partial destination's own
+    // keep.txt untouched by the seed.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("nginx/nginx.conf")).unwrap(),
+        std::fs::read_to_string(root.path().join("nginx/nginx.conf")).unwrap()
+    );
+    let (http_port, alt_port) = dest_ports_promoted(stack.path());
+    assert_ne!(http_port, DEST_PORTS_EPHEMERAL_HTTP);
+    assert_ne!(alt_port, DEST_PORTS_EPHEMERAL_ALT);
+    assert_ne!(http_port, alt_port);
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+    assert_eq!(harness.build_calls.lock().unwrap().len(), 1);
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_preserves_complete_destination_ports_without_allocating() {
+    // DEST-5 (c) compat pin: a destination whose .env carries its own
+    // NGINX_HTTP_PORT/NGINX_ALT_PORT keeps them (and its SONARR_BASE)
+    // byte-identical, with no allocation against the published view —
+    // the ctx publishes the ephemeral ports, so any allocation would
+    // move the generated values, never the preserved ones.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness, calls) = destination_ports_ctx(
+        root.path(),
+        stack.path(),
+        stack.path(),
+        stack.path(),
+        BTreeSet::from([DEST_PORTS_EPHEMERAL_HTTP, DEST_PORTS_EPHEMERAL_ALT]),
+    );
+    let dest_env = "COMPOSE_PROJECT_NAME=anime2\nNGINX_HTTP_PORT=80\nNGINX_ALT_PORT=32560\nNAME_PREFIX=anime2-\nSONARR_BASE=http://anime.example:32560\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n";
+    write_fixture_file(&stack.path().join(".env"), dest_env);
+    // ANTES: destination .env carries its own ports/base byte for byte
+    // and no nginx/nginx.conf (a complete checkout would carry one;
+    // its absence proves the selective plan below does not seed).
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        dest_env
+    );
+    assert!(!stack.path().join("nginx/nginx.conf").exists());
+    assert!(calls.lock().unwrap().is_empty());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the up, the preserved ports/base are already in the
+    // promoted values — never the ephemeral ones.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        let env_bytes = calls[0].binds[&PathBuf::from(".env")]
+            .1
+            .as_deref()
+            .expect("promoted .env at the up");
+        let env_text = String::from_utf8(env_bytes.to_vec()).unwrap();
+        assert!(
+            env_text.contains("NGINX_HTTP_PORT=80"),
+            "preserved http port must be in the values at the up: {env_text}"
+        );
+        assert!(
+            env_text.contains("NGINX_ALT_PORT=32560"),
+            "preserved alt port must be in the values at the up: {env_text}"
+        );
+        assert!(
+            env_text.contains("SONARR_BASE=http://anime.example:32560"),
+            "preserved SONARR_BASE must be in the values at the up: {env_text}"
+        );
+        assert!(
+            !env_text.contains(&format!("NGINX_HTTP_PORT={DEST_PORTS_EPHEMERAL_HTTP}")),
+            "ephemeral http port must not reach the up: {env_text}"
+        );
+        assert!(
+            !env_text.contains(&format!("NGINX_ALT_PORT={DEST_PORTS_EPHEMERAL_ALT}")),
+            "ephemeral alt port must not reach the up: {env_text}"
+        );
+        assert!(
+            !env_text.contains("127.0.0.1"),
+            "no loopback base may replace the preserved one: {env_text}"
+        );
+    }
+
+    // DEPOIS: preserved values unchanged; with a .env present at the
+    // start the selective plan still does not seed nginx/nginx.conf.
+    let promoted = read_run_env(&stack.path().join(".env")).unwrap();
+    assert_eq!(promoted["NGINX_HTTP_PORT"], "80");
+    assert_eq!(promoted["NGINX_ALT_PORT"], "32560");
+    assert_eq!(promoted["SONARR_BASE"], "http://anime.example:32560");
+    assert!(!stack.path().join("nginx/nginx.conf").exists());
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        *harness.health_calls.lock().unwrap(),
+        ["anime2-hub".to_string()]
+    );
+}
+
+#[test]
+fn production_sync_destination_ports_exhaustion_writes_nothing() {
+    // DEST-5 negative: the destination needs new ports but the
+    // published view leaves none at/above the preference — named
+    // fail-closed exhaustion before any write, build or up.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let saturated: BTreeSet<u16> = (DEST_PORTS_EPHEMERAL_HTTP..=65534).collect();
+    let (ctx, harness, calls) = destination_ports_ctx(
+        root.path(),
+        stack.path(),
+        stack.path(),
+        stack.path(),
+        saturated,
+    );
+    let dest_env = "COMPOSE_PROJECT_NAME=anime2\nNAME_PREFIX=anime2-\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n";
+    write_fixture_file(&stack.path().join(".env"), dest_env);
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("destination") && err.contains("NGINX_HTTP_PORT"),
+        "error must name the destination port allocation: {err}"
+    );
+    assert!(
+        err.contains("failing closed"),
+        "error must say fail-closed: {err}"
+    );
+    // Zero destination writes: previous bytes intact, nothing promoted
+    // beyond the seeded destination fixtures, no backup tree, no
+    // build/up calls, no sync marker.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        dest_env
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("transmission/config/settings.json")).unwrap(),
+        "OLD-SETTINGS\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(!root.path().join("backup").exists());
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.health_calls.lock().unwrap().is_empty());
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
 struct RecordingTransport {
     calls: Arc<Mutex<Vec<RecordedCall>>>,
     stack_dir: PathBuf,
