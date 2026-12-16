@@ -3788,6 +3788,49 @@ impl SiblingCommandRunner for FakeSiblingRunner {
     }
 }
 
+/// Sibling runner modelling the real `docker build` over the executor
+/// context: it snapshots the context files at call time and fails the
+/// build when the Dockerfile (or its sole `COPY` source) is absent.
+struct ExecutorContextBuildRunner {
+    calls: Arc<Mutex<Vec<CommandRequest>>>,
+    snapshots: Arc<Mutex<Vec<BTreeMap<PathBuf, (String, Option<Vec<u8>>)>>>>,
+}
+
+impl SiblingCommandRunner for ExecutorContextBuildRunner {
+    fn run(&self, request: &CommandRequest) -> anyhow::Result<ComposeOutput> {
+        self.calls.lock().unwrap().push(request.clone());
+        let context = PathBuf::from(
+            request
+                .argv
+                .last()
+                .expect("docker build argv must carry the executor context dir")
+                .as_str(),
+        );
+        let mut snapshot = BTreeMap::new();
+        for name in ["Dockerfile", "runner.py"] {
+            snapshot.insert(PathBuf::from(name), bind_snapshot(&context.join(name)));
+        }
+        let missing = snapshot
+            .iter()
+            .find(|(_, (kind, _))| kind.as_str() != "file")
+            .map(|(name, _)| name.display().to_string());
+        self.snapshots.lock().unwrap().push(snapshot);
+        let (exit_code, stdout) = match missing {
+            Some(name) if name == "Dockerfile" => (
+                1,
+                "failed to read dockerfile: open Dockerfile: no such file or directory".to_string(),
+            ),
+            Some(name) => (1, format!("failed to solve: context file {name} not found")),
+            None => (0, "built".to_string()),
+        };
+        Ok(ComposeOutput {
+            exit_code,
+            stdout,
+            stderr: String::new(),
+        })
+    }
+}
+
 struct FixedHealthProbe {
     calls: Arc<Mutex<Vec<String>>>,
     healthy: bool,
@@ -4463,6 +4506,271 @@ fn production_sync_refuses_a_regular_file_as_the_destination_without_up() {
     assert!(harness.build_calls.lock().unwrap().is_empty());
     assert!(harness.requests.lock().unwrap().is_empty());
     assert!(!root.path().join("backup").exists());
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn production_sync_promotes_executor_context_to_an_absent_destination() {
+    // DEST-2: a destination that is not a full checkout has no executor
+    // build context unless the sync promotes Dockerfile + runner.py
+    // (the sole COPY source) before the hub-executor rebuild.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), seed_stack.path(), 0, true);
+    let dockerfile = "FROM python:3.12-slim\nCOPY runner.py /runner.py\n";
+    let runner_py = "# executor runner (new)\n";
+    write_fixture_file(&root.path().join("executor/Dockerfile"), dockerfile);
+    write_fixture_file(&root.path().join("executor/runner.py"), runner_py);
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("nested").join("media-stack-teste");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    ctx.sibling_runner = Some(Arc::new(ExecutorContextBuildRunner {
+        calls: Arc::clone(&calls),
+        snapshots: Arc::clone(&snapshots),
+    }));
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    // ANTES: destination absent, no build context anywhere in it.
+    assert!(!stack.exists());
+    assert!(!stack.join("executor/Dockerfile").exists());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: the build call saw a regular Dockerfile and a byte-equal
+    // runner.py in the destination context, with the historical argv.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "exactly the hub-executor rebuild");
+        assert_eq!(
+            calls[0].argv,
+            [
+                "build".to_string(),
+                "-t".to_string(),
+                "hub-executor:local".to_string(),
+                stack.join("executor").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+    {
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 1, "exactly one build context snapshot");
+        let (kind, bytes) = &snapshots[0][&PathBuf::from("Dockerfile")];
+        assert_eq!(
+            kind, "file",
+            "build context must carry a regular Dockerfile"
+        );
+        assert_eq!(bytes.as_deref(), Some(dockerfile.as_bytes()));
+        let (kind, bytes) = &snapshots[0][&PathBuf::from("runner.py")];
+        assert_eq!(kind, "file");
+        assert_eq!(bytes.as_deref(), Some(runner_py.as_bytes()));
+    }
+
+    // DEPOIS: both files promoted byte-equal, scripts still promoted, the
+    // destination up ran once at the canonical destination, marker present.
+    assert_eq!(
+        std::fs::read_to_string(stack.join("executor/Dockerfile")).unwrap(),
+        dockerfile
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.join("executor/runner.py")).unwrap(),
+        runner_py
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.join("executor/scripts/run.sh")).unwrap(),
+        "new run\n"
+    );
+    let manifest = read_manifest(root.path());
+    let files = manifest["files"].as_array().expect("files array");
+    for rel in ["executor/Dockerfile", "executor/runner.py"] {
+        let entry = files
+            .iter()
+            .find(|entry| entry["path"] == rel)
+            .unwrap_or_else(|| panic!("manifest missing {rel}"));
+        assert_eq!(
+            entry["existed_before"], false,
+            "{rel} starts absent at a new destination"
+        );
+        assert_eq!(entry["backup"], serde_json::Value::Null);
+    }
+    {
+        let requests = harness.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "only the destination up compose call");
+        assert_eq!(requests[0].args, ["up", "-d", "--force-recreate"]);
+        assert_eq!(
+            requests[0].workspace_host.canonicalize().unwrap(),
+            stack.canonicalize().unwrap(),
+            "up must run at the canonical destination"
+        );
+    }
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_promotes_executor_context_updates_an_existing_destination() {
+    // DEST-2 update path: an existing checkout destination receives the
+    // new Dockerfile/runner.py like every promoted file, with the OLD
+    // bytes in the backup tree.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let dockerfile_new = "FROM python:3.12-slim\nCOPY runner.py /runner.py\n# new\n";
+    let runner_new = "# executor runner (new)\n";
+    let dockerfile_old = "FROM python:3.11-slim\n# old\n";
+    let runner_old = "# executor runner (old)\n";
+    write_fixture_file(&root.path().join("executor/Dockerfile"), dockerfile_new);
+    write_fixture_file(&root.path().join("executor/runner.py"), runner_new);
+    write_fixture_file(&stack.path().join("executor/Dockerfile"), dockerfile_old);
+    write_fixture_file(&stack.path().join("executor/runner.py"), runner_old);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    ctx.sibling_runner = Some(Arc::new(ExecutorContextBuildRunner {
+        calls: Arc::clone(&calls),
+        snapshots: Arc::clone(&snapshots),
+    }));
+
+    // ANTES: the destination checkout carries the OLD context files.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("executor/Dockerfile")).unwrap(),
+        dockerfile_old
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("executor/runner.py")).unwrap(),
+        runner_old
+    );
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: the build call saw the NEW bytes in the destination
+    // context, under the historical rebuild argv.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "exactly the hub-executor rebuild");
+        assert_eq!(
+            calls[0].argv,
+            [
+                "build".to_string(),
+                "-t".to_string(),
+                "hub-executor:local".to_string(),
+                stack.path().join("executor").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+    {
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 1, "exactly one build context snapshot");
+        let (kind, bytes) = &snapshots[0][&PathBuf::from("Dockerfile")];
+        assert_eq!(kind, "file");
+        assert_eq!(bytes.as_deref(), Some(dockerfile_new.as_bytes()));
+        let (kind, bytes) = &snapshots[0][&PathBuf::from("runner.py")];
+        assert_eq!(kind, "file");
+        assert_eq!(bytes.as_deref(), Some(runner_new.as_bytes()));
+    }
+
+    // DEPOIS: destination carries the NEW bytes; the backup tree and the
+    // manifest keep the OLD ones (existed_before), and scripts/compose
+    // promotion is unchanged.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("executor/Dockerfile")).unwrap(),
+        dockerfile_new
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("executor/runner.py")).unwrap(),
+        runner_new
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("executor/scripts/run.sh")).unwrap(),
+        "new run\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("docker-compose.hub.yml")).unwrap(),
+        "new hub compose\n"
+    );
+    let manifest = read_manifest(root.path());
+    let backup_dir = PathBuf::from(manifest["backup_dir"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join("executor/Dockerfile")).unwrap(),
+        dockerfile_old
+    );
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join("executor/runner.py")).unwrap(),
+        runner_old
+    );
+    let files = manifest["files"].as_array().expect("files array");
+    for rel in ["executor/Dockerfile", "executor/runner.py"] {
+        let entry = files
+            .iter()
+            .find(|entry| entry["path"] == rel)
+            .unwrap_or_else(|| panic!("manifest missing {rel}"));
+        assert_eq!(
+            entry["existed_before"], true,
+            "{rel} existed at the checkout destination before the sync"
+        );
+    }
+    assert_eq!(harness.requests.lock().unwrap().len(), 1);
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_without_executor_context_keeps_the_named_rebuild_failure() {
+    // DEST-2 compat pin: a run root without executor/Dockerfile +
+    // runner.py gets no new plan refusal — the promotion proceeds and
+    // the rebuild fails by name, then rollback restores everything.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    ctx.sibling_runner = Some(Arc::new(ExecutorContextBuildRunner {
+        calls: Arc::clone(&calls),
+        snapshots: Arc::clone(&snapshots),
+    }));
+
+    // ANTES: the seed carries no build context in the run root.
+    assert!(!root.path().join("executor/Dockerfile").exists());
+    assert!(!root.path().join("executor/runner.py").exists());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("hub-executor:local") && err.contains("exited 1"),
+        "error must name the failed rebuild: {err}"
+    );
+    assert!(
+        err.contains("failed to read dockerfile"),
+        "the rebuild failure must stay named: {err}"
+    );
+    assert!(
+        err.contains("rollback restored"),
+        "error must report the rollback outcome: {err}"
+    );
+    assert!(
+        !err.contains("production sync requires"),
+        "no new plan refusal may appear: {err}"
+    );
+
+    // DURANTE: the build ran once and saw the absent context.
+    {
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 1, "exactly one build context snapshot");
+        assert_eq!(snapshots[0][&PathBuf::from("Dockerfile")].0, "absent");
+        assert_eq!(snapshots[0][&PathBuf::from("runner.py")].0, "absent");
+    }
+
+    // DEPOIS: rollback removed the promoted scripts, the replaced files
+    // are back to their pre-sync bytes, and no up/marker/Dockerfile landed.
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(!stack.path().join("executor/Dockerfile").exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(harness.requests.lock().unwrap().is_empty());
     assert!(!root.path().join(".provision-synced.json").exists());
 }
 
