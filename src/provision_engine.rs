@@ -2266,10 +2266,13 @@ fn collect_seed_files_inner(
 /// override, every root compose file and the present file-bind sources,
 /// the present executor build-context files, then the existing promoted
 /// artifacts in allowlist order. A destination that did not exist
-/// before the sync additionally seeds the whole run tree (minus the
-/// runtime exclusions) — a selective promotion alone cannot bring a
-/// fresh stack up.
-fn plan_production_sync(run_root: &Path, destination_existed: bool) -> Result<Vec<PathBuf>> {
+/// before the sync — or that exists without a `.env` (the partial
+/// directory a rolled-back first attempt leaves behind) — additionally
+/// seeds the whole run tree (minus the runtime exclusions): a
+/// selective promotion alone cannot bring a fresh stack up, and it
+/// never re-seeds files like `nginx/nginx.conf` that the nested
+/// compose mounts need.
+fn plan_production_sync(run_root: &Path, seed_destination: bool) -> Result<Vec<PathBuf>> {
     let scripts = run_root.join(SYNC_REPO_SCRIPTS);
     if !scripts.is_dir() {
         bail!(
@@ -2323,10 +2326,11 @@ fn plan_production_sync(run_root: &Path, destination_existed: bool) -> Result<Ve
             rels.push(PathBuf::from(rel));
         }
     }
-    // Fresh destination: seed the run tree (minus runtime exclusions)
-    // through the same write/backup/rollback pipeline as every other
-    // rel; files already planned above keep their original position.
-    if !destination_existed {
+    // Fresh (or .env-less partial) destination: seed the run tree
+    // (minus runtime exclusions) through the same write/backup/
+    // rollback pipeline as every other rel; files already planned
+    // above keep their original position.
+    if seed_destination {
         for rel in collect_seed_files(run_root)? {
             push_unique_rel(&mut rels, rel);
         }
@@ -2862,6 +2866,136 @@ fn stamp_destination_settings(
         .into_bytes())
 }
 
+/// Destination ports decision for one production sync (DEST-5): the
+/// ingress ports newly allocated for the destination in this sync,
+/// stamped into the promoted `.env` in place of the ephemeral
+/// generated ones. Both `None` when the destination already carries
+/// its own ports (preservation stays byte-identical, no allocation).
+#[derive(Debug, Clone, Default)]
+struct DestinationPorts {
+    http_port: Option<u16>,
+    alt_port: Option<u16>,
+    /// Generated (`ephemeral`) alt port the allocated one replaces;
+    /// set only when an alt port was allocated, so the loopback
+    /// `SONARR_BASE` rewrite can recognise the generated base.
+    ephemeral_alt_port: Option<u16>,
+}
+
+/// Compute the destination ports once, before any sync write: a
+/// destination `.env` carrying both `NGINX_HTTP_PORT` and
+/// `NGINX_ALT_PORT` keeps them untouched (no allocation against the
+/// published view); a destination missing either key gets the missing
+/// ports freshly allocated with the existing [`PortAllocator`]
+/// seeded from the daemon-published ports the seam already applied
+/// to the context (the live validation stack's ports included),
+/// using the generated values as preferences. Exhaustion is a named
+/// fail-closed error before any write, mirroring
+/// [`resolve_destination_subnet`].
+fn resolve_destination_ports(
+    ctx: &BuiltinCtx,
+    stack_dir: &Path,
+    values: &BTreeMap<String, String>,
+) -> Result<DestinationPorts> {
+    let none = DestinationPorts {
+        http_port: None,
+        alt_port: None,
+        ephemeral_alt_port: None,
+    };
+    let dest_env = stack_dir.join(".env");
+    let dest = if dest_env.symlink_metadata().is_ok() {
+        let text = std::fs::read_to_string(&dest_env)
+            .with_context(|| format!("reading destination .env {}", dest_env.display()))?;
+        parse_env_text(&text)
+    } else {
+        BTreeMap::new()
+    };
+    let dest_value = |key: &str| {
+        dest.get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    let dest_http = dest_value("NGINX_HTTP_PORT");
+    let dest_alt = dest_value("NGINX_ALT_PORT");
+    if dest_http.is_some() && dest_alt.is_some() {
+        return Ok(none);
+    }
+    let generated_port = |key: &str| -> Result<u16> {
+        let raw = values
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                anyhow!("generated .env is missing {key}; refusing to allocate destination ports")
+            })?;
+        raw.parse::<u16>().map_err(|_| {
+            anyhow!(
+                "generated .env {key}={raw:?} is not a port number; refusing to allocate destination ports"
+            )
+        })
+    };
+    let mut allocator = PortAllocator::with_taken(ctx.published_ports.clone());
+    // A preserved destination port must never be handed out again as
+    // the other ingress port of this same destination.
+    for raw in [dest_http, dest_alt].into_iter().flatten() {
+        if let Ok(port) = raw.parse::<u16>() {
+            allocator.taken.insert(port);
+        }
+    }
+    let mut decision = none;
+    if dest_http.is_none() {
+        let preference = generated_port("NGINX_HTTP_PORT")?;
+        decision.http_port = Some(allocator.allocate(preference).map_err(|err| {
+            anyhow!(
+                "allocating destination NGINX_HTTP_PORT failed (failing closed, refusing to allocate destination ports without a free port): {err}"
+            )
+        })?);
+    }
+    if dest_alt.is_none() {
+        let preference = generated_port("NGINX_ALT_PORT")?;
+        decision.alt_port = Some(allocator.allocate(preference).map_err(|err| {
+            anyhow!(
+                "allocating destination NGINX_ALT_PORT failed (failing closed, refusing to allocate destination ports without a free port): {err}"
+            )
+        })?);
+        decision.ephemeral_alt_port = Some(preference);
+    }
+    Ok(decision)
+}
+
+/// Rewrite the port of a generated loopback `SONARR_BASE` to the
+/// destination alt port allocated in this sync, keeping the promoted
+/// `.env` self-consistent. Only the generated shape qualifies: a
+/// loopback authority whose port is the ephemeral alt port being
+/// replaced. Anything else (LAN host, foreign port, no port) passes
+/// through untouched as `None`.
+fn rewrite_loopback_sonarr_base(
+    value: &str,
+    ephemeral_alt_port: Option<u16>,
+    allocated_alt_port: u16,
+) -> Option<String> {
+    let ephemeral_alt_port = ephemeral_alt_port?;
+    let trimmed = value.trim();
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https", rest)
+    } else {
+        return None;
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, tail)) => (authority, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    let (host, raw_port) = authority.rsplit_once(':')?;
+    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        return None;
+    }
+    if raw_port.parse::<u16>().ok() != Some(ephemeral_alt_port) {
+        return None;
+    }
+    Some(format!("{scheme}://{host}:{allocated_alt_port}{path}"))
+}
+
 /// Merge the generated `.env` with the destination stack's current one
 /// before promotion: destination ports, project identity (and its
 /// derived prefix/network/base/subnet) and existing secrets the
@@ -2878,6 +3012,7 @@ fn merge_destination_env(
     stack_dir: &Path,
     environment_project: Option<&str>,
     destination_subnet: &DestinationSubnet,
+    destination_ports: &DestinationPorts,
 ) -> Result<String> {
     let dest = destination.map(parse_env_text).unwrap_or_default();
     let dest_value = |key: &str| dest.get(key).filter(|value| !value.trim().is_empty());
@@ -2936,7 +3071,25 @@ fn merge_destination_env(
         // DEST-4 stamp: only when a destination subnet was newly
         // allocated in this sync, it replaces the ephemeral generated
         // subnet and its derived whitelist prefix.
+        // DEST-5 stamp: only for ports the destination lacks (a
+        // preserved destination port always wins below), the newly
+        // allocated destination port replaces the ephemeral generated
+        // one; when the alt port was allocated, a generated loopback
+        // SONARR_BASE follows it — never over a SONARR_BASE the
+        // destination itself carries.
         let stamped = match key {
+            "NGINX_HTTP_PORT" => destination_ports.http_port.map(|port| port.to_string()),
+            "NGINX_ALT_PORT" => destination_ports.alt_port.map(|port| port.to_string()),
+            "SONARR_BASE" => destination_ports.alt_port.and_then(|allocated_alt| {
+                if dest_value("SONARR_BASE").is_some() {
+                    return None;
+                }
+                rewrite_loopback_sonarr_base(
+                    gen_value,
+                    destination_ports.ephemeral_alt_port,
+                    allocated_alt,
+                )
+            }),
             "MEDIA_NET_SUBNET" => destination_subnet
                 .allocated
                 .as_ref()
@@ -3013,6 +3166,7 @@ fn write_sync_file(
     snapshot: &DriftSnapshot,
     environment_project: Option<&str>,
     destination_subnet: &DestinationSubnet,
+    destination_ports: &DestinationPorts,
     before_rename: Option<&dyn Fn(&Path)>,
     writes: &mut Vec<SyncWrite>,
 ) -> Result<()> {
@@ -3069,6 +3223,7 @@ fn write_sync_file(
             stack_dir,
             environment_project,
             destination_subnet,
+            destination_ports,
         )?
         .into_bytes()
     } else if rel == Path::new("transmission/config/settings.json") {
@@ -3169,6 +3324,7 @@ fn apply_production_sync(
     canonical_stack: &Path,
     rels: &[PathBuf],
     destination_subnet: &DestinationSubnet,
+    destination_ports: &DestinationPorts,
     parts: &mut Vec<String>,
 ) -> Result<Vec<SyncWrite>> {
     let run_root = &ctx.workspace.host_root;
@@ -3194,6 +3350,7 @@ fn apply_production_sync(
             &snapshot,
             env_value(ctx, &["ENVIRONMENT_PROJECT_NAME"]),
             destination_subnet,
+            destination_ports,
             ctx.before_rename
                 .as_deref()
                 .map(|hook| hook as &dyn Fn(&Path)),
@@ -3568,16 +3725,31 @@ fn sync_production(
 ) -> Result<()> {
     // Absence is decided before `canonical_stack_dir` creates the
     // declared destination (DEST-1): any existing entry (directory,
-    // regular file, symlink) keeps the selective plan.
+    // regular file, symlink) keeps the selective plan — unless it has
+    // no `.env` yet (DEST-5: the partial directory a rolled-back
+    // first attempt leaves behind), which seeds like a fresh
+    // destination so missing underlays are re-created.
     let destination_existed = stack_dir.symlink_metadata().is_ok();
+    let seed_destination = !destination_existed || !stack_dir.join(".env").is_file();
     // DEST-4: the destination subnet is decided once, before the plan
     // or any write (a listing failure refuses here, still unwritten).
     let dest_subnet =
         resolve_destination_subnet(ctx, stack_dir, values, &destination_subnet_source(ctx))?;
-    let rels = plan_production_sync(&ctx.workspace.host_root, destination_existed)?;
+    // DEST-5: the destination ports are decided once, alongside the
+    // subnet, still before the plan or any write (exhaustion refuses
+    // here, still unwritten).
+    let dest_ports = resolve_destination_ports(ctx, stack_dir, values)?;
+    let rels = plan_production_sync(&ctx.workspace.host_root, seed_destination)?;
     let canonical_stack = canonical_stack_dir(stack_dir)?;
-    let writes =
-        apply_production_sync(ctx, stack_dir, &canonical_stack, &rels, &dest_subnet, parts)?;
+    let writes = apply_production_sync(
+        ctx,
+        stack_dir,
+        &canonical_stack,
+        &rels,
+        &dest_subnet,
+        &dest_ports,
+        parts,
+    )?;
     // The destination `.env` just promoted (already merged with the
     // destination identity) is authoritative for the up project and the
     // hub health candidates — never the ephemeral generated values.
