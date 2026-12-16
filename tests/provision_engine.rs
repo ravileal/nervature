@@ -4014,6 +4014,85 @@ fn production_sync_merges_the_destination_env_and_ups_the_destination_stack() {
 }
 
 #[test]
+fn production_sync_replaces_empty_destination_directories_with_promoted_files() {
+    // Fix (A) RED: a destination path the daemon created as an empty
+    // directory (missing file bind source on a previous `up`) must not
+    // refuse the promotion — only a proven-empty directory is removed,
+    // generically for every promoted file (events.json here plus the
+    // nginx conf, the run5 second failure).
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    for rel in ["events.json", "nginx/nginx.generated.conf"] {
+        let path = stack.path().join(rel);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        // ANTES: empty directory where a regular file belongs.
+        assert!(path.is_dir(), "{rel} precondition must be a directory");
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+    }
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DEPOIS: promoted regular files in place of the empty directories.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("events.json")).unwrap(),
+        "NEW-EVENTS\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("nginx/nginx.generated.conf")).unwrap(),
+        "NEW-NGINX\n"
+    );
+    // Treated as absent before the sync: no backup, no pre-sync hash.
+    let manifest = read_manifest(root.path());
+    let files = manifest["files"].as_array().expect("files array");
+    for rel in ["events.json", "nginx/nginx.generated.conf"] {
+        let entry = files
+            .iter()
+            .find(|entry| entry["path"] == rel)
+            .unwrap_or_else(|| panic!("manifest missing {rel}"));
+        assert_eq!(entry["existed_before"], false, "{rel} must start absent");
+        assert_eq!(entry["backup"], serde_json::Value::Null);
+        assert_eq!(entry["sha256_before"], serde_json::Value::Null);
+    }
+    assert_eq!(harness.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn production_sync_refuses_a_nonempty_destination_directory_without_writing() {
+    // Fix (A) negative lock: a NON-empty destination directory is a named
+    // refusal and nothing is written — the helper removes only proven
+    // empty directories.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let events = stack.path().join("events.json");
+    std::fs::remove_file(&events).unwrap();
+    std::fs::create_dir(&events).unwrap();
+    write_fixture_file(&events.join("keep-me.txt"), "DO-NOT-DELETE\n");
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("events.json") && err.contains("directory"),
+        "refusal must name the destination directory: {err}"
+    );
+    // Destination untouched: inner file intact, nothing promoted,
+    // no backup tree, no build/up calls.
+    assert_eq!(
+        std::fs::read_to_string(events.join("keep-me.txt")).unwrap(),
+        "DO-NOT-DELETE\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(!root.path().join("backup").exists());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
 fn production_sync_rolls_back_and_restores_the_destination_up_after_a_failed_up() {
     // ENVU RED: when the destination up was attempted and a later gate
     // fails, the files roll back AND the destination stack is brought up

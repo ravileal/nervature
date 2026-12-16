@@ -1742,6 +1742,40 @@ fn rollback_note(failures: &[String]) -> String {
 /// rename, so an external change aborts instead of being overwritten.
 type DriftSnapshot = BTreeMap<PathBuf, Option<String>>;
 
+/// Remove `destination` when it is an empty directory — the artifact a
+/// previous compose `up` leaves behind when the daemon creates a missing
+/// file bind source root-owned (the sync-write mirror of the workspace
+/// rules in `ensure_events_rendered`/`ensure_json_file`). Only a proven
+/// empty directory (metadata + empty `read_dir`) is removed and treated
+/// as absent by the caller; a non-empty directory keeps the named
+/// refusal, and any other existing type is left to the caller's gates.
+/// Callers run the parent-containment gate first.
+fn remove_empty_destination_dir(destination: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.is_dir() => {
+            let empty = std::fs::read_dir(destination)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if !empty {
+                bail!(
+                    "sync destination {} is a non-empty directory; refusing to replace it",
+                    destination.display()
+                );
+            }
+            std::fs::remove_dir(destination).with_context(|| {
+                format!(
+                    "removing empty sync destination directory {}",
+                    destination.display()
+                )
+            })
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err)
+            .with_context(|| format!("inspecting sync destination {}", destination.display())),
+    }
+}
+
 /// Snapshot every destination **after** proving its parent stays inside the
 /// stack: a directory symlink escaping the stack is refused by name before
 /// the target is read, so an external file is never opened.
@@ -1754,6 +1788,7 @@ fn snapshot_destinations(
     for rel in rels {
         let destination = stack_dir.join(rel);
         ensure_parent_contained(canonical_stack, &destination)?;
+        remove_empty_destination_dir(&destination)?;
         match std::fs::symlink_metadata(&destination) {
             Ok(metadata) if metadata.is_dir() => bail!(
                 "sync destination {} is a directory; refusing to replace it",
@@ -2039,6 +2074,10 @@ fn write_sync_file(
     let destination = stack_dir.join(rel);
     // Containment before inspecting (and before any read of the target).
     ensure_parent_contained(canonical_stack, &destination)?;
+    // A daemon-created empty directory may have (re)appeared since the
+    // snapshot; remove it here too so the metadata gate below sees the
+    // same absent target the snapshot recorded.
+    remove_empty_destination_dir(&destination)?;
 
     let metadata = match std::fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.is_dir() => bail!(
