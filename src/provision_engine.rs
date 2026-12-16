@@ -1253,9 +1253,21 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
         lines.push(format!("{} {}", if healthy { "ok" } else { "FAIL" }, url));
     }
     // Operator-facing service URLs on the alt port (names, not only the
-    // probed base): derived from the resolved access host suffix.
-    if access.override_url.is_none() {
+    // probed base): derived from the resolved access host suffix. The
+    // generated loopback SONARR_BASE also lands in override_url, so this
+    // cannot key off it being absent.
+    {
         let suffix = if access.is_lan() {
+            access
+                .host()
+                .split_once('.')
+                .map(|(_, domain)| domain.to_string())
+                .unwrap_or_else(|| "localhost".to_string())
+        } else if access
+            .host()
+            .split_once('.')
+            .is_some_and(|(first, _)| !first.is_empty() && !first.chars().next().unwrap().is_ascii_digit())
+        {
             access
                 .host()
                 .split_once('.')

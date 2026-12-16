@@ -1032,7 +1032,7 @@ fn explicit_sonarr_base_override_wins_in_env_and_verify() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        "ok http://override.lan:9999\nok http://override.lan:9999"
+        "ok http://override.lan:9999\nok http://override.lan:9999\nservice anime http://anime.lan:8081/\nservice hub http://hub.lan:8081/health\nservice transmission http://transmission.lan:8081/transmission/web/"
     );
     assert_eq!(
         *urls.lock().unwrap(),
