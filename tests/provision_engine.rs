@@ -4543,3 +4543,128 @@ fn vpn_never_healthy_fails_named_without_full_up() {
     );
     assert!(root.path().join(".provision-failure.json").exists());
 }
+
+#[test]
+fn declared_vpn_conf_input_reaches_custom_plan() {
+    let root = tempfile::tempdir().unwrap();
+    let source_conf = root.path().join("custom-wg.conf");
+    std::fs::write(&source_conf, "synthetic-peer-conf\n").unwrap();
+    let (fake, _requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_VPN_CONF".to_string(),
+        source_conf.to_string_lossy().into_owned(),
+    );
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &mut ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    // O ramo custom copia o sintetico p/ o dest e retorna antes do
+    // registro fresco: o disco tem o conteudo do source, nao o do runner.
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("vpn/warp.conf")).unwrap(),
+        "synthetic-peer-conf\n"
+    );
+    let generated = std::fs::read_to_string(root.path().join(".env")).unwrap();
+    assert!(
+        generated.contains(&format!("VPN_CONF={}\n", source_conf.display())),
+        "generated .env must carry the custom VPN_CONF path: {generated}"
+    );
+}
+
+#[test]
+fn wg_mock_dir_present_inserts_and_absent_omits() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, _requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env
+        .insert("EVENT_HUB_INPUT_WG_MOCK_DIR".to_string(), "/tmp/mockdir".to_string());
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let generated = std::fs::read_to_string(root.path().join(".env")).unwrap();
+    assert!(generated.contains("\nWG_MOCK_DIR=/tmp/mockdir\n"), "{generated}");
+
+    let root2 = tempfile::tempdir().unwrap();
+    let fake2 = succeed_transport();
+    let ctx2 = make_ctx(
+        root2.path().to_path_buf(),
+        fake2 as Arc<dyn ComposeTransport>,
+        None,
+    );
+    let outcome2 = execute_builtin(BuiltinAction::ProvisionStack, &ctx2).unwrap();
+    assert_eq!(outcome2.code, Some(0));
+    let generated2 = std::fs::read_to_string(root2.path().join(".env")).unwrap();
+    assert!(
+        !generated2.contains("WG_MOCK_DIR="),
+        "absent input must not invent the key: {generated2}"
+    );
+}
+
+#[test]
+fn extra_compose_files_declared_append_before_nginx_conf() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("docker-compose.vpn-mock.yml"),
+        "services: {}\n",
+    )
+    .unwrap();
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_EXTRA_COMPOSE_FILES".to_string(),
+        "docker-compose.vpn-mock.yml".to_string(),
+    );
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    let recorded = requests.lock().unwrap();
+    let files = &recorded[0].files;
+    let mock_at = files
+        .iter()
+        .position(|f| f == &PathBuf::from("docker-compose.vpn-mock.yml"))
+        .expect("extra overlay must be in the fileset");
+    assert_eq!(
+        files.last().unwrap(),
+        &PathBuf::from("docker-compose.nginx-conf.yml"),
+        "nginx-conf stays last: {files:?}"
+    );
+    assert_eq!(mock_at, files.len() - 2, "extra overlay before nginx-conf: {files:?}");
+}
+
+#[test]
+fn extra_compose_files_missing_in_clone_fails_named_before_compose() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, requests) = capturing_fake();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "EVENT_HUB_INPUT_EXTRA_COMPOSE_FILES".to_string(),
+        "docker-compose.nao-existe.yml".to_string(),
+    );
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        err.contains("docker-compose.nao-existe.yml"),
+        "error must name the missing overlay: {err}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
+}

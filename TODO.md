@@ -1428,3 +1428,11 @@ VH1. [done] No `provision_act`, com VPN ligada: sobe so o servico `vpn` (`up -d 
    - [done] Step 2: implementacao minima na seam interna do act (helper generico de espera existente), sem hook de manifesto.
    - [done] Step 3: suites focadas verdes medidas (provision_engine 94/0, provision_e2e_sim 10/0), grep de dominio zero nas linhas adicionadas do src, df registrado, cargo clean; commit explicito na branch, sem push/merge/deploy.
    - BAN-LIST: push/merge/deploy, media-stack, loop infinito, prune de imagens etiquetadas ou hub-executor:*.
+
+# Frente vpn-mock-seams (branch `fix/vpn-mock-builder-seams`, worktree `.worktrees/nervature-vpn-mock-seams`, base `b727cf7`) — seams do perfil VPN mockado no builder
+
+MS1. [done] S1: leitura de `VPN_CONF` aceita tambem a forma declarada `EVENT_HUB_INPUT_VPN_CONF`; S3: `WG_MOCK_DIR` presente e' inserido no `.env` gerado (ausente nao insere); S2: profile dedicado via STACK nao alcanca (produto e enum fechado) — alternativa generica: overlays extras declarados por input anexados antes do nginx-conf, arquivo ausente no clone = bail nomeado.
+   - [done] Step 1: RED nos fakes existentes — S1 declarado chega ao plano custom; S3 presente insere/ausente nao; S2 presente anexa na ordem, ausente lista intacta, arquivo ausente bail nomeado. Prova: 4 testes novos falharam pelos motivos esperados (sem leitura declarada, sem insert, sem anexacao); disco cruzou o piso no build do RED e voltou acima apos cargo clean do target da worktree congelada builder-env (so cache de build, nenhuma imagem pruned).
+   - [pending] Step 2: implementacao minima nas seams existentes, sem hook de manifesto nem dominio novo.
+   - [pending] Step 3: suites focadas verdes medidas, grep de dominio zero no diff do src, df registrado, cargo clean; commit explicito na branch, sem push/merge/deploy.
+   - BAN-LIST: push/merge/deploy, media-stack, hardcodar fixture de consumidor no engine, prune de imagens.
