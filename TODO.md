@@ -1464,6 +1464,13 @@ FB-1. [pending] Feedback granular de progresso (%) no provisioner: expor no deta
    - Aceite: teste nos fakes com sequencia de eventos do act provando percentuais crescentes exatos no detalhe da run (nunca % inventado por tempo decorrido); em falha/timeout o ultimo substep concluido e a causa nomeada aparecem; durante esperas longas (ex.: teto de 600s do vpn healthy) o feedback mostra a fase atual nomeada, nao um % falso avancando.
    - Evidencia: runs manuais do operador (49 e 53) so mostram LINHAS de container e o stage atual, sem saber quanto falta; o act ja tem acesso direto aos eventos (starts/probes/steps de `wait_for_vpn_health`, normalize e verify), falta so expoe-los como progresso consultavel (inclusive via SDK `waitRun`).
 
+BIND-1. [pending] Telemetria por bind promovido no act de sync/up do destino: registrar nas `parts` do act, por rel promovido, o estado garantido antes de cada up/restore-up (`verificado-regular` / `recriado-byte-igual-da-copia-do-run-root` / `removeu-dir-vazio` / `bail nomeado`), para provar arquivo a arquivo que a garantia (B2) executou naquele create.
+   - Aceite: testes nos fakes com transporte simulador-de-daemon (bind ausente no create vira diretorio e falha o mount; regular passa com bytes conferidos) provando por rel promovido o estado registrado e o conteudo byte-igual no momento do create — nao so na chamada; lista de binds derivada dos promovidos do sync com a exclusao do `.env` mantida; negativos de diretorio nao-vazio e outro tipo sem up.
+   - Escopo: pretendido so `provision_engine.rs`+testes, zero pipelines/main/CLI — se o transporte precisar expor estado, parar e reportar antes de codar.
+   - Contexto/gatilho: diagnosticada na (B3) (manager id187) e arquivada (ids193/194) porque a causa da run8 foi identidade de processo do hub (binario B2 nunca subiu), nao o engine; reabre se a rerun com hub B2 verificado por pid/porta falhar genuinamente no create, e vale como endurecimento nomeado antes de qualquer update gated contra destino de producao.
+   - Distincao: TEL-1 (timeline por container no detalhe da run, canal telemetry-act) e outra pendencia — BIND-1 e por arquivo/bind promovido no filesystem do destino.
+   - BAN-LIST: push/merge/deploy, `/opt/stacks/anime2` real, qualquer codigo nesta etapa (item registrado sem implementacao).
+
 # Frente env-update FRENTE 1 — selecao de environment no setup-apply (executor-1-env-update, canal env-update, base `develop`)
 
 Contrato (manager id 10, brief operador id 9): `nrv pipeline run setup-apply` poder ATUALIZAR environment existente sem tocar animes/dados. Local sem declaracao = comportamento atual byte-identico. Nunca disparar contra `/opt/stacks/anime2` real.
