@@ -720,9 +720,10 @@ fn execution_profile(ctx: &BuiltinCtx) -> Result<ProfileExecution> {
 }
 
 /// VPN choice from the env, shared by the plan and the pre-`down` paths.
+/// Opt-in: absent means no VPN step at all; `gluetun` only when declared.
 fn resolve_vpn_enabled(ctx: &BuiltinCtx) -> Result<bool> {
-    let vpn_setting = env_value(ctx, &["VPN"])
-        .unwrap_or("gluetun")
+    let vpn_setting = env_value(ctx, &["EVENT_HUB_INPUT_VPN", "VPN"])
+        .unwrap_or("none")
         .to_ascii_lowercase();
     match vpn_setting.as_str() {
         "gluetun" => Ok(true),

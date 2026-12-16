@@ -188,10 +188,12 @@ fn make_ctx(
             image: Some(MANIFEST_IMAGE.to_string()),
             ..Profile::default()
         },
-        env: BTreeMap::from([(
-            "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
-            bootstrap_env,
-        )]),
+        env: BTreeMap::from([
+            ("HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(), bootstrap_env),
+            // Fixture default: existing scenarios opt into gluetun explicit
+            // (the engine default is now none — see the opt-in test below).
+            ("VPN".to_string(), "gluetun".to_string()),
+        ]),
         published_ports: BTreeSet::new(),
         media_net_subnet: None,
         stack_inspector: None,
@@ -709,6 +711,28 @@ fn provision_writes_structured_env_with_allocated_ports() {
         root.path().join("vpn/warp.conf").is_file(),
         "warp registration must land before up"
     );
+}
+
+#[test]
+fn vpn_is_opt_in_default_off_and_declared_input_enables_gluetun() {
+    let root = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    // No VPN choice anywhere: the setup step stays off entirely.
+    ctx.env.remove("VPN");
+    assert!(!plan_anideck(&ctx, String::new()).unwrap().vpn_enabled);
+    // Declared pipeline input opts in.
+    ctx.env
+        .insert("EVENT_HUB_INPUT_VPN".to_string(), "gluetun".to_string());
+    assert!(plan_anideck(&ctx, String::new()).unwrap().vpn_enabled);
+    // Invalid values still fail named.
+    ctx.env
+        .insert("EVENT_HUB_INPUT_VPN".to_string(), "bogus".to_string());
+    assert!(plan_anideck(&ctx, String::new()).is_err());
 }
 
 fn write_verify_env(root: &Path, http_port: u16, alt_port: u16) {

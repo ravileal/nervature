@@ -403,6 +403,8 @@ fn sim_ctx(
         media_dir.to_string_lossy().into_owned(),
     );
     env.insert("PRODUCT".to_string(), plan.product.as_str().to_string());
+    // Fixture opts into gluetun explicit (engine default is now none).
+    env.insert("VPN".to_string(), "gluetun".to_string());
     env.insert("GITHUB_TOKEN".to_string(), SECRET.to_string());
     // Existing executor-bootstrap dir inside the run root (pre-checked
     // before up, never created by the engine).
