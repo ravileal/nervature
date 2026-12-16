@@ -933,6 +933,7 @@ async fn boot_recovery_interrupts_running_runs_and_steps_but_keeps_queued() {
         Some("partial"),
         Some("crash"),
         5,
+        None,
     )
     .await
     .expect("attempt");

@@ -261,11 +261,7 @@ fn telemetry_service_name(snapshot: &ContainerSnapshot) -> String {
 
 impl ContainerTelemetryEvent {
     /// Build a sweep event from one snapshot at an explicit instant.
-    pub fn from_snapshot(
-        source: &str,
-        snapshot: &ContainerSnapshot,
-        observed_at: &str,
-    ) -> Self {
+    pub fn from_snapshot(source: &str, snapshot: &ContainerSnapshot, observed_at: &str) -> Self {
         Self {
             kind: TELEMETRY_KIND_SNAPSHOT.to_string(),
             source: source.to_string(),
@@ -357,11 +353,7 @@ impl ContainerTelemetryEvent {
                 String::new(),
                 String::new(),
             ),
-            TELEMETRY_KIND_SNAPSHOT => (
-                String::new(),
-                String::new(),
-                self.observed_at.clone(),
-            ),
+            TELEMETRY_KIND_SNAPSHOT => (String::new(), String::new(), self.observed_at.clone()),
             _ => (
                 String::new(),
                 self.before_container_id.clone().unwrap_or_default(),
@@ -394,7 +386,11 @@ impl TelemetryCollector {
 
     pub fn record(&mut self, event: ContainerTelemetryEvent) {
         let key = event.dedup_key();
-        if !self.events.iter().any(|existing| existing.dedup_key() == key) {
+        if !self
+            .events
+            .iter()
+            .any(|existing| existing.dedup_key() == key)
+        {
             self.events.push(event);
         }
     }
@@ -417,11 +413,7 @@ impl TelemetryCollector {
         snapshot: Option<&ContainerSnapshot>,
     ) {
         self.record(ContainerTelemetryEvent::healthy(
-            source,
-            service,
-            container,
-            healthy_at,
-            snapshot,
+            source, service, container, healthy_at, snapshot,
         ));
     }
 

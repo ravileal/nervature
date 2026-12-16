@@ -6025,14 +6025,13 @@ fn provision_telemetry_records_healthy_sweeps_and_nginx_recreate() {
         let healthy = events_of(&outcome.telemetry, "healthy", service);
         assert_eq!(healthy.len(), 1, "one healthy event for {service}");
         let event = healthy[0];
-        assert!(
-            event.healthy_at.is_some(),
-            "{service} healthy_at recorded"
-        );
+        assert!(event.healthy_at.is_some(), "{service} healthy_at recorded");
         assert!(event.started_at.is_some(), "{service} StartedAt recorded");
         assert!(
             event.networks.values().next().is_some_and(|net| {
-                net.ip_address.as_deref().is_some_and(|ip| ip.starts_with("10.99."))
+                net.ip_address
+                    .as_deref()
+                    .is_some_and(|ip| ip.starts_with("10.99."))
             }),
             "{service} network IP recorded"
         );
@@ -6177,10 +6176,8 @@ fn provision_telemetry_retained_on_failure_for_seam_drain() {
             omit_nginx_before_recreate: false,
         },
     );
-    ctx.env.insert(
-        "NGINX_NORMALIZE_TIMEOUT_SECS".to_string(),
-        "1".to_string(),
-    );
+    ctx.env
+        .insert("NGINX_NORMALIZE_TIMEOUT_SECS".to_string(), "1".to_string());
 
     let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
         .unwrap_err()
@@ -6191,7 +6188,10 @@ fn provision_telemetry_retained_on_failure_for_seam_drain() {
     let retained = collector.events();
     let vpn = events_of(retained, "healthy", "vpn");
     assert_eq!(vpn.len(), 1, "vpn healthy retained across the failure");
-    assert_eq!(vpn[0].started_at.as_deref(), Some("2026-12-16T03:00:01.000Z"));
+    assert_eq!(
+        vpn[0].started_at.as_deref(),
+        Some("2026-12-16T03:00:01.000Z")
+    );
     assert!(
         events_of(retained, "healthy", "anideck").is_empty(),
         "negative: unhealthy app gets no healthy event"
@@ -6206,14 +6206,56 @@ fn provision_telemetry_retained_on_failure_for_seam_drain() {
 fn telemetry_diff_classifies_recreate_restart_and_absence() {
     let project = "media-stack-42";
     let before = vec![
-        telemetry_snapshot(project, "nginx", "n1", "2026-12-16T03:00:00.000Z", 0, "10.99.0.4"),
-        telemetry_snapshot(project, "vpn", "v1", "2026-12-16T03:00:01.000Z", 1, "10.99.0.2"),
-        telemetry_snapshot(project, "anideck", "a1", "2026-12-16T03:01:00.000Z", 0, "10.99.0.3"),
+        telemetry_snapshot(
+            project,
+            "nginx",
+            "n1",
+            "2026-12-16T03:00:00.000Z",
+            0,
+            "10.99.0.4",
+        ),
+        telemetry_snapshot(
+            project,
+            "vpn",
+            "v1",
+            "2026-12-16T03:00:01.000Z",
+            1,
+            "10.99.0.2",
+        ),
+        telemetry_snapshot(
+            project,
+            "anideck",
+            "a1",
+            "2026-12-16T03:01:00.000Z",
+            0,
+            "10.99.0.3",
+        ),
     ];
     let after = vec![
-        telemetry_snapshot(project, "nginx", "n2", "2026-12-16T03:10:00.000Z", 0, "10.99.0.9"),
-        telemetry_snapshot(project, "vpn", "v1", "2026-12-16T03:00:01.000Z", 2, "10.99.0.2"),
-        telemetry_snapshot(project, "transmission", "t1", "2026-12-16T03:11:00.000Z", 0, "10.99.0.6"),
+        telemetry_snapshot(
+            project,
+            "nginx",
+            "n2",
+            "2026-12-16T03:10:00.000Z",
+            0,
+            "10.99.0.9",
+        ),
+        telemetry_snapshot(
+            project,
+            "vpn",
+            "v1",
+            "2026-12-16T03:00:01.000Z",
+            2,
+            "10.99.0.2",
+        ),
+        telemetry_snapshot(
+            project,
+            "transmission",
+            "t1",
+            "2026-12-16T03:11:00.000Z",
+            0,
+            "10.99.0.6",
+        ),
     ];
     let mut collector = TelemetryCollector::new();
     collector.record_diff("test-site", &before, &after);
@@ -6262,5 +6304,8 @@ fn telemetry_collector_dedups_snapshots_by_observed_instant() {
     collector.record(later);
     assert_eq!(collector.events().len(), 2);
     assert_eq!(collector.events()[0].source, "sweep-a");
-    assert_eq!(collector.events()[1].observed_at, "2026-12-16T03:21:00.000Z");
+    assert_eq!(
+        collector.events()[1].observed_at,
+        "2026-12-16T03:21:00.000Z"
+    );
 }

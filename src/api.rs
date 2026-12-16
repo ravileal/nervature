@@ -1555,6 +1555,7 @@ mod otel_tests {
             ms: 1,
             timed_out,
             error: error.map(str::to_string),
+            telemetry_json: None,
         }
     }
 

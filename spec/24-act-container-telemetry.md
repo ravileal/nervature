@@ -15,9 +15,16 @@ Leia `/home/ravi/AGENTS-DEVELOPMENT.md` inteiro antes de comecar.
   `ActionOutcome.telemetry`), `src/destinations/command.rs` (`ExecRun`),
   `src/pipelines.rs` (seam Evidence), `src/db/pipelines.rs`,
   `src/db/migration.rs` (colunas via `add_column`), `src/api_pipelines.rs`,
-  `sdk/test/src/types.ts`, `tests/provision_engine.rs`,
-  `tests/docker_adapter.rs`, `tests/pipelines_db.rs`/`pipelines_api.rs`,
-  `TODO.md` (TEL-1).
+  `sdk/test/src/types.ts` + `sdk/test/dist/types.d.ts` (rebuild D7),
+  `tests/provision_engine.rs`, `tests/docker_adapter.rs`,
+  `tests/pipelines_db.rs`/`pipelines_api.rs`, `tests/pipeline_worker.rs`
+  (assinatura atualizada), `TODO.md` (TEL-1).
+- Lacuna declarada (revisao X3, msg id52): o caminho Ok da seam com
+  telemetria esta provado por construcao (dreno unico no Evidence) e
+  pelos testes de engine/db/api, mas nao por um teste fim-a-fim Ok
+  atraves da seam; teste Ok E2E e' follow-up antes da convergencia.
+  O elo `finish_step` (step.telemetry) pela seam idem — o T-falha
+  prova a linha do attempt (condicao a literal).
 - Ban-list: push/merge/deploy ate ok do operador; tocar checkout
   principal/outras worktrees; evento inventado (observado, nunca
   readiness inferida); reusar `output` para telemetria; segredo/env no

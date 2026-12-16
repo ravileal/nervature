@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
-    allocate_media_subnet, build_command_sibling_config, build_sibling_config,
-    collect_host_ports, container_publishes_port, host_port_free, ContainerSnapshot, CidrV4,
-    CommandRequest, ComposeOutput, ComposeRequest, ComposeTransport, DockerComposeTransport,
-    PortAllocator, ServiceHealthProbe, DOCKER_SOCKET,
+    allocate_media_subnet, build_command_sibling_config, build_sibling_config, collect_host_ports,
+    container_publishes_port, host_port_free, CidrV4, CommandRequest, ComposeOutput,
+    ComposeRequest, ComposeTransport, ContainerSnapshot, DockerComposeTransport, PortAllocator,
+    ServiceHealthProbe, DOCKER_SOCKET,
 };
 
 /// A definitely-free ephemeral port (probe-verified before use).

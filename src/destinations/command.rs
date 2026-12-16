@@ -56,6 +56,10 @@ pub struct ExecRun {
     /// Transport failure (create/start/wait/spawn). `None` when the command itself ran, whatever
     /// its exit code. `detail` already carries the human-readable version.
     pub error: Option<String>,
+    /// TEL-1 structured container telemetry as serialized JSON, when the
+    /// builtin act observed any. Kept out of `stdout` so the artifact
+    /// `kind` detection and the text-output contract stay untouched.
+    pub telemetry_json: Option<String>,
 }
 
 /// The one lifecycle both `/run` and the delivery path use: create → start → wait/timeout → read
@@ -569,6 +573,7 @@ async fn docker_run(
             ms,
             timed_out: true,
             error: None,
+            telemetry_json: None,
         };
     }
     if let Some(error) = error {
@@ -580,6 +585,7 @@ async fn docker_run(
             ms,
             timed_out: false,
             error: Some(error),
+            telemetry_json: None,
         };
     }
 
@@ -591,6 +597,7 @@ async fn docker_run(
         ms,
         timed_out: false,
         error: None,
+        telemetry_json: None,
     }
 }
 
@@ -688,6 +695,7 @@ async fn local_run(
                 ms,
                 timed_out: false,
                 error: None,
+                telemetry_json: None,
             }
         }
         Ok(Err(e)) => {
@@ -810,6 +818,7 @@ async fn local_run_live(
                 ms,
                 timed_out: false,
                 error: None,
+                telemetry_json: None,
             }
         }
         Ok(Err(e)) => {

@@ -766,7 +766,10 @@ impl ContainerSnapshot {
     pub fn from_inspect(info: &bollard::models::ContainerInspectResponse) -> Self {
         use bollard::models::HealthStatusEnum;
         let state = info.state.as_ref();
-        let labels = info.config.as_ref().and_then(|config| config.labels.as_ref());
+        let labels = info
+            .config
+            .as_ref()
+            .and_then(|config| config.labels.as_ref());
         let label = |key: &str| {
             labels
                 .and_then(|labels| labels.get(key))
@@ -870,9 +873,8 @@ async fn inspect_one(
             socket.display()
         )
     })?;
-    let docker =
-        Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
-            .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
+    let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
+        .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
     docker
         .inspect_container(
             container,
@@ -940,11 +942,7 @@ impl ServiceHealthProbe for DockerServiceHealthProbe {
                 if !labelled && !named {
                     continue;
                 }
-                let Some(target) = names
-                    .first()
-                    .cloned()
-                    .or_else(|| container.id.clone())
-                else {
+                let Some(target) = names.first().cloned().or_else(|| container.id.clone()) else {
                     continue;
                 };
                 // Best effort per container: one vanished container

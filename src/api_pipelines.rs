@@ -157,6 +157,7 @@ fn attempt_json(attempt: &db::pipelines::StepAttempt) -> Value {
         "output": stored_json(attempt.output.as_deref()),
         "error": attempt.error,
         "ms": attempt.ms,
+        "telemetry": stored_json(attempt.telemetry.as_deref()),
         "created_at": attempt.created_at,
     })
 }
@@ -172,6 +173,7 @@ fn step_json(step: &db::pipelines::Step) -> Value {
         "exit_code": step.exit_code,
         "output": stored_json(step.output.as_deref()),
         "error": step.error,
+        "telemetry": stored_json(step.telemetry.as_deref()),
         "created_at": step.created_at,
         "started_at": step.started_at,
         "finished_at": step.finished_at,
