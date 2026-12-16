@@ -4953,6 +4953,303 @@ fn production_sync_seeds_fresh_destination_compose_fileset_and_binds() {
 }
 
 #[test]
+fn production_sync_precreates_source_dirs_at_fresh_destination_up() {
+    // DEST-6 (a): a destination absent before the sync (install) must
+    // already hold every source-tree directory at the up — the daemon
+    // otherwise creates the missing bind dirs root-owned and the
+    // uid-1000 app crash-loops writing its DB there (runs 72/73).
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _seed_calls) = recording_ctx(root.path(), seed_stack.path(), true);
+    write_fixture_file(
+        &root.path().join("anime-data/tracker-state.json"),
+        "{\"state\":1}\n",
+    );
+    write_fixture_file(
+        &root.path().join("hub-data/nervature.db"),
+        "FAKE-DB-BYTES\n",
+    );
+    std::fs::create_dir_all(root.path().join("sonarr/config")).unwrap();
+    write_fixture_file(
+        &root.path().join(".git/config"),
+        "[core]\nrepositoryformatversion=0\n",
+    );
+    write_fixture_file(
+        &root.path().join("backup/20990101T000000Z/.env"),
+        "OLD-BACKUP\n",
+    );
+    write_fixture_file(
+        &root.path().join("node_modules/pkg/index.js"),
+        "module.exports = {};\n",
+    );
+    write_fixture_file(&root.path().join("target/debug/nervature"), "BINARY\n");
+    write_fixture_file(&root.path().join("translator/__pycache__/app.pyc"), "PYC\n");
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("nested").join("media-stack-teste");
+    let watch: Vec<PathBuf> = vec![
+        PathBuf::from("anime-data"),
+        PathBuf::from("hub-data"),
+        PathBuf::from("sonarr/config"),
+        PathBuf::from("transmission/config"),
+        PathBuf::from(".git"),
+        PathBuf::from("node_modules"),
+        PathBuf::from("target"),
+        PathBuf::from("backup"),
+        PathBuf::from("translator/__pycache__"),
+    ];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.clone(),
+        watch: watch.clone(),
+    });
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    // ANTES: destination absent, excluded-content dirs not seeded yet.
+    assert!(!stack.exists());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the single up every source dir is already a directory
+    // in the destination; the pruned trees stay absent.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        for rel in [
+            "anime-data",
+            "hub-data",
+            "sonarr/config",
+            "transmission/config",
+        ] {
+            assert_eq!(
+                calls[0].binds[&PathBuf::from(rel)].0,
+                "dir",
+                "{rel} must exist as a directory at the up"
+            );
+        }
+        for rel in [
+            ".git",
+            "node_modules",
+            "target",
+            "backup",
+            "translator/__pycache__",
+        ] {
+            assert_eq!(
+                calls[0].binds[&PathBuf::from(rel)].0,
+                "absent",
+                "pruned {rel} must never be pre-created"
+            );
+        }
+    }
+
+    // DEPOIS: pre-created dirs are empty containers — excluded content
+    // never travels — and the log names what was created.
+    assert!(stack.join("anime-data").is_dir());
+    assert!(
+        !stack.join("anime-data/tracker-state.json").exists(),
+        "excluded runtime content must never be seeded"
+    );
+    assert!(!stack.join("hub-data/nervature.db").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(stack.join("anime-data"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "pre-created dirs must land 0755 as the hub user"
+        );
+    }
+    assert!(
+        outcome.output.contains("pre-created") && outcome.output.contains("anime-data"),
+        "sync parts must name the pre-created dirs: {}",
+        outcome.output
+    );
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_precreates_missing_dirs_at_existing_destination() {
+    // DEST-6 (b): an existing (selective) destination missing bind dirs
+    // — e.g. the partial tree a rolled-back first attempt leaves
+    // behind — gets them pre-created too; dirs and files already there
+    // stay byte- and mode-untouched.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    write_fixture_file(
+        &root.path().join("anime-data/tracker-state.json"),
+        "{\"state\":1}\n",
+    );
+    write_fixture_file(
+        &root.path().join("hub-data/nervature.db"),
+        "FAKE-DB-BYTES\n",
+    );
+    std::fs::create_dir_all(root.path().join("sonarr/config")).unwrap();
+    std::fs::create_dir_all(stack.path().join("hub-data")).unwrap();
+    write_fixture_file(&stack.path().join("hub-data/marker.txt"), "MARKER\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            stack.path().join("hub-data"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: vec![
+            PathBuf::from("anime-data"),
+            PathBuf::from("hub-data"),
+            PathBuf::from("sonarr/config"),
+        ],
+    });
+    // ANTES: anime-data/sonarr absent at the destination, keep+marker in.
+    assert!(!stack.path().join("anime-data").exists());
+    assert!(!stack.path().join("sonarr").exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: the missing dirs exist at the up.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        for rel in ["anime-data", "hub-data", "sonarr/config"] {
+            assert_eq!(
+                calls[0].binds[&PathBuf::from(rel)].0,
+                "dir",
+                "{rel} must exist as a directory at the up"
+            );
+        }
+    }
+
+    // DEPOIS: excluded content absent, pre-existing dest content and
+    // modes untouched (no chmod/chown over an existing tree).
+    assert!(!stack.path().join("anime-data/tracker-state.json").exists());
+    assert!(!stack.path().join("hub-data/nervature.db").exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("hub-data/marker.txt")).unwrap(),
+        "MARKER\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(stack.path().join("hub-data"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "an existing destination dir must be preserved untouched"
+        );
+        assert_eq!(
+            std::fs::metadata(stack.path().join("anime-data"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "a newly pre-created dir must land 0755"
+        );
+    }
+    assert!(outcome.output.contains("pre-created"));
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_refuses_a_regular_file_at_a_precreate_dir_path() {
+    // DEST-6 negative: a regular file sitting where a source dir must
+    // be pre-created is a named refusal before any write or up.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    write_fixture_file(
+        &root.path().join("anime-data/tracker-state.json"),
+        "{\"state\":1}\n",
+    );
+    write_fixture_file(&stack.path().join("anime-data"), "NOT-A-DIR\n");
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("events.json")).unwrap(),
+        "OLD-EVENTS\n"
+    );
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("anime-data") && err.contains("not a directory"),
+        "named refusal expected: {err}"
+    );
+    assert!(
+        harness.requests.lock().unwrap().is_empty(),
+        "no up may run after the refusal"
+    );
+    assert!(
+        harness.build_calls.lock().unwrap().is_empty(),
+        "no rebuild may run after the refusal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("events.json")).unwrap(),
+        "OLD-EVENTS\n",
+        "no write may land before the refusal"
+    );
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn production_sync_refuses_a_dir_symlink_escaping_the_destination() {
+    // DEST-6 negative: a destination dir symlink escaping the canonical
+    // stack dir is a named refusal; nothing is created outside.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    std::fs::create_dir_all(root.path().join("sonarr/config")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), stack.path().join("sonarr")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("sonarr") && err.contains("escapes"),
+        "named escape refusal expected: {err}"
+    );
+    assert!(
+        harness.requests.lock().unwrap().is_empty(),
+        "no up may run after the refusal"
+    );
+    assert!(
+        !outside.path().join("config").exists(),
+        "nothing may be created outside the destination"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("events.json")).unwrap(),
+        "OLD-EVENTS\n",
+        "no write may land before the refusal"
+    );
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
 fn production_sync_partial_destination_gets_compose_and_file_binds() {
     // DEST-3 (b): an existing but partial destination (no compose files
     // besides the hub override, no file-bind sources) receives the
@@ -5385,10 +5682,14 @@ fn production_sync_seeding_skips_a_directory_at_a_hub_data_underlay_path() {
         "{\"hub\":true}\n",
         "the regular proxy.json underlay must be seeded"
     );
+    // DEST-6 pre-creates the directory itself (0755) like every
+    // source dir, but it is never seeded as a file and its content
+    // never travels.
     assert!(
-        !stack.join("hub-data/events.json").exists(),
+        !stack.join("hub-data/events.json").is_file(),
         "a directory at the underlay path must not be seeded as a file"
     );
+    assert!(!stack.join("hub-data/events.json/nested.txt").exists());
     assert!(!stack.join("hub-data/nervature.db").exists());
 }
 
