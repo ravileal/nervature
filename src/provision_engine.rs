@@ -1252,6 +1252,39 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
         }
         lines.push(format!("{} {}", if healthy { "ok" } else { "FAIL" }, url));
     }
+    // Operator-facing service URLs on the alt port (names, not only the
+    // probed base): derived from the resolved access host suffix.
+    if access.override_url.is_none() {
+        let suffix = if access.is_lan() {
+            access
+                .host()
+                .split_once('.')
+                .map(|(_, domain)| domain.to_string())
+                .unwrap_or_else(|| "localhost".to_string())
+        } else {
+            "localhost".to_string()
+        };
+        let media_label = ctx
+            .profile
+            .access_label
+            .as_deref()
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or(if ctx.profile.anime {
+                "anime"
+            } else {
+                ctx.profile.media_server.as_deref().unwrap_or("media")
+            })
+            .to_string();
+        let service_url = |name: &str, path: &str| {
+            format!("service {name} http://{name}.{suffix}:{alt_port}{path}")
+        };
+        lines.push(service_url(&media_label, "/"));
+        lines.push(service_url("hub", "/health"));
+        lines.push(service_url("transmission", "/transmission/web/"));
+        if values.get("PLAYER").map(|v| v.trim()) == Some("1") {
+            lines.push(service_url("player", "/"));
+        }
+    }
     let output = redact_secrets(&lines.join("\n"), &ctx.redactions);
     if all_healthy {
         return Ok(ActionOutcome {
@@ -3501,16 +3534,28 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect();
-    // Player on without a caller token: generate one secret value (the
-    // setup shell generates it into .env with PLAYER=1) and redact it like
-    // every other caller secret.
+    // Anime profiles always ship the player: an absent PLAYER choice
+    // defaults to on for them (declared inputs still win, including an
+    // explicit 0). Player on without a caller token: generate one secret
+    // value (the setup shell generates it into .env with PLAYER=1) and
+    // redact it like every other caller secret.
+    let player_default_inject = action == BuiltinAction::ProvisionStack
+        && ctx.profile.anime
+        && env_value(ctx, &["EVENT_HUB_INPUT_PLAYER", "PLAYER"]).is_none();
+    let player_on = env_value(ctx, &["EVENT_HUB_INPUT_PLAYER", "PLAYER"]) == Some("1")
+        || player_default_inject;
     let generate_player_token = action == BuiltinAction::ProvisionStack
-        && env_value(ctx, &["EVENT_HUB_INPUT_PLAYER", "PLAYER"]) == Some("1")
+        && player_on
         && env_value(ctx, &["PLAYER_TOKEN"]).is_none();
-    let ctx = if secrets.is_empty() && !generate_player_token {
+    let ctx = if secrets.is_empty() && !generate_player_token && !player_default_inject {
         ctx
     } else {
         owned_ctx = ctx.clone();
+        if player_default_inject {
+            owned_ctx
+                .env
+                .insert("EVENT_HUB_INPUT_PLAYER".to_string(), "1".to_string());
+        }
         if generate_player_token {
             let token = Uuid::new_v4().simple().to_string();
             owned_ctx

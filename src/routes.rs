@@ -1097,6 +1097,15 @@ pub struct InputField {
     /// manifests on the same canonical hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// Internal input: still declared (defaults and explicit `--input` /
+    /// file / env values apply) but never prompted interactively. Skipped
+    /// when false, so pre-existing manifests keep the same canonical hash.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One `select` option: either the legacy bare string (label == value) or a labeled object

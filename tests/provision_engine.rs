@@ -839,7 +839,7 @@ fn lan_domain_and_access_label_shape_sonarr_base_and_lan_probe_line() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/"
+        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/\nservice anime http://anime.home.lan:8081/\nservice hub http://hub.home.lan:8081/health\nservice transmission http://transmission.home.lan:8081/transmission/web/"
     );
     assert_eq!(
         *urls.lock().unwrap(),
@@ -912,7 +912,7 @@ fn input_lan_domain_and_access_label_shape_env_and_probe_lan_url() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        format!("ok http://anime.input.lan:{http_port}/\nok http://anime.input.lan:{alt_port}/")
+        format!("ok http://anime.input.lan:{http_port}/\nok http://anime.input.lan:{alt_port}/\nservice anime http://anime.input.lan:{alt_port}/\nservice hub http://hub.input.lan:{alt_port}/health\nservice transmission http://transmission.input.lan:{alt_port}/transmission/web/")
     );
     assert!(
         http_request.contains("Host: anime.input.lan\r\n"),
@@ -950,7 +950,7 @@ fn access_label_without_lan_domain_stays_loopback() {
     let outcome = verify_stack_with(&ctx, &prober).unwrap();
     assert_eq!(
         outcome.output,
-        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/"
+        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/\nservice anime http://anime.localhost:8081/\nservice hub http://hub.localhost:8081/health\nservice transmission http://transmission.localhost:8081/transmission/web/"
     );
     assert_eq!(
         *urls.lock().unwrap(),
@@ -959,7 +959,7 @@ fn access_label_without_lan_domain_stays_loopback() {
             "http://127.0.0.1:8081/".to_string()
         ]
     );
-    assert!(!outcome.output.contains("anime"));
+    assert!(!outcome.output.contains("anime.0.0.1"), "loopback suffix bug: {}", outcome.output);
 }
 
 #[test]
@@ -989,7 +989,7 @@ fn lan_domain_without_access_label_stays_loopback() {
     let outcome = verify_stack_with(&ctx, &prober).unwrap();
     assert_eq!(
         outcome.output,
-        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/"
+        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/\nservice anime http://anime.localhost:8081/\nservice hub http://hub.localhost:8081/health\nservice transmission http://transmission.localhost:8081/transmission/web/"
     );
     assert_eq!(
         *urls.lock().unwrap(),
@@ -1067,7 +1067,7 @@ fn verify_inspector_reports_resolved_lan_base() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/"
+        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/\nservice anime http://anime.home.lan:8081/\nservice hub http://hub.home.lan:8081/health\nservice transmission http://transmission.home.lan:8081/transmission/web/"
     );
     assert_eq!(
         *calls.lock().unwrap(),
@@ -1127,7 +1127,7 @@ fn lan_tcp_probe_dials_loopback_with_lan_host_header() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        format!("ok http://anime.home.lan:{http_port}/\nok http://anime.home.lan:{alt_port}/")
+        format!("ok http://anime.home.lan:{http_port}/\nok http://anime.home.lan:{alt_port}/\nservice anime http://anime.home.lan:{alt_port}/\nservice hub http://hub.home.lan:{alt_port}/health\nservice transmission http://transmission.home.lan:{alt_port}/transmission/web/")
     );
     assert!(
         http_request.contains("Host: anime.home.lan\r\n"),
@@ -1186,6 +1186,8 @@ fn provision_env_records_absolute_hub_scripts_dir_and_no_other_key() {
             "NAME_PREFIX",
             "NGINX_ALT_PORT",
             "NGINX_HTTP_PORT",
+            "PLAYER",
+            "PLAYER_TOKEN",
             "SONARR_BASE",
             "TRANSMISSION_HOST",
             "TRANSMISSION_URL",
@@ -4434,7 +4436,7 @@ fn builder_player_input_zero_and_one_reach_generated_env() {
 }
 
 #[test]
-fn builder_player_input_absent_leaves_generated_env_unchanged() {
+fn builder_player_input_absent_defaults_on_for_anime_profile() {
     let root = tempfile::tempdir().unwrap();
     let fake = succeed_transport();
     let ctx = make_ctx(
@@ -4448,8 +4450,12 @@ fn builder_player_input_absent_leaves_generated_env_unchanged() {
 
     let generated = std::fs::read_to_string(root.path().join(".env")).unwrap();
     assert!(
-        !generated.contains("\nPLAYER=") && !generated.starts_with("PLAYER="),
-        "absent input must not invent a PLAYER key: {generated}"
+        generated.contains("\nPLAYER=1\n") || generated.starts_with("PLAYER=1\n"),
+        "absent PLAYER input defaults on for the anime profile: {generated}"
+    );
+    assert!(
+        generated.contains("\nPLAYER_TOKEN="),
+        "generated player token must land in .env: {generated}"
     );
 }
 

@@ -337,7 +337,7 @@ fn resolve_pipeline_inputs(
         }
         let value = match supplied {
             Some(value) => value,
-            None if tty => prompt_input(field, prompter)?,
+            None if tty && !field.hidden => prompt_input(field, prompter)?,
             None => match effective_default(field)? {
                 Some(default) => default,
                 None if field.required => {
@@ -614,8 +614,15 @@ async fn pipeline_run(
         Some(path) => load_values_file(path)?,
         None => BTreeMap::new(),
     };
+    let mut secret_names: Vec<String> = Vec::new();
     let inputs = match cfg.pipelines.iter().find(|pipeline| pipeline.slug == slug) {
         Some(pipeline) => {
+            secret_names = pipeline
+                .inputs
+                .iter()
+                .filter(|field| field.kind == InputKind::Secret)
+                .map(|field| field.name.clone())
+                .collect();
             let tty = std::io::stdin().is_terminal();
             let mut prompter = CliclackPrompter;
             resolve_pipeline_inputs(
@@ -650,8 +657,14 @@ async fn pipeline_run(
         print_json(&value, compact);
         return Ok(());
     }
-    // Values the user supplied as inputs must never come back in an error message.
-    let redactions: Vec<String> = inputs.values().cloned().collect();
+    // Only secret-kind input values must never come back in an error
+    // message; ordinary inputs (paths, domains, ports in output) stay
+    // visible so addresses and progress remain readable.
+    let redactions: Vec<String> = inputs
+        .iter()
+        .filter(|(name, _)| secret_names.contains(name))
+        .map(|(_, value)| value.clone())
+        .collect();
     follow_run(base, secret, &value, &redactions, compact).await
 }
 
@@ -3422,6 +3435,31 @@ mod tests {
         assert_eq!(resolved["DRY"], "true");
         assert_eq!(resolved["TOKEN"], "hunter2");
         assert_eq!(prompter.asked, ["TEXT", "MODE", "DRY", "TOKEN"]);
+    }
+
+    #[test]
+    fn hidden_input_is_never_prompted_and_uses_its_default() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[
+                {"name":"VISIBLE","label":"Visible"},
+                {"name":"INTERNAL","label":"Internal","kind":"select","default":"1","hidden":true,"options":["0","1"]}
+            ]}"#,
+        );
+        let mut prompter = fake_answers(vec![FakeAnswer::Text("typed".to_string())]);
+
+        let resolved = resolve_pipeline_inputs(
+            &pipeline,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &|_| None,
+            true,
+            &mut prompter,
+        )
+        .expect("hidden resolve com default");
+
+        assert_eq!(resolved["VISIBLE"], "typed");
+        assert_eq!(resolved["INTERNAL"], "1");
+        assert_eq!(prompter.asked, ["VISIBLE"], "hidden nao foi perguntado");
     }
 
     #[test]
