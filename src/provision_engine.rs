@@ -1750,7 +1750,7 @@ type DriftSnapshot = BTreeMap<PathBuf, Option<String>>;
 /// as absent by the caller; a non-empty directory keeps the named
 /// refusal, and any other existing type is left to the caller's gates.
 /// Callers run the parent-containment gate first.
-fn remove_empty_destination_dir(destination: &Path) -> Result<()> {
+fn remove_empty_destination_dir(destination: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.is_dir() => {
             let empty = std::fs::read_dir(destination)
@@ -1767,28 +1767,48 @@ fn remove_empty_destination_dir(destination: &Path) -> Result<()> {
                     "removing empty sync destination directory {}",
                     destination.display()
                 )
-            })
+            })?;
+            Ok(true)
         }
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err)
             .with_context(|| format!("inspecting sync destination {}", destination.display())),
     }
 }
 
-/// Destination binds the sync itself promoted (regular generated
-/// artifacts), excluding `.env`: the pre-up guarantee restores exactly
-/// these from the run-root copy when absent. `.env` stays out because
-/// its promoted bytes are the merged destination `.env`, never the
-/// ephemeral run-root copy.
-fn promoted_bind_rels(writes: &[SyncWrite]) -> Vec<PathBuf> {
-    writes
+/// Destination binds guaranteed before each destination up: the
+/// generated regular artifacts present in the run root at guarantee
+/// time (independent of what this sync's writes recorded), excluding
+/// `.env` — its promoted bytes are the merged destination `.env`,
+/// never the ephemeral run-root copy.
+fn destination_bind_rels(run_root: &Path) -> Vec<PathBuf> {
+    SYNC_PROMOTE_FILES
         .iter()
-        .map(|write| write.rel.clone())
-        .filter(|rel| {
-            rel != Path::new(".env") && SYNC_PROMOTE_FILES.iter().any(|file| Path::new(file) == rel)
-        })
+        .map(PathBuf::from)
+        .filter(|rel| rel != Path::new(".env") && run_root.join(rel).is_file())
         .collect()
+}
+
+/// What the pre-up guarantee found or did at one destination bind,
+/// recorded per bind in the act parts (BIND-1 telemetry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindGuarantee {
+    VerifiedRegular,
+    RecreatedByteEqual,
+    RemovedEmptyDirAndRecreated,
+}
+
+impl BindGuarantee {
+    fn token(&self) -> &'static str {
+        match self {
+            BindGuarantee::VerifiedRegular => "verified-regular",
+            BindGuarantee::RecreatedByteEqual => "recreated-byte-equal-from-run-root",
+            BindGuarantee::RemovedEmptyDirAndRecreated => {
+                "removed-empty-dir+recreated-byte-equal-from-run-root"
+            }
+        }
+    }
 }
 
 /// Guarantee one promoted destination bind exists as a regular file
@@ -1803,18 +1823,19 @@ fn promoted_bind_rels(writes: &[SyncWrite]) -> Vec<PathBuf> {
 /// container create makes the daemon create a directory at the file
 /// bind source. A non-empty directory or any other non-regular type
 /// (symlink included, via `symlink_metadata`) refuses the up by name
-/// before the transport is called.
+/// before the transport is called; an absent bind whose run-root
+/// source is also gone refuses by name with the read context.
 fn ensure_destination_bind_file(
     ctx: &BuiltinCtx,
     canonical_stack: &Path,
     stack_dir: &Path,
     rel: &Path,
-) -> Result<()> {
+) -> Result<BindGuarantee> {
     let destination = stack_dir.join(rel);
     ensure_parent_contained(canonical_stack, &destination)?;
-    remove_empty_destination_dir(&destination)?;
+    let removed_empty_dir = remove_empty_destination_dir(&destination)?;
     match std::fs::symlink_metadata(&destination) {
-        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(metadata) if metadata.is_file() => Ok(BindGuarantee::VerifiedRegular),
         Ok(metadata) => bail!(
             "sync destination bind {} is not a regular file ({}); refusing to bring the destination stack up",
             destination.display(),
@@ -1836,7 +1857,12 @@ fn ensure_destination_bind_file(
             let permissions = std::fs::metadata(&source)
                 .map(|meta| meta.permissions())
                 .with_context(|| format!("reading permissions of {}", source.display()))?;
-            write_atomic(&destination, &bytes, Some(&permissions), None)
+            write_atomic(&destination, &bytes, Some(&permissions), None)?;
+            Ok(if removed_empty_dir {
+                BindGuarantee::RemovedEmptyDirAndRecreated
+            } else {
+                BindGuarantee::RecreatedByteEqual
+            })
         }
         Err(err) => Err(err).with_context(|| {
             format!("inspecting sync destination bind {}", destination.display())
@@ -1856,7 +1882,7 @@ fn snapshot_destinations(
     for rel in rels {
         let destination = stack_dir.join(rel);
         ensure_parent_contained(canonical_stack, &destination)?;
-        remove_empty_destination_dir(&destination)?;
+        let _ = remove_empty_destination_dir(&destination)?;
         match std::fs::symlink_metadata(&destination) {
             Ok(metadata) if metadata.is_dir() => bail!(
                 "sync destination {} is a directory; refusing to replace it",
@@ -2145,7 +2171,7 @@ fn write_sync_file(
     // A daemon-created empty directory may have (re)appeared since the
     // snapshot; remove it here too so the metadata gate below sees the
     // same absent target the snapshot recorded.
-    remove_empty_destination_dir(&destination)?;
+    let _ = remove_empty_destination_dir(&destination)?;
 
     let metadata = match std::fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.is_dir() => bail!(
@@ -2531,14 +2557,29 @@ fn up_destination_stack(
     ctx: &BuiltinCtx,
     stack_dir: &Path,
     values: &BTreeMap<String, String>,
-    binds: &[PathBuf],
     canonical_stack: &Path,
     parts: &mut Vec<String>,
 ) -> Result<()> {
     // Bind guarantee first: a refused guarantee means no transport call
     // at all, so the daemon never creates a directory at a file bind.
-    for rel in binds {
-        ensure_destination_bind_file(ctx, canonical_stack, stack_dir, rel)?;
+    // Each bind's resolved path and guarantee outcome lands in the act
+    // parts (BIND-1 telemetry), proving per-file state at this up.
+    for rel in destination_bind_rels(&ctx.workspace.host_root) {
+        let resolved = canonical_stack.join(&rel);
+        match ensure_destination_bind_file(ctx, canonical_stack, stack_dir, &rel) {
+            Ok(outcome) => parts.push(format!(
+                "destination bind {}: {}",
+                resolved.display(),
+                outcome.token()
+            )),
+            Err(err) => {
+                parts.push(format!(
+                    "destination bind {}: bail: {err:#}",
+                    resolved.display()
+                ));
+                return Err(err);
+            }
+        }
     }
     let files = restart_compose_files(ctx, values)?;
     let project_name = values
@@ -2590,7 +2631,6 @@ fn restore_destination_up(
     ctx: &BuiltinCtx,
     stack_dir: &Path,
     generated_values: &BTreeMap<String, String>,
-    binds: &[PathBuf],
     canonical_stack: &Path,
     parts: &mut Vec<String>,
 ) -> Result<()> {
@@ -2598,7 +2638,7 @@ fn restore_destination_up(
     if let Ok(restored) = read_run_env(&stack_dir.join(".env")) {
         values.extend(restored);
     }
-    up_destination_stack(ctx, stack_dir, &values, binds, canonical_stack, parts)
+    up_destination_stack(ctx, stack_dir, &values, canonical_stack, parts)
 }
 
 /// Roll the promoted files back and, when a destination up was already
@@ -2618,15 +2658,7 @@ fn rollback_writes_and_restore(
     let failures = rollback_sync_writes(canonical_stack, writes);
     let mut note = rollback_note(&failures);
     if up_attempted {
-        let binds = promoted_bind_rels(writes);
-        match restore_destination_up(
-            ctx,
-            stack_dir,
-            generated_values,
-            &binds,
-            canonical_stack,
-            parts,
-        ) {
+        match restore_destination_up(ctx, stack_dir, generated_values, canonical_stack, parts) {
             Ok(()) => note.push_str("; destination stack restored up after rollback"),
             Err(err) => note.push_str(&format!("; destination restore up failed: {err:#}")),
         }
@@ -2657,16 +2689,8 @@ fn sync_production(
     let mut finish = rebuild_hub_executor(ctx, stack_dir, parts);
     if finish.is_ok() {
         up_attempted = true;
-        let binds = promoted_bind_rels(&writes);
-        finish = up_destination_stack(
-            ctx,
-            stack_dir,
-            &dest_values,
-            &binds,
-            &canonical_stack,
-            parts,
-        )
-        .and_then(|()| wait_for_hub_health(ctx, &dest_values, parts));
+        finish = up_destination_stack(ctx, stack_dir, &dest_values, &canonical_stack, parts)
+            .and_then(|()| wait_for_hub_health(ctx, &dest_values, parts));
     }
     if let Err(err) = finish {
         // Flatten the cause: the stage output and failure summary must name

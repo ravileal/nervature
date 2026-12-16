@@ -4140,13 +4140,20 @@ impl ComposeTransport for RecordingTransport {
 /// before the up runs (external actor between promotion and up).
 enum BindSwap {
     RemoveFile,
+    MakeEmptyDir,
     MakeNonEmptyDir,
     MakeSymlinkToKeep,
+    /// Copy `saved` back into the run root at `target_rel` during the
+    /// rebuild (source file appearing after the sync plan was made).
+    RestoreRunRootFile {
+        saved: PathBuf,
+    },
 }
 
 struct SwapOnBuildRunner {
     calls: Arc<Mutex<Vec<CommandRequest>>>,
     stack_dir: PathBuf,
+    run_root: PathBuf,
     target_rel: PathBuf,
     swap: BindSwap,
 }
@@ -4159,6 +4166,10 @@ impl nervature::docker_adapter::SiblingCommandRunner for SwapOnBuildRunner {
             BindSwap::RemoveFile => {
                 let _ = std::fs::remove_file(&target);
             }
+            BindSwap::MakeEmptyDir => {
+                let _ = std::fs::remove_file(&target);
+                std::fs::create_dir(&target).unwrap();
+            }
             BindSwap::MakeNonEmptyDir => {
                 let _ = std::fs::remove_file(&target);
                 std::fs::create_dir(&target).unwrap();
@@ -4167,6 +4178,9 @@ impl nervature::docker_adapter::SiblingCommandRunner for SwapOnBuildRunner {
             BindSwap::MakeSymlinkToKeep => {
                 let _ = std::fs::remove_file(&target);
                 std::os::unix::fs::symlink(self.stack_dir.join("keep.txt"), &target).unwrap();
+            }
+            BindSwap::RestoreRunRootFile { saved } => {
+                std::fs::copy(saved, self.run_root.join(&self.target_rel)).unwrap();
             }
         }
         Ok(ComposeOutput {
@@ -4205,6 +4219,7 @@ fn install_swap(
     ctx.sibling_runner = Some(Arc::new(SwapOnBuildRunner {
         calls: Arc::clone(&calls),
         stack_dir: stack.to_path_buf(),
+        run_root: ctx.workspace.host_root.clone(),
         target_rel: PathBuf::from("events.json"),
         swap,
     }));
@@ -4348,6 +4363,261 @@ fn production_sync_bails_before_up_on_a_symlink_bind() {
         "KEEP\n",
         "the symlink target must never be written through"
     );
+}
+
+/// Resolve the host bind path for a watched rel the way compose would:
+/// `events.json` goes through `${HUB_EVENTS:-./events.json}` read from
+/// the destination `.env`; every other rel is stack-relative.
+fn resolved_bind_path(stack_dir: &Path, rel: &Path) -> PathBuf {
+    if rel == Path::new("events.json") {
+        if let Ok(text) = std::fs::read_to_string(stack_dir.join(".env")) {
+            for line in text.lines() {
+                if let Some(value) = line.trim().strip_prefix("HUB_EVENTS=") {
+                    let value = value.trim().trim_matches('"');
+                    if !value.is_empty() {
+                        let path = PathBuf::from(value);
+                        return if path.is_absolute() {
+                            path
+                        } else {
+                            stack_dir.join(path)
+                        };
+                    }
+                }
+            }
+        }
+    }
+    stack_dir.join(rel)
+}
+
+/// Daemon-simulating transport: at create time an absent bind source
+/// becomes a directory (and a file bind on a directory fails the
+/// mount), mirroring real docker behavior the recording fake cannot
+/// show. Snapshots are taken AFTER the simulated create step, so the
+/// assertions prove the bind state at create, not just at call time.
+struct DaemonSimTransport {
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+    stack_dir: PathBuf,
+    watch: Vec<PathBuf>,
+}
+
+impl ComposeTransport for DaemonSimTransport {
+    fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        let mut mount_fail: Option<PathBuf> = None;
+        for rel in &self.watch {
+            let bind_path = resolved_bind_path(&self.stack_dir, rel);
+            match std::fs::symlink_metadata(&bind_path) {
+                Err(_) => {
+                    if let Some(parent) = bind_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::create_dir(&bind_path);
+                    if mount_fail.is_none() {
+                        mount_fail = Some(bind_path.clone());
+                    }
+                }
+                Ok(metadata) if metadata.is_dir() => {
+                    if mount_fail.is_none() {
+                        mount_fail = Some(bind_path.clone());
+                    }
+                }
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => {
+                    if mount_fail.is_none() {
+                        mount_fail = Some(bind_path.clone());
+                    }
+                }
+            }
+        }
+        let binds = self
+            .watch
+            .iter()
+            .map(|rel| {
+                (
+                    rel.clone(),
+                    bind_snapshot(&resolved_bind_path(&self.stack_dir, rel)),
+                )
+            })
+            .collect();
+        self.calls.lock().unwrap().push(RecordedCall {
+            request: req.clone(),
+            binds,
+        });
+        match mount_fail {
+            Some(path) => Ok(ComposeOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!(
+                    "mount {}: path is a directory or not a regular file",
+                    path.display()
+                ),
+            }),
+            None => Ok(ComposeOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        }
+    }
+}
+
+fn daemon_sim_ctx(
+    root: &Path,
+    stack: &Path,
+    healthy: bool,
+) -> (BuiltinCtx, Arc<Mutex<Vec<RecordedCall>>>) {
+    let (mut ctx, _harness) = production_sync_ctx(root, stack, 0, healthy);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(DaemonSimTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("events.json"),
+            PathBuf::from("nginx/nginx.generated.conf"),
+        ],
+    });
+    (ctx, calls)
+}
+
+#[test]
+fn production_sync_restore_up_sees_regular_binds_at_daemon_create() {
+    // (B3) T1' RED/GREEN under daemon semantics: rollback deletes the
+    // promoted binds (absent-before cohort); the restore-up create must
+    // observe regular files with the run-root bytes, and the failure
+    // summary tail must carry the BIND-1 telemetry lines per bind.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), false);
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+    std::fs::remove_file(stack.path().join("events.json")).unwrap();
+    std::fs::remove_file(stack.path().join("nginx/nginx.generated.conf")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("restored up"), "restore up named: {err}");
+
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "update up + restore up");
+    for (index, call) in calls.iter().enumerate() {
+        for rel in ["events.json", "nginx/nginx.generated.conf"] {
+            let (kind, bytes) = &call.binds[&PathBuf::from(rel)];
+            assert_eq!(kind, "file", "call {index} {rel} regular at create");
+            let run_root_bytes = std::fs::read(root.path().join(rel)).unwrap();
+            assert_eq!(bytes.as_deref(), Some(run_root_bytes.as_slice()));
+        }
+    }
+    // .env exclusion holds at create too: restore sees the old backup.
+    let (_, env1) = &calls[1].binds[&PathBuf::from(".env")];
+    assert_eq!(env1.as_deref(), Some(b"OLD-ENV\n".as_slice()));
+    // BIND-1 telemetry: summary tail carries per-bind state lines.
+    let summary: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.path().join(".provision-failure.json")).unwrap(),
+    )
+    .unwrap();
+    let tail = summary["tail"].as_str().unwrap();
+    let events_abs = stack.path().join("events.json");
+    assert!(
+        tail.contains(&format!(
+            "destination bind {}: verified-regular",
+            events_abs.display()
+        )),
+        "first-up telemetry missing: {tail}"
+    );
+    assert!(
+        tail.contains(&format!(
+            "destination bind {}: recreated-byte-equal-from-run-root",
+            events_abs.display()
+        )),
+        "restore-up telemetry missing: {tail}"
+    );
+}
+
+#[test]
+fn production_sync_first_up_recreates_a_deleted_bind_at_daemon_create() {
+    // (B3) T2': external deletion between promotion and the first up
+    // (rebuild hook) must be healed by the guarantee before the daemon
+    // create — absent bind at create would become a directory and fail
+    // the mount under the simulator.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    let _builds = install_swap(&mut ctx, stack.path(), BindSwap::RemoveFile);
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let (kind, bytes) = &calls[0].binds[&PathBuf::from("events.json")];
+    assert_eq!(kind, "file");
+    assert_eq!(bytes.as_deref(), Some(b"NEW-EVENTS\n".as_slice()));
+    assert!(
+        outcome.output.contains("destination bind ")
+            && outcome
+                .output
+                .contains("recreated-byte-equal-from-run-root"),
+        "telemetry for the recreated bind missing: {}",
+        outcome.output
+    );
+}
+
+#[test]
+fn production_sync_guarantee_list_includes_binds_missing_from_writes() {
+    // (B3) independence lock: events.json is absent from the run root at
+    // plan time (never promoted this sync, so absent from writes) and
+    // reappears in the run root during the rebuild. The guarantee list
+    // derived from the run root at guarantee time must still heal the
+    // destination bind byte-equal before the daemon create.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    let saved = root.path().join("events.saved.json");
+    std::fs::copy(root.path().join("events.json"), &saved).unwrap();
+    std::fs::remove_file(root.path().join("events.json")).unwrap();
+    std::fs::remove_file(stack.path().join("events.json")).unwrap();
+    let _builds = install_swap(
+        &mut ctx,
+        stack.path(),
+        BindSwap::RestoreRunRootFile { saved },
+    );
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let (kind, bytes) = &calls[0].binds[&PathBuf::from("events.json")];
+    assert_eq!(kind, "file");
+    assert_eq!(bytes.as_deref(), Some(b"NEW-EVENTS\n".as_slice()));
+}
+
+#[test]
+fn production_sync_telemetry_names_the_removed_empty_bind_directory() {
+    // (B3) T7/BIND-1: an empty daemon directory recreated at a promoted
+    // bind between promotion and the up (rebuild hook replaces the
+    // promoted file with an empty dir) is removed and recreated
+    // byte-equal by the guarantee; the act output names both the
+    // resolved path and the removed-empty-dir state for that bind.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    let events = stack.path().join("events.json");
+    let _builds = install_swap(&mut ctx, stack.path(), BindSwap::MakeEmptyDir);
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(
+        outcome.output.contains(&format!(
+            "destination bind {}: removed-empty-dir",
+            events.display()
+        )),
+        "removed-empty-dir telemetry missing: {}",
+        outcome.output
+    );
+    let calls = calls.lock().unwrap();
+    let (kind, bytes) = &calls[0].binds[&PathBuf::from("events.json")];
+    assert_eq!(kind, "file");
+    assert_eq!(bytes.as_deref(), Some(b"NEW-EVENTS\n".as_slice()));
 }
 
 #[test]
