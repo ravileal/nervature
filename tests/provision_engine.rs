@@ -5411,6 +5411,398 @@ fn bind_snapshot(path: &Path) -> (String, Option<Vec<u8>>) {
     }
 }
 
+/// Fake Docker daemon on a unix socket answering `GET /networks` with
+/// the given subnets (the DEST-4 allocation probes the daemon through
+/// bollard exactly like production; no real daemon is involved).
+fn start_fake_docker_networks(dir: &Path, subnets: &[&str]) -> PathBuf {
+    let socket = dir.join("fake-docker.sock");
+    let listener =
+        std::os::unix::net::UnixListener::bind(&socket).expect("bind fake docker networks");
+    let networks: Vec<String> = subnets
+        .iter()
+        .enumerate()
+        .map(|(index, subnet)| {
+            format!(
+                "{{\"Name\":\"net-{index}\",\"Id\":\"id-{index}\",\"IPAM\":{{\"Driver\":\"default\",\"Config\":[{{\"Subnet\":\"{subnet}\"}}]}}}}"
+            )
+        })
+        .collect();
+    let body = format!("[{}]", networks.join(","));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(clone) => clone,
+                    Err(_) => return,
+                });
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    return;
+                }
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    socket
+}
+
+const DEST_EPHEMERAL_ENV: &str = "COMPOSE_PROJECT_NAME=media-stack-42\nNGINX_HTTP_PORT=18080\nNGINX_ALT_PORT=18081\nNAME_PREFIX=media-stack-42-\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\nMEDIA_NET_SUBNET=172.16.0.0/16\nWHITELIST=127.0.0.1,::1,172.16.*\n";
+const DEST_EPHEMERAL_SETTINGS: &str = "{\"rpc-whitelist\":\"127.0.0.1,::1,172.16.*\"}\n";
+const DEST_ALLOCATED_SUBNET: &str = "172.17.0.0/16";
+const DEST_ALLOCATED_WHITELIST: &str = "127.0.0.1,::1,172.17.*";
+
+fn destination_subnet_ctx(
+    root: &Path,
+    stack: &Path,
+    seed_stack: &Path,
+    watch_stack: &Path,
+    docker_socket: &str,
+) -> (
+    BuiltinCtx,
+    ProductionSyncHarness,
+    Arc<Mutex<Vec<RecordedCall>>>,
+) {
+    let (mut ctx, harness) = production_sync_ctx(root, seed_stack, 0, true);
+    write_fixture_file(&root.join(".env"), DEST_EPHEMERAL_ENV);
+    write_fixture_file(
+        &root.join("transmission/config/settings.json"),
+        DEST_EPHEMERAL_SETTINGS,
+    );
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    ctx.env
+        .insert("DOCKER_SOCKET".to_string(), docker_socket.to_string());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: watch_stack.to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("transmission/config/settings.json"),
+        ],
+    });
+    (ctx, harness, calls)
+}
+
+#[test]
+fn production_sync_allocates_destination_subnet_for_fresh_destination() {
+    // DEST-4 (a): absent destination — today the promoted .env carries
+    // the ephemeral allocation (172.16.0.0/16), still occupied by the
+    // validation stack at the destination up (run 69 Pool overlaps).
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let docker_dir = tempfile::tempdir().unwrap();
+    let socket = start_fake_docker_networks(docker_dir.path(), &["172.16.0.0/16"]);
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("nested").join("media-stack-teste");
+    let (ctx, harness, calls) = destination_subnet_ctx(
+        root.path(),
+        &stack,
+        seed_stack.path(),
+        &stack,
+        &socket.to_string_lossy(),
+    );
+    // ANTES: destination absent, generated artifacts carry the ephemeral
+    // subnet/whitelist prefix, no up yet.
+    assert!(!stack.exists());
+    assert!(calls.lock().unwrap().is_empty());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the single up, the destination .env/settings already
+    // carry the newly allocated subnet, never the ephemeral one.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+        let env_bytes = calls[0].binds[&PathBuf::from(".env")]
+            .1
+            .as_deref()
+            .expect("promoted .env at the up");
+        let env_text = String::from_utf8(env_bytes.to_vec()).unwrap();
+        assert!(
+            env_text.contains(&format!("MEDIA_NET_SUBNET={DEST_ALLOCATED_SUBNET}")),
+            "allocated subnet must be in the values at the up: {env_text}"
+        );
+        assert!(
+            !env_text.contains("172.16.0.0/16"),
+            "ephemeral subnet must not reach the up: {env_text}"
+        );
+        let settings_bytes = calls[0].binds[&PathBuf::from("transmission/config/settings.json")]
+            .1
+            .as_deref()
+            .expect("promoted settings at the up");
+        let settings_text = String::from_utf8(settings_bytes.to_vec()).unwrap();
+        assert!(
+            settings_text.contains(DEST_ALLOCATED_WHITELIST),
+            "allocated whitelist prefix must be in settings at the up: {settings_text}"
+        );
+        assert!(
+            !settings_text.contains("172.16.*"),
+            "ephemeral whitelist prefix must not reach the up: {settings_text}"
+        );
+    }
+
+    // DEPOIS: promoted .env/settings stamped with the allocated subnet.
+    let promoted = read_run_env(&stack.join(".env")).unwrap();
+    assert_eq!(promoted["MEDIA_NET_SUBNET"], DEST_ALLOCATED_SUBNET);
+    assert_eq!(promoted["WHITELIST"], DEST_ALLOCATED_WHITELIST);
+    let settings =
+        std::fs::read_to_string(stack.join("transmission/config/settings.json")).unwrap();
+    assert_eq!(settings, "{\"rpc-whitelist\":\"127.0.0.1,::1,172.17.*\"}\n");
+    assert_eq!(harness.build_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        *harness.health_calls.lock().unwrap(),
+        ["media-stack-42-hub".to_string()]
+    );
+    assert!(root.path().join(".provision-synced.json").is_file());
+}
+
+#[test]
+fn production_sync_allocates_destination_subnet_when_dest_env_lacks_it() {
+    // DEST-4 (b): existing destination whose .env has no MEDIA_NET_SUBNET
+    // — today the ephemeral allocation wins the merge unchanged.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let docker_dir = tempfile::tempdir().unwrap();
+    let socket = start_fake_docker_networks(docker_dir.path(), &["172.16.0.0/16"]);
+    let (ctx, harness, calls) = destination_subnet_ctx(
+        root.path(),
+        stack.path(),
+        stack.path(),
+        stack.path(),
+        &socket.to_string_lossy(),
+    );
+    let dest_env = "COMPOSE_PROJECT_NAME=anime2\nNGINX_HTTP_PORT=80\nNGINX_ALT_PORT=32560\nNAME_PREFIX=anime2-\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n";
+    write_fixture_file(&stack.path().join(".env"), dest_env);
+    // ANTES: destination identity is its own and carries no subnet.
+    let before = read_run_env(&stack.path().join(".env")).unwrap();
+    assert_eq!(before["COMPOSE_PROJECT_NAME"], "anime2");
+    assert!(!before.contains_key("MEDIA_NET_SUBNET"));
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("transmission/config/settings.json")).unwrap(),
+        "OLD-SETTINGS\n"
+    );
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: the up already runs on the stamped artifacts under the
+    // destination project.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        assert_eq!(calls[0].request.project_name, "anime2");
+        let env_bytes = calls[0].binds[&PathBuf::from(".env")]
+            .1
+            .as_deref()
+            .expect("promoted .env at the up");
+        let env_text = String::from_utf8(env_bytes.to_vec()).unwrap();
+        assert!(
+            env_text.contains(&format!("MEDIA_NET_SUBNET={DEST_ALLOCATED_SUBNET}")),
+            "allocated subnet must be in the values at the up: {env_text}"
+        );
+        assert!(
+            !env_text.contains("172.16.0.0/16"),
+            "ephemeral subnet must not reach the up: {env_text}"
+        );
+        let settings_bytes = calls[0].binds[&PathBuf::from("transmission/config/settings.json")]
+            .1
+            .as_deref()
+            .expect("promoted settings at the up");
+        let settings_text = String::from_utf8(settings_bytes.to_vec()).unwrap();
+        assert!(
+            settings_text.contains(DEST_ALLOCATED_WHITELIST),
+            "allocated whitelist prefix must be in settings at the up: {settings_text}"
+        );
+        assert!(
+            !settings_text.contains("172.16.*"),
+            "ephemeral whitelist prefix must not reach the up: {settings_text}"
+        );
+    }
+
+    // DEPOIS: allocated subnet stamped, destination identity preserved,
+    // previous bytes backed up byte for byte.
+    let promoted = read_run_env(&stack.path().join(".env")).unwrap();
+    assert_eq!(promoted["MEDIA_NET_SUBNET"], DEST_ALLOCATED_SUBNET);
+    assert_eq!(promoted["WHITELIST"], DEST_ALLOCATED_WHITELIST);
+    assert_eq!(promoted["COMPOSE_PROJECT_NAME"], "anime2");
+    assert_eq!(promoted["NGINX_HTTP_PORT"], "80");
+    let settings =
+        std::fs::read_to_string(stack.path().join("transmission/config/settings.json")).unwrap();
+    assert_eq!(settings, "{\"rpc-whitelist\":\"127.0.0.1,::1,172.17.*\"}\n");
+    let manifest = read_manifest(root.path());
+    let backup_dir = PathBuf::from(manifest["backup_dir"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join(".env")).unwrap(),
+        dest_env
+    );
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join("transmission/config/settings.json")).unwrap(),
+        "OLD-SETTINGS\n"
+    );
+    assert_eq!(
+        *harness.health_calls.lock().unwrap(),
+        ["anime2-hub".to_string()]
+    );
+}
+
+#[test]
+fn production_sync_preserves_destination_subnet_and_skips_allocation() {
+    // DEST-4 (c) compat pin: a destination with its own MEDIA_NET_SUBNET
+    // keeps today's bytes exactly and never lists Docker networks — the
+    // socket path does not exist, so any listing would fail closed.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let docker_dir = tempfile::tempdir().unwrap();
+    let missing_socket = docker_dir.path().join("no-such.sock");
+    let (ctx, harness, calls) = destination_subnet_ctx(
+        root.path(),
+        stack.path(),
+        stack.path(),
+        stack.path(),
+        &missing_socket.to_string_lossy(),
+    );
+    let dest_env = "COMPOSE_PROJECT_NAME=anime2\nNGINX_HTTP_PORT=80\nNGINX_ALT_PORT=32560\nNAME_PREFIX=anime2-\nMEDIA_NET_SUBNET=172.21.0.0/16\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n";
+    write_fixture_file(&stack.path().join(".env"), dest_env);
+    // ANTES: destination .env carries its own subnet byte for byte,
+    // settings still the OLD bytes, no up yet.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        dest_env
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("transmission/config/settings.json")).unwrap(),
+        "OLD-SETTINGS\n"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the up, the promoted artifacts already carry the
+    // preserved destination subnet and the untouched generated
+    // whitelist/settings — no stamp, no allocation.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+        assert_eq!(calls[0].request.project_name, "anime2");
+        let env_bytes = calls[0].binds[&PathBuf::from(".env")]
+            .1
+            .as_deref()
+            .expect("promoted .env at the up");
+        let env_text = String::from_utf8(env_bytes.to_vec()).unwrap();
+        assert!(
+            env_text.contains("MEDIA_NET_SUBNET=172.21.0.0/16"),
+            "preserved subnet must be in the values at the up: {env_text}"
+        );
+        assert!(
+            env_text.contains("WHITELIST=127.0.0.1,::1,172.16.*"),
+            "generated whitelist must reach the up unstamped: {env_text}"
+        );
+        assert!(
+            !env_text.contains("172.17"),
+            "no allocated subnet may appear at the up: {env_text}"
+        );
+        let settings_bytes = calls[0].binds[&PathBuf::from("transmission/config/settings.json")]
+            .1
+            .as_deref()
+            .expect("promoted settings at the up");
+        let settings_text = String::from_utf8(settings_bytes.to_vec()).unwrap();
+        assert_eq!(
+            settings_text, DEST_EPHEMERAL_SETTINGS,
+            "settings must reach the up unstamped"
+        );
+    }
+
+    // DEPOIS: subnet preserved; whitelist/settings byte-identical to the
+    // generated artifacts, exactly as today.
+    let promoted = read_run_env(&stack.path().join(".env")).unwrap();
+    assert_eq!(promoted["MEDIA_NET_SUBNET"], "172.21.0.0/16");
+    assert_eq!(promoted["WHITELIST"], "127.0.0.1,::1,172.16.*");
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("transmission/config/settings.json")).unwrap(),
+        DEST_EPHEMERAL_SETTINGS
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        *harness.health_calls.lock().unwrap(),
+        ["anime2-hub".to_string()]
+    );
+}
+
+#[test]
+fn production_sync_destination_subnet_listing_failure_writes_nothing() {
+    // DEST-4 negative: the destination needs a new subnet but listing
+    // Docker networks fails — named fail-closed error before any write.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let docker_dir = tempfile::tempdir().unwrap();
+    let missing_socket = docker_dir.path().join("no-such.sock");
+    let (ctx, harness, calls) = destination_subnet_ctx(
+        root.path(),
+        stack.path(),
+        stack.path(),
+        stack.path(),
+        &missing_socket.to_string_lossy(),
+    );
+    let dest_env = "COMPOSE_PROJECT_NAME=anime2\nNGINX_HTTP_PORT=80\nNGINX_ALT_PORT=32560\nNAME_PREFIX=anime2-\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n";
+    write_fixture_file(&stack.path().join(".env"), dest_env);
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("destination") && err.contains("MEDIA_NET_SUBNET"),
+        "error must name the destination subnet allocation: {err}"
+    );
+    assert!(
+        err.contains("failing closed"),
+        "error must say fail-closed: {err}"
+    );
+    // Zero destination writes: previous bytes intact, nothing promoted,
+    // no backup tree, no build/up calls, no sync marker.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        dest_env
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("transmission/config/settings.json")).unwrap(),
+        "OLD-SETTINGS\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(!root.path().join("backup").exists());
+    assert!(calls.lock().unwrap().is_empty());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.health_calls.lock().unwrap().is_empty());
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
 struct RecordingTransport {
     calls: Arc<Mutex<Vec<RecordedCall>>>,
     stack_dir: PathBuf,
