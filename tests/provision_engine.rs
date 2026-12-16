@@ -5070,7 +5070,7 @@ fn production_sync_updates_existing_compose_files_with_backup() {
     // backup tree and named in the manifest.
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
-    let (ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
     write_fixture_file(
         &root.path().join("docker-compose.yml"),
         "NEW-MAIN-COMPOSE\n",
@@ -5097,6 +5097,18 @@ fn production_sync_updates_existing_compose_files_with_backup() {
         &stack.path().join("transmission/on-torrent-done.sh"),
         "#!/bin/sh\n# old hook\n",
     );
+    let watch: Vec<PathBuf> = vec![
+        PathBuf::from("docker-compose.yml"),
+        PathBuf::from("docker-compose.headless.yml"),
+        PathBuf::from("proxy.json"),
+        PathBuf::from("transmission/on-torrent-done.sh"),
+    ];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: watch.clone(),
+    });
 
     // ANTES: destination carries the OLD compose/bind bytes.
     assert_eq!(
@@ -5110,6 +5122,24 @@ fn production_sync_updates_existing_compose_files_with_backup() {
 
     let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the up, the promoted NEW compose/bind bytes are
+    // already regular files in the destination (never the OLD bytes).
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        for rel in &watch {
+            let (kind, bytes) = &calls[0].binds[rel];
+            assert_eq!(
+                kind,
+                "file",
+                "{} must be promoted before the up",
+                rel.display()
+            );
+            let source = std::fs::read(root.path().join(rel)).unwrap();
+            assert_eq!(bytes.as_deref(), Some(source.as_slice()));
+        }
+    }
 
     // DEPOIS: new bytes in place, old bytes in the backup tree, the
     // manifest records existed_before, keep.txt untouched.
@@ -5197,6 +5227,53 @@ fn production_sync_seeding_refuses_a_symlink_that_escapes_the_run_root() {
     assert!(harness.build_calls.lock().unwrap().is_empty());
     assert!(harness.requests.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "OUTSIDE\n");
+}
+
+#[test]
+fn production_sync_seeding_refuses_a_symlink_alias_to_an_excluded_file() {
+    // DEST-3 review B1: a symlink at an included path whose target
+    // resolves into an excluded runtime tree must not smuggle runtime
+    // bytes into the fresh destination under the alias name — named
+    // refusal before any write, like an escaping symlink.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), seed_stack.path(), 0, true);
+    write_fixture_file(&root.path().join("hub-data/nervature.db"), "RUNTIME-DB\n");
+    write_fixture_file(&root.path().join("notes/readme.txt"), "NOTES\n");
+    std::os::unix::fs::symlink(
+        root.path().join("hub-data/nervature.db"),
+        root.path().join("notes/link"),
+    )
+    .unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("media-stack-teste");
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+
+    // ANTES: destination absent; the alias sits at an included path
+    // but resolves into the excluded hub-data tree.
+    assert!(!stack.exists());
+    assert!(root.path().join("notes/link").exists());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("notes/link")
+            && err.contains("hub-data/nervature.db")
+            && err.contains("excluded"),
+        "error must name the alias and its excluded target: {err}"
+    );
+
+    // DEPOIS: clean snapshot — no destination created (no runtime bytes
+    // under any name), no backup, no manifest, no build/up.
+    assert!(!stack.exists());
+    assert!(!root.path().join("backup").exists());
+    assert!(!root.path().join(".provision-sync-backup.json").exists());
+    assert!(harness.build_calls.lock().unwrap().is_empty());
+    assert!(harness.requests.lock().unwrap().is_empty());
 }
 
 #[test]

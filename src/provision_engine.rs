@@ -2175,8 +2175,9 @@ fn seed_symlink_excluded(rel: &Path) -> bool {
 
 /// Every file a fresh destination is seeded with: the run-root tree
 /// minus the runtime exclusions. Same source discipline as
-/// [`collect_files_under`] — an escaping symlink (or a symlinked
-/// directory) is a named refusal before any write.
+/// [`collect_files_under`] — an escaping symlink, a symlinked
+/// directory, or a symlink whose target resolves into an excluded
+/// tree is a named refusal before any write.
 fn collect_seed_files(run_root: &Path) -> Result<Vec<PathBuf>> {
     let canonical_root = std::fs::canonicalize(run_root)
         .with_context(|| format!("canonicalizing sync source {}", run_root.display()))?;
@@ -2216,6 +2217,21 @@ fn collect_seed_files_inner(
                     "sync source symlink {} escapes the source root {} (target {}); refusing to copy it",
                     path.display(),
                     root.display(),
+                    target.display()
+                );
+            }
+            // An alias at an included path must not smuggle excluded
+            // runtime bytes into the destination under another name:
+            // the resolved target itself must be seed-includable.
+            let resolved_rel = target
+                .strip_prefix(canonical_root)
+                .with_context(|| format!("relativizing sync source symlink {}", path.display()))?
+                .to_path_buf();
+            if !seed_file_included(&resolved_rel) {
+                bail!(
+                    "sync source symlink {} resolves to {} ({}), which is excluded from seeding; refusing to copy it",
+                    path.display(),
+                    resolved_rel.display(),
                     target.display()
                 );
             }
