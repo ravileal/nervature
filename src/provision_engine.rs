@@ -1870,6 +1870,61 @@ fn ensure_destination_bind_file(
     }
 }
 
+/// Post-failure state of every guaranteed bind, captured before the
+/// rollback touches anything: proves in the error output whether the
+/// bind was still the regular file the guarantee verified, or had
+/// become absent/a directory/another type inside the up window.
+fn post_failure_bind_lines(
+    ctx: &BuiltinCtx,
+    canonical_stack: &Path,
+    stack_dir: &Path,
+) -> Vec<String> {
+    destination_bind_rels(&ctx.workspace.host_root)
+        .iter()
+        .map(|rel| {
+            let destination = stack_dir.join(rel);
+            let kind = match std::fs::symlink_metadata(&destination) {
+                Ok(metadata) if metadata.file_type().is_symlink() => "symlink",
+                Ok(metadata) if metadata.is_dir() => {
+                    let empty = std::fs::read_dir(&destination)
+                        .map(|mut entries| entries.next().is_none())
+                        .unwrap_or(false);
+                    if empty {
+                        "empty-directory"
+                    } else {
+                        "non-empty-directory"
+                    }
+                }
+                Ok(metadata) if metadata.is_file() => "regular-file",
+                Ok(_) => "other",
+                Err(_) => "absent",
+            };
+            format!(
+                "destination bind {}: post-failure={kind}",
+                canonical_stack.join(rel).display()
+            )
+        })
+        .collect()
+}
+
+/// Fold the per-bind telemetry emitted during this sync call (plus the
+/// post-failure re-stat lines) into the error suffix, so the lines
+/// survive the error path into the stage output instead of living
+/// only in `parts` (which the returned error discards).
+fn bind_telemetry_suffix(parts: &[String], from: usize, post_failure: &[String]) -> String {
+    let mut lines: Vec<&str> = parts[from..]
+        .iter()
+        .map(String::as_str)
+        .filter(|line| line.starts_with("destination bind "))
+        .collect();
+    lines.extend(post_failure.iter().map(String::as_str));
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", lines.join("\n"))
+    }
+}
+
 /// Snapshot every destination **after** proving its parent stays inside the
 /// stack: a directory symlink escaping the stack is refused by name before
 /// the target is read, so an external file is never opened.
@@ -2685,6 +2740,10 @@ fn sync_production(
     // destination identity) is authoritative for the up project and the
     // hub health candidates — never the ephemeral generated values.
     let dest_values = read_run_env(&stack_dir.join(".env")).unwrap_or_else(|_| values.clone());
+    // Index into `parts` where this call's bind telemetry starts, so
+    // both error returns can fold exactly those lines (plus the
+    // post-failure re-stat) into the returned error.
+    let bind_telemetry_from = parts.len();
     let mut up_attempted = false;
     let mut finish = rebuild_hub_executor(ctx, stack_dir, parts);
     if finish.is_ok() {
@@ -2695,6 +2754,7 @@ fn sync_production(
     if let Err(err) = finish {
         // Flatten the cause: the stage output and failure summary must name
         // which step failed, not only that the sync failed.
+        let post_failure = post_failure_bind_lines(ctx, &canonical_stack, stack_dir);
         let note = rollback_writes_and_restore(
             ctx,
             &canonical_stack,
@@ -2704,10 +2764,12 @@ fn sync_production(
             up_attempted,
             parts,
         );
+        let telemetry = bind_telemetry_suffix(parts, bind_telemetry_from, &post_failure);
         return Err(anyhow!(
-            "{err:#}\nproduction sync failed after writing {}; {}",
+            "{err:#}\nproduction sync failed after writing {}; {}{}",
             stack_dir.display(),
-            note
+            note,
+            telemetry
         ));
     }
     let marker = ctx.workspace.host_root.join(SYNC_MARKER);
@@ -2722,6 +2784,7 @@ fn sync_production(
         // Even the final marker failing rolls the promotion back: the run
         // must not stay half-registered as synced. The destination stack
         // was already brought up, so the restore up runs here too.
+        let post_failure = post_failure_bind_lines(ctx, &canonical_stack, stack_dir);
         let note = rollback_writes_and_restore(
             ctx,
             &canonical_stack,
@@ -2731,10 +2794,12 @@ fn sync_production(
             up_attempted,
             parts,
         );
+        let telemetry = bind_telemetry_suffix(parts, bind_telemetry_from, &post_failure);
         return Err(anyhow!(
-            "{err:#}\nwriting sync marker {}; {}",
+            "{err:#}\nwriting sync marker {}; {}{}",
             marker.display(),
-            note
+            note,
+            telemetry
         ));
     }
     parts.push(format!(

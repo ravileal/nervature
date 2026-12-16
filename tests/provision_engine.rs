@@ -4398,10 +4398,17 @@ struct DaemonSimTransport {
     calls: Arc<Mutex<Vec<RecordedCall>>>,
     stack_dir: PathBuf,
     watch: Vec<PathBuf>,
+    /// Rels deleted at the start of every call, simulating an external
+    /// actor removing the bind between the engine guarantee and the
+    /// daemon create.
+    delete_on_call: Vec<PathBuf>,
 }
 
 impl ComposeTransport for DaemonSimTransport {
     fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        for rel in &self.delete_on_call {
+            let _ = std::fs::remove_file(resolved_bind_path(&self.stack_dir, rel));
+        }
         let mut mount_fail: Option<PathBuf> = None;
         for rel in &self.watch {
             let bind_path = resolved_bind_path(&self.stack_dir, rel);
@@ -4475,6 +4482,7 @@ fn daemon_sim_ctx(
             PathBuf::from("events.json"),
             PathBuf::from("nginx/nginx.generated.conf"),
         ],
+        delete_on_call: Vec::new(),
     });
     (ctx, calls)
 }
@@ -4618,6 +4626,80 @@ fn production_sync_telemetry_names_the_removed_empty_bind_directory() {
     let (kind, bytes) = &calls[0].binds[&PathBuf::from("events.json")];
     assert_eq!(kind, "file");
     assert_eq!(bytes.as_deref(), Some(b"NEW-EVENTS\n".as_slice()));
+}
+
+#[test]
+fn production_sync_error_carries_bind_telemetry_when_bind_vanishes_before_create() {
+    // (B3-g2) T8' RED/GREEN: the simulator deletes events.json between
+    // the guarantee and the daemon create on EVERY call (absent ->
+    // directory -> mount fail, as in run11). The sync error string
+    // itself must carry the per-bind guarantee lines folded in plus
+    // the post-failure re-stat captured before the rollback — today
+    // the error contains neither (parts are lost on the error path).
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    ctx.transport = Arc::new(DaemonSimTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("events.json"),
+            PathBuf::from("nginx/nginx.generated.conf"),
+        ],
+        delete_on_call: vec![PathBuf::from("events.json")],
+    });
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    let events_abs = stack.path().join("events.json");
+    assert!(
+        err.contains(&format!(
+            "destination bind {}: verified-regular",
+            events_abs.display()
+        )),
+        "guarantee telemetry must survive in the error: {err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "destination bind {}: post-failure=empty-directory",
+            events_abs.display()
+        )),
+        "post-failure re-stat must survive in the error: {err}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "first up and restore up both reached the transport"
+    );
+}
+
+#[test]
+fn production_sync_marker_failure_error_carries_bind_telemetry() {
+    // (B3-g2) T9': the marker-write failure return folds the same
+    // per-bind telemetry into its error string (both sync error
+    // returns carry it, not only the finish-failure one).
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, _calls) = recording_ctx(root.path(), stack.path(), true);
+    std::fs::create_dir(root.path().join(".provision-synced.json")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    let events_abs = stack.path().join("events.json");
+    assert!(
+        err.contains(&format!(
+            "destination bind {}: verified-regular",
+            events_abs.display()
+        )),
+        "marker-failure error must carry bind telemetry: {err}"
+    );
+    assert!(
+        err.contains("post-failure=regular-file"),
+        "marker-failure error must carry post-failure state: {err}"
+    );
 }
 
 #[test]
