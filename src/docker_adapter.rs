@@ -490,6 +490,14 @@ pub struct ComposeOutput {
 
 pub trait ComposeTransport: Send + Sync {
     fn run_compose(&self, req: &ComposeRequest) -> Result<ComposeOutput>;
+
+    /// Whether `image` is present in the Docker daemon. The default
+    /// reports present so transports that cannot query a daemon (the
+    /// existing fakes) keep their current behavior; the real transport
+    /// answers from the daemon's image-inspect endpoint.
+    fn image_present(&self, _image: &str) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 fn workspace_for(req: &ComposeRequest) -> Result<RunWorkspace> {
@@ -802,6 +810,32 @@ impl Default for DockerComposeTransport {
 }
 
 impl ComposeTransport for DockerComposeTransport {
+    fn image_present(&self, image: &str) -> Result<bool> {
+        let socket = self.socket.clone();
+        let image = image.to_string();
+        block_on_in_thread(move || async move {
+            let socket_str = socket.to_str().ok_or_else(|| {
+                anyhow!(
+                    "docker socket path is not valid UTF-8: {}",
+                    socket.display()
+                )
+            })?;
+            let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
+                .map_err(|err| {
+                    anyhow!("cannot connect to docker at {}: {err}", socket.display())
+                })?;
+            match docker.inspect_image(&image).await {
+                Ok(_) => Ok(true),
+                Err(DockerError::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => Ok(false),
+                Err(err) => Err(anyhow!(
+                    "cannot inspect image {image} in the Docker daemon: {err}"
+                )),
+            }
+        })
+    }
+
     fn run_compose(&self, req: &ComposeRequest) -> Result<ComposeOutput> {
         // Validation and argv construction happen before any Docker
         // contact, so a container path as bind source fails here.
