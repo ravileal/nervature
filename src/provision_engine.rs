@@ -56,8 +56,8 @@ use uuid::Uuid;
 use crate::destinations::command::LiveSink;
 use crate::docker_adapter::{
     allocate_media_subnet, CidrV4, CommandRequest, ComposeRequest, ComposeTransport,
-    ContainerSnapshot, NetworkSnapshot, NetworkSubnetSource, PortAllocator, PublishedPortSource,
-    ServiceHealthProbe, SiblingCommandRunner, StackInspector, SIBLING_IMAGE,
+    ContainerSnapshot, DockerNetworkSubnets, NetworkSnapshot, NetworkSubnetSource, PortAllocator,
+    PublishedPortSource, ServiceHealthProbe, SiblingCommandRunner, StackInspector, SIBLING_IMAGE,
 };
 use crate::pipelines::redact_secrets;
 use crate::provision_spec::{
@@ -2759,6 +2759,109 @@ fn parse_env_text(text: &str) -> BTreeMap<String, String> {
     values
 }
 
+/// Destination subnet decision for one production sync (DEST-4): the
+/// subnet newly allocated for the destination in this sync, alongside
+/// the ephemeral generated subnet it replaces. Both `None` when the
+/// destination keeps its own subnet or no allocation applies.
+#[derive(Debug, Clone)]
+struct DestinationSubnet {
+    allocated: Option<CidrV4>,
+    ephemeral: Option<CidrV4>,
+}
+
+/// Daemon view for the destination allocation: the socket declared in
+/// the sync context env (`DOCKER_SOCKET`, the same carrier the seam
+/// uses for the environment stack dir/project), else the platform
+/// default socket.
+fn destination_subnet_source(ctx: &BuiltinCtx) -> DockerNetworkSubnets {
+    DockerNetworkSubnets::new(
+        env_value(ctx, &["DOCKER_SOCKET"])
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(crate::platform::docker_socket_default())),
+    )
+}
+
+/// Compute the destination subnet once, before any sync write: a
+/// destination `.env` carrying `MEDIA_NET_SUBNET` keeps it untouched
+/// (no allocation, no daemon listing); a destination without one gets
+/// a freshly allocated subnet — probed against the daemon, ephemeral
+/// network included — only when the generated `.env` carries the
+/// ephemeral allocation to replace. Listing failure is fail-closed
+/// and named, mirroring [`apply_media_net_subnet`].
+fn resolve_destination_subnet(
+    ctx: &BuiltinCtx,
+    stack_dir: &Path,
+    values: &BTreeMap<String, String>,
+    source: &dyn NetworkSubnetSource,
+) -> Result<DestinationSubnet> {
+    let none = DestinationSubnet {
+        allocated: None,
+        ephemeral: None,
+    };
+    let Some(raw_ephemeral) = values
+        .get("MEDIA_NET_SUBNET")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(none);
+    };
+    let dest_env = stack_dir.join(".env");
+    let dest_subnet = match std::fs::read_to_string(&dest_env) {
+        Ok(text) => parse_env_text(&text)
+            .get("MEDIA_NET_SUBNET")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("reading destination .env {}", dest_env.display()));
+        }
+    };
+    if dest_subnet.is_some() {
+        return Ok(none);
+    }
+    let ephemeral = CidrV4::parse(raw_ephemeral).with_context(|| {
+        format!("generated .env MEDIA_NET_SUBNET {raw_ephemeral:?} is not a valid IPv4 CIDR")
+    })?;
+    match source.existing_subnets() {
+        Ok(subnets) => {
+            let allocated = allocate_media_subnet(&subnets)?;
+            Ok(DestinationSubnet {
+                allocated: Some(allocated),
+                ephemeral: Some(ephemeral),
+            })
+        }
+        Err(err) => Err(anyhow!(
+            "listing Docker network subnets failed (failing closed, refusing to allocate destination MEDIA_NET_SUBNET without the daemon view): {}",
+            redact_secrets(&err.to_string(), &ctx.redactions)
+        )),
+    }
+}
+
+/// Stamp the destination whitelist prefix into the promoted
+/// transmission settings: only when a new destination subnet was
+/// allocated in this sync, the ephemeral subnet's derived prefix is
+/// replaced by the destination's. Otherwise bytes pass through.
+fn stamp_destination_settings(
+    bytes: &[u8],
+    rel: &Path,
+    destination_subnet: &DestinationSubnet,
+) -> Result<Vec<u8>> {
+    let (Some(ephemeral), Some(allocated)) =
+        (&destination_subnet.ephemeral, &destination_subnet.allocated)
+    else {
+        return Ok(bytes.to_vec());
+    };
+    let text = String::from_utf8(bytes.to_vec())
+        .with_context(|| format!("promoted {} is not valid UTF-8", rel.display()))?;
+    Ok(text
+        .replace(
+            &subnet_whitelist_prefix(ephemeral),
+            &subnet_whitelist_prefix(allocated),
+        )
+        .into_bytes())
+}
+
 /// Merge the generated `.env` with the destination stack's current one
 /// before promotion: destination ports, project identity (and its
 /// derived prefix/network/base/subnet) and existing secrets the
@@ -2774,6 +2877,7 @@ fn merge_destination_env(
     destination: Option<&str>,
     stack_dir: &Path,
     environment_project: Option<&str>,
+    destination_subnet: &DestinationSubnet,
 ) -> Result<String> {
     let dest = destination.map(parse_env_text).unwrap_or_default();
     let dest_value = |key: &str| dest.get(key).filter(|value| !value.trim().is_empty());
@@ -2829,10 +2933,33 @@ fn merge_destination_env(
             continue;
         };
         let key = key_raw.trim();
-        let replacement = DESTINATION_ENV_PRESERVE_KEYS
-            .contains(&key)
-            .then(|| dest_value(key).cloned())
-            .flatten()
+        // DEST-4 stamp: only when a destination subnet was newly
+        // allocated in this sync, it replaces the ephemeral generated
+        // subnet and its derived whitelist prefix.
+        let stamped = match key {
+            "MEDIA_NET_SUBNET" => destination_subnet
+                .allocated
+                .as_ref()
+                .map(|subnet| subnet.to_string()),
+            "WHITELIST" => match (&destination_subnet.ephemeral, &destination_subnet.allocated) {
+                (Some(ephemeral), Some(allocated)) => {
+                    let replaced = gen_value.replace(
+                        &subnet_whitelist_prefix(ephemeral),
+                        &subnet_whitelist_prefix(allocated),
+                    );
+                    (replaced != gen_value).then_some(replaced)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let replacement = stamped
+            .or_else(|| {
+                DESTINATION_ENV_PRESERVE_KEYS
+                    .contains(&key)
+                    .then(|| dest_value(key).cloned())
+                    .flatten()
+            })
             .or_else(|| {
                 if key == "COMPOSE_PROJECT_NAME" {
                     effective_project.clone()
@@ -2885,6 +3012,7 @@ fn write_sync_file(
     rel: &Path,
     snapshot: &DriftSnapshot,
     environment_project: Option<&str>,
+    destination_subnet: &DestinationSubnet,
     before_rename: Option<&dyn Fn(&Path)>,
     writes: &mut Vec<SyncWrite>,
 ) -> Result<()> {
@@ -2935,8 +3063,16 @@ fn write_sync_file(
             })?),
             None => None,
         };
-        merge_destination_env(&text, dest_text.as_deref(), stack_dir, environment_project)?
-            .into_bytes()
+        merge_destination_env(
+            &text,
+            dest_text.as_deref(),
+            stack_dir,
+            environment_project,
+            destination_subnet,
+        )?
+        .into_bytes()
+    } else if rel == Path::new("transmission/config/settings.json") {
+        stamp_destination_settings(&source_bytes, rel, destination_subnet)?
     } else {
         source_bytes
     };
@@ -3032,6 +3168,7 @@ fn apply_production_sync(
     stack_dir: &Path,
     canonical_stack: &Path,
     rels: &[PathBuf],
+    destination_subnet: &DestinationSubnet,
     parts: &mut Vec<String>,
 ) -> Result<Vec<SyncWrite>> {
     let run_root = &ctx.workspace.host_root;
@@ -3056,6 +3193,7 @@ fn apply_production_sync(
             rel,
             &snapshot,
             env_value(ctx, &["ENVIRONMENT_PROJECT_NAME"]),
+            destination_subnet,
             ctx.before_rename
                 .as_deref()
                 .map(|hook| hook as &dyn Fn(&Path)),
@@ -3432,9 +3570,14 @@ fn sync_production(
     // declared destination (DEST-1): any existing entry (directory,
     // regular file, symlink) keeps the selective plan.
     let destination_existed = stack_dir.symlink_metadata().is_ok();
+    // DEST-4: the destination subnet is decided once, before the plan
+    // or any write (a listing failure refuses here, still unwritten).
+    let dest_subnet =
+        resolve_destination_subnet(ctx, stack_dir, values, &destination_subnet_source(ctx))?;
     let rels = plan_production_sync(&ctx.workspace.host_root, destination_existed)?;
     let canonical_stack = canonical_stack_dir(stack_dir)?;
-    let writes = apply_production_sync(ctx, stack_dir, &canonical_stack, &rels, parts)?;
+    let writes =
+        apply_production_sync(ctx, stack_dir, &canonical_stack, &rels, &dest_subnet, parts)?;
     // The destination `.env` just promoted (already merged with the
     // destination identity) is authoritative for the up project and the
     // hub health candidates — never the ephemeral generated values.
