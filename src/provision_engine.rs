@@ -1814,6 +1814,13 @@ pub const SYNC_PROMOTE_FILES: [&str; 7] = [
 /// Repo content copied to the destination before the promotion.
 pub const SYNC_REPO_SCRIPTS: &str = "executor/scripts";
 pub const SYNC_REPO_COMPOSE: &str = "docker-compose.hub.yml";
+/// Executor build-context files the `hub-executor:local` rebuild
+/// consumes from the destination (`docker build -t hub-executor:local
+/// <dest>/executor`): the Dockerfile and its sole `COPY` source.
+/// Promoted from the run root only when present, so a destination that
+/// is not a full checkout still has a build context; a source without
+/// them keeps the current named rebuild failure.
+pub const SYNC_EXECUTOR_CONTEXT_FILES: [&str; 2] = ["executor/Dockerfile", "executor/runner.py"];
 /// Image the production sync rebuilds from the destination executor dir.
 pub const HUB_EXECUTOR_IMAGE: &str = "hub-executor:local";
 /// Default deadline of the hub health wait after the restart.
@@ -2064,7 +2071,8 @@ fn collect_files_inner(
 
 /// Every relative path a production sync writes, computed (and validated)
 /// before the first write: repo scripts recursively, the hub compose
-/// override, then the existing promoted artifacts in allowlist order.
+/// override, the present executor build-context files, then the existing
+/// promoted artifacts in allowlist order.
 fn plan_production_sync(run_root: &Path) -> Result<Vec<PathBuf>> {
     let scripts = run_root.join(SYNC_REPO_SCRIPTS);
     if !scripts.is_dir() {
@@ -2087,6 +2095,16 @@ fn plan_production_sync(run_root: &Path) -> Result<Vec<PathBuf>> {
     // refusal before any read.
     canonical_source_inside(run_root, &compose)?;
     rels.push(PathBuf::from(SYNC_REPO_COMPOSE));
+    // The executor build context follows the same source containment
+    // rule as the compose override: present files only, and a symlink
+    // escaping the run root is a named refusal before any write.
+    for rel in SYNC_EXECUTOR_CONTEXT_FILES {
+        let source = run_root.join(rel);
+        if source.is_file() {
+            canonical_source_inside(run_root, &source)?;
+            rels.push(PathBuf::from(rel));
+        }
+    }
     for rel in SYNC_PROMOTE_FILES {
         if run_root.join(rel).is_file() {
             rels.push(PathBuf::from(rel));
