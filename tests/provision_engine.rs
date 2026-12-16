@@ -5043,6 +5043,7 @@ struct SiblingImageTransport {
     requests: Arc<Mutex<Vec<ComposeRequest>>>,
     queries: Arc<Mutex<Vec<String>>>,
     present: bool,
+    query_error: Option<String>,
 }
 
 impl ComposeTransport for SiblingImageTransport {
@@ -5057,6 +5058,9 @@ impl ComposeTransport for SiblingImageTransport {
 
     fn image_present(&self, image: &str) -> anyhow::Result<bool> {
         self.queries.lock().unwrap().push(image.to_string());
+        if let Some(message) = &self.query_error {
+            return Err(anyhow::anyhow!("{message}"));
+        }
         Ok(self.present)
     }
 }
@@ -5070,6 +5074,7 @@ fn provision_preflight_refuses_named_before_any_compose_when_sibling_image_absen
         requests: Arc::clone(&requests),
         queries: Arc::clone(&queries),
         present: false,
+        query_error: None,
     });
     let ctx = make_ctx(
         root.path().to_path_buf(),
@@ -5129,6 +5134,7 @@ fn provision_preflight_follows_current_flow_when_sibling_image_present() {
         requests: Arc::clone(&requests),
         queries: Arc::clone(&queries),
         present: true,
+        query_error: None,
     });
     let ctx = make_ctx(
         root.path().to_path_buf(),
@@ -5180,6 +5186,7 @@ fn provision_without_preflight_section_refuses_before_compose_when_sibling_image
         requests: Arc::clone(&requests),
         queries: Arc::clone(&queries),
         present: false,
+        query_error: None,
     });
     let mut ctx = make_ctx(
         root.path().to_path_buf(),
@@ -5211,5 +5218,184 @@ fn provision_without_preflight_section_refuses_before_compose_when_sibling_image
     assert!(
         requests.lock().unwrap().is_empty(),
         "absent sibling image must refuse before any compose call"
+    );
+}
+
+#[test]
+fn sync_preflight_refuses_named_before_any_compose_when_sibling_image_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: false,
+        query_error: None,
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DEPOIS (positive): exactly one query and a named refusal (image +
+    // pull) before the sync act writes or rebuilds anything.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    assert!(
+        err.contains(SIBLING_IMAGE) && err.contains("pull"),
+        "sync refusal must name the image and the pull step: {err}"
+    );
+    // DEPOIS (negative): zero compose calls.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "absent sibling image must refuse the sync before any compose call"
+    );
+}
+
+#[test]
+fn sync_without_preflight_section_refuses_before_writes_when_sibling_image_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: false,
+        query_error: None,
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.sections = vec!["act".to_string(), "verify".to_string()];
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DEPOIS (positive): the act-arm fallback queried once and refused
+    // by name before sync_act could write or rebuild.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    assert!(
+        err.contains(SIBLING_IMAGE) && err.contains("pull"),
+        "sync fallback refusal must name the image and the pull step: {err}"
+    );
+    // DEPOIS (negative): zero compose calls.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "absent sibling image must refuse the sync before any compose call"
+    );
+}
+
+#[test]
+fn provision_no_act_section_refuses_before_compose_when_sibling_image_absent() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: false,
+        query_error: None,
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    // No `preflight` and no `act` label: the not-acted fallback is the
+    // only point left before its single config call.
+    ctx.sections = vec!["verify".to_string()];
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DEPOIS (positive): exactly one query, named refusal.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    assert!(
+        err.contains(SIBLING_IMAGE) && err.contains("pull"),
+        "fallback refusal must name the image and the pull step: {err}"
+    );
+    // DEPOIS (negative): zero compose calls.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "absent sibling image must refuse before the fallback compose call"
+    );
+}
+
+#[test]
+fn provision_preflight_names_cause_when_image_query_fails() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let queries = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(SiblingImageTransport {
+        requests: Arc::clone(&requests),
+        queries: Arc::clone(&queries),
+        present: true,
+        query_error: Some("daemon unreachable at /var/run/docker.sock".to_string()),
+    });
+    let ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+
+    // ANTES: no query and no compose call yet.
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(requests.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+
+    // DEPOIS (positive): any query error refuses naming the image, the
+    // underlying cause and the pull next step.
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [SIBLING_IMAGE.to_string()]
+    );
+    assert!(
+        err.contains(SIBLING_IMAGE),
+        "query failure must name the sibling image: {err}"
+    );
+    assert!(
+        err.contains("daemon unreachable"),
+        "query failure must name the cause: {err}"
+    );
+    assert!(
+        err.contains("pull"),
+        "query failure must name the next step (pull): {err}"
+    );
+    // DEPOIS (negative): zero compose calls on an unconfirmable image.
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "unconfirmable sibling image must refuse before any compose call"
     );
 }
