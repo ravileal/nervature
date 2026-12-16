@@ -1160,6 +1160,15 @@ async fn attempt_stage(
                                         project_name.clone(),
                                     );
                                 }
+                                // Docker socket desta execucao (mesma fonte que a
+                                // alocacao efemera abaixo usa): o sync de
+                                // producao busca o socket no env do ctx para
+                                // listar redes ao alocar a subnet do destino
+                                // (DEST-4), em vez de assumir o default.
+                                if !socket_path.is_empty() {
+                                    builtin_env
+                                        .insert("DOCKER_SOCKET".to_string(), socket_path.clone());
+                                }
                                 let sections = crate::provision_engine::default_sections(action);
                                 let telemetry_for_ctx = telemetry_sink.clone();
                                 // The stage timeout wraps the whole blocking unit (workspace

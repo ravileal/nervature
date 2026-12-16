@@ -5630,6 +5630,19 @@ fn production_sync_allocates_destination_subnet_when_dest_env_lacks_it() {
             !env_text.contains("172.16.0.0/16"),
             "ephemeral subnet must not reach the up: {env_text}"
         );
+        let settings_bytes = calls[0].binds[&PathBuf::from("transmission/config/settings.json")]
+            .1
+            .as_deref()
+            .expect("promoted settings at the up");
+        let settings_text = String::from_utf8(settings_bytes.to_vec()).unwrap();
+        assert!(
+            settings_text.contains(DEST_ALLOCATED_WHITELIST),
+            "allocated whitelist prefix must be in settings at the up: {settings_text}"
+        );
+        assert!(
+            !settings_text.contains("172.16.*"),
+            "ephemeral whitelist prefix must not reach the up: {settings_text}"
+        );
     }
 
     // DEPOIS: allocated subnet stamped, destination identity preserved,
@@ -5676,9 +5689,56 @@ fn production_sync_preserves_destination_subnet_and_skips_allocation() {
     );
     let dest_env = "COMPOSE_PROJECT_NAME=anime2\nNGINX_HTTP_PORT=80\nNGINX_ALT_PORT=32560\nNAME_PREFIX=anime2-\nMEDIA_NET_SUBNET=172.21.0.0/16\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n";
     write_fixture_file(&stack.path().join(".env"), dest_env);
+    // ANTES: destination .env carries its own subnet byte for byte,
+    // settings still the OLD bytes, no up yet.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        dest_env
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("transmission/config/settings.json")).unwrap(),
+        "OLD-SETTINGS\n"
+    );
+    assert!(calls.lock().unwrap().is_empty());
 
     let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
     assert_eq!(outcome.code, Some(0));
+
+    // DURANTE: at the up, the promoted artifacts already carry the
+    // preserved destination subnet and the untouched generated
+    // whitelist/settings — no stamp, no allocation.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the destination up compose call");
+        assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+        assert_eq!(calls[0].request.project_name, "anime2");
+        let env_bytes = calls[0].binds[&PathBuf::from(".env")]
+            .1
+            .as_deref()
+            .expect("promoted .env at the up");
+        let env_text = String::from_utf8(env_bytes.to_vec()).unwrap();
+        assert!(
+            env_text.contains("MEDIA_NET_SUBNET=172.21.0.0/16"),
+            "preserved subnet must be in the values at the up: {env_text}"
+        );
+        assert!(
+            env_text.contains("WHITELIST=127.0.0.1,::1,172.16.*"),
+            "generated whitelist must reach the up unstamped: {env_text}"
+        );
+        assert!(
+            !env_text.contains("172.17"),
+            "no allocated subnet may appear at the up: {env_text}"
+        );
+        let settings_bytes = calls[0].binds[&PathBuf::from("transmission/config/settings.json")]
+            .1
+            .as_deref()
+            .expect("promoted settings at the up");
+        let settings_text = String::from_utf8(settings_bytes.to_vec()).unwrap();
+        assert_eq!(
+            settings_text, DEST_EPHEMERAL_SETTINGS,
+            "settings must reach the up unstamped"
+        );
+    }
 
     // DEPOIS: subnet preserved; whitelist/settings byte-identical to the
     // generated artifacts, exactly as today.
