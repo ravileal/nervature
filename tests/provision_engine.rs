@@ -4092,6 +4092,264 @@ fn production_sync_refuses_a_nonempty_destination_directory_without_writing() {
     assert!(!root.path().join(".provision-synced.json").exists());
 }
 
+/// Bind-type snapshot taken inside the fake transport at call time:
+/// `(kind, bytes)` per watched relative path. The byte content is the
+/// (B2) lock: a guarantee that only creates empty placeholders fails
+/// these assertions.
+struct RecordedCall {
+    request: ComposeRequest,
+    binds: BTreeMap<PathBuf, (String, Option<Vec<u8>>)>,
+}
+
+fn bind_snapshot(path: &Path) -> (String, Option<Vec<u8>>) {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => ("symlink".to_string(), None),
+        Ok(metadata) if metadata.is_dir() => ("dir".to_string(), None),
+        Ok(metadata) if metadata.is_file() => ("file".to_string(), std::fs::read(path).ok()),
+        Ok(_) => ("other".to_string(), None),
+        Err(_) => ("absent".to_string(), None),
+    }
+}
+
+struct RecordingTransport {
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+    stack_dir: PathBuf,
+    watch: Vec<PathBuf>,
+}
+
+impl ComposeTransport for RecordingTransport {
+    fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        let binds = self
+            .watch
+            .iter()
+            .map(|rel| (rel.clone(), bind_snapshot(&self.stack_dir.join(rel))))
+            .collect();
+        self.calls.lock().unwrap().push(RecordedCall {
+            request: req.clone(),
+            binds,
+        });
+        Ok(ComposeOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// Sibling runner whose rebuild step mutates one destination bind path
+/// before the up runs (external actor between promotion and up).
+enum BindSwap {
+    RemoveFile,
+    MakeNonEmptyDir,
+    MakeSymlinkToKeep,
+}
+
+struct SwapOnBuildRunner {
+    calls: Arc<Mutex<Vec<CommandRequest>>>,
+    stack_dir: PathBuf,
+    target_rel: PathBuf,
+    swap: BindSwap,
+}
+
+impl nervature::docker_adapter::SiblingCommandRunner for SwapOnBuildRunner {
+    fn run(&self, request: &CommandRequest) -> anyhow::Result<ComposeOutput> {
+        self.calls.lock().unwrap().push(request.clone());
+        let target = self.stack_dir.join(&self.target_rel);
+        match &self.swap {
+            BindSwap::RemoveFile => {
+                let _ = std::fs::remove_file(&target);
+            }
+            BindSwap::MakeNonEmptyDir => {
+                let _ = std::fs::remove_file(&target);
+                std::fs::create_dir(&target).unwrap();
+                std::fs::write(target.join("keep-me.txt"), "DO-NOT-DELETE\n").unwrap();
+            }
+            BindSwap::MakeSymlinkToKeep => {
+                let _ = std::fs::remove_file(&target);
+                std::os::unix::fs::symlink(self.stack_dir.join("keep.txt"), &target).unwrap();
+            }
+        }
+        Ok(ComposeOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+fn recording_ctx(
+    root: &Path,
+    stack: &Path,
+    healthy: bool,
+) -> (BuiltinCtx, Arc<Mutex<Vec<RecordedCall>>>) {
+    let (mut ctx, _harness) = production_sync_ctx(root, stack, 0, healthy);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(RecordingTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("events.json"),
+            PathBuf::from("nginx/nginx.generated.conf"),
+        ],
+    });
+    (ctx, calls)
+}
+
+fn install_swap(
+    ctx: &mut BuiltinCtx,
+    stack: &Path,
+    swap: BindSwap,
+) -> Arc<Mutex<Vec<CommandRequest>>> {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.sibling_runner = Some(Arc::new(SwapOnBuildRunner {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.to_path_buf(),
+        target_rel: PathBuf::from("events.json"),
+        swap,
+    }));
+    calls
+}
+
+#[test]
+fn production_sync_restore_up_sees_promoted_bind_content_after_rollback_removed_it() {
+    // (B2) T1 RED/GREEN: existed_before=false binds are deleted by the
+    // rollback (backup None); the restore-up must observe regular files
+    // with the run-root promoted bytes — never absent, never daemon
+    // directories, never empty placeholders. The .env exclusion is
+    // proven by the restore call seeing the OLD backup bytes.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = recording_ctx(root.path(), stack.path(), false);
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+    // Destination starts without the two binds (absent-before cohort).
+    std::fs::remove_file(stack.path().join("events.json")).unwrap();
+    std::fs::remove_file(stack.path().join("nginx/nginx.generated.conf")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("restored up"), "restore up named: {err}");
+
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "update up + restore up");
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(call.request.args, ["up", "-d", "--force-recreate"]);
+        assert_eq!(call.request.workspace_host, stack.path());
+        for rel in ["events.json", "nginx/nginx.generated.conf"] {
+            let (kind, bytes) = &call.binds[&PathBuf::from(rel)];
+            assert_eq!(kind, "file", "call {index} {rel} must be a regular file");
+            let run_root_bytes = std::fs::read(root.path().join(rel)).unwrap();
+            assert_eq!(
+                bytes.as_deref(),
+                Some(run_root_bytes.as_slice()),
+                "call {index} {rel} must be byte-equal to the run-root copy"
+            );
+        }
+    }
+    // .env exclusion: call 1 promotes the merged .env, call 2 (restore)
+    // sees the OLD backup bytes, never the ephemeral run-root copy.
+    let (kind0, env0) = &calls[0].binds[&PathBuf::from(".env")];
+    assert_eq!(kind0, "file");
+    assert!(
+        String::from_utf8_lossy(env0.as_ref().unwrap()).contains("media-stack-42"),
+        "first up must see the promoted merged .env"
+    );
+    let (kind1, env1) = &calls[1].binds[&PathBuf::from(".env")];
+    assert_eq!(kind1, "file");
+    assert_eq!(env1.as_deref(), Some(b"OLD-ENV\n".as_slice()));
+}
+
+#[test]
+fn production_sync_first_up_recreates_a_bind_deleted_after_promotion() {
+    // (B2) T2: an external actor deletes a promoted bind between
+    // promotion and the first up (here: during the executor rebuild,
+    // which runs immediately before the up). The guarantee at the top
+    // of the up path re-creates it byte-equal before the transport.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = recording_ctx(root.path(), stack.path(), true);
+    let _builds = install_swap(&mut ctx, stack.path(), BindSwap::RemoveFile);
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    let (kind, bytes) = &calls[0].binds[&PathBuf::from("events.json")];
+    assert_eq!(kind, "file");
+    assert_eq!(bytes.as_deref(), Some(b"NEW-EVENTS\n".as_slice()));
+}
+
+#[test]
+fn production_sync_bails_before_any_up_on_a_nonempty_bind_directory() {
+    // (B2) T3 negative: a non-empty directory at a promoted bind is a
+    // named bail BEFORE any up transport call (first up and restore
+    // both refuse), primary error preserved, content untouched.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = recording_ctx(root.path(), stack.path(), true);
+    let _builds = install_swap(&mut ctx, stack.path(), BindSwap::MakeNonEmptyDir);
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("events.json") && err.contains("non-empty directory"),
+        "named bail on the non-empty bind directory: {err}"
+    );
+    assert!(
+        err.contains("restore up failed"),
+        "restore refusal must be named in the note: {err}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        0,
+        "no up transport call may happen with a non-empty bind directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("events.json/keep-me.txt")).unwrap(),
+        "DO-NOT-DELETE\n"
+    );
+}
+
+#[test]
+fn production_sync_bails_before_up_on_a_symlink_bind() {
+    // (B2) T4 negative (first up): a symlink at a promoted bind is a
+    // non-regular type — named bail before the transport. The rollback
+    // then removes the symlink (backup None, absent-seed cohort), so
+    // the restore-up guarantee re-creates the regular promoted file
+    // and the single transport call observes only a regular
+    // byte-equal bind; the symlink target is never written through.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = recording_ctx(root.path(), stack.path(), true);
+    std::fs::remove_file(stack.path().join("events.json")).unwrap();
+    let _builds = install_swap(&mut ctx, stack.path(), BindSwap::MakeSymlinkToKeep);
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("events.json") && err.contains("not a regular file"),
+        "named bail on the non-regular bind: {err}"
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "only the restore-up reaches the transport");
+    let (kind, bytes) = &calls[0].binds[&PathBuf::from("events.json")];
+    assert_eq!(
+        kind, "file",
+        "no transport call may observe the symlink bind"
+    );
+    assert_eq!(bytes.as_deref(), Some(b"NEW-EVENTS\n".as_slice()));
+    assert!(err.contains("restored up"), "restore outcome named: {err}");
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n",
+        "the symlink target must never be written through"
+    );
+}
+
 #[test]
 fn production_sync_rolls_back_and_restores_the_destination_up_after_a_failed_up() {
     // ENVU RED: when the destination up was attempted and a later gate
