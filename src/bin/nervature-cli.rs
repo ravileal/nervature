@@ -2102,6 +2102,15 @@ fn resolve_token_from(
     }
     if let Some(state_dir) = state_dir {
         candidates.push(state_dir.join("mesh-token"));
+    } else if let Some(home) = home {
+        // Default local state dir: matches the hub's default (~/.local/state/nervature)
+        // so a fresh loopback install works without NERVATURE_STATE_DIR/mesh config.
+        candidates.push(
+            home.join(".local")
+                .join("state")
+                .join("nervature")
+                .join("mesh-token"),
+        );
     }
     candidates
         .into_iter()
@@ -4271,6 +4280,53 @@ mod tests {
         assert_eq!(
             resolve_token_from(None, None, loopback, None, None, Some(&state)).as_deref(),
             Some("from-state")
+        );
+    }
+
+    #[test]
+    fn token_resolution_defaults_to_home_local_state_nervature_on_loopback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let loopback = "http://127.0.0.1:8097";
+        let default_state = home.join(".local/state/nervature/mesh-token");
+        std::fs::create_dir_all(default_state.parent().expect("parent")).expect("mkdirs");
+        std::fs::write(&default_state, "from-default-state\n").expect("fixture");
+
+        // ANTES/sem env: sem NERVATURE_STATE_DIR e sem ~/.config/event-hub/mesh-token,
+        // o default ~/.local/state/nervature/mesh-token resolve no loopback.
+        assert_eq!(
+            resolve_token_from(None, None, loopback, None, Some(home), None).as_deref(),
+            Some("from-default-state"),
+            "fresh local install should resolve token without mesh config"
+        );
+        // Nao-leakback: remoto nunca le arquivo.
+        assert_eq!(
+            resolve_token_from(None, None, "https://hub.example.com", None, Some(home), None),
+            None
+        );
+        // Precedencia: config/event-hub ganha do default state dir.
+        let home_cfg = home.join(".config/event-hub/mesh-token");
+        std::fs::create_dir_all(home_cfg.parent().expect("parent")).expect("mkdirs");
+        std::fs::write(&home_cfg, "from-home-file").expect("fixture");
+        assert_eq!(
+            resolve_token_from(None, None, loopback, None, Some(home), None).as_deref(),
+            Some("from-home-file"),
+            "home config keeps precedence over default state dir"
+        );
+        // Precedencia: NERVATURE_STATE_DIR explicito ganha do default (sem home config).
+        let home2 = tempfile::tempdir().expect("tempdir2");
+        let home2p = home2.path();
+        let default2 = home2p.join(".local/state/nervature/mesh-token");
+        std::fs::create_dir_all(default2.parent().expect("parent")).expect("mkdirs");
+        std::fs::write(&default2, "from-default-state-2").expect("fixture");
+        let explicit_state = home2p.join("custom-state");
+        std::fs::create_dir_all(&explicit_state).expect("state dir");
+        std::fs::write(explicit_state.join("mesh-token"), "from-explicit-state").expect("fixture");
+        assert_eq!(
+            resolve_token_from(None, None, loopback, None, Some(home2p), Some(&explicit_state))
+                .as_deref(),
+            Some("from-explicit-state"),
+            "explicit NERVATURE_STATE_DIR keeps precedence over default"
         );
     }
 
