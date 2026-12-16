@@ -839,7 +839,7 @@ fn lan_domain_and_access_label_shape_sonarr_base_and_lan_probe_line() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/\nservice anime http://anime.home.lan:8081/\nservice hub http://hub.home.lan:8081/health\nservice transmission http://transmission.home.lan:8081/transmission/web/"
+        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/\nservice anime http://anime.home.lan:8081/tv\nservice transmission http://transmission.home.lan:8081/transmission/web/"
     );
     assert_eq!(
         *urls.lock().unwrap(),
@@ -912,7 +912,7 @@ fn input_lan_domain_and_access_label_shape_env_and_probe_lan_url() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        format!("ok http://anime.input.lan:{http_port}/\nok http://anime.input.lan:{alt_port}/\nservice anime http://anime.input.lan:{alt_port}/\nservice hub http://hub.input.lan:{alt_port}/health\nservice transmission http://transmission.input.lan:{alt_port}/transmission/web/")
+        format!("ok http://anime.input.lan:{http_port}/\nok http://anime.input.lan:{alt_port}/\nservice anime http://anime.input.lan:{alt_port}/tv\nservice transmission http://transmission.input.lan:{alt_port}/transmission/web/")
     );
     assert!(
         http_request.contains("Host: anime.input.lan\r\n"),
@@ -950,7 +950,7 @@ fn access_label_without_lan_domain_stays_loopback() {
     let outcome = verify_stack_with(&ctx, &prober).unwrap();
     assert_eq!(
         outcome.output,
-        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/\nservice anime http://anime.localhost:8081/\nservice hub http://hub.localhost:8081/health\nservice transmission http://transmission.localhost:8081/transmission/web/"
+        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/\nservice anime http://anime.localhost:8081/tv\nservice transmission http://transmission.localhost:8081/transmission/web/"
     );
     assert_eq!(
         *urls.lock().unwrap(),
@@ -989,7 +989,7 @@ fn lan_domain_without_access_label_stays_loopback() {
     let outcome = verify_stack_with(&ctx, &prober).unwrap();
     assert_eq!(
         outcome.output,
-        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/\nservice anime http://anime.localhost:8081/\nservice hub http://hub.localhost:8081/health\nservice transmission http://transmission.localhost:8081/transmission/web/"
+        "ok http://127.0.0.1:8080/\nok http://127.0.0.1:8081/\nservice anime http://anime.localhost:8081/tv\nservice transmission http://transmission.localhost:8081/transmission/web/"
     );
     assert_eq!(
         *urls.lock().unwrap(),
@@ -1032,7 +1032,7 @@ fn explicit_sonarr_base_override_wins_in_env_and_verify() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        "ok http://override.lan:9999\nok http://override.lan:9999\nservice anime http://anime.lan:8081/\nservice hub http://hub.lan:8081/health\nservice transmission http://transmission.lan:8081/transmission/web/"
+        "ok http://override.lan:9999\nok http://override.lan:9999\nservice anime http://anime.lan:8081/tv\nservice transmission http://transmission.lan:8081/transmission/web/"
     );
     assert_eq!(
         *urls.lock().unwrap(),
@@ -1067,7 +1067,7 @@ fn verify_inspector_reports_resolved_lan_base() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/\nservice anime http://anime.home.lan:8081/\nservice hub http://hub.home.lan:8081/health\nservice transmission http://transmission.home.lan:8081/transmission/web/"
+        "ok http://anime.home.lan:8080/\nok http://anime.home.lan:8081/\nservice anime http://anime.home.lan:8081/tv\nservice transmission http://transmission.home.lan:8081/transmission/web/"
     );
     assert_eq!(
         *calls.lock().unwrap(),
@@ -1127,7 +1127,7 @@ fn lan_tcp_probe_dials_loopback_with_lan_host_header() {
     assert_eq!(outcome.code, Some(0));
     assert_eq!(
         outcome.output,
-        format!("ok http://anime.home.lan:{http_port}/\nok http://anime.home.lan:{alt_port}/\nservice anime http://anime.home.lan:{alt_port}/\nservice hub http://hub.home.lan:{alt_port}/health\nservice transmission http://transmission.home.lan:{alt_port}/transmission/web/")
+        format!("ok http://anime.home.lan:{http_port}/\nok http://anime.home.lan:{alt_port}/\nservice anime http://anime.home.lan:{alt_port}/tv\nservice transmission http://transmission.home.lan:{alt_port}/transmission/web/")
     );
     assert!(
         http_request.contains("Host: anime.home.lan\r\n"),

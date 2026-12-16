@@ -1276,26 +1276,21 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
         } else {
             "localhost".to_string()
         };
-        let media_label = ctx
-            .profile
-            .access_label
-            .as_deref()
-            .filter(|label| !label.trim().is_empty())
-            .unwrap_or(if ctx.profile.anime {
-                "anime"
-            } else {
-                ctx.profile.media_server.as_deref().unwrap_or("media")
-            })
-            .to_string();
         let service_url = |name: &str, path: &str| {
             format!("service {name} http://{name}.{suffix}:{alt_port}{path}")
         };
-        lines.push(service_url(&media_label, "/"));
-        lines.push(service_url("hub", "/health"));
-        lines.push(service_url("transmission", "/transmission/web/"));
-        if values.get("PLAYER").map(|v| v.trim()) == Some("1") {
-            lines.push(service_url("player", "/"));
+        // Final operator summary: only the AniDeck UI (with /tv) and the
+        // Transmission web UI are listed.
+        if ctx.profile.anime {
+            let media_label = ctx
+                .profile
+                .access_label
+                .as_deref()
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or("anime");
+            lines.push(service_url(media_label, "/tv"));
         }
+        lines.push(service_url("transmission", "/transmission/web/"));
     }
     let output = redact_secrets(&lines.join("\n"), &ctx.redactions);
     if all_healthy {
