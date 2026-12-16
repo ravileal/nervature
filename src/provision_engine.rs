@@ -1882,29 +1882,55 @@ fn post_failure_bind_lines(
     destination_bind_rels(&ctx.workspace.host_root)
         .iter()
         .map(|rel| {
-            let destination = stack_dir.join(rel);
-            let kind = match std::fs::symlink_metadata(&destination) {
-                Ok(metadata) if metadata.file_type().is_symlink() => "symlink",
-                Ok(metadata) if metadata.is_dir() => {
-                    let empty = std::fs::read_dir(&destination)
-                        .map(|mut entries| entries.next().is_none())
-                        .unwrap_or(false);
-                    if empty {
-                        "empty-directory"
-                    } else {
-                        "non-empty-directory"
-                    }
-                }
-                Ok(metadata) if metadata.is_file() => "regular-file",
-                Ok(_) => "other",
-                Err(_) => "absent",
-            };
             format!(
-                "destination bind {}: post-failure={kind}",
-                canonical_stack.join(rel).display()
+                "destination bind {}: post-failure={}",
+                canonical_stack.join(rel).display(),
+                bind_state_kind(&stack_dir.join(rel))
             )
         })
         .collect()
+}
+
+/// Kind of one destination bind path right now, for the post-up and
+/// post-failure telemetry lines.
+fn bind_state_kind(destination: &Path) -> &'static str {
+    match std::fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_symlink() => "symlink",
+        Ok(metadata) if metadata.is_dir() => {
+            let empty = std::fs::read_dir(destination)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                "empty-directory"
+            } else {
+                "non-empty-directory"
+            }
+        }
+        Ok(metadata) if metadata.is_file() => "regular-file",
+        Ok(_) => "other",
+        Err(_) => "absent",
+    }
+}
+
+/// Append the post-up state of every guaranteed bind to `parts`,
+/// captured immediately after the transport call returns (success,
+/// non-zero exit or transport error alike): together with the
+/// guarantee lines emitted before the call, this proves per bind
+/// whether the file the guarantee verified is still the file that
+/// exists after the up window closed.
+fn push_post_up_bind_lines(
+    ctx: &BuiltinCtx,
+    canonical_stack: &Path,
+    stack_dir: &Path,
+    parts: &mut Vec<String>,
+) {
+    for rel in destination_bind_rels(&ctx.workspace.host_root) {
+        parts.push(format!(
+            "destination bind {}: post-up={}",
+            canonical_stack.join(&rel).display(),
+            bind_state_kind(&stack_dir.join(&rel))
+        ));
+    }
 }
 
 /// Fold the per-bind telemetry emitted during this sync call (plus the
@@ -2656,12 +2682,19 @@ fn up_destination_stack(
         // no run secret travels in the sibling process env.
         env: BTreeMap::new(),
     };
-    let output = ctx.transport.run_compose(&request).with_context(|| {
+    let output = match ctx.transport.run_compose(&request).with_context(|| {
         format!(
             "bringing up the destination stack in {}",
             stack_dir.display()
         )
-    })?;
+    }) {
+        Ok(output) => output,
+        Err(err) => {
+            push_post_up_bind_lines(ctx, canonical_stack, stack_dir, parts);
+            return Err(err);
+        }
+    };
+    push_post_up_bind_lines(ctx, canonical_stack, stack_dir, parts);
     if output.exit_code != 0 {
         bail!(
             "bringing up the destination stack in {} (project {project_name}) exited {}: {}",

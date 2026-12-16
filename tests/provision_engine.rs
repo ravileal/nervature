@@ -4402,10 +4402,22 @@ struct DaemonSimTransport {
     /// actor removing the bind between the engine guarantee and the
     /// daemon create.
     delete_on_call: Vec<PathBuf>,
+    /// Rels deleted only at the start of the first call.
+    delete_first_call: Vec<PathBuf>,
+    first_call_seen: Arc<Mutex<bool>>,
 }
 
 impl ComposeTransport for DaemonSimTransport {
     fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        {
+            let mut seen = self.first_call_seen.lock().unwrap();
+            if !*seen {
+                *seen = true;
+                for rel in &self.delete_first_call {
+                    let _ = std::fs::remove_file(resolved_bind_path(&self.stack_dir, rel));
+                }
+            }
+        }
         for rel in &self.delete_on_call {
             let _ = std::fs::remove_file(resolved_bind_path(&self.stack_dir, rel));
         }
@@ -4483,6 +4495,8 @@ fn daemon_sim_ctx(
             PathBuf::from("nginx/nginx.generated.conf"),
         ],
         delete_on_call: Vec::new(),
+        delete_first_call: Vec::new(),
+        first_call_seen: Arc::new(Mutex::new(false)),
     });
     (ctx, calls)
 }
@@ -4648,6 +4662,8 @@ fn production_sync_error_carries_bind_telemetry_when_bind_vanishes_before_create
             PathBuf::from("nginx/nginx.generated.conf"),
         ],
         delete_on_call: vec![PathBuf::from("events.json")],
+        delete_first_call: Vec::new(),
+        first_call_seen: Arc::new(Mutex::new(false)),
     });
 
     let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
@@ -4668,11 +4684,70 @@ fn production_sync_error_carries_bind_telemetry_when_bind_vanishes_before_create
         )),
         "post-failure re-stat must survive in the error: {err}"
     );
+    assert!(
+        err.contains(&format!(
+            "destination bind {}: post-up=empty-directory",
+            events_abs.display()
+        )),
+        "post-up re-stat must survive in the error: {err}"
+    );
     assert_eq!(
         calls.lock().unwrap().len(),
         2,
         "first up and restore up both reached the transport"
     );
+}
+
+#[test]
+fn production_sync_post_up_telemetry_distinguishes_first_and_restore_up_states() {
+    // (B3-g3) T10': the bind vanishes only before the first create
+    // (simulator deletes it, daemon creates a directory, mount
+    // fails); the restore-up guarantee re-creates it byte-equal and
+    // the second create mounts the regular file. The folded error
+    // must carry post-up state per call — empty-directory on the
+    // first up, regular-file on the restore-up.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    ctx.transport = Arc::new(DaemonSimTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("events.json"),
+            PathBuf::from("nginx/nginx.generated.conf"),
+        ],
+        delete_on_call: Vec::new(),
+        delete_first_call: vec![PathBuf::from("events.json")],
+        first_call_seen: Arc::new(Mutex::new(false)),
+    });
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    let events_abs = stack.path().join("events.json");
+    assert!(
+        err.contains(&format!(
+            "destination bind {}: post-up=empty-directory",
+            events_abs.display()
+        )),
+        "first-up post-up state missing from the error: {err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "destination bind {}: post-up=regular-file",
+            events_abs.display()
+        )),
+        "restore-up post-up state missing from the error: {err}"
+    );
+    assert!(err.contains("restored up"), "restore outcome named: {err}");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "first up + restore up");
+    let (kind0, _) = &calls[0].binds[&PathBuf::from("events.json")];
+    assert_eq!(kind0, "dir", "first create saw the daemon directory");
+    let (kind1, bytes1) = &calls[1].binds[&PathBuf::from("events.json")];
+    assert_eq!(kind1, "file", "restore create saw a regular file");
+    assert_eq!(bytes1.as_deref(), Some(b"NEW-EVENTS\n".as_slice()));
 }
 
 #[test]
