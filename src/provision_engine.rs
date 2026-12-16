@@ -45,7 +45,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -56,8 +56,8 @@ use uuid::Uuid;
 use crate::destinations::command::LiveSink;
 use crate::docker_adapter::{
     allocate_media_subnet, CidrV4, CommandRequest, ComposeRequest, ComposeTransport,
-    NetworkSubnetSource, PortAllocator, PublishedPortSource, ServiceHealthProbe,
-    SiblingCommandRunner, StackInspector, SIBLING_IMAGE,
+    ContainerSnapshot, NetworkSnapshot, NetworkSubnetSource, PortAllocator, PublishedPortSource,
+    ServiceHealthProbe, SiblingCommandRunner, StackInspector, SIBLING_IMAGE,
 };
 use crate::pipelines::redact_secrets;
 use crate::provision_spec::{
@@ -216,6 +216,335 @@ pub struct ActionOutcome {
     pub code: Option<i32>,
     pub output: String,
     pub summary_path: Option<PathBuf>,
+    /// TEL-1 structured container telemetry drained from the context
+    /// collector by [`execute_builtin`]. Empty when nothing was
+    /// observed; absence is never filled with invented values.
+    pub telemetry: Vec<ContainerTelemetryEvent>,
+}
+
+/// Telemetry event kinds recorded by the provision act (TEL-1).
+pub const TELEMETRY_KIND_HEALTHY: &str = "healthy";
+pub const TELEMETRY_KIND_SNAPSHOT: &str = "snapshot";
+pub const TELEMETRY_KIND_RECREATED: &str = "recreated";
+pub const TELEMETRY_KIND_RESTARTED: &str = "restarted";
+
+/// One observed container-telemetry fact (TEL-1): a healthy observation,
+/// a point-in-time snapshot sweep entry, or a mutation the act itself
+/// executed (proven by a before/after container-id or restart-count
+/// diff). Absent observations stay explicit `None`s — a service without
+/// a probe or inspect never gains a healthy instant or a start time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContainerTelemetryEvent {
+    pub kind: String,
+    pub source: String,
+    pub service: String,
+    pub container: String,
+    pub container_id: Option<String>,
+    pub before_container_id: Option<String>,
+    pub before_restart_count: Option<i64>,
+    pub healthy_at: Option<String>,
+    pub started_at: Option<String>,
+    pub restart_count: Option<i64>,
+    pub running: Option<bool>,
+    pub health_status: Option<String>,
+    pub observed_at: String,
+    pub networks: BTreeMap<String, NetworkSnapshot>,
+}
+
+fn telemetry_service_name(snapshot: &ContainerSnapshot) -> String {
+    snapshot
+        .service
+        .clone()
+        .filter(|service| !service.trim().is_empty())
+        .unwrap_or_else(|| snapshot.name.clone())
+}
+
+impl ContainerTelemetryEvent {
+    /// Build a sweep event from one snapshot at an explicit instant.
+    pub fn from_snapshot(
+        source: &str,
+        snapshot: &ContainerSnapshot,
+        observed_at: &str,
+    ) -> Self {
+        Self {
+            kind: TELEMETRY_KIND_SNAPSHOT.to_string(),
+            source: source.to_string(),
+            service: telemetry_service_name(snapshot),
+            container: snapshot.name.clone(),
+            container_id: snapshot.container_id.clone(),
+            before_container_id: None,
+            before_restart_count: None,
+            healthy_at: None,
+            started_at: snapshot.started_at.clone(),
+            restart_count: snapshot.restart_count,
+            running: snapshot.running,
+            health_status: snapshot.health_status.clone(),
+            observed_at: observed_at.to_string(),
+            networks: snapshot.networks.clone(),
+        }
+    }
+
+    fn healthy(
+        source: &str,
+        service: &str,
+        container: &str,
+        healthy_at: String,
+        snapshot: Option<&ContainerSnapshot>,
+    ) -> Self {
+        let (started_at, restart_count, running, health_status, container_id, networks) =
+            match snapshot {
+                Some(snapshot) => (
+                    snapshot.started_at.clone(),
+                    snapshot.restart_count,
+                    snapshot.running,
+                    snapshot.health_status.clone(),
+                    snapshot.container_id.clone(),
+                    snapshot.networks.clone(),
+                ),
+                None => (None, None, None, None, None, BTreeMap::new()),
+            };
+        Self {
+            kind: TELEMETRY_KIND_HEALTHY.to_string(),
+            source: source.to_string(),
+            service: service.to_string(),
+            container: container.to_string(),
+            container_id,
+            before_container_id: None,
+            before_restart_count: None,
+            healthy_at: Some(healthy_at.clone()),
+            started_at,
+            restart_count,
+            running,
+            health_status,
+            observed_at: healthy_at,
+            networks,
+        }
+    }
+
+    fn mutation(
+        kind: &str,
+        source: &str,
+        before: &ContainerSnapshot,
+        after: &ContainerSnapshot,
+        observed_at: String,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            source: source.to_string(),
+            service: telemetry_service_name(after),
+            container: after.name.clone(),
+            container_id: after.container_id.clone(),
+            before_container_id: before.container_id.clone(),
+            before_restart_count: before.restart_count,
+            healthy_at: None,
+            started_at: after.started_at.clone(),
+            restart_count: after.restart_count,
+            running: after.running,
+            health_status: after.health_status.clone(),
+            observed_at,
+            networks: after.networks.clone(),
+        }
+    }
+
+    /// Dedup identity (spec/24 D2): healthy collapses per observation
+    /// instant, snapshots per observed instant (successive sweeps at
+    /// distinct instants stay), mutations per before/after identity
+    /// regardless of which site observed the same transition.
+    fn dedup_key(&self) -> (String, String, String, String, String) {
+        let (healthy_at, before_id, observed_at) = match self.kind.as_str() {
+            TELEMETRY_KIND_HEALTHY => (
+                self.healthy_at.clone().unwrap_or_default(),
+                String::new(),
+                String::new(),
+            ),
+            TELEMETRY_KIND_SNAPSHOT => (
+                String::new(),
+                String::new(),
+                self.observed_at.clone(),
+            ),
+            _ => (
+                String::new(),
+                self.before_container_id.clone().unwrap_or_default(),
+                String::new(),
+            ),
+        };
+        (
+            self.kind.clone(),
+            self.service.clone(),
+            self.container_id.clone().unwrap_or_default(),
+            healthy_at,
+            format!("{before_id}|{observed_at}"),
+        )
+    }
+}
+
+/// Append-only TEL-1 collector owned by the builtin context. Events are
+/// recorded after any docker I/O (never snapshot/inspect under the lock)
+/// and drained exactly once by the execution seam: into the outcome on
+/// success, or by the pipelines seam on the error path.
+#[derive(Debug, Default)]
+pub struct TelemetryCollector {
+    events: Vec<ContainerTelemetryEvent>,
+}
+
+impl TelemetryCollector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&mut self, event: ContainerTelemetryEvent) {
+        let key = event.dedup_key();
+        if !self.events.iter().any(|existing| existing.dedup_key() == key) {
+            self.events.push(event);
+        }
+    }
+
+    pub fn record_snapshot(&mut self, source: &str, snapshot: &ContainerSnapshot) {
+        let observed_at = telemetry_now();
+        self.record(ContainerTelemetryEvent::from_snapshot(
+            source,
+            snapshot,
+            &observed_at,
+        ));
+    }
+
+    pub fn record_healthy(
+        &mut self,
+        source: &str,
+        service: &str,
+        container: &str,
+        healthy_at: String,
+        snapshot: Option<&ContainerSnapshot>,
+    ) {
+        self.record(ContainerTelemetryEvent::healthy(
+            source,
+            service,
+            container,
+            healthy_at,
+            snapshot,
+        ));
+    }
+
+    /// Emit one mutation event per service whose before/after identity
+    /// proves an act-executed recreate (new container id) or restart
+    /// (same id, higher restart count). Unmatched or unprovable pairs
+    /// emit nothing.
+    pub fn record_diff(
+        &mut self,
+        source: &str,
+        before: &[ContainerSnapshot],
+        after: &[ContainerSnapshot],
+    ) {
+        for after_snapshot in after {
+            let Some(before_snapshot) = before
+                .iter()
+                .find(|candidate| snapshot_matches(candidate, after_snapshot))
+            else {
+                continue;
+            };
+            let (Some(before_id), Some(after_id)) = (
+                before_snapshot.container_id.as_deref(),
+                after_snapshot.container_id.as_deref(),
+            ) else {
+                continue;
+            };
+            if before_id != after_id {
+                let event = ContainerTelemetryEvent::mutation(
+                    TELEMETRY_KIND_RECREATED,
+                    source,
+                    before_snapshot,
+                    after_snapshot,
+                    telemetry_now(),
+                );
+                self.record(event);
+            } else if matches!(
+                (before_snapshot.restart_count, after_snapshot.restart_count),
+                (Some(before_count), Some(after_count)) if after_count > before_count
+            ) {
+                let event = ContainerTelemetryEvent::mutation(
+                    TELEMETRY_KIND_RESTARTED,
+                    source,
+                    before_snapshot,
+                    after_snapshot,
+                    telemetry_now(),
+                );
+                self.record(event);
+            }
+        }
+    }
+
+    pub fn events(&self) -> &[ContainerTelemetryEvent] {
+        &self.events
+    }
+
+    pub fn drain(&mut self) -> Vec<ContainerTelemetryEvent> {
+        std::mem::take(&mut self.events)
+    }
+}
+
+fn snapshot_matches(a: &ContainerSnapshot, b: &ContainerSnapshot) -> bool {
+    match (&a.service, &b.service) {
+        (Some(left), Some(right)) if !left.trim().is_empty() && !right.trim().is_empty() => {
+            left == right
+        }
+        _ => a.name == b.name,
+    }
+}
+
+/// Shared collector handle carried by [`BuiltinCtx`]; the pipelines seam
+/// mints it before the blocking closure and retains a clone so the
+/// error path can drain what the act observed before failing.
+pub type SharedTelemetry = Arc<Mutex<TelemetryCollector>>;
+
+pub fn new_shared_telemetry() -> SharedTelemetry {
+    Arc::new(Mutex::new(TelemetryCollector::new()))
+}
+
+fn lock_telemetry(ctx: &BuiltinCtx) -> MutexGuard<'_, TelemetryCollector> {
+    ctx.telemetry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn telemetry_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Collect one project's snapshots through the health probe seam and
+/// record them as sweep events. The docker I/O happens before the
+/// collector lock is taken (spec/24 condition c); returns the collected
+/// snapshots for before/after diffs by the caller.
+fn sweep_project_telemetry(
+    ctx: &BuiltinCtx,
+    project: &str,
+    source: &str,
+) -> Vec<ContainerSnapshot> {
+    let Some(probe) = ctx.service_health.as_deref() else {
+        return Vec::new();
+    };
+    let snapshots = probe.project_snapshots(project);
+    if !snapshots.is_empty() {
+        let mut collector = lock_telemetry(ctx);
+        for snapshot in &snapshots {
+            collector.record_snapshot(source, snapshot);
+        }
+    }
+    snapshots
+}
+
+fn record_diff_telemetry(
+    ctx: &BuiltinCtx,
+    source: &str,
+    before: &[ContainerSnapshot],
+    after: &[ContainerSnapshot],
+) {
+    lock_telemetry(ctx).record_diff(source, before, after);
+}
+
+fn snapshot_for(ctx: &BuiltinCtx, container: &str) -> Option<ContainerSnapshot> {
+    ctx.service_health
+        .as_deref()
+        .and_then(|probe| probe.snapshot(container))
 }
 
 /// Everything a builtin execution needs. Built by the pipelines seam from
@@ -264,6 +593,9 @@ pub struct BuiltinCtx {
     pub sibling_runner: Option<Arc<dyn SiblingCommandRunner>>,
     /// Container health source for the production hub restart wait.
     pub service_health: Option<Arc<dyn ServiceHealthProbe>>,
+    /// TEL-1 telemetry collector shared with the pipelines seam, which
+    /// retains a clone to drain on the error path (spec/24 D1).
+    pub telemetry: SharedTelemetry,
     /// Test seam: runs after the pre-rename gate of a promoted file and
     /// before its rename, so a test can simulate a concurrent actor moving
     /// the destination parent. `None` in production.
@@ -1305,12 +1637,16 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
         }
         lines.push(service_url("transmission", "/transmission/web/"));
     }
+    // TEL-1: final per-project sweep (containers the verify probed by
+    // port are observed by identity here, through the same probe).
+    sweep_project_telemetry(ctx, &project, "verify-final");
     let output = redact_secrets(&lines.join("\n"), &ctx.redactions);
     if all_healthy {
         return Ok(ActionOutcome {
             code: Some(0),
             output,
             summary_path: None,
+            telemetry: Vec::new(),
         });
     }
     let summary = FailureSummary::new(
@@ -1328,6 +1664,7 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
         code: Some(1),
         output,
         summary_path: Some(path),
+        telemetry: Vec::new(),
     })
 }
 
@@ -2345,6 +2682,18 @@ fn wait_for_service_health(
     loop {
         if let Some(name) = candidates.iter().find(|name| probe.healthy(name)) {
             parts.push(format!("{service} {name} healthy"));
+            // TEL-1: the observation instant is taken at the first
+            // healthy probe; the snapshot inspect runs outside the
+            // collector lock and may legitimately be absent.
+            let healthy_at = telemetry_now();
+            let snapshot = probe.snapshot(name);
+            lock_telemetry(ctx).record_healthy(
+                &format!("wait:{deadline_label}"),
+                service,
+                name,
+                healthy_at,
+                snapshot.as_ref(),
+            );
             return Ok(name.clone());
         }
         if started.elapsed() >= deadline {
@@ -2446,6 +2795,9 @@ fn up_destination_stack(
         // no run secret travels in the sibling process env.
         env: BTreeMap::new(),
     };
+    // TEL-1: identity of the DESTINATION project (the local variable
+    // above, from the destination values) before/after the recreate.
+    let before_up = sweep_project_telemetry(ctx, &project_name, "destination-up-before");
     let output = ctx.transport.run_compose(&request).with_context(|| {
         format!(
             "bringing up the destination stack in {}",
@@ -2464,6 +2816,8 @@ fn up_destination_stack(
         "destination stack up in {} (project {project_name})",
         stack_dir.display()
     ));
+    let after_up = sweep_project_telemetry(ctx, &project_name, "destination-up-after");
+    record_diff_telemetry(ctx, "act:destination-up", &before_up, &after_up);
     Ok(())
 }
 
@@ -2715,6 +3069,7 @@ fn run_act(
                     code: Some(output.exit_code as i32),
                     output: redact_secrets(&combined, &ctx.redactions),
                     summary_path: Some(path),
+                    telemetry: Vec::new(),
                 }));
             }
             Ok(None)
@@ -3592,6 +3947,14 @@ fn normalize_nginx_after_app_healthy(
         "nginx-normalize",
         parts,
     )?;
+    // TEL-1 (D3): the recreate `before` is the nginx entry of a project
+    // sweep matched by compose service label — never a guessed
+    // candidate name, which could be stale or absent.
+    let before_sweep = sweep_project_telemetry(ctx, &ctx.project_name, "nginx-recreate-before");
+    let before_nginx = before_sweep
+        .iter()
+        .find(|snapshot| snapshot.service.as_deref() == Some("nginx"))
+        .cloned();
     let req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
         project_name: ctx.project_name.clone(),
@@ -3608,7 +3971,24 @@ fn normalize_nginx_after_app_healthy(
     if let Some(outcome) = run_act(BuiltinAction::ProvisionStack, ctx, &req, "act", parts)? {
         return Ok(Some(outcome));
     }
-    wait_for_service_health(ctx, values, "nginx", timeout, "nginx-normalize", parts)?;
+    let nginx_name = wait_for_service_health(
+        ctx,
+        values,
+        "nginx",
+        timeout,
+        "nginx-normalize",
+        parts,
+    )?;
+    if let Some(before_nginx) = &before_nginx {
+        if let Some(after_nginx) = snapshot_for(ctx, &nginx_name) {
+            record_diff_telemetry(
+                ctx,
+                "act:nginx-recreate",
+                std::slice::from_ref(before_nginx),
+                std::slice::from_ref(&after_nginx),
+            );
+        }
+    }
     parts.push(format!("nginx recreated once after {app_name} healthy"));
     Ok(None)
 }
@@ -3717,11 +4097,21 @@ fn provision_act(
         args: vec!["up".to_string(), "-d".to_string()],
         env: compose_request_env(ctx),
     };
+    let pre_up = sweep_project_telemetry(ctx, &ctx.project_name, "provision-pre-up");
     let terminal = run_act(BuiltinAction::ProvisionStack, ctx, &up_req, "act", parts)?;
-    if terminal.is_some() || !plan.anime() {
+    if terminal.is_some() {
+        sweep_project_telemetry(ctx, &ctx.project_name, "provision-final");
         return Ok(terminal);
     }
-    normalize_nginx_after_app_healthy(ctx, plan, &values, parts)
+    if !plan.anime() {
+        let post_up = sweep_project_telemetry(ctx, &ctx.project_name, "provision-final");
+        record_diff_telemetry(ctx, "act:provision-up", &pre_up, &post_up);
+        return Ok(None);
+    }
+    let outcome = normalize_nginx_after_app_healthy(ctx, plan, &values, parts)?;
+    let post_up = sweep_project_telemetry(ctx, &ctx.project_name, "provision-final");
+    record_diff_telemetry(ctx, "act:provision-up", &pre_up, &post_up);
+    Ok(outcome)
 }
 
 /// Whether the manifest teardown policy fires for this action/outcome.
@@ -3808,6 +4198,13 @@ pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Action
     let succeeded = matches!(&result, Ok(outcome) if outcome.code == Some(0));
     if teardown_should_run(ctx.teardown.as_ref(), action, succeeded) {
         run_teardown(ctx, action, &mut result);
+    }
+    // TEL-1 (D1ii): drain here, in the wrapper — every early `Ok`
+    // terminal (compose failure, verify failure) passes through this
+    // point, not only the inner function's final return. On the error
+    // path the collector stays intact for the pipelines seam to drain.
+    if let Ok(outcome) = &mut result {
+        outcome.telemetry.extend(lock_telemetry(ctx).drain());
     }
     result
 }
@@ -4023,6 +4420,7 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         code: Some(0),
         output: redact_secrets(&parts.join("\n"), &ctx.redactions),
         summary_path: None,
+        telemetry: Vec::new(),
     })
 }
 

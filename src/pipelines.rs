@@ -1196,6 +1196,7 @@ async fn attempt_stage(
                                                         socket_path.clone(),
                                                     ),
                                                 )),
+                                                telemetry: crate::provision_engine::new_shared_telemetry(),
                                                 before_rename: None,
                                             };
                                         // Fail closed: without the daemon's published-port
