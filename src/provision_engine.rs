@@ -51,6 +51,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::Digest;
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::destinations::command::LiveSink;
 use crate::docker_adapter::{
@@ -504,6 +505,7 @@ fn resolve_profile_execution(product: Product, profile: &Profile) -> Result<Prof
     };
     Ok(ProfileExecution {
         compose_files,
+        conditional_compose_files: profile.conditional_compose_files.clone(),
         stack_flavor,
         nginx_base,
         anime: profile.anime,
@@ -745,6 +747,53 @@ fn resolved_compose_files(ctx: &BuiltinCtx, vpn_enabled: bool) -> Result<Vec<Pat
         let execution = execution_profile(ctx)?;
         compose_fileset(&execution.compose_files, vpn_enabled)
     };
+    // Conditional overlays declared on the profile (manifest data): each
+    // joins only when its named declared input equals the declared value.
+    // A caller override is the full list as given, so nothing is appended.
+    if ctx.compose_files.is_empty() {
+        let execution = execution_profile(ctx)?;
+        let mut conditional: Vec<PathBuf> = Vec::new();
+        for entry in &execution.conditional_compose_files {
+            let declared_key = format!("EVENT_HUB_INPUT_{}", entry.input);
+            let hit = env_value(ctx, &[declared_key.as_str(), entry.input.as_str()])
+                .map(|value| value == entry.equals)
+                .unwrap_or(false);
+            if hit {
+                if entry.file.is_absolute()
+                    || entry
+                        .file
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    bail!(
+                        "conditional compose file {} must be a workspace-relative path without '..'",
+                        entry.file.display()
+                    );
+                }
+                if !ctx.workspace.host_root.join(&entry.file).is_file() {
+                    bail!(
+                        "conditional compose file {} not found in workspace {} (declared via {}={})",
+                        entry.file.display(),
+                        ctx.workspace.host_root.display(),
+                        entry.input,
+                        entry.equals
+                    );
+                }
+                conditional.push(entry.file.clone());
+            }
+        }
+        if !conditional.is_empty() {
+            let nginx_conf = PathBuf::from("docker-compose.nginx-conf.yml");
+            let insert_at = if files.last() == Some(&nginx_conf) {
+                files.len() - 1
+            } else {
+                files.len()
+            };
+            for (offset, file) in conditional.into_iter().enumerate() {
+                files.insert(insert_at + offset, file);
+            }
+        }
+    }
     // Declared extra overlays (consumer-named, comma-separated): appended
     // before the nginx-conf overlay when the workspace clone carries the
     // files; a missing file is a named refusal here, before any compose
@@ -929,6 +978,11 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
                 bail!("PLAYER must be 0 or 1 (got {player:?})");
             }
             insert("PLAYER", player.to_string());
+            if player == "1" {
+                if let Some(token) = env_value(ctx, &["PLAYER_TOKEN"]) {
+                    insert("PLAYER_TOKEN", token.to_string());
+                }
+            }
         }
     }
     // The Plex claim token lands only in the run `.env` (compose reads it
@@ -3071,7 +3125,7 @@ fn ensure_nginx_conf(
     let empty_env: BTreeMap<String, String> = BTreeMap::new();
     let mut src_rel = plan.nginx_base().to_string_lossy().into_owned();
 
-    if env_value(ctx, &["PLAYER"]) == Some("1") {
+    if env_value(ctx, &["EVENT_HUB_INPUT_PLAYER", "PLAYER"]) == Some("1") {
         let out = "nginx/nginx.player.conf";
         run_python_render(
             runner,
@@ -3434,11 +3488,12 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
     // redactions, so no output, summary, plan or error from this execution
     // can leak them even if a child echoes the value back.
     let mut owned_ctx;
-    let secrets: Vec<String> = [
+    let mut secrets: Vec<String> = [
         "GITHUB_TOKEN",
         "EVENT_HUB_INPUT_PLEX_CLAIM",
         "PLEX_CLAIM",
         "plex_claim",
+        "PLAYER_TOKEN",
     ]
         .iter()
         .filter_map(|key| ctx.env.get(*key))
@@ -3446,10 +3501,23 @@ fn execute_builtin_inner(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Acti
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect();
-    let ctx = if secrets.is_empty() {
+    // Player on without a caller token: generate one secret value (the
+    // setup shell generates it into .env with PLAYER=1) and redact it like
+    // every other caller secret.
+    let generate_player_token = action == BuiltinAction::ProvisionStack
+        && env_value(ctx, &["EVENT_HUB_INPUT_PLAYER", "PLAYER"]) == Some("1")
+        && env_value(ctx, &["PLAYER_TOKEN"]).is_none();
+    let ctx = if secrets.is_empty() && !generate_player_token {
         ctx
     } else {
         owned_ctx = ctx.clone();
+        if generate_player_token {
+            let token = Uuid::new_v4().simple().to_string();
+            owned_ctx
+                .env
+                .insert("PLAYER_TOKEN".to_string(), token.clone());
+            secrets.push(token);
+        }
         owned_ctx.redactions.extend(secrets);
         &owned_ctx
     };

@@ -223,6 +223,20 @@ impl Default for SpecInputs {
 /// context override outranks it, and the anime profile without either is
 /// a named refusal before any compose call. Profiles whose app image
 /// already lives in their compose files (plex, jellyfin) do not use it.
+/// One conditional overlay: appended to the resolved fileset only when
+/// declared input `input` equals `equals` (both spellings are read, the
+/// `EVENT_HUB_INPUT_*` seam form first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalComposeFile {
+    #[serde(default)]
+    pub file: PathBuf,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub equals: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -234,6 +248,11 @@ pub struct Profile {
     pub requires_secret: Option<String>,
     #[serde(default)]
     pub compose_files: Vec<PathBuf>,
+    /// Consumer-declared overlays appended only when the named declared
+    /// input equals the given value (generic conditional fileset data;
+    /// the engine knows no fixture names).
+    #[serde(default)]
+    pub conditional_compose_files: Vec<ConditionalComposeFile>,
     #[serde(default)]
     pub stack_flavor: Option<String>,
     #[serde(default)]
@@ -256,6 +275,7 @@ pub struct Profile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileExecution {
     pub compose_files: Vec<PathBuf>,
+    pub conditional_compose_files: Vec<ConditionalComposeFile>,
     pub stack_flavor: String,
     pub nginx_base: PathBuf,
     pub anime: bool,
@@ -463,6 +483,21 @@ impl ProvisionSpec {
                     file,
                     &format!("profile {:?} compose_files[{index}]", product.as_str()),
                 )?;
+            }
+            for (index, entry) in profile.conditional_compose_files.iter().enumerate() {
+                validate_run_relative_path(
+                    &entry.file,
+                    &format!(
+                        "profile {:?} conditional_compose_files[{index}] file",
+                        product.as_str()
+                    ),
+                )?;
+                if entry.input.trim().is_empty() || entry.equals.is_empty() {
+                    bail!(
+                        "profile {:?} conditional_compose_files[{index}] input/equals must be non-empty",
+                        product.as_str()
+                    );
+                }
             }
             if let Some(flavor) = &profile.stack_flavor {
                 if flavor.trim().is_empty() || flavor != flavor.trim() {

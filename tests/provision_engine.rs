@@ -735,6 +735,68 @@ fn vpn_is_opt_in_default_off_and_declared_input_enables_gluetun() {
     assert!(plan_anideck(&ctx, String::new()).is_err());
 }
 
+#[test]
+fn declared_player_input_pulls_conditional_player_overlays_and_token() {
+    use nervature::provision_spec::ConditionalComposeFile;
+    let root = tempfile::tempdir().unwrap();
+    for f in ["docker-compose.translator.yml", "docker-compose.player.yml"] {
+        std::fs::write(root.path().join(f), "services: {}\n").unwrap();
+    }
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake.clone() as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.remove("VPN");
+    ctx.profile.conditional_compose_files = vec![
+        ConditionalComposeFile {
+            file: PathBuf::from("docker-compose.translator.yml"),
+            input: "PLAYER".to_string(),
+            equals: "1".to_string(),
+        },
+        ConditionalComposeFile {
+            file: PathBuf::from("docker-compose.player.yml"),
+            input: "PLAYER".to_string(),
+            equals: "1".to_string(),
+        },
+    ];
+    // Declared PLAYER=1: conditional overlays join before nginx-conf and
+    // the builder writes a generated player token (never empty).
+    ctx.env
+        .insert("EVENT_HUB_INPUT_PLAYER".to_string(), "1".to_string());
+    let plan = plan_anideck(&ctx, String::new()).unwrap();
+    let names: Vec<String> = plan
+        .compose_files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let pos = |n: &str| names.iter().position(|x| x == n).unwrap();
+    assert!(pos("docker-compose.translator.yml") < pos("docker-compose.player.yml"));
+    assert!(pos("docker-compose.player.yml") < pos("docker-compose.nginx-conf.yml"));
+    // Through the builtin the wrapper generates the player token (the
+    // builder alone only forwards a caller-provided one).
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert_eq!(values["PLAYER"], "1");
+    assert_eq!(values["PLAYER_TOKEN"].len(), 32);
+    // Declared PLAYER=0: no conditional overlays, no token written.
+    ctx.env
+        .insert("EVENT_HUB_INPUT_PLAYER".to_string(), "0".to_string());
+    let plan = plan_anideck(&ctx, String::new()).unwrap();
+    assert!(
+        !plan
+            .compose_files
+            .iter()
+            .any(|p| p.to_string_lossy().contains("player"))
+    );
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let values = read_run_env(&root.path().join(".env")).unwrap();
+    assert!(!values.contains_key("PLAYER_TOKEN"));
+}
+
 fn write_verify_env(root: &Path, http_port: u16, alt_port: u16) {
     let mut env_values = BTreeMap::new();
     env_values.insert(
@@ -1444,6 +1506,7 @@ fn plex_profile() -> Profile {
             PathBuf::from("docker-compose.yml"),
             PathBuf::from("docker-compose.hub.yml"),
         ],
+        conditional_compose_files: Vec::new(),
         stack_flavor: Some("plex".to_string()),
         nginx_base: Some("nginx/nginx.plex.conf".to_string()),
         image: None,
@@ -1926,6 +1989,7 @@ fn jellyfin_profile() -> Profile {
             PathBuf::from("docker-compose.jellyfin.yml"),
             PathBuf::from("docker-compose.hub.yml"),
         ],
+        conditional_compose_files: Vec::new(),
         stack_flavor: Some("jellyfin".to_string()),
         nginx_base: Some("nginx/nginx.conf.jellyfin".to_string()),
         image: None,
