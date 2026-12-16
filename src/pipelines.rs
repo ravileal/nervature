@@ -1129,6 +1129,16 @@ async fn attempt_stage(
                                         stack_dir.to_string_lossy().into_owned(),
                                     );
                                 }
+                                // Destination project identity (manifest
+                                // data like the stack dir above): only the
+                                // production sync consumes it, to merge the
+                                // destination .env under its own name.
+                                if let Some(project_name) = &seam_plan.environment_project_name {
+                                    builtin_env.insert(
+                                        "ENVIRONMENT_PROJECT_NAME".to_string(),
+                                        project_name.clone(),
+                                    );
+                                }
                                 let sections =
                                     crate::provision_engine::default_sections(action);
                                 // The stage timeout wraps the whole blocking unit (workspace

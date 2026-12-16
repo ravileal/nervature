@@ -360,6 +360,80 @@ fn resolve_pipeline_inputs(
     Ok(resolved)
 }
 
+/// Resolve the run's environment selection: the `--environment` flag
+/// wins; without it, a TTY prompts a select when the pipeline declares
+/// environments in the manifest (`environments` keys). No declaration
+/// and no flag keeps the historical body byte-identical (`None`). A
+/// flag naming an undeclared environment — or used where the pipeline
+/// declares none (or is not declared at all) — is a named config error
+/// before anything is sent. The selected name travels as
+/// `input.environment`, which the hub already understands; the
+/// destination itself is resolved by the engine from the provision
+/// manifest, never from `nerv.json`.
+fn resolve_pipeline_environment(
+    pipeline: Option<&nervature::routes::PipelineConfig>,
+    slug: &str,
+    flag: Option<String>,
+    tty: bool,
+    prompter: &mut dyn Prompter,
+) -> Result<Option<String>, CliError> {
+    let declared: Vec<String> = pipeline
+        .map(|pipeline| pipeline.environments.keys().cloned().collect())
+        .unwrap_or_default();
+    if let Some(raw) = flag {
+        let name = raw.trim().to_string();
+        if pipeline.is_none() {
+            return Err(config_error(format!(
+                "pipeline {slug:?} is not declared by the manifest; --environment requires a declared pipeline"
+            )));
+        }
+        if declared.is_empty() {
+            return Err(config_error(format!(
+                "pipeline {slug:?} declares no environments; --environment {name:?} has nothing to select"
+            )));
+        }
+        if !declared.iter().any(|candidate| candidate == &name) {
+            return Err(config_error(format!(
+                "environment {name:?} is not declared by pipeline {slug:?} (declared: {})",
+                declared.join(", ")
+            )));
+        }
+        return Ok(Some(name));
+    }
+    if declared.is_empty() || !tty {
+        return Ok(None);
+    }
+    // Prompt select (wizard); the ephemeral local default is preselected
+    // when declared so an absent-minded enter never targets production.
+    let default = if declared.iter().any(|name| name == "local") {
+        "local".to_string()
+    } else {
+        declared[0].clone()
+    };
+    let field = InputField {
+        name: "environment".to_string(),
+        label: "Environment".to_string(),
+        kind: InputKind::Select,
+        required: true,
+        default: Some(default),
+        options: declared
+            .iter()
+            .map(|name| nervature::routes::SelectOption::Legacy(name.clone()))
+            .collect(),
+        help: Some("Deployment environment declared by the manifest".to_string()),
+        when: None,
+        hidden: false,
+    };
+    let value = prompter.select(&field)?;
+    if !declared.iter().any(|candidate| candidate == &value) {
+        return Err(config_error(format!(
+            "environment {value:?} is not declared by pipeline {slug:?} (declared: {})",
+            declared.join(", ")
+        )));
+    }
+    Ok(Some(value))
+}
+
 /// Parses repeated `--input NAME=VALUE` flags. Values are not echoed in errors.
 fn parse_input_flags(raw: &[String]) -> Result<BTreeMap<String, String>, CliError> {
     let mut inputs = BTreeMap::new();
@@ -532,14 +606,27 @@ fn nerv_run_body(
     source: Option<&nervature::routes::NervSourceSpec>,
     name: Option<String>,
     inputs: &BTreeMap<String, String>,
+    environment: Option<&str>,
 ) -> Result<serde_json::Value, CliError> {
     let mut body = serde_json::json!({
         "namespace": cfg.namespace,
         "config": text,
         "pipeline": slug,
     });
-    if !inputs.is_empty() {
-        body["input"] = serde_json::json!({ "inputs": inputs });
+    // `input.environment` rides beside `input.inputs`; with neither, the
+    // body stays exactly the historical one (no `input` key at all).
+    if !inputs.is_empty() || environment.is_some() {
+        let mut input = serde_json::Map::new();
+        if let Some(environment) = environment {
+            input.insert(
+                "environment".to_string(),
+                serde_json::Value::String(environment.to_string()),
+            );
+        }
+        if !inputs.is_empty() {
+            input.insert("inputs".to_string(), serde_json::json!(inputs));
+        }
+        body["input"] = serde_json::Value::Object(input);
     }
     match source {
         Some(spec) => {
@@ -571,6 +658,7 @@ async fn pipeline_run(
     name: Option<String>,
     input_flags: Vec<String>,
     values_file: Option<String>,
+    environment: Option<String>,
     detach: bool,
     compact: bool,
 ) -> Result<(), CliError> {
@@ -614,8 +702,13 @@ async fn pipeline_run(
         Some(path) => load_values_file(path)?,
         None => BTreeMap::new(),
     };
+    let declared_pipeline = cfg.pipelines.iter().find(|pipeline| pipeline.slug == slug);
+    let tty = std::io::stdin().is_terminal();
+    let mut prompter = CliclackPrompter;
+    let selected_environment =
+        resolve_pipeline_environment(declared_pipeline, &slug, environment, tty, &mut prompter)?;
     let mut secret_names: Vec<String> = Vec::new();
-    let inputs = match cfg.pipelines.iter().find(|pipeline| pipeline.slug == slug) {
+    let inputs = match declared_pipeline {
         Some(pipeline) => {
             secret_names = pipeline
                 .inputs
@@ -623,8 +716,6 @@ async fn pipeline_run(
                 .filter(|field| field.kind == InputKind::Secret)
                 .map(|field| field.name.clone())
                 .collect();
-            let tty = std::io::stdin().is_terminal();
-            let mut prompter = CliclackPrompter;
             resolve_pipeline_inputs(
                 pipeline,
                 &cli_inputs,
@@ -644,7 +735,15 @@ async fn pipeline_run(
         }
     };
 
-    let body = nerv_run_body(&cfg, &text, &slug, source.as_ref(), name, &inputs)?;
+    let body = nerv_run_body(
+        &cfg,
+        &text,
+        &slug,
+        source.as_ref(),
+        name,
+        &inputs,
+        selected_environment.as_deref(),
+    )?;
 
     let value = request_json(base, "/nerv/run", Some(body), Some(secret)).await?;
     if value.get("run_id").and_then(|v| v.as_i64()).is_none() {
@@ -1814,6 +1913,9 @@ enum PipelineCommand {
         /// Arquivo JSON plano `{NOME: valor}` com os campos declarados
         #[arg(long, value_name = "FILE")]
         values: Option<String>,
+        /// Environment declarado no manifesto (`environments`) a selecionar; sem flag e com TTY, prompt select
+        #[arg(long, value_name = "NAME")]
+        environment: Option<String>,
         /// Retorna apos disparar o run, sem acompanhar ate o fim (comportamento antigo)
         #[arg(long, alias = "no-wait")]
         detach: bool,
@@ -2588,6 +2690,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 name,
                 input,
                 values,
+                environment,
                 detach,
             } => {
                 pipeline_run(
@@ -2598,6 +2701,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     name,
                     input,
                     values,
+                    environment,
                     detach,
                     compact,
                 )
@@ -2862,6 +2966,7 @@ mod tests {
             None,
             None,
             &BTreeMap::new(),
+            None,
         )
         .expect("local body");
         assert_eq!(body["namespace"], "anime2");
@@ -2887,6 +2992,7 @@ mod tests {
             Some(&spec),
             None,
             &BTreeMap::new(),
+            None,
         )
         .expect("remote body");
         assert_eq!(
@@ -2902,6 +3008,7 @@ mod tests {
             Some(&spec),
             Some("anime2-prod".to_string()),
             &BTreeMap::new(),
+            None,
         )
         .expect("remote body with name");
         assert_eq!(body["name"], "anime2-prod");
@@ -2914,6 +3021,7 @@ mod tests {
             None,
             Some("anime2-prod".to_string()),
             &BTreeMap::new(),
+            None,
         )
         .expect_err("name without source must fail");
         assert_eq!(err.code, 3);
@@ -3374,11 +3482,153 @@ mod tests {
             None,
             None,
             &inputs,
+            None,
         )
         .expect("body com inputs");
         assert_eq!(body["input"]["inputs"]["CLIP"], "anime-01");
         assert_eq!(body["input"]["inputs"]["TOKEN"], "real");
         assert_eq!(body["pipeline"], "anime-tracker");
+    }
+
+    fn environment_pipeline() -> nervature::routes::PipelineConfig {
+        input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[],"environments":{"local":{},"anime2":{}}}"#,
+        )
+    }
+
+    #[test]
+    fn environment_flag_and_prompt_resolve_against_the_declared_environments() {
+        let pipeline = environment_pipeline();
+        // Flag declared: resolves without ever prompting (empty fake would panic).
+        let mut prompter = FakePrompter::new(vec![]);
+        let selected = resolve_pipeline_environment(
+            Some(&pipeline),
+            "p",
+            Some("anime2".to_string()),
+            true,
+            &mut prompter,
+        )
+        .expect("flag declarada");
+        assert_eq!(selected, Some("anime2".to_string()));
+        assert!(prompter.asked.is_empty(), "flag nao pode cair no prompt");
+
+        // Flag nao declarada: erro de config nomeando os declarados.
+        let mut prompter = FakePrompter::new(vec![]);
+        let err = resolve_pipeline_environment(
+            Some(&pipeline),
+            "p",
+            Some("nope".to_string()),
+            false,
+            &mut prompter,
+        )
+        .expect_err("flag nao declarada deve falhar");
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("nope"), "{}", err.message);
+        assert!(
+            err.message.contains("anime2") && err.message.contains("local"),
+            "declarados nomeados na mensagem: {}",
+            err.message
+        );
+
+        // Sem flag em TTY: prompt select exatamente uma vez.
+        let mut prompter = FakePrompter::new(vec![FakeAnswer::Select("anime2".to_string())]);
+        let selected =
+            resolve_pipeline_environment(Some(&pipeline), "p", None, true, &mut prompter)
+                .expect("prompt select");
+        assert_eq!(selected, Some("anime2".to_string()));
+        assert_eq!(prompter.asked, ["environment"]);
+
+        // Sem flag sem TTY: nenhuma selecao, nenhum prompt (comportamento atual).
+        let mut prompter = FakePrompter::new(vec![]);
+        let selected =
+            resolve_pipeline_environment(Some(&pipeline), "p", None, false, &mut prompter)
+                .expect("sem TTY");
+        assert_eq!(selected, None);
+        assert!(prompter.asked.is_empty());
+    }
+
+    #[test]
+    fn environment_without_declaration_is_named_and_absent_flag_is_none() {
+        let pipeline = input_pipeline(r#"{"slug":"p","name":"P","inputs":[]}"#);
+        // Sem declaracao + flag: erro nomeado, nada selecionado.
+        let mut prompter = FakePrompter::new(vec![]);
+        let err = resolve_pipeline_environment(
+            Some(&pipeline),
+            "p",
+            Some("anime2".to_string()),
+            true,
+            &mut prompter,
+        )
+        .expect_err("flag sem declaracao deve falhar");
+        assert_eq!(err.code, 3);
+        assert!(
+            err.message.contains("declares no environments"),
+            "{}",
+            err.message
+        );
+        // Pipeline nao declarada + flag: erro nomeado.
+        let mut prompter = FakePrompter::new(vec![]);
+        let err = resolve_pipeline_environment(
+            None,
+            "pinned",
+            Some("anime2".to_string()),
+            false,
+            &mut prompter,
+        )
+        .expect_err("flag sem pipeline declarada deve falhar");
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("pinned"), "{}", err.message);
+        // Sem declaracao e sem flag: None mesmo em TTY (nunca pergunta).
+        let mut prompter = FakePrompter::new(vec![]);
+        let selected =
+            resolve_pipeline_environment(Some(&pipeline), "p", None, true, &mut prompter)
+                .expect("sem declaracao");
+        assert_eq!(selected, None);
+        assert!(prompter.asked.is_empty());
+    }
+
+    #[test]
+    fn pipeline_body_carries_environment_beside_inputs() {
+        let cfg = nervature::repo_config::parse(PIPELINE_MANIFEST).expect("manifest");
+        let inputs = BTreeMap::from([("CLIP".to_string(), "anime-01".to_string())]);
+        let body = nerv_run_body(
+            &cfg,
+            PIPELINE_MANIFEST,
+            "anime-tracker",
+            None,
+            None,
+            &inputs,
+            Some("anime2"),
+        )
+        .expect("body com environment");
+        assert_eq!(body["input"]["environment"], "anime2");
+        assert_eq!(body["input"]["inputs"]["CLIP"], "anime-01");
+
+        // So environment (sem inputs): input existe sem a chave inputs.
+        let body = nerv_run_body(
+            &cfg,
+            PIPELINE_MANIFEST,
+            "anime-tracker",
+            None,
+            None,
+            &BTreeMap::new(),
+            Some("local"),
+        )
+        .expect("body so environment");
+        assert_eq!(body["input"]["environment"], "local");
+        assert!(body["input"].get("inputs").is_none(), "body: {body}");
+    }
+
+    #[test]
+    fn environment_flag_parses_on_pipeline_run() {
+        assert!(
+            Cli::try_parse_from(["nrv", "pipeline", "run", "--environment", "anime2"]).is_ok(),
+            "--environment NAME deve parsear"
+        );
+        assert!(
+            Cli::try_parse_from(["nrv", "pipeline", "run", "--environment"]).is_err(),
+            "--environment sem valor deve falhar no parse"
+        );
     }
 
     #[test]

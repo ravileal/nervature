@@ -2675,8 +2675,10 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
     let mut inputs = BTreeMap::new();
     inputs.insert("MEDIA_DIR".to_string(), "/data/media".to_string());
 
-    // Selected environment wins for the project name; manifest port
-    // preferences (not the old hardcoded 80/32560) drive allocation.
+    // The validation clone is always ephemeral; the selected
+    // environment's project name travels as destination identity only.
+    // Manifest port preferences (not the old hardcoded 80/32560) drive
+    // allocation.
     let planned = resolve_seam_plan(
         &spec,
         Some("anime2"),
@@ -2685,7 +2687,7 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
         std::path::Path::new("/workdir"),
     )
     .unwrap();
-    assert_eq!(planned.project_name, "custom-stack");
+    assert_eq!(planned.project_name, "media-stack-7");
     assert_eq!(planned.http_preference, 18080);
     assert_eq!(planned.alt_preference, 18090);
     assert_eq!(planned.media_dir, PathBuf::from("/data/media"));
@@ -2702,6 +2704,10 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
         planned.environment_stack_dir,
         Some(PathBuf::from("/opt/stacks/anime2"))
     );
+    assert_eq!(
+        planned.environment_project_name,
+        Some("custom-stack".to_string())
+    );
 
     // Without an environment: Task 2 local name, manifest prefs still apply.
     let local =
@@ -2710,6 +2716,7 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
     assert_eq!(local.http_preference, 18080);
     // No environment: no production destination (SyncStack stays local).
     assert_eq!(local.environment_stack_dir, None);
+    assert_eq!(local.environment_project_name, None);
 
     // The STACK alias resolves the product through the manifest rules.
     let mut stack_inputs = BTreeMap::new();
@@ -2724,6 +2731,51 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
     )
     .unwrap();
     assert_eq!(plex.product, Product::Plex);
+}
+
+#[test]
+fn seam_plan_never_names_the_validation_clone_after_a_selected_environment() {
+    // ENVU RED: even with a production environment selected, the project
+    // the validation clone runs under stays the ephemeral per-run name;
+    // the destination identity travels separately and the destination
+    // stack dir still comes from the selected environment.
+    let spec = ProvisionSpec::parse(SEAM_SPEC_YAML).unwrap();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("MEDIA_DIR".to_string(), "/data/media".to_string());
+    let planned = resolve_seam_plan(
+        &spec,
+        Some("anime2"),
+        7,
+        &inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    assert_eq!(planned.project_name, "media-stack-7");
+    assert_eq!(
+        planned.environment_stack_dir,
+        Some(PathBuf::from("/opt/stacks/anime2"))
+    );
+}
+
+#[test]
+fn seam_plan_refuses_an_unknown_environment_by_name() {
+    // ENVU RED: a named environment the manifest does not declare must
+    // fail closed at the seam, never degrade silently to a local run.
+    let spec = ProvisionSpec::parse(SEAM_SPEC_YAML).unwrap();
+    let err = resolve_seam_plan(
+        &spec,
+        Some("nope"),
+        7,
+        &BTreeMap::new(),
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("nope"), "error must name the environment: {err}");
+    assert!(
+        err.contains("anime2"),
+        "error must list the declared environments: {err}"
+    );
 }
 
 #[test]
@@ -3683,13 +3735,10 @@ fn production_sync_promotes_allowlist_with_backup_and_restarts_hub() {
     }
     {
         let requests = harness.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1, "only the hub restart compose call");
+        assert_eq!(requests.len(), 1, "only the destination up compose call");
         assert_eq!(requests[0].workspace_host, stack.path());
         assert_eq!(requests[0].project_name, "media-stack-42");
-        assert_eq!(
-            requests[0].args,
-            ["up", "-d", "--no-deps", "--force-recreate", "hub"]
-        );
+        assert_eq!(requests[0].args, ["up", "-d", "--force-recreate"]);
         assert_eq!(
             requests[0].files,
             [
@@ -3866,9 +3915,15 @@ fn production_sync_names_the_health_deadline_and_rolls_back() {
         err.contains("rollback restored"),
         "timeout must roll the promotion back: {err}"
     );
-    // The build and the restart did run; the promotion is restored.
+    // The build and the destination up did run; the promotion is
+    // restored and the destination stack is brought up again from the
+    // restored files (restore-up named in the error).
+    assert!(
+        err.contains("restored up"),
+        "restore up must be named: {err}"
+    );
     assert_eq!(harness.build_calls.lock().unwrap().len(), 1);
-    assert_eq!(harness.requests.lock().unwrap().len(), 1);
+    assert_eq!(harness.requests.lock().unwrap().len(), 2);
     assert!(!harness.health_calls.lock().unwrap().is_empty());
     assert_eq!(
         std::fs::read_to_string(stack.path().join(".env")).unwrap(),
@@ -3876,6 +3931,176 @@ fn production_sync_names_the_health_deadline_and_rolls_back() {
     );
     assert!(!stack.path().join("executor/scripts/run.sh").exists());
     assert!(!root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn production_sync_merges_the_destination_env_and_ups_the_destination_stack() {
+    // ENVU RED: the promoted .env keeps the destination ports, project
+    // identity and existing secrets; the destination stack comes up under
+    // its own project name, never the ephemeral validation one.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let dest_env = "COMPOSE_PROJECT_NAME=anime2\nNGINX_HTTP_PORT=80\nNGINX_ALT_PORT=32560\nNAME_PREFIX=anime2-\nHUB_EXECUTOR_NETWORK=anime2_media_net\nSONARR_BASE=http://anime.example:32560\nMEDIA_NET_SUBNET=172.21.0.0/16\nPLAYER_TOKEN=dest-secret-token\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\n";
+    write_fixture_file(&stack.path().join(".env"), dest_env);
+    write_fixture_file(
+        &root.path().join(".env"),
+        "COMPOSE_PROJECT_NAME=media-stack-42\nNGINX_HTTP_PORT=18080\nNGINX_ALT_PORT=18081\nNAME_PREFIX=media-stack-42-\nHUB_EXECUTOR_NETWORK=media-stack-42_media_net\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\nPLAYER=1\nVPN=none\nMEDIA_DIR=/run/media\n",
+    );
+
+    // ANTES: destination identity is its own; run artifacts are ephemeral.
+    assert_eq!(
+        read_run_env(&stack.path().join(".env")).unwrap()["NGINX_HTTP_PORT"],
+        "80"
+    );
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DEPOIS (positivo): merged .env.
+    let promoted_raw = std::fs::read_to_string(stack.path().join(".env")).unwrap();
+    let promoted = read_run_env(&stack.path().join(".env")).unwrap();
+    assert_eq!(promoted["NGINX_HTTP_PORT"], "80");
+    assert_eq!(promoted["NGINX_ALT_PORT"], "32560");
+    assert_eq!(promoted["COMPOSE_PROJECT_NAME"], "anime2");
+    assert_eq!(promoted["NAME_PREFIX"], "anime2-");
+    assert_eq!(promoted["HUB_EXECUTOR_NETWORK"], "anime2_media_net");
+    assert_eq!(promoted["SONARR_BASE"], "http://anime.example:32560");
+    assert_eq!(promoted["MEDIA_NET_SUBNET"], "172.21.0.0/16");
+    assert_eq!(promoted["PLAYER_TOKEN"], "dest-secret-token");
+    assert_eq!(promoted["PLAYER"], "1");
+    assert_eq!(promoted["VPN"], "none");
+    assert_eq!(promoted["MEDIA_DIR"], "/run/media");
+    assert_eq!(
+        promoted["HUB_SCRIPTS_DIR"],
+        stack
+            .path()
+            .join("executor/scripts")
+            .to_string_lossy()
+            .into_owned()
+    );
+    // DEPOIS (negativo): no ephemeral identity leaks into the destination.
+    assert!(
+        !promoted_raw.contains("18080"),
+        "ephemeral http port leaked: {promoted_raw}"
+    );
+    assert!(
+        !promoted_raw.contains("18081"),
+        "ephemeral alt port leaked: {promoted_raw}"
+    );
+    assert!(
+        !promoted_raw.contains("media-stack-42"),
+        "ephemeral project leaked: {promoted_raw}"
+    );
+    // The replaced destination .env is backed up byte for byte.
+    let manifest = read_manifest(root.path());
+    let backup_dir = PathBuf::from(manifest["backup_dir"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(backup_dir.join(".env")).unwrap(),
+        dest_env
+    );
+    // DURANTE: one full up of the destination stack under its own name.
+    {
+        let requests = harness.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "exactly the destination up");
+        assert_eq!(requests[0].workspace_host, stack.path());
+        assert_eq!(requests[0].project_name, "anime2");
+        assert_eq!(requests[0].args, ["up", "-d", "--force-recreate"]);
+    }
+    assert_eq!(
+        *harness.health_calls.lock().unwrap(),
+        ["anime2-hub".to_string()]
+    );
+}
+
+#[test]
+fn production_sync_rolls_back_and_restores_the_destination_up_after_a_failed_up() {
+    // ENVU RED: when the destination up was attempted and a later gate
+    // fails, the files roll back AND the destination stack is brought up
+    // again from the restored files (restore up named in the error).
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, false);
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("rollback restored"),
+        "files must roll back: {err}"
+    );
+    assert!(
+        err.contains("restored up"),
+        "restore up must be named: {err}"
+    );
+    // DURANTE: update up attempted, then restore up after the rollback.
+    {
+        let requests = harness.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "update up + restore up: {requests:?}");
+        for request in requests.iter() {
+            assert_eq!(request.workspace_host, stack.path());
+            assert_eq!(request.args, ["up", "-d", "--force-recreate"]);
+        }
+    }
+    // DEPOIS: destination files are the pre-sync bytes again.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "OLD-ENV\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(!root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn verify_reads_ports_from_the_destination_env_in_a_production_environment() {
+    // ENVU RED: with a production environment selected, verify probes the
+    // destination .env ports/project, never the ephemeral run ones.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let fake = succeed_transport();
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.path().to_string_lossy().into_owned(),
+    );
+    let mut run_values = BTreeMap::new();
+    run_values.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    run_values.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+    run_values.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+    write_run_env(root.path(), &run_values).unwrap();
+    write_fixture_file(
+        &stack.path().join(".env"),
+        "COMPOSE_PROJECT_NAME=anime2\nNGINX_HTTP_PORT=80\nNGINX_ALT_PORT=32560\n",
+    );
+
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        *urls.lock().unwrap(),
+        [
+            "http://127.0.0.1:80/".to_string(),
+            "http://127.0.0.1:32560/".to_string()
+        ]
+    );
+    assert!(
+        !outcome.output.contains("18080") && !outcome.output.contains("18081"),
+        "ephemeral ports must not be verified: {}",
+        outcome.output
+    );
 }
 
 #[test]
@@ -4005,14 +4230,19 @@ fn production_sync_rolls_back_when_the_marker_write_fails() {
         "marker failure must name itself and the rollback: {err}"
     );
     // Everything after the writes is undone: replaced restored, created
-    // removed; build and restart did run before the marker.
+    // removed; build and destination up did run before the marker, and
+    // the rollback brings the destination up again (second compose call).
+    assert!(
+        err.contains("restored up"),
+        "restore up must be named: {err}"
+    );
     assert_eq!(
         std::fs::read_to_string(stack.path().join(".env")).unwrap(),
         "OLD-ENV\n"
     );
     assert!(!stack.path().join("executor/scripts/run.sh").exists());
     assert_eq!(harness.build_calls.lock().unwrap().len(), 1);
-    assert_eq!(harness.requests.lock().unwrap().len(), 1);
+    assert_eq!(harness.requests.lock().unwrap().len(), 2);
 }
 
 #[test]

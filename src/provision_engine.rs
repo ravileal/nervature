@@ -1212,8 +1212,21 @@ fn probe_http(url: &str, connect_host: Option<&str>, timeout: Duration) -> Resul
 type VerifyCheck<'a> = dyn Fn(&str, u16, &str, Option<&str>) -> bool + 'a;
 
 fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcome> {
-    let env_path = ctx.workspace.host_root.join(".env");
+    // A production environment verifies against the destination stack's
+    // own `.env` (the merged one the sync promoted, with the ports the
+    // destination actually publishes); a local run keeps reading the
+    // generated run `.env` exactly as before.
+    let (env_path, production) = match resolve_sync_target(ctx)? {
+        SyncTarget::Production(stack_dir) => (stack_dir.join(".env"), true),
+        SyncTarget::Local => (ctx.workspace.host_root.join(".env"), false),
+    };
     if !env_path.is_file() {
+        if production {
+            bail!(
+                "verify_stack requires the destination .env at {} (run sync_stack first)",
+                env_path.display()
+            );
+        }
         bail!(
             "verify_stack requires the generated .env at {} (run provision_stack first)",
             env_path.display()
@@ -1859,6 +1872,152 @@ fn rewrite_env_hub_scripts_dir(env_text: &str, stack_dir: &Path) -> Result<Strin
     Ok(out)
 }
 
+/// Destination `.env` keys that always win over the generated ones when
+/// the destination carries a non-empty value: the ingress ports actually
+/// published, the destination project identity and the values derived
+/// from them. The generated run validates under ephemeral ports/project;
+/// promoting those would repoint a live stack at ports it does not
+/// publish and under a project that is not its own.
+const DESTINATION_ENV_PRESERVE_KEYS: &[&str] = &[
+    "COMPOSE_PROJECT_NAME",
+    "NGINX_HTTP_PORT",
+    "NGINX_ALT_PORT",
+    "NAME_PREFIX",
+    "HUB_EXECUTOR_NETWORK",
+    "SONARR_BASE",
+    "MEDIA_NET_SUBNET",
+];
+
+/// Parse `.env` text into an ordered map (comments and blank lines
+/// skipped; later keys win, matching [`read_run_env`]).
+fn parse_env_text(text: &str) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+    values
+}
+
+/// Merge the generated `.env` with the destination stack's current one
+/// before promotion: destination ports, project identity (and its
+/// derived prefix/network/base/subnet) and existing secrets the
+/// generated file does not carry (e.g. `PLAYER_TOKEN`) survive; every
+/// other generated key wins. A destination key that only exists there
+/// is appended only when it is preserved or secret-looking. When the
+/// destination lacks `COMPOSE_PROJECT_NAME`, the environment's declared
+/// project (`environment_project`) names it — never the ephemeral
+/// validation project. `HUB_SCRIPTS_DIR` is rewritten to the destination
+/// stack last, as before.
+fn merge_destination_env(
+    generated: &str,
+    destination: Option<&str>,
+    stack_dir: &Path,
+    environment_project: Option<&str>,
+) -> Result<String> {
+    let dest = destination.map(parse_env_text).unwrap_or_default();
+    let dest_value = |key: &str| dest.get(key).filter(|value| !value.trim().is_empty());
+    let generated_values = parse_env_text(generated);
+    let generated_project = generated_values
+        .get("COMPOSE_PROJECT_NAME")
+        .filter(|value| !value.trim().is_empty())
+        .cloned();
+    let effective_project = dest_value("COMPOSE_PROJECT_NAME")
+        .cloned()
+        .or_else(|| {
+            environment_project
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| generated_project.clone());
+    if let Some(project) = &effective_project {
+        if project.contains('\n') || project.contains('\r') {
+            bail!("destination project name contains a newline");
+        }
+    }
+    // Derived identity follows the effective project only when the
+    // destination does not carry the key itself (the preserve branch
+    // above already took those) and the effective project differs from
+    // the ephemeral generated one.
+    let derived_identity = |key: &str| -> Option<String> {
+        if dest_value(key).is_some() {
+            return None;
+        }
+        let effective = effective_project.as_ref()?;
+        if Some(effective) == generated_project.as_ref() {
+            return None;
+        }
+        Some(match key {
+            "NAME_PREFIX" => format!("{effective}-"),
+            _ => format!("{effective}_media_net"),
+        })
+    };
+    let mut out = String::new();
+    for line in generated.split_inclusive('\n') {
+        let ending = if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        let Some((key_raw, gen_value)) = body.split_once('=') else {
+            out.push_str(line);
+            continue;
+        };
+        let key = key_raw.trim();
+        let replacement = DESTINATION_ENV_PRESERVE_KEYS
+            .contains(&key)
+            .then(|| dest_value(key).cloned())
+            .flatten()
+            .or_else(|| {
+                if key == "COMPOSE_PROJECT_NAME" {
+                    effective_project.clone()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if matches!(key, "NAME_PREFIX" | "HUB_EXECUTOR_NETWORK") {
+                    derived_identity(key)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if is_secret_env_key(key) && gen_value.trim().is_empty() {
+                    dest_value(key).cloned()
+                } else {
+                    None
+                }
+            });
+        match replacement {
+            Some(value) => out.push_str(&format!("{key}={value}{ending}")),
+            None => out.push_str(line),
+        }
+    }
+    for (key, value) in &dest {
+        if generated_values.contains_key(key) || value.trim().is_empty() {
+            continue;
+        }
+        if DESTINATION_ENV_PRESERVE_KEYS.contains(&key.as_str()) || is_secret_env_key(key) {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    rewrite_env_hub_scripts_dir(&out, stack_dir)
+}
+
 /// Write one planned file after the containment, drift and backup gates.
 /// The caller owns the rollback list; this function appends the entry as
 /// soon as the destination is renamed, so a post-rename mismatch is rolled
@@ -1870,20 +2029,13 @@ fn write_sync_file(
     backup_dir: &Path,
     rel: &Path,
     snapshot: &DriftSnapshot,
+    environment_project: Option<&str>,
     before_rename: Option<&dyn Fn(&Path)>,
     writes: &mut Vec<SyncWrite>,
 ) -> Result<()> {
     let source = run_root.join(rel);
     let source_bytes = std::fs::read(&source)
         .with_context(|| format!("reading sync source {}", source.display()))?;
-    let bytes = if rel == Path::new(".env") {
-        let text = String::from_utf8(source_bytes)
-            .with_context(|| format!("generated .env {} is not valid UTF-8", source.display()))?;
-        rewrite_env_hub_scripts_dir(&text, stack_dir)?.into_bytes()
-    } else {
-        source_bytes
-    };
-    let expected_after = sha256_hex(&bytes);
     let destination = stack_dir.join(rel);
     // Containment before inspecting (and before any read of the target).
     ensure_parent_contained(canonical_stack, &destination)?;
@@ -1902,11 +2054,38 @@ fn write_sync_file(
         }
     };
 
+    // Existing destination bytes, read once after the containment gate:
+    // the `.env` merge and the drift/backup gate below share this view
+    // of the target (the snapshot comparison still refuses drift).
+    let existing_bytes: Option<Vec<u8>> =
+        match &metadata {
+            Some(_) => Some(std::fs::read(&destination).with_context(|| {
+                format!("reading pre-sync destination {}", destination.display())
+            })?),
+            None => None,
+        };
+    let bytes = if rel == Path::new(".env") {
+        let text = String::from_utf8(source_bytes)
+            .with_context(|| format!("generated .env {} is not valid UTF-8", source.display()))?;
+        let dest_text = match &existing_bytes {
+            Some(bytes) => Some(String::from_utf8(bytes.clone()).with_context(|| {
+                format!(
+                    "destination .env {} is not valid UTF-8",
+                    destination.display()
+                )
+            })?),
+            None => None,
+        };
+        merge_destination_env(&text, dest_text.as_deref(), stack_dir, environment_project)?
+            .into_bytes()
+    } else {
+        source_bytes
+    };
+    let expected_after = sha256_hex(&bytes);
+
     let (backup, permissions_before, sha256_before) = match metadata {
         Some(_) => {
-            let previous = std::fs::read(&destination).with_context(|| {
-                format!("reading pre-sync destination {}", destination.display())
-            })?;
+            let previous = existing_bytes.expect("existing destination bytes were read above");
             let current = sha256_hex(&previous);
             let expected = snapshot.get(rel).cloned().unwrap_or(None);
             if expected.as_deref() != Some(current.as_str()) {
@@ -2017,10 +2196,12 @@ fn apply_production_sync(
             &backup_dir,
             rel,
             &snapshot,
-            ctx.before_rename.as_deref().map(|hook| hook as &dyn Fn(&Path)),
+            env_value(ctx, &["ENVIRONMENT_PROJECT_NAME"]),
+            ctx.before_rename
+                .as_deref()
+                .map(|hook| hook as &dyn Fn(&Path)),
             &mut writes,
-        )
-        {
+        ) {
             let failures = rollback_sync_writes(canonical_stack, &writes);
             return Err(anyhow!(
                 "{err:#}\nsync aborted at {}; {}",
@@ -2232,49 +2413,109 @@ fn rebuild_hub_executor(
     Ok(())
 }
 
-/// Restart the hub service of the destination stack (`up -d --no-deps
-/// --force-recreate hub`), mirroring the restart-hub command.
-fn restart_hub(
+/// Bring the destination stack up (`up -d --force-recreate`) under the
+/// project identity carried by `values` (the merged destination `.env`
+/// for the update, the restored one for the rollback restore). The full
+/// recreate is deliberate: promoted bind-mounted configuration (nginx,
+/// events, transmission settings) is only re-read when its container is
+/// recreated, and a hub-only restart would leave the rest of the stack
+/// on the previous configuration.
+fn up_destination_stack(
     ctx: &BuiltinCtx,
     stack_dir: &Path,
     values: &BTreeMap<String, String>,
     parts: &mut Vec<String>,
 ) -> Result<()> {
     let files = restart_compose_files(ctx, values)?;
+    let project_name = values
+        .get("COMPOSE_PROJECT_NAME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(ctx.project_name.as_str())
+        .to_string();
     let request = ComposeRequest {
         workspace_host: stack_dir.to_path_buf(),
-        project_name: ctx.project_name.clone(),
+        project_name: project_name.clone(),
         files,
         args: vec![
             "up".to_string(),
             "-d".to_string(),
-            "--no-deps".to_string(),
             "--force-recreate".to_string(),
-            "hub".to_string(),
         ],
         // Compose reads the destination `.env` from `--project-directory`;
         // no run secret travels in the sibling process env.
         env: BTreeMap::new(),
     };
-    let output = ctx
-        .transport
-        .run_compose(&request)
-        .with_context(|| format!("restarting hub in {}", stack_dir.display()))?;
+    let output = ctx.transport.run_compose(&request).with_context(|| {
+        format!(
+            "bringing up the destination stack in {}",
+            stack_dir.display()
+        )
+    })?;
     if output.exit_code != 0 {
         bail!(
-            "restarting hub in {} exited {}: {}",
+            "bringing up the destination stack in {} (project {project_name}) exited {}: {}",
             stack_dir.display(),
             output.exit_code,
             redact_tail(&output.stdout, &ctx.redactions)
         );
     }
-    parts.push(format!("hub restarted in {}", stack_dir.display()));
+    parts.push(format!(
+        "destination stack up in {} (project {project_name})",
+        stack_dir.display()
+    ));
     Ok(())
 }
 
-/// Production sync: repo copy + allowlist promotion (backup, sha256 and
-/// rollback), executor rebuild, hub restart and the health deadline. Any
-/// failure after the first write restores the replaced files first.
+/// Restore-up after a rollback: overlay the restored destination `.env`
+/// values over the generated ones (the restored file is authoritative
+/// for identity/ports; the generated map only supplies fileset keys a
+/// restored file lacks) and bring the destination stack up again from
+/// the restored files.
+fn restore_destination_up(
+    ctx: &BuiltinCtx,
+    stack_dir: &Path,
+    generated_values: &BTreeMap<String, String>,
+    parts: &mut Vec<String>,
+) -> Result<()> {
+    let mut values = generated_values.clone();
+    if let Ok(restored) = read_run_env(&stack_dir.join(".env")) {
+        values.extend(restored);
+    }
+    up_destination_stack(ctx, stack_dir, &values, parts)
+}
+
+/// Roll the promoted files back and, when a destination up was already
+/// attempted (the live containers may be on the new or a failed config),
+/// bring the destination stack up again from the restored files. The
+/// outcome note names both halves; a failed restore never masks the
+/// primary error.
+fn rollback_writes_and_restore(
+    ctx: &BuiltinCtx,
+    canonical_stack: &Path,
+    stack_dir: &Path,
+    generated_values: &BTreeMap<String, String>,
+    writes: &[SyncWrite],
+    up_attempted: bool,
+    parts: &mut Vec<String>,
+) -> String {
+    let failures = rollback_sync_writes(canonical_stack, writes);
+    let mut note = rollback_note(&failures);
+    if up_attempted {
+        match restore_destination_up(ctx, stack_dir, generated_values, parts) {
+            Ok(()) => note.push_str("; destination stack restored up after rollback"),
+            Err(err) => note.push_str(&format!("; destination restore up failed: {err:#}")),
+        }
+    }
+    note
+}
+
+/// Production sync: repo copy + allowlist promotion (backup, sha256,
+/// `.env` merge with the destination and rollback), executor rebuild,
+/// full up of the destination stack and the hub health deadline on the
+/// destination identity. Any failure after the first write restores the
+/// replaced files first — and the destination stack up again when an up
+/// was already attempted.
 fn sync_production(
     ctx: &BuiltinCtx,
     stack_dir: &Path,
@@ -2284,37 +2525,60 @@ fn sync_production(
     let rels = plan_production_sync(&ctx.workspace.host_root)?;
     let canonical_stack = canonical_stack_dir(stack_dir)?;
     let writes = apply_production_sync(ctx, stack_dir, &canonical_stack, &rels, parts)?;
-    let mut finish = || -> Result<()> {
-        rebuild_hub_executor(ctx, stack_dir, parts)?;
-        restart_hub(ctx, stack_dir, values, parts)?;
-        wait_for_hub_health(ctx, values, parts)
-    };
-    if let Err(err) = finish() {
-        let failures = rollback_sync_writes(&canonical_stack, &writes);
+    // The destination `.env` just promoted (already merged with the
+    // destination identity) is authoritative for the up project and the
+    // hub health candidates — never the ephemeral generated values.
+    let dest_values = read_run_env(&stack_dir.join(".env")).unwrap_or_else(|_| values.clone());
+    let mut up_attempted = false;
+    let mut finish = rebuild_hub_executor(ctx, stack_dir, parts);
+    if finish.is_ok() {
+        up_attempted = true;
+        finish = up_destination_stack(ctx, stack_dir, &dest_values, parts)
+            .and_then(|()| wait_for_hub_health(ctx, &dest_values, parts));
+    }
+    if let Err(err) = finish {
         // Flatten the cause: the stage output and failure summary must name
         // which step failed, not only that the sync failed.
+        let note = rollback_writes_and_restore(
+            ctx,
+            &canonical_stack,
+            stack_dir,
+            values,
+            &writes,
+            up_attempted,
+            parts,
+        );
         return Err(anyhow!(
             "{err:#}\nproduction sync failed after writing {}; {}",
             stack_dir.display(),
-            rollback_note(&failures)
+            note
         ));
     }
     let marker = ctx.workspace.host_root.join(SYNC_MARKER);
     let text = serde_json::json!({
         "run_id": ctx.run_id,
-        "project_name": values.get("COMPOSE_PROJECT_NAME").map(String::as_str).unwrap_or(ctx.project_name.as_str()),
+        "project_name": dest_values.get("COMPOSE_PROJECT_NAME").map(String::as_str).unwrap_or(ctx.project_name.as_str()),
         "synced": true,
         "stack_dir": stack_dir.to_string_lossy(),
     })
     .to_string();
     if let Err(err) = std::fs::write(&marker, format!("{text}\n")) {
         // Even the final marker failing rolls the promotion back: the run
-        // must not stay half-registered as synced.
-        let failures = rollback_sync_writes(&canonical_stack, &writes);
+        // must not stay half-registered as synced. The destination stack
+        // was already brought up, so the restore up runs here too.
+        let note = rollback_writes_and_restore(
+            ctx,
+            &canonical_stack,
+            stack_dir,
+            values,
+            &writes,
+            up_attempted,
+            parts,
+        );
         return Err(anyhow!(
             "{err:#}\nwriting sync marker {}; {}",
             marker.display(),
-            rollback_note(&failures)
+            note
         ));
     }
     parts.push(format!(
@@ -3792,9 +4056,13 @@ where
     }
 }
 
-/// Seam-side resolution of one builtin stage: project name (environment
-/// value or `media-stack-<run_id>`), manifest port preferences, teardown
-/// policy and the resolved user inputs (media dir, product, LAN domain).
+/// Seam-side resolution of one builtin stage: the validation clone's
+/// project name (ALWAYS the ephemeral `media-stack-<run_id>` — a selected
+/// production environment never names the clone that validates its
+/// artifacts), the destination identity of the selected environment
+/// (`environment_project_name`/`environment_stack_dir`, consumed only by
+/// the production sync/verify against the real stack), manifest port
+/// preferences, teardown policy and the resolved user inputs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SeamPlan {
     pub project_name: String,
@@ -3811,6 +4079,11 @@ pub struct SeamPlan {
     /// `stack_dir` of the selected environment: the production sync
     /// destination. `None` keeps `SyncStack` local (run root only).
     pub environment_stack_dir: Option<PathBuf>,
+    /// Compose project name declared by the selected environment: the
+    /// destination stack's identity for the production up/verify. `None`
+    /// when no environment is selected or it declares none. Never used
+    /// to name the ephemeral validation clone (`project_name` above).
+    pub environment_project_name: Option<String>,
 }
 
 pub fn resolve_seam_plan(
@@ -3853,10 +4126,35 @@ pub fn resolve_seam_plan(
     // an incomplete profile must not create a workspace or reach a
     // transport for ANY builtin action (provision, sync, verify).
     resolve_profile_execution(resolved.product, &profile)?;
-    let environment = environment_name.and_then(|name| spec.environments.get(name));
+    // Fail closed on a named environment the manifest does not declare:
+    // silently degrading to a local run would validate and sync the
+    // wrong target. An absent/blank selection is the historical local
+    // run (no environment).
+    let environment = match environment_name {
+        Some(name) if !name.trim().is_empty() => Some(
+            spec.environments.get(name).ok_or_else(|| {
+                anyhow!(
+                    "unknown environment {name:?}: manifest declares {}",
+                    spec.environments
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?,
+        ),
+        _ => None,
+    };
     let environment_stack_dir = environment.and_then(|environment| environment.stack_dir.clone());
+    let environment_project_name = environment
+        .and_then(|environment| environment.project_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
     Ok(SeamPlan {
-        project_name: crate::run_workspace::project_name_for(environment, run_id),
+        // The validation clone is ALWAYS the ephemeral per-run project,
+        // whatever environment was selected for the destination.
+        project_name: crate::run_workspace::local_project_name(run_id),
         http_preference: spec.execution.ports.http.preferred.unwrap_or(80),
         alt_preference: spec.execution.ports.alt.preferred.unwrap_or(32560),
         teardown: Some(spec.execution.teardown.clone()),
@@ -3865,6 +4163,7 @@ pub fn resolve_seam_plan(
         lan_domain: resolved.lan_domain,
         profile,
         environment_stack_dir,
+        environment_project_name,
     })
 }
 
