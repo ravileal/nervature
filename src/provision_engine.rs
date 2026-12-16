@@ -2261,6 +2261,160 @@ fn collect_seed_files_inner(
     Ok(())
 }
 
+/// Whether a directory in the source tree is pruned from the
+/// destination pre-creation: `.git`/`backup`/`target` at the run root
+/// and `node_modules`/`__pycache__` at any depth — the same pruning
+/// as the seed file collection, except the content-excluded runtime
+/// trees (`anime-data`, `hub-data`) are NOT pruned here: their dirs
+/// are exactly the bind dirs the daemon would otherwise create
+/// root-owned at the destination up (DEST-6).
+fn source_dir_pruned(rel: &Path) -> bool {
+    let parts = rel_components(rel);
+    if parts
+        .iter()
+        .any(|part| matches!(part.as_str(), "node_modules" | "__pycache__"))
+    {
+        return true;
+    }
+    parts.len() == 1
+        && matches!(
+            parts.first().map(String::as_str),
+            Some(".git" | "backup" | "target")
+        )
+}
+
+/// Every directory in the run-root tree, parents before children,
+/// minus the pruned trees above. Symlinked directories are never
+/// followed or pre-created (same discipline as the seed collection);
+/// non-directory entries are skipped.
+fn collect_source_dirs(run_root: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    collect_source_dirs_inner(run_root, run_root, &mut out)?;
+    Ok(out)
+}
+
+fn collect_source_dirs_inner(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("listing sync source dir {}", dir.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("reading sync source dir {}", dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("inspecting sync source {}", path.display()))?;
+        if file_type.is_symlink() || !file_type.is_dir() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .with_context(|| format!("relativizing sync source {}", path.display()))?
+            .to_path_buf();
+        if source_dir_pruned(&rel) {
+            continue;
+        }
+        out.push(rel);
+        collect_source_dirs_inner(root, &path, out)?;
+    }
+    Ok(())
+}
+
+/// Pre-create every source-tree directory in the destination as the
+/// hub user (0755), under the same containment as the sync writes:
+/// the canonical parent must stay inside the canonical stack dir and
+/// a destination dir symlink must not escape it. An existing
+/// destination directory (or a contained symlink to one) is preserved
+/// untouched — no chmod/chown ever lands on it; an existing
+/// non-directory or an escaping symlink is a named refusal before
+/// the first write. Returns the rels actually created, parents first.
+fn precreate_destination_dirs(
+    run_root: &Path,
+    stack_dir: &Path,
+    canonical_stack: &Path,
+) -> Result<Vec<PathBuf>> {
+    let rels = collect_source_dirs(run_root)?;
+    // Pass 1: prove every destination contained and dir-shaped before
+    // creating anything, so a refusal creates nothing at all.
+    for rel in &rels {
+        let destination = stack_dir.join(rel);
+        ensure_parent_contained(canonical_stack, &destination)?;
+        match std::fs::symlink_metadata(&destination) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let canonical = std::fs::canonicalize(&destination).with_context(|| {
+                    format!(
+                        "resolving sync destination directory {} (cannot prove it stays inside {})",
+                        destination.display(),
+                        canonical_stack.display()
+                    )
+                })?;
+                if !canonical.starts_with(canonical_stack) {
+                    bail!(
+                        "sync destination directory {} escapes the stack dir {} through {} (canonical {}); refusing to create it",
+                        destination.display(),
+                        canonical_stack.display(),
+                        destination.display(),
+                        canonical.display()
+                    );
+                }
+            }
+            Ok(_) => bail!(
+                "sync destination directory {} exists but is not a directory; refusing to create it",
+                destination.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "inspecting sync destination directory {}",
+                        destination.display()
+                    )
+                });
+            }
+        }
+    }
+    // Pass 2: create the absent ones 0755, parents first (the
+    // collection order), re-proving containment after each creation.
+    let mut created = Vec::new();
+    for rel in rels {
+        let destination = stack_dir.join(&rel);
+        match std::fs::symlink_metadata(&destination) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&destination).with_context(|| {
+                    format!(
+                        "creating sync destination directory {}",
+                        destination.display()
+                    )
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))
+                        .with_context(|| {
+                            format!(
+                                "setting mode 0755 on sync destination directory {}",
+                                destination.display()
+                            )
+                        })?;
+                }
+                ensure_parent_contained(canonical_stack, &destination)?;
+                created.push(rel);
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "inspecting sync destination directory {}",
+                        destination.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(created)
+}
+
 /// Every relative path a production sync writes, computed (and validated)
 /// before the first write: repo scripts recursively, the hub compose
 /// override, every root compose file and the present file-bind sources,
@@ -3741,6 +3895,26 @@ fn sync_production(
     let dest_ports = resolve_destination_ports(ctx, stack_dir, values)?;
     let rels = plan_production_sync(&ctx.workspace.host_root, seed_destination)?;
     let canonical_stack = canonical_stack_dir(stack_dir)?;
+    // DEST-6: pre-create the source-tree dirs in the destination
+    // (0755, as the hub user) before any write/rebuild/up, so the
+    // daemon never creates a missing bind dir root-owned at the up.
+    let created_dirs =
+        precreate_destination_dirs(&ctx.workspace.host_root, stack_dir, &canonical_stack)?;
+    let created_names = if created_dirs.is_empty() {
+        "none".to_string()
+    } else {
+        created_dirs
+            .iter()
+            .map(|rel| rel.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    parts.push(format!(
+        "pre-created {} destination dirs in {}: {}",
+        created_dirs.len(),
+        stack_dir.display(),
+        created_names
+    ));
     let writes = apply_production_sync(
         ctx,
         stack_dir,
