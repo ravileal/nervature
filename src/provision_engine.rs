@@ -1928,6 +1928,21 @@ fn canonical_source_inside(root: &Path, path: &Path) -> Result<PathBuf> {
 /// Canonical `stack_dir`, computed once per sync: the reference every
 /// destination parent must stay inside.
 fn canonical_stack_dir(stack_dir: &Path) -> Result<PathBuf> {
+    // First installation of a named environment: the declared destination
+    // does not exist yet, so create it (mkdir -p of the declared path
+    // itself) before canonicalizing. An existing non-directory stays a
+    // named refusal; every containment guarantee below then applies to
+    // the canonical result unchanged.
+    if !stack_dir.is_dir() {
+        if stack_dir.exists() {
+            bail!(
+                "sync destination {} exists and is not a directory; refusing it",
+                stack_dir.display()
+            );
+        }
+        std::fs::create_dir_all(stack_dir)
+            .with_context(|| format!("creating sync destination {}", stack_dir.display()))?;
+    }
     std::fs::canonicalize(stack_dir)
         .with_context(|| format!("canonicalizing sync destination {}", stack_dir.display()))
 }
