@@ -406,10 +406,11 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         Some("second"),
         Some("boom"),
         20,
+        None,
     )
     .await
     .expect("attempt 2");
-    db::pipelines::add_step_attempt(&pool, capture.id, 1, None, Some("first"), None, 10)
+    db::pipelines::add_step_attempt(&pool, capture.id, 1, None, Some("first"), None, 10, None)
         .await
         .expect("attempt 1");
     db::pipelines::finish_step(
@@ -419,6 +420,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         Some(0),
         Some(r#"{"ok":true}"#),
         None,
+        None,
     )
     .await
     .expect("finish capture");
@@ -426,7 +428,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
     let deploy = db::pipelines::start_step(&pool, run.id, 1)
         .await
         .expect("start deploy");
-    db::pipelines::add_step_attempt(&pool, deploy.id, 1, Some(1), Some("deployed"), None, 30)
+    db::pipelines::add_step_attempt(&pool, deploy.id, 1, Some(1), Some("deployed"), None, 30, None)
         .await
         .expect("attempt 1");
     db::pipelines::finish_step(
@@ -436,6 +438,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         Some(1),
         Some("plain output"),
         Some("boom"),
+        None,
     )
     .await
     .expect("finish deploy");
@@ -490,7 +493,8 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
             "id",
             "ms",
             "output",
-            "step_id"
+            "step_id",
+            "telemetry"
         ],
         "fixed attempt shape"
     );
@@ -520,4 +524,107 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
     let (status, body) = get(&router, "/pipeline-runs/not-a-number").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid_run_id"}));
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /pipeline-runs/{id} — TEL-1 telemetry field.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn run_detail_exposes_telemetry_as_parsed_json_and_legacy_null() {
+    let pool = pool_test("detail-telemetry").await;
+    seed_pipeline(
+        &pool,
+        "anime-tracker",
+        json!([
+            {"name": "provision", "command": "/bin/true"},
+            {"name": "verify", "command": "/bin/true"}
+        ]),
+    )
+    .await;
+    let pipeline = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .next()
+        .expect("one pipeline");
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-detail", None)
+        .await
+        .expect("create run");
+    db::pipelines::claim_next_run(&pool)
+        .await
+        .expect("claim")
+        .expect("claimable run");
+
+    let events = json!([{
+        "kind": "healthy",
+        "source": "wait:vpn-health",
+        "service": "vpn",
+        "container": "media-stack-42-vpn-1",
+        "container_id": "vpn-id",
+        "before_container_id": null,
+        "before_restart_count": null,
+        "healthy_at": "2026-12-16T03:00:01.000Z",
+        "started_at": "2026-12-16T03:00:00.000Z",
+        "restart_count": 0,
+        "running": true,
+        "health_status": "healthy",
+        "observed_at": "2026-12-16T03:00:01.000Z",
+        "networks": {"media-network": {"ip_address": "10.99.0.2", "ipv6_address": null, "gateway": "10.99.0.1", "ipv6_gateway": null}}
+    }]);
+    let telemetry_text = events.to_string();
+
+    let provision = db::pipelines::start_step(&pool, run.id, 0)
+        .await
+        .expect("start provision");
+    db::pipelines::add_step_attempt(
+        &pool,
+        provision.id,
+        1,
+        Some(0),
+        Some("plain output"),
+        None,
+        10,
+        Some(&telemetry_text),
+    )
+    .await
+    .expect("attempt");
+    db::pipelines::finish_step(
+        &pool,
+        provision.id,
+        "succeeded",
+        Some(0),
+        Some("plain output"),
+        None,
+        Some(&telemetry_text),
+    )
+    .await
+    .expect("finish provision");
+
+    // Step legado: nenhum payload de telemetria gravado.
+    let verify = db::pipelines::start_step(&pool, run.id, 1)
+        .await
+        .expect("start verify");
+    db::pipelines::add_step_attempt(&pool, verify.id, 1, Some(0), Some("ok"), None, 5, None)
+        .await
+        .expect("legacy attempt");
+    db::pipelines::finish_step(&pool, verify.id, "succeeded", Some(0), Some("ok"), None, None)
+        .await
+        .expect("finish verify");
+
+    let router = app(pool.clone());
+    let (status, body) = get(&router, &format!("/pipeline-runs/{}", run.id)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let steps = body["steps"].as_array().expect("steps array");
+
+    // Positive: telemetria exposta como JSON parseado (array de eventos).
+    assert_eq!(steps[0]["telemetry"], events);
+    assert_eq!(steps[0]["attempts"][0]["telemetry"], events);
+    // Negative: output continua string pura — nao virou objeto (contrato).
+    assert_eq!(steps[0]["output"], json!("plain output"));
+    assert!(steps[0]["output"].is_string());
+    // Negative: legado sem telemetria le null explicito, nao campo ausente.
+    assert!(steps[1].get("telemetry").is_some());
+    assert_eq!(steps[1]["telemetry"], Value::Null);
+    assert_eq!(steps[1]["attempts"][0]["telemetry"], Value::Null);
 }

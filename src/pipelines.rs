@@ -604,6 +604,19 @@ struct Evidence {
     error: Option<String>,
     /// stdout JSON object with a `kind` field, handed to later stages as EVENT_HUB_ARTIFACT.
     artifact: Option<String>,
+    /// TEL-1 container telemetry JSON (already redacted), when observed.
+    telemetry: Option<String>,
+}
+
+/// Serialize TEL-1 events for persistence; empty observation stays absent.
+fn telemetry_json_of(
+    events: &[crate::provision_engine::ContainerTelemetryEvent],
+) -> Option<String> {
+    if events.is_empty() {
+        None
+    } else {
+        serde_json::to_string(events).ok()
+    }
 }
 
 /// A stage runs when every `when` entry equals the corresponding string value in the run
@@ -795,7 +808,7 @@ async fn execute_run(
                 for idx in 0..stages.len() {
                     if state[idx] == SState::Pending && !when_matches(&stages[idx], &input_value) {
                         let step = db::pipelines::start_step(pool, run.id, idx).await?;
-                        db::pipelines::finish_step(pool, step.id, "skipped", None, None, None).await?;
+                        db::pipelines::finish_step(pool, step.id, "skipped", None, None, None, None).await?;
                         state[idx] = SState::CondSkipped;
                     }
                 }
@@ -852,18 +865,18 @@ async fn execute_run(
                                     "SELECT status, error FROM pipeline_steps WHERE id = ?"
                                 ).bind(step2.id).fetch_optional(&pool).await.unwrap_or(None);
                                 match row.as_ref().map(|(s, _)| s.as_str()) {
-                                    Some("succeeded") => break Evidence { code: None, output: "approved".to_string(), error: None, artifact: None },
+                                    Some("succeeded") => break Evidence { code: None, output: "approved".to_string(), error: None, artifact: None, telemetry: None },
                                     Some("failed") => {
                                         let err = row.and_then(|(_, e)| e).unwrap_or_else(|| "rejected".to_string());
-                                        break Evidence { code: None, output: String::new(), error: Some(err), artifact: None };
+                                        break Evidence { code: None, output: String::new(), error: Some(err), artifact: None, telemetry: None };
                                     }
                                     Some("waiting") => continue,
-                                    _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()), artifact: None },
+                                    _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()), artifact: None, telemetry: None },
                                 }
                             }
                         } else {
                             attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref()).await
-                                .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None })
+                                .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None, telemetry: None })
                         };
                         (idx, step2, evidence)
                     });
@@ -896,6 +909,7 @@ async fn execute_run(
                                 evidence.code,
                                 Some(&evidence.output),
                                 None,
+                                evidence.telemetry.as_deref(),
                             )
                             .await?;
                             state[idx] = SState::Succeeded;
@@ -908,6 +922,7 @@ async fn execute_run(
                                 evidence.code,
                                 Some(&evidence.output),
                                 Some(reason),
+                                evidence.telemetry.as_deref(),
                             )
                             .await?;
                             state[idx] = SState::Failed;
@@ -1053,6 +1068,12 @@ async fn attempt_stage(
                 // dies with the ctx inside the blocking closure, so the
                 // forwarder channel closes as soon as the engine returns.
                 let live = live_slot.take();
+                // TEL-1 (D1i): the telemetry collector is minted HERE,
+                // before the blocking closure, and a clone travels into
+                // the ctx — this handle drains it on BOTH the Ok and
+                // the Err path below (the ctx itself dies with the
+                // closure, the clone does not).
+                let telemetry_sink = crate::provision_engine::new_shared_telemetry();
                 let source_root = writable_override
                     .map(std::path::PathBuf::from)
                     .filter(|dir| !dir.as_os_str().is_empty())
@@ -1139,8 +1160,8 @@ async fn attempt_stage(
                                         project_name.clone(),
                                     );
                                 }
-                                let sections =
-                                    crate::provision_engine::default_sections(action);
+                                let sections = crate::provision_engine::default_sections(action);
+                                let telemetry_for_ctx = telemetry_sink.clone();
                                 // The stage timeout wraps the whole blocking unit (workspace
                                 // prepare + port allocation + execute) via the engine's named
                                 // timeout helper. Limitation: a blocking task cannot be
@@ -1196,6 +1217,7 @@ async fn attempt_stage(
                                                         socket_path.clone(),
                                                     ),
                                                 )),
+                                                telemetry: telemetry_for_ctx,
                                                 before_rename: None,
                                             };
                                         // Fail closed: without the daemon's published-port
@@ -1235,19 +1257,36 @@ async fn attempt_stage(
                                     },
                                 )
                                 .await;
+                                // TEL-1 (D1): drain whatever the act
+                                // observed before returning — on Ok the
+                                // wrapper already drained the collector
+                                // into the outcome (this catches any
+                                // late writes); on Err/timeout this is
+                                // the only discharge path, partial by
+                                // declaration (spec/24 D8).
+                                let drained_telemetry = telemetry_sink
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .drain();
                                 match joined {
-                                    Ok(outcome) => command::ExecRun {
-                                        code: outcome.code,
-                                        stdout: outcome.output.clone(),
-                                        stderr: String::new(),
-                                        detail: outcome.output,
-                                        timed_out: false,
-                                        error: None,
-                                        ms: 0,
-                                    },
+                                    Ok(outcome) => {
+                                        let mut events = outcome.telemetry.clone();
+                                        events.extend(drained_telemetry);
+                                        command::ExecRun {
+                                            code: outcome.code,
+                                            stdout: outcome.output.clone(),
+                                            stderr: String::new(),
+                                            detail: outcome.output,
+                                            timed_out: false,
+                                            error: None,
+                                            ms: 0,
+                                            telemetry_json: telemetry_json_of(&events),
+                                        }
+                                    }
                                     Err(err) => command::ExecRun {
                                         detail: redact_secrets(&err.to_string(), redactions),
                                         error: Some(redact_secrets(&err.to_string(), redactions)),
+                                        telemetry_json: telemetry_json_of(&drained_telemetry),
                                         ..Default::default()
                                     },
                                 }
@@ -1327,6 +1366,12 @@ async fn attempt_stage(
             output: redact_secrets(&result.detail, redactions),
             error: error.clone(),
             artifact,
+            // TEL-1 condition (b): redaction applies on the Ok AND the
+            // Err path — this single point covers both.
+            telemetry: result
+                .telemetry_json
+                .as_deref()
+                .map(|json| redact_secrets(json, redactions)),
         };
         db::pipelines::add_step_attempt(
             pool,
@@ -1336,6 +1381,7 @@ async fn attempt_stage(
             Some(&evidence.output),
             error.as_deref(),
             ms,
+            evidence.telemetry.as_deref(),
         )
         .await?;
 
@@ -2317,5 +2363,517 @@ mod tests {
             "ultimo marcador fora da cauda live: {snap}"
         );
         assert!(snap.lines().count() <= 64, "cauda live acima do cap: {}", snap.lines().count());
+    }
+
+    // --- TEL-1 condition (a): Err-path telemetry persisted through the seam ---
+
+    use std::path::{Path, PathBuf};
+
+    /// Essential faithful subset of the canonical media-stack
+    /// `provision.yaml` (same shape the e2e-sim fixture uses).
+    const TEL1_MANIFEST_YAML: &str = r#"schema: provision/v1
+inputs:
+  media_dir:
+    type: text
+    required: true
+    default: $cwd
+  product:
+    type: select
+    required: true
+    default: anideck
+    options: [anideck, plex, jellyfin]
+  lan_domain:
+    type: text
+    required: false
+  plex_claim:
+    type: secret
+    required: false
+    when: product=plex
+profiles:
+  anideck:
+    media_server: anideck
+    anime: true
+    image: ghcr.io/ravileal/anideck-api:latest
+  plex:
+    media_server: plex
+    anime: false
+    requires_secret: plex_claim
+  jellyfin:
+    media_server: jellyfin
+    anime: false
+execution:
+  isolation: per-run
+  project_name: media-stack-{run_id}
+  ports:
+    http:
+      preferred: 80
+      fallback: next-free
+    alt:
+      preferred: 32560
+      fallback: next-free
+  teardown:
+    enabled: true
+    scope: per-run
+environments:
+  local:
+    stack_dir: null
+    project_name: null
+stages:
+  - name: provision
+    action: provision_stack
+    timeout_ms: 1800000
+"#;
+
+    struct FakeDockerState {
+        creates: std::sync::atomic::AtomicUsize,
+        log: PathBuf,
+    }
+
+    fn fake_inspect_json(service: &str, healthy: bool) -> Value {
+        json!({
+            "Id": format!("{service}-id"),
+            "Name": format!("/media-stack-1-{service}-1"),
+            "RestartCount": 0,
+            "State": {
+                "Running": true,
+                "StartedAt": "2026-12-16T03:00:00.000Z",
+                "Health": {"Status": if healthy { "healthy" } else { "starting" }}
+            },
+            "Config": {"Labels": {
+                "com.docker.compose.service": service,
+                "com.docker.compose.project": "media-stack-1"
+            }},
+            "NetworkSettings": {"Networks": {"media-network": {
+                "IPAddress": "10.99.0.2",
+                "GlobalIPv6Address": "",
+                "Gateway": "10.99.0.1",
+                "IPv6Gateway": ""
+            }}}
+        })
+    }
+
+    fn fake_container_list_json() -> Value {
+        let mut summaries = Vec::new();
+        for n in 1..=20 {
+            for service in ["vpn", "anideck", "transmission", "nginx"] {
+                summaries.push(json!({
+                    "Id": format!("{service}-id"),
+                    "Names": [format!("/media-stack-{n}-{service}-1")],
+                    "Labels": {
+                        "com.docker.compose.project": format!("media-stack-{n}"),
+                        "com.docker.compose.service": service
+                    },
+                    "State": "running",
+                    "Status": "Up 1 minute"
+                }));
+            }
+        }
+        Value::Array(summaries)
+    }
+
+    fn fake_docker_route(state: &FakeDockerState, method: &str, raw_path: &str) -> (u16, Vec<u8>) {
+        let path = raw_path.split('?').next().unwrap_or(raw_path);
+        let mut segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        if segments.first().is_some_and(|first| {
+            first.starts_with('v') && first[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+        }) {
+            segments.remove(0);
+        }
+        let json_bytes = |value: &Value| (200u16, value.to_string().into_bytes());
+        match (method, segments.as_slice()) {
+            ("GET", ["images", ..]) => json_bytes(&json!({"Id": "sha256:fake"})),
+            ("GET", ["networks"]) => (200, b"[]".to_vec()),
+            ("POST", ["containers", "create"]) => {
+                let n = state
+                    .creates
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                (
+                    201,
+                    json!({"Id": format!("sibling-{n}"), "Warnings": []})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+            ("POST", ["containers", _, "start"]) => (204, Vec::new()),
+            ("DELETE", ["containers", ..]) => (204, Vec::new()),
+            ("GET", ["containers", "json"]) => json_bytes(&fake_container_list_json()),
+            ("POST", ["containers", id, "wait"]) => {
+                let n: usize = id
+                    .strip_prefix("sibling-")
+                    .and_then(|num| num.parse().ok())
+                    .unwrap_or(0);
+                if n >= 3 {
+                    (500, br#"{"message":"wait boom"}"#.to_vec())
+                } else {
+                    (200, b"{\"StatusCode\":0}\n".to_vec())
+                }
+            }
+            ("GET", ["containers", _, "logs", ..]) => {
+                // One stdout frame: type byte, reserved, BE length, payload.
+                let mut body = vec![1u8, 0, 0, 0, 0, 0, 0, 3];
+                body.extend_from_slice(b"ok\n");
+                (200, body)
+            }
+            ("GET", ["containers", name, "json"]) => {
+                if name.contains("anideck") {
+                    json_bytes(&fake_inspect_json("anideck", false))
+                } else if name.contains("vpn") {
+                    json_bytes(&fake_inspect_json("vpn", true))
+                } else if name.contains("transmission") {
+                    json_bytes(&fake_inspect_json("transmission", true))
+                } else {
+                    json_bytes(&fake_inspect_json("nginx", true))
+                }
+            }
+            _ => (
+                404,
+                br#"{"message":"fake docker rota desconhecida"}"#.to_vec(),
+            ),
+        }
+    }
+
+    fn fake_docker_handle(
+        mut stream: std::os::unix::net::UnixStream,
+        state: std::sync::Arc<FakeDockerState>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let mut reader = BufReader::new(match stream.try_clone() {
+            Ok(clone) => clone,
+            Err(_) => return,
+        });
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).is_err() {
+            return;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let mut content_length: usize = 0;
+        let mut chunked = false;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if let Some(value) = lower.strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap_or(0);
+            } else if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                chunked = true;
+            }
+        }
+        if chunked {
+            loop {
+                let mut size_line = String::new();
+                if reader.read_line(&mut size_line).is_err() {
+                    return;
+                }
+                let size =
+                    usize::from_str_radix(size_line.trim().split(';').next().unwrap_or("0"), 16)
+                        .unwrap_or(0);
+                if size == 0 {
+                    // Trailer lines until the empty one.
+                    loop {
+                        let mut trailer = String::new();
+                        match reader.read_line(&mut trailer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if trailer.trim().is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                let mut chunk = vec![0u8; size + 2];
+                if reader.read_exact(&mut chunk).is_err() {
+                    return;
+                }
+            }
+        } else if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            if reader.read_exact(&mut body).is_err() {
+                return;
+            }
+        }
+        let (status, body) = fake_docker_route(&state, &method, &path);
+        {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&state.log)
+            {
+                let _ = writeln!(file, "{method} {path} -> {status}");
+            }
+        }
+        let reason = match status {
+            200 => "OK",
+            201 => "Created",
+            204 => "No Content",
+            404 => "Not Found",
+            _ => "Internal Server Error",
+        };
+        let header = format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&body);
+        let _ = stream.flush();
+    }
+
+    fn start_fake_docker(dir: &Path) -> PathBuf {
+        let socket = dir.join("docker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake docker");
+        let state = std::sync::Arc::new(FakeDockerState {
+            creates: std::sync::atomic::AtomicUsize::new(0),
+            log: dir.join("docker-requests.log"),
+        });
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let state = state.clone();
+                std::thread::spawn(move || fake_docker_handle(stream, state));
+            }
+        });
+        socket
+    }
+
+    fn write_stub_scripts(source: &Path) {
+        let scripts = source.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let render_copy = "import shutil,sys\nshutil.copyfile(sys.argv[1], sys.argv[2])\n";
+        for name in [
+            "player-render-conf.py",
+            "headless-render-conf.py",
+            "lan-domain-render.py",
+        ] {
+            std::fs::write(scripts.join(name), render_copy).unwrap();
+        }
+        std::fs::write(
+            scripts.join("events-render.py"),
+            "import sys\nopen(sys.argv[2],'w').write(\"{}\\n\")\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scripts.join("warp-register.py"),
+            "import os,sys\nout=sys.argv[sys.argv.index('--out')+1]\nos.makedirs(os.path.dirname(out) or '.', exist_ok=True)\nopen(out,'w').write('STUB-WARP\\n')\n",
+        )
+        .unwrap();
+    }
+
+    fn seam_fixture_source(parent: &Path) -> PathBuf {
+        let source = parent.join("source");
+        std::fs::create_dir_all(source.join("transmission")).unwrap();
+        std::fs::write(source.join("provision.yaml"), TEL1_MANIFEST_YAML).unwrap();
+        std::fs::write(
+            source.join("transmission/settings.template.json"),
+            "{\"rpc-whitelist\": \"__LAN_WHITELIST__\", \"proxy_url\": \"__VPN_PROXY__\"}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(source.join("nginx")).unwrap();
+        std::fs::write(
+            source.join("nginx/nginx.conf"),
+            "set $tr_upstream transmission:9091;\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(source.join("executor-bootstrap")).unwrap();
+        // The engine refuses to write `.env` without the executor
+        // scripts tree at the run root (real workspaces carry the
+        // cloned executor/scripts).
+        std::fs::create_dir_all(source.join("executor/scripts")).unwrap();
+        write_stub_scripts(&source);
+        std::fs::create_dir_all(parent.join("media")).unwrap();
+        source
+    }
+
+    #[tokio::test]
+    async fn seam_persists_telemetry_on_builtin_error_path() {
+        // TEL-1 condition (a): the vpn healthy observation must land in
+        // the attempt row through the seam Err arm (full-up sibling
+        // wait fails after the vpn wait + pre-up sweep succeeded).
+        let stamp = format!(
+            "tel1-seam-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let parent = std::env::temp_dir().join(stamp);
+        std::fs::create_dir_all(&parent).unwrap();
+        let source = seam_fixture_source(&parent);
+        let socket = start_fake_docker(&parent);
+
+        let pool = crate::db::init(parent.join("hub.db").to_str().expect("path"))
+            .await
+            .expect("db");
+        let cfg: crate::routes::EventsConfig = serde_json::from_value(json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "tel1",
+                "name": "TEL1 seam",
+                "stages": [{
+                    "name": "provision",
+                    "command": "provision_stack",
+                    "action": "provision_stack",
+                    "timeout_ms": 30000,
+                    "max_attempts": 1,
+                    "backoff_ms": 0
+                }]
+            }]
+        }))
+        .expect("config parses");
+        crate::provision::aplicar(&pool, &cfg, false, false)
+            .await
+            .expect("seed pipeline");
+        let pipeline = db::pipelines::list_pipelines(&pool)
+            .await
+            .expect("list")
+            .into_iter()
+            .next()
+            .expect("one pipeline");
+        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-seam", None)
+            .await
+            .expect("create run");
+        db::pipelines::claim_next_run(&pool)
+            .await
+            .expect("claim")
+            .expect("claimable");
+        let step = db::pipelines::start_step(&pool, run.id, 0)
+            .await
+            .expect("start step");
+
+        let ctx = crate::destinations::DeliveryContext {
+            http: reqwest::Client::new(),
+            executor: crate::destinations::Executor::Local,
+            config: crate::destinations::ExecutorConfig {
+                socket: socket.to_string_lossy().into_owned(),
+                image: String::new(),
+                network: String::new(),
+                timeout_ms: 30_000,
+                env: Vec::new(),
+                peer_routes: String::new(),
+                scripts: String::new(),
+                bootstrap_dir: String::new(),
+                stack_dir: String::new(),
+                writable_root: String::new(),
+                run_timeout_max_ms: 120_000,
+                limits: std::sync::Arc::new(std::sync::RwLock::new(
+                    crate::destinations::ExecutorLimits::default(),
+                )),
+            },
+            stream: crate::stream::StreamHub::new(),
+            group: None,
+        };
+        let fila = crate::fila::FilaAviso::nova();
+        let cache = crate::cache::SubscriberCache::new();
+        let stage: StageConfig = serde_json::from_value(json!({
+            "name": "provision",
+            "command": "provision_stack",
+            "action": "provision_stack",
+            "timeout_ms": 30000,
+            "max_attempts": 1,
+            "backoff_ms": 0
+        }))
+        .expect("stage parses");
+        let mut env_overrides = std::collections::BTreeMap::new();
+        env_overrides.insert("VPN".to_string(), "gluetun".to_string());
+        env_overrides.insert("VPN_HEALTH_TIMEOUT_SECS".to_string(), "5".to_string());
+        env_overrides.insert(
+            "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+            source
+                .join("executor-bootstrap")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert(
+            "MEDIA_DIR".to_string(),
+            parent.join("media").to_string_lossy().into_owned(),
+        );
+        // The fake vpn IP doubles as the redaction probe (condition b).
+        let redactions = vec!["10.99.0.2".to_string()];
+
+        let source_str = source.to_string_lossy().into_owned();
+        let evidence = attempt_stage(
+            &pool,
+            &ctx,
+            &fila,
+            &cache,
+            &run,
+            &step,
+            &stage,
+            0,
+            &env_overrides,
+            None,
+            None,
+            &inputs,
+            &redactions,
+            None,
+            Some(source_str.as_str()),
+        )
+        .await
+        .expect("attempt_stage returns evidence");
+
+        assert!(
+            evidence.error.is_some(),
+            "the full-up failure must surface as stage error: {evidence:?}"
+        );
+        let telemetry_text = evidence
+            .telemetry
+            .clone()
+            .unwrap_or_else(|| panic!("Err path must discharge telemetry, evidence: {evidence:?}"));
+        let events: Value = serde_json::from_str(&telemetry_text).expect("telemetry parses");
+        let events = events.as_array().expect("telemetry array");
+        let vpn_healthy = events
+            .iter()
+            .find(|event| event["kind"] == "healthy" && event["service"] == "vpn");
+        assert!(
+            vpn_healthy.is_some(),
+            "vpn healthy discharged: {telemetry_text}"
+        );
+        assert!(
+            !vpn_healthy.expect("vpn healthy")["healthy_at"].is_null(),
+            "healthy_at recorded"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !(event["kind"] == "healthy" && event["service"] == "anideck")),
+            "negative: no healthy invented for the never-healthy app"
+        );
+        // Condition (b) on the Err path: the secret IP is masked.
+        assert!(
+            !telemetry_text.contains("10.99.0.2"),
+            "redaction must mask the IP on the Err path: {telemetry_text}"
+        );
+        assert!(
+            telemetry_text.contains(SECRET_MASK),
+            "mask present: {telemetry_text}"
+        );
+
+        // Condition (a): the attempt row in the DB carries the discharge.
+        let detail = db::pipelines::get_run_detail(&pool, run.id)
+            .await
+            .expect("detail")
+            .expect("run detail");
+        let attempts = &detail.steps[0].attempts_rows;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(
+            attempts[0].telemetry.as_deref(),
+            Some(telemetry_text.as_str())
+        );
+        assert!(attempts[0].error.is_some(), "attempt recorded as failed");
     }
 }

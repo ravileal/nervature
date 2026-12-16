@@ -9,12 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nervature::docker_adapter::{
-    CidrV4, CommandRequest, ComposeOutput, ComposeRequest, ComposeTransport, NetworkSubnetSource,
-    PublishedPortSource, ServiceHealthProbe, SiblingCommandRunner, StackInspector, SIBLING_IMAGE,
+    CidrV4, CommandRequest, ComposeOutput, ComposeRequest, ComposeTransport, ContainerSnapshot,
+    NetworkSnapshot, NetworkSubnetSource, PublishedPortSource, ServiceHealthProbe,
+    SiblingCommandRunner, StackInspector, SIBLING_IMAGE,
 };
 use nervature::provision_engine::{
     builtin_action_for_command, execute_builtin, execute_for_command, redact_tail,
     remove_created_bind_segments, ArgvOutput, ArgvRunner, BuiltinAction, BuiltinCtx,
+    ContainerTelemetryEvent, TelemetryCollector,
 };
 use nervature::provision_spec::Profile;
 use nervature::run_workspace::RunWorkspace;
@@ -206,6 +208,7 @@ fn make_ctx(
             fail_first: 0,
             unhealthy_services: Vec::new(),
         })),
+        telemetry: nervature::provision_engine::new_shared_telemetry(),
         before_rename: None,
     }
 }
@@ -3105,6 +3108,7 @@ async fn timed_blocking_names_action_and_project_on_timeout() {
                 code: Some(0),
                 output: String::new(),
                 summary_path: None,
+                telemetry: Vec::new(),
             })
         },
     )
@@ -6867,5 +6871,485 @@ fn verify_no_act_section_names_cause_when_image_query_fails() {
     assert!(
         requests.lock().unwrap().is_empty(),
         "unconfirmable sibling image must refuse the verify before any compose call"
+    );
+}
+
+// --- TEL-1 telemetry timeline (RED first, spec/24 aceites 1-4) ---
+
+fn telemetry_snapshot(
+    project: &str,
+    service: &str,
+    container_id: &str,
+    started_at: &str,
+    restart_count: i64,
+    ip: &str,
+) -> ContainerSnapshot {
+    ContainerSnapshot {
+        name: format!("{project}-{service}-1"),
+        container_id: Some(container_id.to_string()),
+        service: Some(service.to_string()),
+        project: Some(project.to_string()),
+        started_at: Some(started_at.to_string()),
+        restart_count: Some(restart_count),
+        running: Some(true),
+        health_status: Some("healthy".to_string()),
+        networks: BTreeMap::from([(
+            "media-stack-42_media-network".to_string(),
+            NetworkSnapshot {
+                ip_address: Some(ip.to_string()),
+                ipv6_address: None,
+                gateway: Some("10.99.0.1".to_string()),
+                ipv6_gateway: None,
+            },
+        )]),
+    }
+}
+
+/// Stateful TEL-1 probe fake: snapshots flip to the new nginx identity
+/// once the recorded transport has seen the `--force-recreate nginx`
+/// argv, mirroring a real recreate driven by the act itself.
+struct FakeTelemetryProbe {
+    requests: Arc<Mutex<Vec<ComposeRequest>>>,
+    unhealthy_services: Vec<String>,
+    omit_nginx_before_recreate: bool,
+}
+
+impl FakeTelemetryProbe {
+    fn nginx_recreated(&self) -> bool {
+        self.requests.lock().unwrap().iter().any(|req| {
+            req.args.iter().any(|arg| arg == "--force-recreate")
+                && req.args.iter().any(|arg| arg == "nginx")
+        })
+    }
+
+    fn nginx_snapshot(&self, project: &str) -> ContainerSnapshot {
+        if self.nginx_recreated() {
+            telemetry_snapshot(
+                project,
+                "nginx",
+                "nginx-new",
+                "2026-12-16T03:10:00.000Z",
+                0,
+                "10.99.0.9",
+            )
+        } else {
+            telemetry_snapshot(
+                project,
+                "nginx",
+                "nginx-old",
+                "2026-12-16T03:00:00.000Z",
+                0,
+                "10.99.0.4",
+            )
+        }
+    }
+
+    fn project_set(&self, project: &str) -> Vec<ContainerSnapshot> {
+        let mut set = vec![
+            telemetry_snapshot(
+                project,
+                "vpn",
+                "vpn-id",
+                "2026-12-16T03:00:01.000Z",
+                0,
+                "10.99.0.2",
+            ),
+            telemetry_snapshot(
+                project,
+                "anideck",
+                "anideck-id",
+                "2026-12-16T03:05:00.000Z",
+                0,
+                "10.99.0.3",
+            ),
+            telemetry_snapshot(
+                project,
+                "transmission",
+                "transmission-id",
+                "2026-12-16T03:05:02.000Z",
+                1,
+                "10.99.0.6",
+            ),
+        ];
+        if !self.omit_nginx_before_recreate || self.nginx_recreated() {
+            set.push(self.nginx_snapshot(project));
+        }
+        set
+    }
+}
+
+impl ServiceHealthProbe for FakeTelemetryProbe {
+    fn healthy(&self, container: &str) -> bool {
+        !self
+            .unhealthy_services
+            .iter()
+            .any(|svc| container.contains(svc.as_str()))
+    }
+
+    fn snapshot(&self, container: &str) -> Option<ContainerSnapshot> {
+        // The sweep identity (project) is not threaded through the
+        // single-container read; service routing keys off the name.
+        let project = "media-stack-42";
+        if container.contains("vpn") {
+            Some(telemetry_snapshot(
+                project,
+                "vpn",
+                "vpn-id",
+                "2026-12-16T03:00:01.000Z",
+                0,
+                "10.99.0.2",
+            ))
+        } else if container.contains("anideck") {
+            Some(telemetry_snapshot(
+                project,
+                "anideck",
+                "anideck-id",
+                "2026-12-16T03:05:00.000Z",
+                0,
+                "10.99.0.3",
+            ))
+        } else if container.contains("nginx") {
+            Some(self.nginx_snapshot(project))
+        } else {
+            None
+        }
+    }
+
+    fn project_snapshots(&self, project: &str) -> Vec<ContainerSnapshot> {
+        self.project_set(project)
+    }
+}
+
+fn telemetry_ctx(
+    root: &std::path::Path,
+    requests: Arc<Mutex<Vec<ComposeRequest>>>,
+    probe: FakeTelemetryProbe,
+) -> BuiltinCtx {
+    let fake = Arc::new(FakeTransport {
+        requests,
+        behavior: Behavior::Succeed {
+            stdout: "ok\n".to_string(),
+        },
+    });
+    let mut ctx = make_ctx(root.to_path_buf(), fake as Arc<dyn ComposeTransport>, None);
+    ctx.service_health = Some(Arc::new(probe));
+    ctx
+}
+
+fn events_of<'a>(
+    events: &'a [ContainerTelemetryEvent],
+    kind: &str,
+    service: &str,
+) -> Vec<&'a ContainerTelemetryEvent> {
+    events
+        .iter()
+        .filter(|event| event.kind == kind && event.service == service)
+        .collect()
+}
+
+#[test]
+fn provision_telemetry_records_healthy_sweeps_and_nginx_recreate() {
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let ctx = telemetry_ctx(
+        root.path(),
+        Arc::clone(&requests),
+        FakeTelemetryProbe {
+            requests: Arc::clone(&requests),
+            unhealthy_services: Vec::new(),
+            omit_nginx_before_recreate: false,
+        },
+    );
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // Healthy timeline per waited service, with inspect data (positive).
+    for service in ["vpn", "anideck", "nginx"] {
+        let healthy = events_of(&outcome.telemetry, "healthy", service);
+        assert_eq!(healthy.len(), 1, "one healthy event for {service}");
+        let event = healthy[0];
+        assert!(event.healthy_at.is_some(), "{service} healthy_at recorded");
+        assert!(event.started_at.is_some(), "{service} StartedAt recorded");
+        assert!(
+            event.networks.values().next().is_some_and(|net| {
+                net.ip_address
+                    .as_deref()
+                    .is_some_and(|ip| ip.starts_with("10.99."))
+            }),
+            "{service} network IP recorded"
+        );
+    }
+    let vpn = events_of(&outcome.telemetry, "healthy", "vpn")[0];
+    assert_eq!(vpn.started_at.as_deref(), Some("2026-12-16T03:00:01.000Z"));
+    assert_eq!(vpn.container_id.as_deref(), Some("vpn-id"));
+
+    // Recreate do nginx provado por diff antes/depois (positive) e
+    // nenhum recreate inventado para os demais (negative).
+    let recreated = events_of(&outcome.telemetry, "recreated", "nginx");
+    assert_eq!(recreated.len(), 1, "nginx recreated exactly once");
+    assert_eq!(
+        recreated[0].before_container_id.as_deref(),
+        Some("nginx-old")
+    );
+    assert_eq!(recreated[0].container_id.as_deref(), Some("nginx-new"));
+    for service in ["vpn", "anideck", "transmission"] {
+        assert!(
+            events_of(&outcome.telemetry, "recreated", service).is_empty(),
+            "no recreated invented for {service}"
+        );
+        assert!(
+            events_of(&outcome.telemetry, "restarted", service).is_empty(),
+            "no restarted invented for {service}"
+        );
+    }
+
+    // Sweep final: transmission nunca espera, so snapshot (positive),
+    // sem healthy_at inventado (negative).
+    let swept = events_of(&outcome.telemetry, "snapshot", "transmission");
+    assert!(!swept.is_empty(), "transmission swept as snapshot");
+    assert_eq!(
+        swept[0].started_at.as_deref(),
+        Some("2026-12-16T03:05:02.000Z")
+    );
+    assert!(
+        events_of(&outcome.telemetry, "healthy", "transmission").is_empty(),
+        "transmission never waited: no healthy invented"
+    );
+
+    // Dreno no wrapper: o coletor do ctx sai vazio apos o Ok.
+    assert!(ctx.telemetry.lock().unwrap().events().is_empty());
+}
+
+#[test]
+fn provision_telemetry_before_absent_never_invents_recreate() {
+    // D3 negative: sem snapshot before do nginx, o recreate nao pode ser
+    // provado — healthy pos-recreate existe, evento recreated nao.
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let ctx = telemetry_ctx(
+        root.path(),
+        Arc::clone(&requests),
+        FakeTelemetryProbe {
+            requests: Arc::clone(&requests),
+            unhealthy_services: Vec::new(),
+            omit_nginx_before_recreate: true,
+        },
+    );
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert_eq!(
+        events_of(&outcome.telemetry, "healthy", "nginx").len(),
+        1,
+        "post-recreate healthy still recorded"
+    );
+    assert!(
+        events_of(&outcome.telemetry, "recreated", "nginx").is_empty(),
+        "no before snapshot: no recreated invented"
+    );
+    assert!(
+        !events_of(&outcome.telemetry, "snapshot", "nginx").is_empty(),
+        "final sweep still snapshots nginx"
+    );
+}
+
+#[test]
+fn provision_telemetry_without_snapshot_invents_no_fields() {
+    // Condicao (d): probe legado sem snapshot => healthy_at com nulls
+    // explicitos; nenhum campo de inspect, sweep ou mutacao inventado.
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let fake = Arc::new(FakeTransport {
+        requests: Arc::clone(&requests),
+        behavior: Behavior::Succeed {
+            stdout: "ok\n".to_string(),
+        },
+    });
+    let mut ctx = make_ctx(
+        root.path().to_path_buf(),
+        fake as Arc<dyn ComposeTransport>,
+        None,
+    );
+    ctx.service_health = Some(Arc::new(FakeServiceHealthProbe {
+        calls: Arc::new(Mutex::new(Vec::new())),
+        healthy: true,
+        fail_first: 0,
+        unhealthy_services: Vec::new(),
+    }));
+
+    let outcome = execute_builtin(BuiltinAction::ProvisionStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    for service in ["vpn", "anideck", "nginx"] {
+        let healthy = events_of(&outcome.telemetry, "healthy", service);
+        assert_eq!(healthy.len(), 1, "healthy still observed for {service}");
+        assert!(healthy[0].healthy_at.is_some(), "{service} healthy_at");
+    }
+    assert!(
+        outcome
+            .telemetry
+            .iter()
+            .all(|event| event.started_at.is_none()
+                && event.container_id.is_none()
+                && event.networks.is_empty()),
+        "no inspect field invented without snapshot: {:?}",
+        outcome.telemetry
+    );
+    assert!(
+        outcome
+            .telemetry
+            .iter()
+            .all(|event| event.kind == "healthy"),
+        "no sweep/mutation event invented without snapshots"
+    );
+}
+
+#[test]
+fn provision_telemetry_retained_on_failure_for_seam_drain() {
+    // ANTES/DURANTE/DEPOIS da falha: vpn healthy foi observado antes do
+    // timeout do app; no Err o coletor retem a timeline para a seam
+    // drenar (prova ate o banco e' do M3), sem healthy do app (negative).
+    let root = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = telemetry_ctx(
+        root.path(),
+        Arc::clone(&requests),
+        FakeTelemetryProbe {
+            requests: Arc::clone(&requests),
+            unhealthy_services: vec!["anideck".to_string()],
+            omit_nginx_before_recreate: false,
+        },
+    );
+    ctx.env
+        .insert("NGINX_NORMALIZE_TIMEOUT_SECS".to_string(), "1".to_string());
+
+    let err = execute_builtin(BuiltinAction::ProvisionStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("anideck"), "named failure: {err}");
+
+    let collector = ctx.telemetry.lock().unwrap();
+    let retained = collector.events();
+    let vpn = events_of(retained, "healthy", "vpn");
+    assert_eq!(vpn.len(), 1, "vpn healthy retained across the failure");
+    assert_eq!(
+        vpn[0].started_at.as_deref(),
+        Some("2026-12-16T03:00:01.000Z")
+    );
+    assert!(
+        events_of(retained, "healthy", "anideck").is_empty(),
+        "negative: unhealthy app gets no healthy event"
+    );
+    assert!(
+        events_of(retained, "recreated", "nginx").is_empty(),
+        "negative: recreate never attempted"
+    );
+}
+
+#[test]
+fn telemetry_diff_classifies_recreate_restart_and_absence() {
+    let project = "media-stack-42";
+    let before = vec![
+        telemetry_snapshot(
+            project,
+            "nginx",
+            "n1",
+            "2026-12-16T03:00:00.000Z",
+            0,
+            "10.99.0.4",
+        ),
+        telemetry_snapshot(
+            project,
+            "vpn",
+            "v1",
+            "2026-12-16T03:00:01.000Z",
+            1,
+            "10.99.0.2",
+        ),
+        telemetry_snapshot(
+            project,
+            "anideck",
+            "a1",
+            "2026-12-16T03:01:00.000Z",
+            0,
+            "10.99.0.3",
+        ),
+    ];
+    let after = vec![
+        telemetry_snapshot(
+            project,
+            "nginx",
+            "n2",
+            "2026-12-16T03:10:00.000Z",
+            0,
+            "10.99.0.9",
+        ),
+        telemetry_snapshot(
+            project,
+            "vpn",
+            "v1",
+            "2026-12-16T03:00:01.000Z",
+            2,
+            "10.99.0.2",
+        ),
+        telemetry_snapshot(
+            project,
+            "transmission",
+            "t1",
+            "2026-12-16T03:11:00.000Z",
+            0,
+            "10.99.0.6",
+        ),
+    ];
+    let mut collector = TelemetryCollector::new();
+    collector.record_diff("test-site", &before, &after);
+    // Dedup de mutacao: repetir o mesmo diff nao duplica eventos.
+    collector.record_diff("test-site", &before, &after);
+
+    let recreated = events_of(collector.events(), "recreated", "nginx");
+    assert_eq!(recreated.len(), 1);
+    assert_eq!(recreated[0].before_container_id.as_deref(), Some("n1"));
+    assert_eq!(recreated[0].container_id.as_deref(), Some("n2"));
+
+    let restarted = events_of(collector.events(), "restarted", "vpn");
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].container_id.as_deref(), Some("v1"));
+    assert_eq!(restarted[0].before_restart_count, Some(1));
+    assert_eq!(restarted[0].restart_count, Some(2));
+
+    // Negatives: sem before nao prova mutacao; sumido nao prova nada;
+    // o diff puro nao emite snapshot/healthy.
+    assert_eq!(collector.events().len(), 2);
+    assert!(events_of(collector.events(), "recreated", "transmission").is_empty());
+    assert!(events_of(collector.events(), "restarted", "anideck").is_empty());
+}
+
+#[test]
+fn telemetry_collector_dedups_snapshots_by_observed_instant() {
+    // D2: mesmo instante de observacao colapsa; instantes distintos
+    // (sweeps sucessivos) ficam os dois.
+    let snap = telemetry_snapshot(
+        "media-stack-42",
+        "transmission",
+        "t1",
+        "2026-12-16T03:05:02.000Z",
+        1,
+        "10.99.0.6",
+    );
+    let mut collector = TelemetryCollector::new();
+    let first =
+        ContainerTelemetryEvent::from_snapshot("sweep-a", &snap, "2026-12-16T03:20:00.000Z");
+    let same_instant =
+        ContainerTelemetryEvent::from_snapshot("sweep-b", &snap, "2026-12-16T03:20:00.000Z");
+    let later =
+        ContainerTelemetryEvent::from_snapshot("sweep-c", &snap, "2026-12-16T03:21:00.000Z");
+    collector.record(first);
+    collector.record(same_instant);
+    collector.record(later);
+    assert_eq!(collector.events().len(), 2);
+    assert_eq!(collector.events()[0].source, "sweep-a");
+    assert_eq!(
+        collector.events()[1].observed_at,
+        "2026-12-16T03:21:00.000Z"
     );
 }

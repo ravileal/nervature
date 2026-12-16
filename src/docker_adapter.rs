@@ -747,10 +747,127 @@ impl SiblingCommandRunner for DockerSiblingCommandRunner {
     }
 }
 
+/// One network endpoint of a container at inspect time (TEL-1). Empty
+/// daemon strings normalize to `None`: absence is recorded as absence,
+/// never as a phantom empty value.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NetworkSnapshot {
+    pub ip_address: Option<String>,
+    pub ipv6_address: Option<String>,
+    pub gateway: Option<String>,
+    pub ipv6_gateway: Option<String>,
+}
+
+/// Point-in-time container telemetry extracted from one bollard inspect
+/// (TEL-1): identity, start instant, restart count and per-network IPs.
+/// Only non-secret fields are carried — never env, labels beyond the
+/// compose service/project identity, or image config.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContainerSnapshot {
+    pub name: String,
+    pub container_id: Option<String>,
+    pub service: Option<String>,
+    pub project: Option<String>,
+    pub started_at: Option<String>,
+    pub restart_count: Option<i64>,
+    pub running: Option<bool>,
+    pub health_status: Option<String>,
+    pub networks: BTreeMap<String, NetworkSnapshot>,
+}
+
+fn present_text(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Docker reports a never-started container's `StartedAt` as the zero
+/// time; normalize it (with or without fractional digits) to absence.
+fn present_started_at(value: Option<String>) -> Option<String> {
+    present_text(value).filter(|value| !value.starts_with("0001-01-01"))
+}
+
+impl ContainerSnapshot {
+    /// Extract the TEL-1 snapshot from one inspect response. Pure
+    /// mapping over the wire model so the extraction is testable
+    /// without a daemon.
+    pub fn from_inspect(info: &bollard::models::ContainerInspectResponse) -> Self {
+        use bollard::models::HealthStatusEnum;
+        let state = info.state.as_ref();
+        let labels = info
+            .config
+            .as_ref()
+            .and_then(|config| config.labels.as_ref());
+        let label = |key: &str| {
+            labels
+                .and_then(|labels| labels.get(key))
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let mut networks = BTreeMap::new();
+        if let Some(endpoints) = info
+            .network_settings
+            .as_ref()
+            .and_then(|settings| settings.networks.as_ref())
+        {
+            for (name, endpoint) in endpoints {
+                networks.insert(
+                    name.clone(),
+                    NetworkSnapshot {
+                        ip_address: present_text(endpoint.ip_address.clone()),
+                        ipv6_address: present_text(endpoint.global_ipv6_address.clone()),
+                        gateway: present_text(endpoint.gateway.clone()),
+                        ipv6_gateway: present_text(endpoint.ipv6_gateway.clone()),
+                    },
+                );
+            }
+        }
+        Self {
+            name: info
+                .name
+                .as_deref()
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_string(),
+            container_id: present_text(info.id.clone()),
+            service: label("com.docker.compose.service"),
+            project: label("com.docker.compose.project"),
+            started_at: present_started_at(state.and_then(|state| state.started_at.clone())),
+            restart_count: info.restart_count,
+            running: state.and_then(|state| state.running),
+            health_status: state
+                .and_then(|state| state.health.as_ref())
+                .and_then(|health| health.status.as_ref())
+                .map(|status| match status {
+                    HealthStatusEnum::HEALTHY => "healthy",
+                    HealthStatusEnum::STARTING => "starting",
+                    HealthStatusEnum::UNHEALTHY => "unhealthy",
+                    HealthStatusEnum::NONE => "none",
+                    HealthStatusEnum::EMPTY => "empty",
+                })
+                .map(str::to_string),
+            networks,
+        }
+    }
+}
+
 /// Health of one container (the hub service after a restart): running and,
 /// when the image declares a healthcheck, reporting `healthy`.
+///
+/// TEL-1 adds telemetry reads over the same inspect seam: `snapshot`
+/// reports absence (`None`) by default so legacy fakes keep compiling
+/// and nothing is invented, and `project_snapshots` sweeps one compose
+/// project by label or `<project>-` name prefix.
 pub trait ServiceHealthProbe: Send + Sync {
     fn healthy(&self, container: &str) -> bool;
+
+    fn snapshot(&self, _container: &str) -> Option<ContainerSnapshot> {
+        None
+    }
+
+    fn project_snapshots(&self, _project: &str) -> Vec<ContainerSnapshot> {
+        Vec::new()
+    }
 }
 
 /// Real probe over bollard `inspect_container`.
@@ -771,29 +888,37 @@ impl DockerServiceHealthProbe {
     }
 }
 
+/// One bollard inspect over the daemon socket (the single seam the
+/// health probe and the TEL-1 snapshots share).
+async fn inspect_one(
+    socket: &Path,
+    container: &str,
+) -> Result<bollard::models::ContainerInspectResponse> {
+    use bollard::query_parameters::InspectContainerOptionsBuilder;
+    let socket_str = socket.to_str().ok_or_else(|| {
+        anyhow!(
+            "docker socket path is not valid UTF-8: {}",
+            socket.display()
+        )
+    })?;
+    let docker = Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
+        .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
+    docker
+        .inspect_container(
+            container,
+            Some(InspectContainerOptionsBuilder::new().build()),
+        )
+        .await
+        .map_err(|err| anyhow!("cannot inspect container {container}: {err}"))
+}
+
 impl ServiceHealthProbe for DockerServiceHealthProbe {
     fn healthy(&self, container: &str) -> bool {
         use bollard::models::HealthStatusEnum;
-        use bollard::query_parameters::InspectContainerOptionsBuilder;
         let socket = self.socket.clone();
         let container = container.to_string();
         let inspected = block_on_in_thread(move || async move {
-            let socket_str = socket.to_str().ok_or_else(|| {
-                anyhow!(
-                    "docker socket path is not valid UTF-8: {}",
-                    socket.display()
-                )
-            })?;
-            let docker =
-                Docker::connect_with_socket(socket_str, 120, bollard::API_DEFAULT_VERSION)
-                    .map_err(|err| anyhow!("cannot connect to docker at {}: {err}", socket.display()))?;
-            let info = docker
-                .inspect_container(
-                    &container,
-                    Some(InspectContainerOptionsBuilder::new().build()),
-                )
-                .await
-                .map_err(|err| anyhow!("cannot inspect container {container}: {err}"))?;
+            let info = inspect_one(&socket, &container).await?;
             let state = info.state.unwrap_or_default();
             let running = state.running.unwrap_or(false);
             // Mirrors the restart-hub check: a running container with no
@@ -809,6 +934,54 @@ impl ServiceHealthProbe for DockerServiceHealthProbe {
             Ok(running && healthy)
         });
         inspected.unwrap_or(false)
+    }
+
+    fn snapshot(&self, container: &str) -> Option<ContainerSnapshot> {
+        let socket = self.socket.clone();
+        let container = container.to_string();
+        let inspected = block_on_in_thread(move || async move {
+            let info = inspect_one(&socket, &container).await?;
+            Ok(ContainerSnapshot::from_inspect(&info))
+        });
+        inspected.ok()
+    }
+
+    fn project_snapshots(&self, project: &str) -> Vec<ContainerSnapshot> {
+        let socket = self.socket.clone();
+        let project = project.to_string();
+        let swept = block_on_in_thread(move || async move {
+            let containers = list_all_containers(&socket).await?;
+            let prefix = format!("{project}-");
+            let mut snapshots = Vec::new();
+            for container in &containers {
+                let names: Vec<String> = container
+                    .names
+                    .clone()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|name| name.trim_start_matches('/').to_string())
+                    .collect();
+                let labelled = container
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get("com.docker.compose.project"))
+                    .is_some_and(|value| value.trim() == project);
+                let named = names.iter().any(|name| name.starts_with(&prefix));
+                if !labelled && !named {
+                    continue;
+                }
+                let Some(target) = names.first().cloned().or_else(|| container.id.clone()) else {
+                    continue;
+                };
+                // Best effort per container: one vanished container
+                // never loses the rest of the sweep.
+                if let Ok(info) = inspect_one(&socket, &target).await {
+                    snapshots.push(ContainerSnapshot::from_inspect(&info));
+                }
+            }
+            Ok(snapshots)
+        });
+        swept.unwrap_or_default()
     }
 }
 

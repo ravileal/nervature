@@ -435,6 +435,7 @@ fn sim_ctx(
         teardown,
         sibling_runner: None,
         service_health: Some(Arc::new(SimServiceHealthProbe { healthy: true })),
+        telemetry: nervature::provision_engine::new_shared_telemetry(),
         before_rename: None,
     }
 }

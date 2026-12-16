@@ -61,6 +61,8 @@ pub struct Step {
     pub exit_code: Option<i64>,
     pub output: Option<String>,
     pub error: Option<String>,
+    /// TEL-1 structured container telemetry (JSON text), when observed.
+    pub telemetry: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -83,6 +85,8 @@ pub struct StepAttempt {
     pub output: Option<String>,
     pub error: Option<String>,
     pub ms: Option<i64>,
+    /// TEL-1 structured container telemetry (JSON text), when observed.
+    pub telemetry: Option<String>,
     pub created_at: String,
 }
 
@@ -120,6 +124,7 @@ struct StepRow {
     exit_code: Option<i64>,
     output: Option<String>,
     error: Option<String>,
+    telemetry: Option<String>,
     created_at: String,
     started_at: Option<String>,
     finished_at: Option<String>,
@@ -166,6 +171,7 @@ fn step_from(row: StepRow, stages: &[StageConfig]) -> Step {
         exit_code: row.exit_code,
         output: row.output,
         error: row.error,
+        telemetry: row.telemetry,
         created_at: row.created_at,
         started_at: row.started_at,
         finished_at: row.finished_at,
@@ -645,16 +651,18 @@ pub async fn finish_step(
     exit_code: Option<i64>,
     output: Option<&str>,
     error: Option<&str>,
+    telemetry: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE pipeline_steps \
-         SET status = ?, exit_code = ?, output = ?, error = ?, finished_at = ? \
+         SET status = ?, exit_code = ?, output = ?, error = ?, telemetry = ?, finished_at = ? \
          WHERE id = ?",
     )
     .bind(status)
     .bind(exit_code)
     .bind(output)
     .bind(error)
+    .bind(telemetry)
     .bind(crate::db::now())
     .bind(step_id)
     .execute(pool)
@@ -687,12 +695,13 @@ pub async fn add_step_attempt(
     output: Option<&str>,
     error: Option<&str>,
     ms: i64,
+    telemetry: Option<&str>,
 ) -> Result<()> {
     let mut tx = pool.begin().await.context("abrindo transacao do attempt")?;
     sqlx::query(
         "INSERT INTO pipeline_step_attempts \
-             (step_id, attempt, exit_code, output, error, ms, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+             (step_id, attempt, exit_code, output, error, ms, telemetry, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(step_id)
     .bind(attempt)
@@ -700,6 +709,7 @@ pub async fn add_step_attempt(
     .bind(output)
     .bind(error)
     .bind(ms)
+    .bind(telemetry)
     .bind(crate::db::now())
     .execute(&mut *tx)
     .await
@@ -792,7 +802,7 @@ pub async fn get_run_detail(pool: &SqlitePool, run_id: i64) -> Result<Option<Run
 
     if !steps.is_empty() {
         let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT id, step_id, attempt, exit_code, output, error, ms, created_at \
+            "SELECT id, step_id, attempt, exit_code, output, error, ms, telemetry, created_at \
              FROM pipeline_step_attempts WHERE step_id IN (",
         );
         {

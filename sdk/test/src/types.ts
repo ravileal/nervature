@@ -107,6 +107,31 @@ export interface PipelineRun {
   finished_at: string | null;
 }
 
+/** Telemetria estruturada por container de um step (TEL-1), quando o act a observou. */
+export interface PipelineTelemetryNetwork {
+  ip_address: string | null;
+  ipv6_address: string | null;
+  gateway: string | null;
+  ipv6_gateway: string | null;
+}
+
+export interface PipelineTelemetryEvent {
+  kind: string;
+  source: string;
+  service: string;
+  container: string;
+  container_id: string | null;
+  before_container_id: string | null;
+  before_restart_count: number | null;
+  healthy_at: string | null;
+  started_at: string | null;
+  restart_count: number | null;
+  running: boolean | null;
+  health_status: string | null;
+  observed_at: string;
+  networks: Record<string, PipelineTelemetryNetwork>;
+}
+
 export interface PipelineAttempt {
   id: number;
   step_id: number;
@@ -115,6 +140,7 @@ export interface PipelineAttempt {
   output: unknown;
   error: string | null;
   ms: number | null;
+  telemetry?: PipelineTelemetryEvent[] | null;
   created_at: string;
 }
 
@@ -137,6 +163,7 @@ export interface PipelineStep {
   outputs: unknown[];
   max_attempts: number;
   backoff_ms: number;
+  telemetry?: PipelineTelemetryEvent[] | null;
   attempts: PipelineAttempt[];
 }
 

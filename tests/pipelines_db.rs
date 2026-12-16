@@ -323,6 +323,7 @@ async fn transitions_stamp_timestamps_and_clear_the_error() {
         Some("partial stdout"),
         Some("boom"),
         17,
+        None,
     )
     .await
     .expect("attempt");
@@ -334,6 +335,7 @@ async fn transitions_stamp_timestamps_and_clear_the_error() {
         Some(1),
         Some("stdout"),
         Some("boom"),
+        None,
     )
     .await
     .expect("finish step");
@@ -377,10 +379,10 @@ async fn transitions_stamp_timestamps_and_clear_the_error() {
         .expect("ok run");
     assert_eq!(ok_run.id, ok.id);
     let ok_step = db::pipelines::start_step(&pool, ok.id, 0).await.expect("step");
-    db::pipelines::add_step_attempt(&pool, ok_step.id, 1, Some(0), Some("ok"), None, 3)
+    db::pipelines::add_step_attempt(&pool, ok_step.id, 1, Some(0), Some("ok"), None, 3, None)
         .await
         .expect("attempt");
-    db::pipelines::finish_step(&pool, ok_step.id, "succeeded", Some(0), Some("ok"), None)
+    db::pipelines::finish_step(&pool, ok_step.id, "succeeded", Some(0), Some("ok"), None, None)
         .await
         .expect("finish step");
     db::pipelines::finish_run(&pool, ok.id, "succeeded", None)
@@ -465,10 +467,10 @@ async fn attempts_are_ordered_by_step_and_attempt_even_when_written_out_of_order
     let one = db::pipelines::start_step(&pool, run.id, 1).await.expect("step 1");
 
     // Deliberately out of order: step 1 first, then step 0 attempt 2 before attempt 1.
-    db::pipelines::add_step_attempt(&pool, one.id, 1, Some(0), Some("one-1"), None, 11)
+    db::pipelines::add_step_attempt(&pool, one.id, 1, Some(0), Some("one-1"), None, 11, None)
         .await
         .expect("one-1");
-    db::pipelines::add_step_attempt(&pool, zero.id, 2, Some(0), Some("zero-2"), None, 22)
+    db::pipelines::add_step_attempt(&pool, zero.id, 2, Some(0), Some("zero-2"), None, 22, None)
         .await
         .expect("zero-2");
     db::pipelines::add_step_attempt(
@@ -479,6 +481,7 @@ async fn attempts_are_ordered_by_step_and_attempt_even_when_written_out_of_order
         Some("zero-1"),
         Some("first failed"),
         33,
+        None,
     )
     .await
     .expect("zero-1");
@@ -551,13 +554,13 @@ async fn recover_running_interrupts_only_running_runs_and_steps() {
     let claimed_a = db::pipelines::claim_next_run(&pool).await.expect("claim a").expect("a");
     assert_eq!(claimed_a.id, a.id);
     let step_a = db::pipelines::start_step(&pool, a.id, 0).await.expect("step a");
-    db::pipelines::add_step_attempt(&pool, step_a.id, 1, Some(1), Some("partial"), None, 5)
+    db::pipelines::add_step_attempt(&pool, step_a.id, 1, Some(1), Some("partial"), None, 5, None)
         .await
         .expect("attempt survives recovery");
     let claimed_b = db::pipelines::claim_next_run(&pool).await.expect("claim b").expect("b");
     assert_eq!(claimed_b.id, b.id);
     let step_b = db::pipelines::start_step(&pool, b.id, 0).await.expect("step b");
-    db::pipelines::finish_step(&pool, step_b.id, "succeeded", Some(0), Some("done"), None)
+    db::pipelines::finish_step(&pool, step_b.id, "succeeded", Some(0), Some("done"), None, None)
         .await
         .expect("step b finished");
 
@@ -741,7 +744,7 @@ async fn update_step_live_output_only_while_running() {
     assert_eq!(detail.steps[0].output.as_deref(), Some("PROGRESS 1/17 primeira\n"));
     assert_eq!(detail.steps[0].status, "running", "DURANTE: live nao finaliza o step");
 
-    db::pipelines::finish_step(&pool, step.id, "succeeded", Some(0), Some("saida final"), None)
+    db::pipelines::finish_step(&pool, step.id, "succeeded", Some(0), Some("saida final"), None, None)
         .await
         .expect("finish");
     db::pipelines::update_step_live_output(&pool, step.id, "PROGRESS 99/99 tardio\n")
@@ -756,4 +759,71 @@ async fn update_step_live_output_only_while_running() {
         Some("saida final"),
         "live pos-finish sobrescreveu a evidencia final"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// TEL-1 telemetry persistence
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn step_telemetry_roundtrips_attempt_and_step_with_legacy_null() {
+    let pool = pool_test("telemetry").await;
+    seeded(&pool).await;
+    let anime = id(&pool, "anime-tracker").await;
+    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:tel1", None)
+        .await
+        .expect("create");
+    db::pipelines::claim_next_run(&pool).await.expect("claim").expect("run");
+    let step = db::pipelines::start_step(&pool, run.id, 0).await.expect("step 0");
+
+    // ANTES: sem telemetria o campo le ausente (legado).
+    let before = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run");
+    assert_eq!(before.steps[0].telemetry, None);
+
+    let telemetry = r#"[{"kind":"healthy","service":"vpn","container_id":"vpn-id"}]"#;
+    db::pipelines::add_step_attempt(
+        &pool,
+        step.id,
+        1,
+        Some(0),
+        Some("ok"),
+        None,
+        5,
+        Some(telemetry),
+    )
+    .await
+    .expect("attempt with telemetry");
+    // Attempt legado (sem telemetria) continua gravavel e le null.
+    db::pipelines::add_step_attempt(&pool, step.id, 2, Some(1), Some("boom"), Some("err"), 6, None)
+        .await
+        .expect("legacy attempt");
+    db::pipelines::finish_step(
+        &pool,
+        step.id,
+        "succeeded",
+        Some(0),
+        Some("ok"),
+        None,
+        Some(telemetry),
+    )
+    .await
+    .expect("finish");
+
+    let detail = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run");
+    let finished = &detail.steps[0];
+    // DEPOIS (positive): telemetria volta verbatim no step e no attempt.
+    assert_eq!(finished.telemetry.as_deref(), Some(telemetry));
+    assert_eq!(
+        finished.attempts_rows[0].telemetry.as_deref(),
+        Some(telemetry)
+    );
+    // DEPOIS (negative): attempt sem telemetria le null; output intacto.
+    assert_eq!(finished.attempts_rows[1].telemetry, None);
+    assert_eq!(finished.output.as_deref(), Some("ok"));
 }
