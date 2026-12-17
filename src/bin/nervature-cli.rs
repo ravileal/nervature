@@ -717,6 +717,27 @@ async fn wait_for_hub_health(
     }
 }
 
+/// Token inicial do `pipeline run`: presente (flag/env/arquivo ja resolveram)
+/// volta na hora, sem sonda nem re-resolucao; ausente, espera o hub ficar
+/// pronto via `wait_for_hub_health` e resolve de novo — num oneshot recem-subido
+/// o arquivo `mesh-token` so existe depois que o hub provisiona no boot.
+async fn resolve_token_after_hub_ready<F>(
+    initial: Option<String>,
+    base_url: &str,
+    budget: Duration,
+    interval: Duration,
+    resolve_again: F,
+) -> Result<Option<String>, CliError>
+where
+    F: FnOnce() -> Option<String>,
+{
+    if let Some(token) = initial.filter(|token| !token.trim().is_empty()) {
+        return Ok(Some(token));
+    }
+    wait_for_hub_health(base_url, budget, interval).await?;
+    Ok(resolve_again())
+}
+
 /// `nrv pipeline run`: reads `./nerv.json` (or `--from`), validates it locally with the library,
 /// sends `POST /nerv/run` and prints the `{run_id}` contract.
 ///
@@ -2669,7 +2690,23 @@ async fn wait_messages(
 
 async fn run(cli: Cli) -> Result<(), CliError> {
     let base = resolve_base_url(&cli);
-    let token = resolve_token(&cli, &base);
+    let is_pipeline_run = matches!(
+        &cli.command,
+        Command::Pipeline {
+            command: PipelineCommand::Run { .. }
+        }
+    );
+    let mut token = resolve_token(&cli, &base);
+    if is_pipeline_run {
+        token = resolve_token_after_hub_ready(
+            token,
+            &base,
+            HUB_HEALTH_BUDGET,
+            HUB_HEALTH_INTERVAL,
+            || resolve_token(&cli, &base),
+        )
+        .await?;
+    }
     let compact = cli.json;
     match cli.command {
         Command::Hub { command } => match command {
@@ -3207,6 +3244,100 @@ mod tests {
             hits.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "hub pronto deve receber exatamente uma sonda"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_token_after_hub_ready_reresolves_when_initial_token_absent() {
+        // ANTES (instante zero): o hub ainda nao subiu e nao ha arquivo de token
+        // no HOME temporario — a resolucao inicial vem vazia.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path();
+        let token_file = home.join(".local/state/nervature/mesh-token");
+        let (base, hits, request) = serve_health_plan(StdDuration::from_millis(650), &[200]);
+        let initial = resolve_token_from(None, None, &base, None, Some(home), None);
+        assert_eq!(initial, None, "ANTES: token ausente no instante zero");
+
+        // DURANTE a espera: a porta segue fechada ate 650ms, mas o hub
+        // provisiona o arquivo de token aos 300ms.
+        let writer_file = token_file.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(StdDuration::from_millis(300));
+            if let Some(parent) = writer_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&writer_file, "token-provisionado-durante-a-espera\n");
+        });
+
+        let started = std::time::Instant::now();
+        let resolved = resolve_token_after_hub_ready(
+            initial,
+            &base,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            || resolve_token_from(None, None, &base, None, Some(home), None),
+        )
+        .await
+        .expect("hub atrasado deve ficar pronto dentro do orcamento");
+
+        // DEPOIS: o token so existe porque foi re-resolvido apos a espera.
+        assert_eq!(
+            resolved.as_deref(),
+            Some("token-provisionado-durante-a-espera"),
+            "token provisionado durante a espera deve resolver depois dela"
+        );
+        assert!(
+            started.elapsed() >= StdDuration::from_millis(600),
+            "resolucao nao pode preceder o health atrasado do fake: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "a espera deve ter sondado GET /health"
+        );
+        let captured = request.lock().expect("captured request").clone();
+        assert!(
+            captured.starts_with("GET /health "),
+            "sonda deve ser GET /health: {captured}"
+        );
+        assert!(
+            !captured.to_ascii_lowercase().contains("x-mesh-token"),
+            "sonda nao pode enviar token: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_token_after_hub_ready_keeps_present_token_without_waiting() {
+        // Token presente (flag/env ja venceram na resolucao inicial): nenhuma
+        // sonda — a base e uma porta fechada, qualquer espera estouraria o
+        // orcamento curto e o resolvedor nao pode ser chamado de novo.
+        let base = closed_port_base();
+        let resolve_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&resolve_calls);
+        let started = std::time::Instant::now();
+        let resolved = resolve_token_after_hub_ready(
+            Some("flag-val".to_string()),
+            &base,
+            Duration::from_millis(300),
+            Duration::from_millis(50),
+            move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            },
+        )
+        .await
+        .expect("token presente nao pode esperar o hub");
+
+        assert_eq!(resolved.as_deref(), Some("flag-val"));
+        assert_eq!(
+            resolve_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "re-resolucao nao pode rodar com token presente"
+        );
+        assert!(
+            started.elapsed() < StdDuration::from_millis(300),
+            "token presente nao pode esperar um orcamento de health: {:?}",
+            started.elapsed()
         );
     }
 
