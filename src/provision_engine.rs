@@ -2592,13 +2592,35 @@ fn remove_empty_destination_dir(destination: &Path) -> Result<bool> {
 /// generated regular artifacts present in the run root at guarantee
 /// time (independent of what this sync's writes recorded), excluding
 /// `.env` — its promoted bytes are the merged destination `.env`,
-/// never the ephemeral run-root copy.
-fn destination_bind_rels(run_root: &Path) -> Vec<PathBuf> {
-    SYNC_PROMOTE_FILES
+/// never the ephemeral run-root copy — plus the nested hub underlays
+/// (`hub-data/events.json`, `hub-data/proxy.json`) targeted by the
+/// file binds `:/data/events.json:ro` / `:/data/proxy.json:ro` under
+/// the parent bind `${HUB_DATA:-./hub-data}:/data` (BIND-2). The
+/// daemon resolves those nested targets inside the parent bind source
+/// on the host; an absent underlay would be created as a directory.
+/// Underlays enter the guarantee when the destination path exists (so
+/// a regular one is verified untouched, an empty directory removed, a
+/// non-regular one refused by name) or the run root carries a valid
+/// regular source file (so an absent underlay is recreated byte-equal
+/// from it). Absent with no valid source stays unhandled, never
+/// fabricated.
+fn destination_bind_rels(run_root: &Path, stack_dir: &Path) -> Vec<PathBuf> {
+    let mut rels: Vec<PathBuf> = SYNC_PROMOTE_FILES
         .iter()
         .map(PathBuf::from)
         .filter(|rel| rel != Path::new(".env") && run_root.join(rel).is_file())
-        .collect()
+        .collect();
+    for rel in SYNC_SEED_UNDERLAY_FILES {
+        let rel = PathBuf::from(rel);
+        let source_valid = std::fs::symlink_metadata(run_root.join(&rel))
+            .map(|meta| meta.is_file())
+            .unwrap_or(false);
+        let destination_present = std::fs::symlink_metadata(stack_dir.join(&rel)).is_ok();
+        if (source_valid || destination_present) && !rels.contains(&rel) {
+            rels.push(rel);
+        }
+    }
+    rels
 }
 
 /// What the pre-up guarantee found or did at one destination bind,
@@ -2608,6 +2630,10 @@ enum BindGuarantee {
     VerifiedRegular,
     RecreatedByteEqual,
     RemovedEmptyDirAndRecreated,
+    /// BIND-2 underlay: an empty daemon-created directory was removed and
+    /// no valid regular run-root source exists to recreate the file; the
+    /// path is left absent instead of fabricating an empty placeholder.
+    RemovedEmptyDirNoValidSource,
 }
 
 impl BindGuarantee {
@@ -2618,8 +2644,17 @@ impl BindGuarantee {
             BindGuarantee::RemovedEmptyDirAndRecreated => {
                 "removed-empty-dir+recreated-byte-equal-from-run-root"
             }
+            BindGuarantee::RemovedEmptyDirNoValidSource => {
+                "removed-empty-dir-no-valid-source"
+            }
         }
     }
+}
+
+fn is_hub_underlay_rel(rel: &Path) -> bool {
+    SYNC_SEED_UNDERLAY_FILES
+        .iter()
+        .any(|underlay| Path::new(underlay) == rel)
 }
 
 /// Guarantee one promoted destination bind exists as a regular file
@@ -2658,6 +2693,24 @@ fn ensure_destination_bind_file(
         ),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let source = ctx.workspace.host_root.join(rel);
+            if is_hub_underlay_rel(rel) {
+                let source_valid = std::fs::symlink_metadata(&source)
+                    .map(|meta| meta.is_file())
+                    .unwrap_or(false);
+                if !source_valid {
+                    if removed_empty_dir {
+                        return Ok(BindGuarantee::RemovedEmptyDirNoValidSource);
+                    }
+                    // Caller only lists an absent underlay when a valid
+                    // source exists, so this is a race: leave it absent
+                    // rather than fabricate bytes.
+                    return Err(anyhow!(
+                        "run-root underlay source {} is not a regular file; leaving destination underlay {} absent",
+                        source.display(),
+                        destination.display()
+                    ));
+                }
+            }
             let bytes = std::fs::read(&source).with_context(|| {
                 format!(
                     "reading run-root bind source {} for destination bind {}",
@@ -2690,7 +2743,7 @@ fn post_failure_bind_lines(
     canonical_stack: &Path,
     stack_dir: &Path,
 ) -> Vec<String> {
-    destination_bind_rels(&ctx.workspace.host_root)
+    destination_bind_rels(&ctx.workspace.host_root, stack_dir)
         .iter()
         .map(|rel| {
             format!(
@@ -2735,7 +2788,7 @@ fn push_post_up_bind_lines(
     stack_dir: &Path,
     parts: &mut Vec<String>,
 ) {
-    for rel in destination_bind_rels(&ctx.workspace.host_root) {
+    for rel in destination_bind_rels(&ctx.workspace.host_root, stack_dir) {
         parts.push(format!(
             "destination bind {}: post-up={}",
             canonical_stack.join(&rel).display(),
@@ -3759,7 +3812,7 @@ fn up_destination_stack(
     // at all, so the daemon never creates a directory at a file bind.
     // Each bind's resolved path and guarantee outcome lands in the act
     // parts (BIND-1 telemetry), proving per-file state at this up.
-    for rel in destination_bind_rels(&ctx.workspace.host_root) {
+    for rel in destination_bind_rels(&ctx.workspace.host_root, stack_dir) {
         let resolved = canonical_stack.join(&rel);
         match ensure_destination_bind_file(ctx, canonical_stack, stack_dir, &rel) {
             Ok(outcome) => parts.push(format!(
