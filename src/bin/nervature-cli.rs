@@ -1177,14 +1177,20 @@ fn progress_bar_plan(steps: &[serde_json::Value]) -> Option<BarPlan> {
             .and_then(|name| name.as_str())
             .unwrap_or("?");
         if let Some(progress) = parse_step_progress(step) {
-            let total = progress.total.max(1);
+            // Global Constraint: total 0 nunca vira barra, nem via max(1).
+            if progress.total == 0 {
+                return None;
+            }
+            let total = progress.total;
+            let completed = progress.completed.min(total);
             let percent = progress
                 .percent
-                .unwrap_or_else(|| progress_percent(progress.completed, progress.total));
+                .map(|percent| percent.min(100))
+                .unwrap_or_else(|| progress_percent(completed, total));
             return Some(BarPlan {
                 total,
-                position: progress.completed.min(progress.total),
-                message: format!("{name} · {}/{} · {percent}%", progress.completed, total),
+                position: completed,
+                message: format!("{name} · {completed}/{total} · {percent}%"),
             });
         }
         if let Some((n, total, label)) = step
@@ -1192,17 +1198,24 @@ fn progress_bar_plan(steps: &[serde_json::Value]) -> Option<BarPlan> {
             .and_then(|output| output.as_str())
             .and_then(parse_progress)
         {
-            let total = total.max(1);
+            if total == 0 {
+                return None;
+            }
+            let position = n.min(total);
             return Some(BarPlan {
                 total,
-                position: n.min(total),
-                message: format!("{label} · {n}/{total} · {}%", progress_percent(n, total)),
+                position,
+                message: format!(
+                    "{label} · {position}/{total} · {}%",
+                    progress_percent(position, total)
+                ),
             });
         }
     }
-    // 3: fallback por status; total zero nunca vira barra (o spinner assume).
+    // 3: fallback por status; total zero ou stage atual sem nome nunca viram
+    // barra (o spinner assume).
     let (done, total, current_idx, current_name) = stage_progress(steps);
-    if total > 0 {
+    if total > 0 && !current_name.is_empty() {
         return Some(BarPlan {
             total,
             position: done.min(total),
@@ -5487,6 +5500,13 @@ mod tests {
             plan.message
         );
         assert_ne!(plan.position, 3, "done conta 1 (succeeded), nao 3");
+        // Sem step running o nome do stage fica vazio: nada de barra "[N/N] ".
+        let finished =
+            vec![serde_json::json!({"idx": 0, "name": "checkout", "status": "succeeded"})];
+        assert!(
+            progress_bar_plan(&finished).is_none(),
+            "sem running nao inventa barra cosmetica"
+        );
     }
 
     #[test]
@@ -5519,6 +5539,35 @@ mod tests {
     }
 
     #[test]
+    fn bar_plan_renders_clamped_step_fraction() {
+        let steps = vec![serde_json::json!({
+            "idx": 0,
+            "name": "publish",
+            "status": "running",
+            "progress": {"total": 10, "completed": 14},
+        })];
+        let plan = progress_bar_plan(&steps).expect("plano com total");
+        // Um único total efetivo no clamp E no texto.
+        assert_eq!(plan.position, 10);
+        assert!(
+            plan.message.contains("10/10"),
+            "fracao clampada: {}",
+            plan.message
+        );
+        assert!(
+            !plan.message.contains("14/10"),
+            "fracao crua nao renderiza: {}",
+            plan.message
+        );
+        // Percentual ausente no payload: derivado do par clampado.
+        assert!(
+            plan.message.contains("100%"),
+            "percent coerente: {}",
+            plan.message
+        );
+    }
+
+    #[test]
     fn bar_plan_zero_total_is_none() {
         // stage_progress sem nenhum stage: total 0 -> sem barra (spinner atual).
         let empty: Vec<serde_json::Value> = Vec::new();
@@ -5531,6 +5580,23 @@ mod tests {
         assert!(
             !matches!(progress_bar_plan(&empty), Some(BarPlan { total: 0, .. })),
             "plano nunca tem total zero"
+        );
+        // Step running com progresso estruturado de total zero: sem barra,
+        // nunca uma barra degenerada promovida por max(1).
+        let zero_structured = vec![serde_json::json!({
+            "idx": 0,
+            "name": "capture",
+            "status": "running",
+            "progress": {"completed": 0, "total": 0},
+        })];
+        let plan = progress_bar_plan(&zero_structured);
+        assert!(
+            plan.is_none(),
+            "total zero estruturado nao vira barra: {plan:?}"
+        );
+        assert!(
+            !matches!(plan, Some(BarPlan { total: 1, .. })),
+            "max(1) nao pode promover total zero"
         );
     }
 

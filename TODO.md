@@ -10,6 +10,9 @@ PB-2. [done] Task 2: `trait BarSink` + `CliclackBar` (único ponto que toca `cli
    - Prova declarada: testes `bar_*` com `FakeBar` (o fake falha se duas barras ficarem ativas) cobrem start, monotonicidade, recriação, fim, `None` e redação; execução pendente gate do gestor. `git diff --check` EXIT=0; `rustfmt --check` sem diff novo.
 PB-3. [done] Task 3: registrar a frente no TODO e commitar `docs(cli): track the progress bar front`.
    - Prova declarada: este registro + commit com caminho explícito (`TODO.md`); sem merge/push/deploy.
+PB-R1. [done] Rodada de correção do reviewer (2 obrigatórias + 2 opcionais): structured `total == 0` retorna `None` (sem `max(1)`); a fração renderizada usa o MESMO total efetivo do clamp (`completed` clampado antes do texto, percent limitado a 100); opcionais: percent derivado quando o payload omite, e fallback de stages suprimido quando não há running (nome vazio, `"[N/N] "` cosmético).
+   - Testes: `bar_plan_zero_total_is_none` ganhou o caso estruturado 0/0 com negativa de `BarPlan { total: 1, .. }`; novo `bar_plan_renders_clamped_step_fraction` (14/10 → position 10, mensagem `10/10` e `100%`, sem `14/10`); `bar_plan_falls_back_to_stage_xy` pinou a supressão sem running.
+   - Prova declarada: execução pendente gate do gestor; `git diff --check` EXIT=0; `rustfmt --check` sem diff novo (13 diffs pré-existentes). Commit `fix(cli): refuse zero-total bars and clamp the rendered position`.
 
 # Frente hub-smooth-deploy — Tasks 1–3 + parte nervature da Task 4 (branch `feat/hub-smooth-deploy`, worktree `.worktrees/nervature-hub-smooth-deploy`)
 
