@@ -3029,6 +3029,11 @@ fn seam_plan_without_environment_uses_the_deterministic_stack_dir_template() {
         provision.environment_project_name,
         Some(format!("media-stack-{uuid8}"))
     );
+    assert_eq!(
+        provision.media_dir,
+        PathBuf::from(format!("/data/media/media-stack-{uuid8}/media"))
+    );
+    assert_eq!(verify.media_dir, provision.media_dir);
     // Validation clone keeps the ephemeral run-based name, separate from
     // the destination identity.
     assert_eq!(provision.project_name, "media-stack-7");

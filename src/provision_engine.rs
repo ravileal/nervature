@@ -5646,7 +5646,7 @@ pub fn resolve_seam_plan(
             provided.insert("product".to_string(), stack.clone());
         }
     }
-    let resolved = resolve_inputs(spec, &provided, cwd)?;
+    let mut resolved = resolve_inputs(spec, &provided, cwd)?;
     let profile = spec
         .profiles
         .get(&resolved.product)
@@ -5714,6 +5714,10 @@ pub fn resolve_seam_plan(
                     destination.display()
                 );
             }
+            // The chosen Directory is the parent of the stack dir; the media
+            // library lives inside the stack dir (`<stack>/media`), alongside
+            // the config dirs promoted by sync.
+            resolved.media_dir = destination.join("media");
             environment_stack_dir = Some(destination);
             environment_project_name = spec
                 .execution
