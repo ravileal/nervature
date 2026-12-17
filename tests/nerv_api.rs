@@ -916,9 +916,12 @@ async fn nerv_run_query_token_never_authenticates() {
     assert!(pipeline_slugs(&app).await.is_empty());
 }
 
-// 10. No active hub config: the allowlist is unknown, so any source fails closed.
+// 10. No active hub config (spec 32, item 2): the authenticated operator's source is
+// accepted and applied. This test previously pinned fail-closed `source_not_allowed` for
+// routes=None; spec 32 deliberately reverses that pin (clean install without `--config`),
+// so the expectation flips here — the guard still demands the token first.
 #[tokio::test]
-async fn nerv_run_without_active_routes_rejects_source() {
+async fn nerv_run_without_active_routes_accepts_authenticated_source() {
     let pool = pool_test("nerv-no-routes").await;
     let app = app_with_hub(
         pool.clone(),
@@ -928,6 +931,27 @@ async fn nerv_run_without_active_routes_rejects_source() {
     )
     .await;
 
+    // ANTES (no token): the guard closes the route; nothing applied or persisted.
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/nerv/run",
+        None,
+        Some(json!({
+            "namespace": "anime2",
+            "config": MANIFEST,
+            "name": "anime2",
+            "source": GITHUB_SOURCE
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_eq!(body["error"], json!("unauthorized"));
+    assert!(pipeline_slugs(&app).await.is_empty());
+    let (status, _) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // DEPOIS (authenticated operator, no hub config loaded): accepted, applied, pinned.
     let (status, body) = send(
         &app,
         Method::POST,
@@ -941,11 +965,26 @@ async fn nerv_run_without_active_routes_rejects_source() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-    assert_eq!(body["error"], json!("source_not_allowed"));
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(
+        body["error"].is_null(),
+        "no error without hub config: {body}"
+    );
+    assert_eq!(body["applied"], json!(true));
+    assert_eq!(body["hash"].as_str().map(str::len), Some(64));
+    assert_eq!(
+        runs_count(&pool).await,
+        0,
+        "applied only; no pipeline requested"
+    );
 
-    assert!(pipeline_slugs(&app).await.is_empty());
-    let (status, _) = source_record(&app, "anime2").await;
+    assert!(pipeline_slugs(&app).await.contains(&SLUG.to_string()));
+    let (status, record) = source_record(&app, "anime2").await;
+    assert_eq!(status, StatusCode::OK, "record: {record}");
+    assert_eq!(record["source"], json!(CANONICAL_SOURCE));
+
+    // Negative: nothing was stored under another name.
+    let (status, _) = source_record(&app, "outro").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
