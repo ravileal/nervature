@@ -13,6 +13,7 @@ use nervature::cache::SubscriberCache;
 use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
 use nervature::fila;
 use nervature::mdns::{self, AddressBackend, BackendKind, LegacyMdns, MdnsManager};
+use nervature::routes::MdnsConfig;
 use nervature::routes::EventsConfig;
 use nervature::{
     agent_chat_config, backup, cleanup, db, dispatcher, gateway, pipelines, provision, proxy,
@@ -323,6 +324,103 @@ fn resolve_local_mesh_token(
     }
 }
 
+/// Resolve mDNS config templates: ${HOSTNAME} -> actual hostname, "auto" address -> first non-loopback IPv4
+fn resolve_mdns_config(mut config: MdnsConfig) -> MdnsConfig {
+    if !config.enabled {
+        return config;
+    }
+
+    // Resolve ${HOSTNAME} in domain
+    if config.domain.contains("${HOSTNAME}") {
+        let hostname = std::env::var("HOSTNAME")
+            .ok()
+            .or_else(|| std::env::var("COMPUTERNAME").ok()) // Windows fallback
+            .or_else(|| {
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|| "nervature".to_string());
+        
+        // Sanitize hostname for DNS label
+        let sanitized = hostname
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+            .collect::<String>();
+        let sanitized = sanitized.trim_matches(|c| c == '.' || c == '-');
+        
+        config.domain = config.domain.replace("${HOSTNAME}", sanitized);
+    }
+
+    // Resolve "auto" address -> first non-loopback IPv4
+    if config.address.trim().eq_ignore_ascii_case("auto") {
+        config.address = get_first_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+    }
+
+    config
+}
+
+/// Expand mDNS names template with environments from pipelines.
+/// Template syntax in names: {env} -> environment name
+/// Returns expanded MdnsConfig with all combinations.
+fn expand_mdns_names_with_envs(mut config: MdnsConfig, routes_config: &Option<EventsConfig>) -> MdnsConfig {
+    if !config.enabled || config.names.is_empty() {
+        return config;
+    }
+
+    // Collect all unique environments from all pipelines
+    let mut envs = std::collections::BTreeSet::new();
+    if let Some(routes) = routes_config {
+        for pipeline in &routes.pipelines {
+            for env_name in pipeline.environments.keys() {
+                envs.insert(env_name.clone());
+            }
+        }
+    }
+    
+    if envs.is_empty() {
+        return config;
+    }
+
+    // Expand names with environments
+    let mut expanded_names = Vec::new();
+    for name_template in &config.names {
+        if name_template.contains("{env}") {
+            for env in &envs {
+                let expanded = name_template.replace("{env}", env);
+                expanded_names.push(expanded);
+            }
+        } else {
+            expanded_names.push(name_template.clone());
+        }
+    }
+
+    config.names = expanded_names;
+    config
+}
+
+/// Get first non-loopback IPv4 address from network interfaces
+fn get_first_lan_ipv4() -> Option<String> {
+    use std::net::Ipv4Addr;
+    
+    let interfaces = netdev::get_interfaces();
+    for interface in interfaces {
+        if !interface.is_up() || interface.is_loopback() {
+            continue;
+        }
+        for ip_net in interface.ipv4 {
+            let addr: Ipv4Addr = ip_net.addr().into();
+            if !addr.is_loopback() && !addr.is_link_local() {
+                return Some(addr.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -430,6 +528,14 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|config| config.mdns.clone())
         .unwrap_or_default();
+
+    // Auto-resolve mDNS config templates (HOSTNAME, auto address)
+    let mut mdns_config = mdns_config;
+    if mdns_config.enabled {
+        mdns_config = resolve_mdns_config(mdns_config);
+        // Expand {env} template in names with environments from pipelines
+        mdns_config = expand_mdns_names_with_envs(mdns_config, &routes_config);
+    }
     let managed_mdns = mdns_config.enabled;
     if managed_mdns && (args.mdns_backend.trim() != "none" || args.mdns_name.is_some()) {
         warn!(
