@@ -977,6 +977,8 @@ mod address_backend_tests {
         let cfg = MdnsConfig {
             enabled: true,
             names: vec!["plex".to_string()],
+            template: None,
+            services: Vec::new(),
             domain: " ravipc-cachy.local ".to_string(),
             address: " 192.168.1.12 ".to_string(),
             refresh_secs: 15,

@@ -367,7 +367,7 @@ fn resolve_mdns_config(mut config: MdnsConfig) -> MdnsConfig {
 /// Template syntax in names: {env} -> environment name
 /// Returns expanded MdnsConfig with all combinations.
 fn expand_mdns_names_with_envs(mut config: MdnsConfig, routes_config: &Option<EventsConfig>) -> MdnsConfig {
-    if !config.enabled || config.names.is_empty() {
+    if !config.enabled {
         return config;
     }
 
@@ -385,19 +385,42 @@ fn expand_mdns_names_with_envs(mut config: MdnsConfig, routes_config: &Option<Ev
         return config;
     }
 
-    // Expand names with environments
+    // If template is set, use it to generate names
+    let template = config.template.as_ref().expect("template is set");
+    if config.services.is_empty() {
+        return config;
+    }
+    
     let mut expanded_names = Vec::new();
-    for name_template in &config.names {
-        if name_template.contains("{env}") {
-            for env in &envs {
-                let expanded = name_template.replace("{env}", env);
-                expanded_names.push(expanded);
-            }
-        } else {
-            expanded_names.push(name_template.clone());
+    let hostname = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| "nervature".to_string());
+    
+    let sanitized_hostname = hostname
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+        .collect::<String>();
+    let sanitized_hostname = sanitized_hostname.trim_matches(|c| c == '.' || c == '-');
+    
+    for service in &config.services {
+        for env in &envs {
+            let name = template.as_str()
+                .replace("{service}", service.as_str())
+                .replace("{env}", env.as_str())
+                .replace("{hostname}", &sanitized_hostname)
+                .replace("{domain}", config.domain.as_str());
+            expanded_names.push(name);
         }
     }
-
     config.names = expanded_names;
     config
 }

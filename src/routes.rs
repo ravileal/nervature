@@ -72,6 +72,8 @@ impl Default for EventsConfig {
             mdns: MdnsConfig {
                 enabled: false,
                 names: Vec::new(),
+                template: None,
+                services: Vec::new(),
                 domain: String::new(),
                 address: String::new(),
                 refresh_secs: MDNS_REFRESH_SECS_DEFAULT,
@@ -581,8 +583,20 @@ pub struct MdnsConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Host labels published as `<name>.<domain>`, each `[a-z0-9._-]` and 1..=63 bytes.
+    /// When `template` is set, this list is ignored and names are generated from the template.
     #[serde(default)]
     pub names: Vec<String>,
+    /// Custom template for generating mDNS names.
+    /// Placeholders: {service}, {env}, {hostname}, {domain}.
+    /// Example: "{service}.{env}.{hostname}.local"
+    /// When set, `names` is ignored and names are generated from this template
+    /// combined with the list of services from the stack and environments from pipelines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// List of service names to use with the template (e.g., ["anideck", "plex", "sonarr"]).
+    /// Required when `template` is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
     /// Zone suffix, e.g. `ravipc-cachy.local`. Required when enabled.
     #[serde(default)]
     pub domain: String,
@@ -611,6 +625,8 @@ impl Default for MdnsConfig {
         Self {
             enabled: false,
             names: Vec::new(),
+            template: None,
+            services: Vec::new(),
             domain: String::new(),
             address: String::new(),
             refresh_secs: MDNS_REFRESH_SECS_DEFAULT,
@@ -647,14 +663,32 @@ impl MdnsConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.names.is_empty() {
-            return Err("mdns: `names` must list at least one name when enabled".to_string());
-        }
-        for name in &self.names {
-            if !mdns_name_valid(name) {
-                return Err(format!(
-                    "mdns: invalid name {name:?} (use 1..=63 bytes of [a-z0-9._-])"
-                ));
+        // If template is set, validate template and services
+        if let Some(template) = &self.template {
+            if self.services.is_empty() {
+                return Err("mdns: `services` list is required when `template` is set".to_string());
+            }
+            // Validate template contains at least one placeholder
+            if !template.contains("{service}") && !template.contains("{env}") && !template.contains("{hostname}") && !template.contains("{domain}") {
+                return Err("mdns: `template` must contain at least one placeholder ({service}, {env}, {hostname}, {domain})".to_string());
+            }
+            for service in &self.services {
+                if !mdns_name_valid(service) {
+                    return Err(format!(
+                        "mdns: invalid service name {service:?} (use valid DNS labels)"
+                    ));
+                }
+            }
+        } else {
+            if self.names.is_empty() {
+                return Err("mdns: `names` must list at least one name when enabled".to_string());
+            }
+            for name in &self.names {
+                if !mdns_name_valid(name) {
+                    return Err(format!(
+                        "mdns: invalid name {name:?} (use 1..=63 bytes of [a-z0-9._-])"
+                    ));
+                }
             }
         }
         let domain = self.domain.trim();
