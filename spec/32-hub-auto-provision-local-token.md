@@ -1,6 +1,8 @@
 Leia `/home/ravi/AGENTS-DEVELOPMENT.md` inteiro antes de começar.
 
-# 32 — Hub auto-provisiona token local; oneshot zero-token
+# 32 — Hub auto-provisiona token local; oneshot zero-token [done]
+
+Emenda do gestor (review do spec): o token auto-provisionado preenche `MeshConfig.token` e, portanto, liga `enabled()` (identidade default, registry local, sync sem peers). Deliberado e aceito: sync vazio é tick inócuo e a superfície `/mesh/*` segue sob o mesmo guard; separar token-de-guard de `enabled()` ficou fora de escopo. Gate em container limpo fechado em 2026-12-17 (run despachado sem `mesh token required`/`source_not_allowed`; falha só por Docker ausente no container).
 
 ## Bug (medido em container efêmero limpo, 2026-12-17)
 Comando oneshot curto (baixar release, subir hub sem `--mesh-token`/`--config`, `nrv pipeline run --from ...`):
