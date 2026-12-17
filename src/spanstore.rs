@@ -384,7 +384,11 @@ impl SpanStore {
     /// Linhas dos `traces` traces mais recentes (por `MAX(created_at)`), com
     /// teto de varredura no SQL. O IN vai montado com os ids lidos (valores
     /// vindos do próprio banco, nunca digitados pelo cliente).
-    pub async fn flame_rows_recent_traces(&self, traces: usize, cap: usize) -> Result<Vec<SpanRow>> {
+    pub async fn flame_rows_recent_traces(
+        &self,
+        traces: usize,
+        cap: usize,
+    ) -> Result<Vec<SpanRow>> {
         self.ensure_schema().await?;
         let traces = i64::try_from(traces).unwrap_or(i64::MAX);
         let ids: Vec<String> = sqlx::query_scalar(
@@ -579,7 +583,11 @@ pub fn aggregate_flame(rows: &[SpanRow]) -> FlameNode {
         entry.1 += 1;
     }
     fn sort_level(nodes: &mut [FlameNode]) {
-        nodes.sort_by(|a, b| b.value_ns.cmp(&a.value_ns).then_with(|| a.name.cmp(&b.name)));
+        nodes.sort_by(|a, b| {
+            b.value_ns
+                .cmp(&a.value_ns)
+                .then_with(|| a.name.cmp(&b.name))
+        });
     }
     let mut services: Vec<FlameNode> = grouped
         .into_iter()
@@ -642,7 +650,11 @@ fn add_ms(phases: &mut Map<String, Value>, key: &str, millis: f64) {
 }
 
 fn phase_for(name: &str) -> Option<&'static str> {
-    if name.starts_with("nervature.get_trace") || name.starts_with("ingest_event") {
+    if name.starts_with("nervature.get_trace")
+        || name == "nervature.ingest_event"
+        || name.starts_with("ingest_event")
+        || name == "hub.ingest"
+    {
         Some("hub")
     } else if name.starts_with("nervature.proxy.client") {
         Some("proxy")

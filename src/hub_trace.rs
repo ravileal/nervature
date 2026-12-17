@@ -25,7 +25,11 @@ pub fn parse_traceparent_header(value: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    if flags.len() != 2 || !flags.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
+    if flags.len() != 2
+        || !flags
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
         return None;
     }
     Some((trace_id.to_string(), parent_id.to_string()))
@@ -42,7 +46,13 @@ fn now_ns() -> i64 {
 /// runtime ativo. Um worker global com `OnceLock` prendia a gravação ao runtime
 /// do primeiro chamador — ao terminar esse runtime, os spans seguintes nunca
 /// eram gravados. A resposta do ingest nunca depende disto (fail-open).
+///
+/// Opt-in é dono único (`otel::enabled()`): com `--otel-enabled` desligado o
+/// spanstore é inerte e nem o `hub.ingest` toca no banco.
 pub fn record(store: SpanStore, traceparent: Option<&str>, method: &str, route: &str, status: u16) {
+    if !crate::otel::enabled() {
+        return;
+    }
     let Some((trace_id, parent_id)) = traceparent.and_then(parse_traceparent_header) else {
         return;
     };
@@ -54,7 +64,13 @@ pub fn record(store: SpanStore, traceparent: Option<&str>, method: &str, route: 
     });
 }
 
-fn span_row(trace_id: String, parent_id: String, method: &str, route: &str, status: u16) -> SpanRow {
+fn span_row(
+    trace_id: String,
+    parent_id: String,
+    method: &str,
+    route: &str,
+    status: u16,
+) -> SpanRow {
     SpanRow {
         trace_id,
         span_id: uuid::Uuid::new_v4().simple().to_string()[..16].to_string(),
@@ -81,10 +97,9 @@ mod tests {
 
     #[test]
     fn parse_aceita_traceparent_w3c_valido() {
-        let (trace, parent) = parse_traceparent_header(
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        )
-        .expect("traceparent valido");
+        let (trace, parent) =
+            parse_traceparent_header("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                .expect("traceparent valido");
         assert_eq!(trace, "4bf92f3577b34da6a3ce929d0e0e4736");
         assert_eq!(parent, "00f067aa0ba902b7");
     }

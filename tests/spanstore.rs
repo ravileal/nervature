@@ -344,6 +344,35 @@ async fn wide_event_is_a_single_derived_projection_of_spans() {
     assert_eq!(object_count(&pool, "table", "wide_events").await, 0);
 }
 
+#[tokio::test]
+async fn wide_phase_maps_real_hub_span_names() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let pool = fresh_pool(&dir, "wide-phases.db").await;
+    let store = SpanStore::new(pool.clone());
+    let mut get_trace = row(SPAN_A, 1_000_000_000, "nervature.get_trace", "ok", "{}");
+    get_trace.duration_ns = 100_000_000;
+    let mut ingest_event = row(SPAN_B, 1_100_000_000, "nervature.ingest_event", "ok", "{}");
+    ingest_event.duration_ns = 300_000_000;
+    let mut hub_ingest = row("c0ffee0000000001", 1_200_000_000, "hub.ingest", "ok", "{}");
+    hub_ingest.duration_ns = 200_000_000;
+    let mut unknown = row("c0ffee0000000002", 1_300_000_000, "other.span", "ok", "{}");
+    unknown.duration_ns = 900_000_000;
+    store
+        .insert_batch(vec![get_trace, ingest_event, hub_ingest, unknown])
+        .await
+        .expect("insert");
+
+    let wide = store.wide(TRACE).await.expect("wide");
+    assert_eq!(wide.span_count, 4);
+    assert!(
+        (wide.phases_ms["hub"].as_f64().expect("hub") - 600.0).abs() < f64::EPSILON,
+        "fases reais do hub precisam somar get_trace + ingest_event + hub.ingest: {:?}",
+        wide.phases_ms
+    );
+    assert!((wide.phases_ms["proxy"].as_f64().expect("proxy")).abs() < f64::EPSILON);
+    assert!((wide.phases_ms["executor"].as_f64().expect("executor")).abs() < f64::EPSILON);
+}
+
 // Task 4 — validação final da retenção com lote grande e números medidos.
 #[tokio::test]
 async fn retention_evicts_oldest_in_batches_and_preserves_recent_rows() {
@@ -783,7 +812,14 @@ async fn retention_deletes_old_rows_and_cap_evicts_oldest() {
 // http.route > route > original_dst), somas de duracao/contagem e vazio.
 // ---------------------------------------------------------------------------------------------
 
-fn flame_row(trace: &str, span_id: &str, name: &str, service: &str, duration_ns: i64, attrs: &str) -> SpanRow {
+fn flame_row(
+    trace: &str,
+    span_id: &str,
+    name: &str,
+    service: &str,
+    duration_ns: i64,
+    attrs: &str,
+) -> SpanRow {
     SpanRow {
         trace_id: trace.to_string(),
         span_id: span_id.to_string(),
@@ -821,10 +857,38 @@ fn flame_route_precedencia_http_route_sobre_original_dst() {
 fn flame_agrega_service_name_e_rota_somando_duracao_e_contagem() {
     use nervature::spanstore::aggregate_flame;
     let rows = vec![
-        flame_row("t1", "s1", "hub.ingest", "nervature-hub", 100, r#"{"http.route":"/run"}"#),
-        flame_row("t2", "s2", "hub.ingest", "nervature-hub", 50, r#"{"http.route":"/run"}"#),
-        flame_row("t1", "s3", "hub.ingest", "nervature-hub", 30, r#"{"original_dst":"172.23.0.2:8095"}"#),
-        flame_row("t1", "s4", "gateway.hop", "nervature-hub-gateway", 200, r#"{"original_dst":"172.23.0.9:8481"}"#),
+        flame_row(
+            "t1",
+            "s1",
+            "hub.ingest",
+            "nervature-hub",
+            100,
+            r#"{"http.route":"/run"}"#,
+        ),
+        flame_row(
+            "t2",
+            "s2",
+            "hub.ingest",
+            "nervature-hub",
+            50,
+            r#"{"http.route":"/run"}"#,
+        ),
+        flame_row(
+            "t1",
+            "s3",
+            "hub.ingest",
+            "nervature-hub",
+            30,
+            r#"{"original_dst":"172.23.0.2:8095"}"#,
+        ),
+        flame_row(
+            "t1",
+            "s4",
+            "gateway.hop",
+            "nervature-hub-gateway",
+            200,
+            r#"{"original_dst":"172.23.0.9:8481"}"#,
+        ),
     ];
     let tree = aggregate_flame(&rows);
     assert_eq!(tree.name, "all");

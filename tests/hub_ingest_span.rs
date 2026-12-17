@@ -15,6 +15,7 @@ use tower::ServiceExt;
 use nervature::api::{router, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::db;
+use nervature::otel::{self, OtelGuard};
 use nervature::routes::EventsConfig;
 use nervature::spanstore::SpanStore;
 
@@ -33,6 +34,24 @@ const PAYLOAD: &str = r#"{
   "eventType": "Download",
   "series": {"id": 42, "title": "Test Hub"}
 }"#;
+
+/// Liga o otel uma vez por processo de teste: o estado é global e `configure(true)`
+/// instala subscriber/propagator; os spans de `hub_trace` são inseridos direto no
+/// pool do teste, então o writer só precisa existir enquanto o gate está aberto.
+fn enable_otel() {
+    use std::sync::OnceLock;
+    static GUARD: OnceLock<OtelGuard> = OnceLock::new();
+    let path = std::env::temp_dir().join(format!(
+        "nervature-hub-ingest-span-test-{}.db",
+        std::process::id()
+    ));
+    std::env::set_var("NERVATURE_SPAN_DB", &path);
+    GUARD.get_or_init(|| {
+        otel::configure(true, None, 1.0)
+            .expect("configure true")
+            .expect("guard do otel")
+    });
+}
 
 const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 const PARENT: &str = "00f067aa0ba902b7";
@@ -84,7 +103,10 @@ async fn post_ingest(app: &axum::Router, traceparent: Option<&str>) -> (StatusCo
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .expect("body");
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 async fn count_spans(pool: &SqlitePool) -> i64 {
@@ -116,6 +138,7 @@ async fn wait_hub_span(store: &SpanStore) -> Vec<nervature::spanstore::SpanRow> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ingest_com_traceparent_grava_span_do_hub_e_resposta_nao_muda() {
+    enable_otel();
     let dir = tempfile::tempdir().expect("tmpdir");
     let pool = db::init(dir.path().join("hub_ingest.db").to_str().unwrap())
         .await
@@ -165,10 +188,12 @@ async fn ingest_com_traceparent_grava_span_do_hub_e_resposta_nao_muda() {
         before + 1,
         "quantidade final de spans"
     );
-    assert!(!row.attributes_json.contains("token"), "atributo vazou token");
+    assert!(
+        !row.attributes_json.contains("token"),
+        "atributo vazou token"
+    );
     assert_eq!(json!({"count": rows.len()})["count"], 1);
 }
-
 
 // ---------------------------------------------------------------------------------------------
 // T3 — POSTs de trabalho (/run e /activities*) emitem o span do hub; GETs ficam de fora.
@@ -208,7 +233,10 @@ async fn call(
     let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
         .await
         .expect("body");
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 /// Um trace id novo a cada request: cada leg de trabalho tem o seu.
@@ -233,6 +261,7 @@ async fn wait_trace(store: &SpanStore, trace: &str) -> Vec<nervature::spanstore:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn posts_de_trabalho_gravam_span_e_gets_nao() {
+    enable_otel();
     let dir = tempfile::tempdir().expect("tmpdir");
     let pool = db::init(dir.path().join("hub_work_span.db").to_str().unwrap())
         .await
@@ -279,7 +308,12 @@ async fn posts_de_trabalho_gravam_span_e_gets_nao() {
     assert_eq!(status_run, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body_com, body_sem, "resposta do /run mudou com o header");
     let rows = wait_trace(&store, &trace_run).await;
-    assert_eq!(rows.len(), 1, "esperado 1 span do /run, veio {}", rows.len());
+    assert_eq!(
+        rows.len(),
+        1,
+        "esperado 1 span do /run, veio {}",
+        rows.len()
+    );
     assert_eq!(rows[0].service, "nervature-hub");
     assert_eq!(rows[0].name, "hub.ingest");
     assert_eq!(rows[0].parent_span_id.as_deref(), Some("00f067aa0ba902b7"));
@@ -317,7 +351,14 @@ async fn posts_de_trabalho_gravam_span_e_gets_nao() {
     for action in ["run", "pause", "resume"] {
         let trace = trace_id();
         let uri = format!("/activities/42/{action}");
-        let (status, _) = call(&app, "POST", &uri, Some("{}"), Some(&traceparent_for(&trace))).await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            &uri,
+            Some("{}"),
+            Some(&traceparent_for(&trace)),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "rota {uri}");
         let rows = wait_trace(&store, &trace).await;
         assert_eq!(rows.len(), 1, "esperado 1 span de {uri}");
@@ -356,9 +397,16 @@ async fn posts_de_trabalho_gravam_span_e_gets_nao() {
         Some(&traceparent_for(&trace_health)),
     )
     .await;
-    assert!(status.is_success() || status.is_server_error(), "health: {status}");
     assert!(
-        store.by_trace_id(&trace_health).await.expect("by trace").is_empty(),
+        status.is_success() || status.is_server_error(),
+        "health: {status}"
+    );
+    assert!(
+        store
+            .by_trace_id(&trace_health)
+            .await
+            .expect("by trace")
+            .is_empty(),
         "GET /health gravou span"
     );
     let trace_list = trace_id();
@@ -372,7 +420,11 @@ async fn posts_de_trabalho_gravam_span_e_gets_nao() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        store.by_trace_id(&trace_list).await.expect("by trace").is_empty(),
+        store
+            .by_trace_id(&trace_list)
+            .await
+            .expect("by trace")
+            .is_empty(),
         "GET /activities gravou span"
     );
 }
