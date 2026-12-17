@@ -541,7 +541,17 @@ async fn main() -> Result<()> {
         std::path::Path::new(&args.db),
     ) {
         Some(path) => {
-            info!("executor bootstrap dir: {}", path.display());
+            // Clean installs derive this path from --db: create it at boot so the
+            // provision engine's pre-check and the destination compose identity mount
+            // find an existing directory on the host without manual setup.
+            match std::fs::create_dir_all(&path) {
+                Ok(()) => info!("executor bootstrap dir: {}", path.display()),
+                Err(err) => warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "executor bootstrap dir: could not create; pipelines may fail the bootstrap pre-check"
+                ),
+            }
             path.to_string_lossy().into_owned()
         }
         None => {

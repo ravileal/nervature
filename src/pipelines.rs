@@ -1169,6 +1169,18 @@ async fn attempt_stage(
                                     builtin_env
                                         .insert("DOCKER_SOCKET".to_string(), socket_path.clone());
                                 }
+                                // Same single owner as the boot resolution: the derived bootstrap
+                                // dir (from --db when the env flag is absent) travels to the
+                                // builtin stage, so a clean-install hub without
+                                // HUB_EXECUTOR_BOOTSTRAP_DIR does not fall back to the hardcoded
+                                // /var/lib/nervature/executor-bootstrap default.
+                                let bootstrap_dir = ctx.config.bootstrap_dir.trim();
+                                if !bootstrap_dir.is_empty() {
+                                    builtin_env.insert(
+                                        "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+                                        bootstrap_dir.to_string(),
+                                    );
+                                }
                                 let sections = crate::provision_engine::default_sections(action);
                                 let telemetry_for_ctx = telemetry_sink.clone();
                                 // The stage timeout wraps the whole blocking unit (workspace
