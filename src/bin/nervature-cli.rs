@@ -1192,8 +1192,23 @@ enum ProgressEvent {
 }
 
 struct StructuredSeen {
+    attempt: String,
     completed: u64,
     signature: String,
+}
+
+/// Identidade do attempt do step no payload do hub: um retry (ou reopen)
+/// muda `attempt_count`/`started_at` e o progresso pode recomeçar em 0%.
+fn step_attempt_key(step: &serde_json::Value) -> String {
+    format!(
+        "{}|{}",
+        step.get("attempt_count")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        step.get("started_at")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+    )
 }
 
 /// Per-step high-water mark of emitted progress: the follow renderers only
@@ -1226,17 +1241,20 @@ impl ProgressTracker {
         })
     }
 
-    fn observe_structured(&mut self, step: &str, progress: &StepProgress) -> bool {
+    fn observe_structured(&mut self, step: &str, attempt: &str, progress: &StepProgress) -> bool {
         let signature = progress.signature();
         if let Some(seen) = self.seen_structured.get(step) {
-            // Out-of-order/stale polls never regress completed or re-emit.
-            if progress.completed < seen.completed || seen.signature == signature {
-                return false;
+            if seen.attempt == attempt {
+                // Out-of-order/stale polls never regress completed or re-emit.
+                if progress.completed < seen.completed || seen.signature == signature {
+                    return false;
+                }
             }
         }
         self.seen_structured.insert(
             step.to_string(),
             StructuredSeen {
+                attempt: attempt.to_string(),
                 completed: progress.completed,
                 signature,
             },
@@ -1264,7 +1282,8 @@ fn observe_progress(
         if matches!(status, "succeeded" | "failed") {
             if let Some(progress) = parse_step_progress(step) {
                 has_structured = true;
-                if tracker.observe_structured(name, &progress) {
+                let attempt = step_attempt_key(step);
+                if tracker.observe_structured(name, &attempt, &progress) {
                     events.push(ProgressEvent::Structured {
                         step: name.to_string(),
                         progress,
@@ -1278,7 +1297,8 @@ fn observe_progress(
         }
         if let Some(progress) = parse_step_progress(step) {
             has_structured = true;
-            if tracker.observe_structured(name, &progress) {
+            let attempt = step_attempt_key(step);
+            if tracker.observe_structured(name, &attempt, &progress) {
                 events.push(ProgressEvent::Structured {
                     step: name.to_string(),
                     progress,

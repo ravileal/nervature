@@ -860,3 +860,236 @@ fn follow_tty_shows_structured_progress_phase_percent_and_waiting() {
         "token nao vaza no TTY: {text}"
     );
 }
+
+fn running_progress_attempt(
+    output: &str,
+    attempt_count: u64,
+    started_at: &str,
+    progress: serde_json::Value,
+) -> String {
+    serde_json::json!({
+        "run": {"status": "running"},
+        "steps": [{
+            "name": "provision",
+            "status": "running",
+            "attempt_count": attempt_count,
+            "started_at": started_at,
+            "output": output,
+            "progress": progress
+        }]
+    })
+    .to_string()
+}
+
+fn succeeded_progress_attempt(
+    output: &str,
+    attempt_count: u64,
+    started_at: &str,
+    progress: serde_json::Value,
+) -> String {
+    serde_json::json!({
+        "run": {"status": "succeeded"},
+        "steps": [{
+            "name": "provision",
+            "status": "succeeded",
+            "exit_code": 0,
+            "attempt_count": attempt_count,
+            "started_at": started_at,
+            "output": output,
+            "progress": progress
+        }]
+    })
+    .to_string()
+}
+
+#[test]
+fn follow_pipe_retry_resets_structured_progress_for_new_attempt() {
+    let bodies = vec![
+        r#"{"run_id": 7}"#.to_string(),
+        running_progress_attempt(
+            "tentativa 1\n",
+            1,
+            "2026-12-17T10:00:00.000Z",
+            serde_json::json!({
+                "total": 9, "completed": 4, "percent": 44,
+                "current": {"name": "vpn healthy", "waiting": true, "timeout_secs": 600},
+                "last_completed": "vpn up", "failed": null, "done": false
+            }),
+        ),
+        running_progress_attempt(
+            "tentativa 1\n",
+            1,
+            "2026-12-17T10:00:00.000Z",
+            serde_json::json!({
+                "total": 9, "completed": 5, "percent": 55,
+                "current": {"name": "nginx recreate", "waiting": false},
+                "last_completed": "app healthy", "failed": null, "done": false
+            }),
+        ),
+        running_progress_attempt(
+            "tentativa 2\n",
+            2,
+            "2026-12-17T10:02:00.000Z",
+            serde_json::json!({
+                "total": 9, "completed": 0, "percent": 0,
+                "current": {"name": "pre-up artifacts", "waiting": false},
+                "last_completed": null, "failed": null, "done": false
+            }),
+        ),
+        running_progress_attempt(
+            "tentativa 2\n",
+            2,
+            "2026-12-17T10:02:00.000Z",
+            serde_json::json!({
+                "total": 9, "completed": 1, "percent": 11,
+                "current": {"name": "run env", "waiting": false},
+                "last_completed": "pre-up artifacts", "failed": null, "done": false
+            }),
+        ),
+        succeeded_progress_attempt(
+            "feito\n",
+            2,
+            "2026-12-17T10:02:00.000Z",
+            serde_json::json!({
+                "total": 9, "completed": 9, "percent": 100,
+                "current": null, "last_completed": "nginx healthy",
+                "failed": null, "done": true
+            }),
+        ),
+    ];
+    let out = run_cli(bodies, false);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(
+        out.status.success(),
+        "exit={:?} stderr={stderr}",
+        out.status.code()
+    );
+    assert!(
+        stderr.contains("[run 7] provision 4/9 44% · vpn healthy (aguardando, teto 600s)"),
+        "tentativa 1 aparece: {stderr}"
+    );
+    assert!(
+        stderr.contains("[run 7] provision 5/9 55% · nginx recreate"),
+        "avanco da tentativa 1 aparece: {stderr}"
+    );
+    let retry_line = "[run 7] provision 0/9 0% · pre-up artifacts";
+    assert!(
+        stderr.contains(retry_line),
+        "novo attempt recomeca em 0% com fase propria: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches(retry_line).count(),
+        1,
+        "linha do retry emitida uma vez: {stderr}"
+    );
+    let retry_position = stderr.find(retry_line).expect("retry pos");
+    let old_position = stderr
+        .find("[run 7] provision 5/9 55% · nginx recreate")
+        .expect("old pos");
+    assert!(
+        old_position < retry_position,
+        "retry vem depois da tentativa anterior: {stderr}"
+    );
+    let retry_slice_end = (retry_position + retry_line.len()).min(stderr.len());
+    let retry_slice = &stderr[retry_position..retry_slice_end];
+    assert!(
+        !retry_slice.contains("nginx recreate") && !retry_slice.contains("55%"),
+        "negativo: retry nao mantem fase/percentual antigos: {retry_slice}"
+    );
+    assert!(
+        stderr.contains("[run 7] provision 1/9 11% · run env"),
+        "tentativa 2 avanca do zero: {stderr}"
+    );
+    assert!(
+        stderr.contains("[run 7] provision 9/9 100% · concluido (nginx healthy)"),
+        "snapshot final da tentativa 2: {stderr}"
+    );
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "pipe nao-TTY sem ANSI: {stderr:?}"
+    );
+}
+
+#[test]
+fn follow_tty_reports_structured_failed_substep_cause_and_last_completed() {
+    let bodies = vec![
+        r#"{"run_id": 7}"#.to_string(),
+        running_progress(
+            "aguardando\n",
+            serde_json::json!({
+                "total": 9, "completed": 4, "percent": 44,
+                "current": {"name": "vpn healthy", "waiting": true, "timeout_secs": 600},
+                "last_completed": "vpn up", "failed": null, "done": false
+            }),
+        ),
+        failed_progress(
+            "PROGRESS 4/9 legado\nfalhou token=test-token\n",
+            "explodeu",
+            serde_json::json!({
+                "total": 9, "completed": 4, "percent": 44,
+                "current": {"name": "vpn healthy", "waiting": true, "timeout_secs": 600},
+                "last_completed": "vpn up",
+                "failed": {
+                    "substep": "vpn healthy",
+                    "cause": "timeout de 600s aguardando health da vpn (token=test-token)"
+                },
+                "done": false
+            }),
+        ),
+    ];
+    let base = serve_sequence(bodies);
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    std::fs::write(dir.path().join("nerv.json"), MANIFEST).expect("manifest");
+    let bin = env!("CARGO_BIN_EXE_nervature-cli");
+    let shell = format!(
+        "{} --base-url {} --token test-token pipeline run anime-tracker",
+        bin, base
+    );
+    let out = Command::new("script")
+        .args(["-qec", &shell, "/dev/null"])
+        .current_dir(dir.path())
+        .env("NERV_PIPELINE_POLL_MS", "60")
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn cli under pty");
+    let raw = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "TTY falha sai !=0: raw={raw:?}");
+    let text = strip_ansi(&raw);
+    assert!(
+        text.contains("substep \"vpn healthy\""),
+        "TTY falha nomeia o substep: {text}"
+    );
+    assert!(
+        text.contains("ultimo concluido: \"vpn up\""),
+        "TTY falha preserva last_completed: {text}"
+    );
+    assert!(
+        text.contains("timeout de 600s aguardando health da vpn"),
+        "TTY falha inclui a causa nomeada: {text}"
+    );
+    assert!(
+        text.contains("explodeu"),
+        "TTY falha preserva o erro atual do step: {text}"
+    );
+    assert!(
+        text.contains("o que fazer"),
+        "TTY falha preserva o roteiro de recuperacao: {text}"
+    );
+    assert!(
+        text.contains("***REDACTED***"),
+        "TTY falha redige a causa: {text}"
+    );
+    assert!(
+        !text.contains("test-token"),
+        "token nao vaza na falha TTY: {text}"
+    );
+    assert!(
+        !text.contains("concluido com sucesso") && !text.contains("100%"),
+        "negativo: falha TTY nao renderiza sucesso/100%: {text}"
+    );
+}

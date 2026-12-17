@@ -9577,7 +9577,7 @@ fn telemetry_collector_dedups_snapshots_by_observed_instant() {
 // FB-1 Task 1 — generic granular progress (provision/sync/verify)
 // -----------------------------------------------------------------------------
 
-use nervature::provision_engine::{ProgressSnapshot, SharedProgress};
+use nervature::provision_engine::{ProgressCollector, ProgressSnapshot, SharedProgress};
 
 struct ProgressCaptureTransport {
     progress: SharedProgress,
@@ -9623,6 +9623,68 @@ impl ServiceHealthProbe for ProgressProbe {
             .push((container.to_string(), snap));
         self.healthy
     }
+}
+
+struct ProgressSiblingRunner {
+    progress: SharedProgress,
+    snapshots: Arc<Mutex<Vec<(String, Option<ProgressSnapshot>)>>>,
+    exit_code: i64,
+}
+
+impl SiblingCommandRunner for ProgressSiblingRunner {
+    fn run(&self, _request: &CommandRequest) -> anyhow::Result<ComposeOutput> {
+        let snap = self
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot();
+        self.snapshots
+            .lock()
+            .unwrap()
+            .push(("rebuild hub executor".to_string(), snap));
+        Ok(ComposeOutput {
+            exit_code: self.exit_code,
+            stdout: "built".to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
+struct ProgressExitTransport {
+    progress: SharedProgress,
+    snapshots: Arc<Mutex<Vec<(String, Option<ProgressSnapshot>)>>>,
+    exit_code: i64,
+    stderr: String,
+}
+
+impl ComposeTransport for ProgressExitTransport {
+    fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        let snap = self
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot();
+        self.snapshots
+            .lock()
+            .unwrap()
+            .push((req.args.join(" "), snap));
+        Ok(ComposeOutput {
+            exit_code: self.exit_code,
+            stdout: String::new(),
+            stderr: self.stderr.clone(),
+        })
+    }
+}
+
+fn write_local_sync_env(root: &Path) {
+    let mut generated = BTreeMap::new();
+    generated.insert(
+        "COMPOSE_PROJECT_NAME".to_string(),
+        "media-stack-42".to_string(),
+    );
+    generated.insert("NGINX_HTTP_PORT".to_string(), "18080".to_string());
+    generated.insert("NGINX_ALT_PORT".to_string(), "18081".to_string());
+    write_run_env(root, &generated).unwrap();
 }
 
 fn snapshot_at<'a>(
@@ -10074,4 +10136,338 @@ fn progress_verify_plan_probes_settle_individually_and_timeout_names_pending() {
         failed.cause
     );
     assert!(!snap.done);
+}
+
+#[test]
+fn progress_sync_production_captures_transitions_at_each_fake_operation() {
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    // ANTES: nenhum plano declarado -> progresso ausente.
+    assert!(
+        ctx.progress.lock().unwrap().snapshot().is_none(),
+        "ANTES: sync ainda não declarou plano"
+    );
+    ctx.transport = Arc::new(ProgressCaptureTransport {
+        progress: Arc::clone(&ctx.progress),
+        snapshots: Arc::clone(&snapshots),
+        stdout: String::new(),
+    });
+    ctx.sibling_runner = Some(Arc::new(ProgressSiblingRunner {
+        progress: Arc::clone(&ctx.progress),
+        snapshots: Arc::clone(&snapshots),
+        exit_code: 0,
+    }));
+    ctx.service_health = Some(Arc::new(ProgressProbe {
+        progress: Arc::clone(&ctx.progress),
+        snapshots: Arc::clone(&snapshots),
+        healthy: true,
+    }));
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = snapshots.lock().unwrap();
+    let labels: Vec<&str> = recorded.iter().map(|(label, _)| label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "rebuild hub executor",
+            "up -d --force-recreate",
+            "media-stack-42-hub"
+        ],
+        "cada operação real do sync captura exatamente um snapshot, em ordem"
+    );
+
+    // DURANTE rebuild: promote já concluído (25%), rebuild ativo, ainda não done.
+    let rebuild = snapshot_at(&recorded, "rebuild hub executor");
+    assert_eq!(
+        (rebuild.total, rebuild.completed, rebuild.percent),
+        (4, 1, Some(25))
+    );
+    assert_eq!(
+        rebuild.last_completed.as_deref(),
+        Some("promote sync files")
+    );
+    let rebuild_current = rebuild.current.as_ref().expect("rebuild current");
+    assert_eq!(rebuild_current.name, "rebuild hub executor");
+    assert!(!rebuild_current.waiting);
+    assert!(rebuild.failed.is_none(), "negativo: sem falha no meio");
+    assert!(!rebuild.done, "negativo: plano ainda não terminou");
+    assert!(
+        !rebuild
+            .current
+            .as_ref()
+            .is_some_and(|current| current.name == "destination up"),
+        "negativo: fase futura ainda não aparece"
+    );
+
+    // DURANTE destination up: rebuild concluído (50%), up ativo, hub healthy ainda ausente.
+    let up = snapshot_at(&recorded, "up -d --force-recreate");
+    assert_eq!((up.total, up.completed, up.percent), (4, 2, Some(50)));
+    assert_eq!(up.last_completed.as_deref(), Some("rebuild hub executor"));
+    let up_current = up.current.as_ref().expect("destination up current");
+    assert_eq!(up_current.name, "destination up");
+    assert!(!up_current.waiting);
+    assert!(up.failed.is_none());
+    assert!(!up.done);
+    assert!(
+        !up.current
+            .as_ref()
+            .is_some_and(|current| current.name == "hub healthy"),
+        "negativo: hub healthy ainda não é a fase durante o up"
+    );
+
+    // DURANTE hub healthy: destination up concluído (75%), espera nomeada com teto real.
+    let healthy = snapshot_at(&recorded, "media-stack-42-hub");
+    assert_eq!(
+        (healthy.total, healthy.completed, healthy.percent),
+        (4, 3, Some(75))
+    );
+    assert_eq!(healthy.last_completed.as_deref(), Some("destination up"));
+    let healthy_current = healthy.current.as_ref().expect("hub healthy current");
+    assert_eq!(healthy_current.name, "hub healthy");
+    assert!(healthy_current.waiting);
+    assert_eq!(healthy_current.timeout_secs, Some(120));
+    assert!(healthy.failed.is_none());
+    assert!(!healthy.done);
+    assert!(
+        healthy.percent != Some(100),
+        "negativo: espera do hub não antecipa 100%"
+    );
+    drop(recorded);
+
+    // DEPOIS: plano inteiro concluído, current/failed ausentes.
+    let final_snapshot = ctx
+        .progress
+        .lock()
+        .unwrap()
+        .snapshot()
+        .expect("sync final snapshot");
+    assert_eq!(
+        (
+            final_snapshot.total,
+            final_snapshot.completed,
+            final_snapshot.percent
+        ),
+        (4, 4, Some(100))
+    );
+    assert!(final_snapshot.done);
+    assert!(final_snapshot.current.is_none());
+    assert!(final_snapshot.failed.is_none());
+    assert_eq!(
+        final_snapshot.last_completed.as_deref(),
+        Some("hub healthy")
+    );
+}
+
+#[test]
+fn progress_sync_local_success_and_failure() {
+    // Sucesso local: plano de 1 substep real (validate sync artifacts).
+    let root = tempfile::tempdir().unwrap();
+    write_local_sync_env(root.path());
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = make_ctx(root.path().to_path_buf(), succeed_transport(), None);
+    assert!(
+        ctx.progress.lock().unwrap().snapshot().is_none(),
+        "ANTES: sync local ainda sem plano"
+    );
+    ctx.transport = Arc::new(ProgressCaptureTransport {
+        progress: Arc::clone(&ctx.progress),
+        snapshots: Arc::clone(&snapshots),
+        stdout: "ok\n".to_string(),
+    });
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let recorded = snapshots.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "uma chamada real de validação");
+    let during = snapshot_at(&recorded, "config --quiet");
+    assert_eq!(
+        (during.total, during.completed, during.percent),
+        (1, 0, Some(0))
+    );
+    let current = during.current.as_ref().expect("validate current");
+    assert_eq!(current.name, "validate sync artifacts");
+    assert!(!current.waiting);
+    assert!(during.last_completed.is_none());
+    assert!(
+        during.failed.is_none(),
+        "negativo: sem falha durante validação"
+    );
+    assert!(!during.done, "negativo: ainda não concluído durante config");
+    drop(recorded);
+    assert!(
+        root.path().join(".provision-synced.json").is_file(),
+        "sucesso local grava o marcador"
+    );
+    let final_snapshot = ctx
+        .progress
+        .lock()
+        .unwrap()
+        .snapshot()
+        .expect("local success snapshot");
+    assert_eq!(
+        (
+            final_snapshot.total,
+            final_snapshot.completed,
+            final_snapshot.percent
+        ),
+        (1, 1, Some(100))
+    );
+    assert!(final_snapshot.done);
+    assert!(final_snapshot.current.is_none());
+    assert!(final_snapshot.failed.is_none());
+    assert_eq!(
+        final_snapshot.last_completed.as_deref(),
+        Some("validate sync artifacts")
+    );
+
+    // Falha local: exit não-zero do transporte nomeia o substep e preserva 0%.
+    let root = tempfile::tempdir().unwrap();
+    write_local_sync_env(root.path());
+    let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = make_ctx(root.path().to_path_buf(), succeed_transport(), None);
+    ctx.transport = Arc::new(ProgressExitTransport {
+        progress: Arc::clone(&ctx.progress),
+        snapshots: Arc::clone(&snapshots),
+        exit_code: 2,
+        stderr: "bad compose".to_string(),
+    });
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(2));
+    let recorded = snapshots.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let during = snapshot_at(&recorded, "config --quiet");
+    assert_eq!(
+        (during.total, during.completed, during.percent),
+        (1, 0, Some(0))
+    );
+    assert_eq!(
+        during.current.as_ref().map(|c| c.name.as_str()),
+        Some("validate sync artifacts")
+    );
+    assert!(during.failed.is_none());
+    assert!(!during.done);
+    drop(recorded);
+    assert!(
+        !root.path().join(".provision-synced.json").exists(),
+        "negativo: falha local não grava marcador"
+    );
+    let snap = ctx
+        .progress
+        .lock()
+        .unwrap()
+        .snapshot()
+        .expect("local failure snapshot");
+    assert_eq!((snap.total, snap.completed, snap.percent), (1, 0, Some(0)));
+    assert!(snap.last_completed.is_none());
+    assert_eq!(
+        snap.current.as_ref().map(|c| c.name.as_str()),
+        Some("validate sync artifacts")
+    );
+    let failed = snap.failed.as_ref().expect("local failure named");
+    assert_eq!(failed.substep, "validate sync artifacts");
+    assert!(
+        failed.cause.contains("step exited 2: bad compose"),
+        "cause: {}",
+        failed.cause
+    );
+    assert!(!snap.done);
+    assert!(
+        snap.completed != 1 && snap.percent != Some(100),
+        "negativo: falha não avança o substep"
+    );
+}
+
+#[test]
+fn progress_sync_production_marker_write_failure_names_step_not_last_substep() {
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    // Diretório no lugar do marcador: a escrita final falha depois de 4/4.
+    let marker = root.path().join(".provision-synced.json");
+    std::fs::create_dir(&marker).unwrap();
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("writing sync marker"), "err: {err}");
+    let snap = ctx
+        .progress
+        .lock()
+        .unwrap()
+        .snapshot()
+        .expect("marker failure snapshot");
+    assert_eq!(
+        (snap.total, snap.completed, snap.percent),
+        (4, 4, Some(100))
+    );
+    assert_eq!(snap.last_completed.as_deref(), Some("hub healthy"));
+    assert!(snap.current.is_none());
+    let failed = snap.failed.as_ref().expect("post-step failure named");
+    assert_eq!(
+        failed.substep, "step",
+        "negativo: último substep concluído não é culpado pelo pós-passo"
+    );
+    assert!(
+        failed.cause.contains("writing sync marker"),
+        "cause: {}",
+        failed.cause
+    );
+    assert!(!snap.done, "falha pós-passo impede done");
+    assert!(marker.is_dir(), "marcador continua não gravado");
+}
+
+#[test]
+fn progress_collector_ignores_unknown_and_duplicate_completions_and_records_fail_substep() {
+    let mut collector = ProgressCollector::new();
+    collector.declare_plan(vec!["a".to_string(), "b".to_string()]);
+    collector.start_substep("a");
+    collector.complete_substep("unknown");
+    let snap = collector.snapshot().expect("declared snapshot");
+    assert_eq!((snap.total, snap.completed, snap.percent), (2, 0, Some(0)));
+    assert!(snap.last_completed.is_none(), "desconhecido não completa");
+    assert_eq!(
+        snap.current.as_ref().map(|c| c.name.as_str()),
+        Some("a"),
+        "desconhecido não derruba o substep ativo"
+    );
+    assert!(snap.failed.is_none());
+    assert!(!snap.done);
+
+    collector.complete_substep("a");
+    collector.complete_substep("a");
+    let snap = collector.snapshot().expect("after duplicate");
+    assert_eq!((snap.total, snap.completed, snap.percent), (2, 1, Some(50)));
+    assert_eq!(snap.last_completed.as_deref(), Some("a"));
+    assert!(snap.current.is_none());
+    assert!(snap.failed.is_none());
+    assert!(!snap.done, "duplicada não completa o plano");
+
+    collector.start_substep("b");
+    collector.fail_substep("b", "boom token=claim-secret");
+    let snap = collector.snapshot().expect("after fail_substep");
+    assert_eq!((snap.completed, snap.percent), (1, Some(50)));
+    let failed = snap.failed.as_ref().expect("fail_substep recorded");
+    assert_eq!(failed.substep, "b");
+    assert_eq!(failed.cause, "boom token=claim-secret");
+    assert_eq!(snap.last_completed.as_deref(), Some("a"));
+    assert!(!snap.done);
+}
+
+#[test]
+fn progress_fail_step_after_plan_completed_names_step_not_last_completed() {
+    let mut collector = ProgressCollector::new();
+    collector.declare_plan(vec!["a".to_string()]);
+    collector.start_substep("a");
+    collector.complete_substep("a");
+    assert!(collector.snapshot().expect("done snapshot").done);
+    collector.fail_step("marker write failed");
+    let snap = collector.snapshot().expect("failed snapshot");
+    let failed = snap.failed.as_ref().expect("failed set");
+    assert_eq!(failed.substep, "step");
+    assert_eq!(failed.cause, "marker write failed");
+    assert_eq!(snap.last_completed.as_deref(), Some("a"));
+    assert_eq!((snap.completed, snap.percent), (1, Some(100)));
+    assert!(snap.current.is_none());
+    assert!(!snap.done, "done exige failed ausente");
 }

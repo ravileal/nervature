@@ -626,7 +626,9 @@ impl ProgressCollector {
     }
 
     /// Marks the step failed, naming the active substep (or the next
-    /// uncompleted planned one / the last completed) when none is active.
+    /// uncompleted planned one) when one is active; a failure after every
+    /// planned substep finished (e.g. a post-step write) is named `"step"`,
+    /// never blamed on `last_completed`.
     pub fn fail_step(&mut self, cause: &str) {
         if self.sealed || !self.declared || self.failed.is_some() {
             return;
@@ -641,7 +643,6 @@ impl ProgressCollector {
                     .find(|name| !self.completed_names.contains(*name))
                     .cloned()
             })
-            .or_else(|| self.last_completed.clone())
             .unwrap_or_else(|| "step".to_string());
         self.failed = Some(ProgressFailure {
             substep,
