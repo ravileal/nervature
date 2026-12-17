@@ -1377,6 +1377,104 @@ fn observe_progress(
     (events, has_marker, has_structured)
 }
 
+/// Sink mínimo do follow: o único ponto que fala com o widget real é
+/// `CliclackBar`; os testes usam um fake que registra as operações.
+trait BarSink {
+    fn start(&mut self, total: u64, msg: &str);
+    fn set(&mut self, pos: u64, msg: &str);
+    fn stop(&mut self, msg: &str);
+    fn error(&mut self, msg: &str);
+}
+
+/// Fiação real do sink no `cliclack::ProgressBar` (barra determinada).
+#[derive(Default)]
+struct CliclackBar {
+    bar: Option<cliclack::ProgressBar>,
+}
+
+impl BarSink for CliclackBar {
+    fn start(&mut self, total: u64, msg: &str) {
+        let bar = cliclack::ProgressBar::new(total.max(1));
+        bar.start(msg.to_string());
+        self.bar = Some(bar);
+    }
+
+    fn set(&mut self, pos: u64, msg: &str) {
+        if let Some(bar) = &self.bar {
+            bar.set_position(pos);
+            bar.set_message(msg.to_string());
+        }
+    }
+
+    fn stop(&mut self, msg: &str) {
+        if let Some(bar) = self.bar.take() {
+            bar.stop(msg.to_string());
+        }
+    }
+
+    fn error(&mut self, msg: &str) {
+        if let Some(bar) = self.bar.take() {
+            bar.error(msg.to_string());
+        }
+    }
+}
+
+/// Aplica um plano na única barra determinada ativa. `current` é
+/// `(total, posição, mensagem)` da barra viva: na mesma barra a posição nunca
+/// regride; total diferente encerra a anterior com a última mensagem e abre
+/// outra; sem plano nada é tocado (o spinner atual assume).
+fn drive_bar(
+    sink: &mut dyn BarSink,
+    current: &mut Option<(u64, u64, String)>,
+    plan: Option<BarPlan>,
+) {
+    let Some(plan) = plan else { return };
+    match current.take() {
+        Some((total, position, message)) if total == plan.total => {
+            let next = position.max(plan.position).min(plan.total);
+            if next != position || message != plan.message {
+                sink.set(next, &plan.message);
+            }
+            *current = Some((plan.total, next, plan.message));
+        }
+        Some((_, _, message)) => {
+            sink.stop(&message);
+            sink.start(plan.total, &plan.message);
+            *current = Some((plan.total, plan.position, plan.message));
+        }
+        None => {
+            sink.start(plan.total, &plan.message);
+            *current = Some((plan.total, plan.position, plan.message));
+        }
+    }
+}
+
+/// Metade terminal do `drive_bar` (a assinatura do plano não carrega o
+/// desfecho do run): fecha a barra viva uma única vez, com erro ou sucesso.
+fn finish_bar(
+    sink: &mut dyn BarSink,
+    current: &mut Option<(u64, u64, String)>,
+    message: &str,
+    error: bool,
+) {
+    if current.take().is_none() {
+        return;
+    }
+    if error {
+        sink.error(message);
+    } else {
+        sink.stop(message);
+    }
+}
+
+/// Redação da mensagem da barra pelo mesmo ponto de decisão do texto do follow.
+fn redact_bar_plan(plan: BarPlan, token: &str, redactions: &[String]) -> BarPlan {
+    BarPlan {
+        message: redact_stage_text(&plan.message, token, redactions),
+        ..plan
+    }
+}
+
 /// Polls `GET /pipeline-runs/{run_id}` until the run reaches a terminal status.
 ///
 /// Progress goes to stderr (suppressed under `--json`, where stdout carries a single final
@@ -1404,6 +1502,9 @@ async fn follow_run(
     let use_spinner = !compact && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let mut bar: Option<cliclack::ProgressBar> = None;
     let mut bar_step = String::new();
+    // Barra determinada (no máximo uma viva) e o estado da que está na tela.
+    let mut det_bar = CliclackBar::default();
+    let mut det_state: Option<(u64, u64, String)> = None;
     let mut progress_tracker = ProgressTracker::new();
     let mut prev_status: BTreeMap<String, String> = BTreeMap::new();
     let mut stage_started: BTreeMap<String, std::time::Instant> = BTreeMap::new();
@@ -1416,6 +1517,12 @@ async fn follow_run(
             if let Some(active) = bar.take() {
                 active.error("falha ao consultar o run");
             }
+            finish_bar(
+                &mut det_bar,
+                &mut det_state,
+                "falha ao consultar o run",
+                true,
+            );
             return Err(CliError {
                 code: 1,
                 message: http_error_message(status, &text, Some(token)),
@@ -1434,6 +1541,20 @@ async fn follow_run(
         let steps = detail.get("steps").and_then(|s| s.as_array());
         let empty_steps: Vec<serde_json::Value> = Vec::new();
         let steps = steps.unwrap_or(&empty_steps);
+        // Barra determinada só em TTY: o mesmo plano puro alimenta o sink; sem
+        // plano (nenhum total conhecido) o spinner atual continua no comando.
+        let bar_plan = if use_spinner {
+            progress_bar_plan(steps).map(|plan| redact_bar_plan(plan, token, redactions))
+        } else {
+            None
+        };
+        let det_owns = det_state.is_some() || bar_plan.is_some();
+        if use_spinner && bar_plan.is_some() && det_state.is_none() {
+            if let Some(old) = bar.take() {
+                old.stop("progresso detalhado");
+            }
+            bar_step.clear();
+        }
         // Decisão única: o retorno do observer diz se há marcador válido e
         // quais avanços emitir; o fallback só roda quando não há marcador.
         let (progress_events, has_marker, has_structured) =
@@ -1475,7 +1596,7 @@ async fn follow_run(
                         stage_started
                             .entry(name.clone())
                             .or_insert_with(std::time::Instant::now);
-                        if use_spinner && bar_step != name {
+                        if use_spinner && !det_owns && bar_step != name {
                             if let Some(old) = bar.take() {
                                 let elapsed = stage_started
                                     .get(&bar_step)
@@ -1655,12 +1776,16 @@ async fn follow_run(
                     ));
                 }
             }
+            if use_spinner {
+                drive_bar(&mut det_bar, &mut det_state, bar_plan);
+            }
         }
         match run_status.as_str() {
             "succeeded" => {
                 if let Some(active) = bar.take() {
                     active.stop("concluido");
                 }
+                finish_bar(&mut det_bar, &mut det_state, "concluido", false);
                 let mut final_value = dispatched.clone();
                 final_value["status"] = serde_json::json!("succeeded");
                 final_value["error"] = serde_json::Value::Null;
@@ -1674,6 +1799,7 @@ async fn follow_run(
                 if let Some(active) = bar.take() {
                     active.error("falhou");
                 }
+                finish_bar(&mut det_bar, &mut det_state, "falhou", true);
                 return Err(CliError {
                     code: 1,
                     message: follow_failure_message(run_id, &detail, token, redactions),
@@ -1688,6 +1814,12 @@ async fn follow_run(
                         if let Some(active) = bar.take() {
                             active.cancel("acompanhamento interrompido");
                         }
+                        finish_bar(
+                            &mut det_bar,
+                            &mut det_state,
+                            "acompanhamento interrompido",
+                            false,
+                        );
                         eprintln!(
                             "[run {run_id}] acompanhamento interrompido; o run continua no hub. \
                              Consulte o estado com GET /pipeline-runs/{run_id}."
@@ -1704,6 +1836,7 @@ async fn follow_run(
                 if let Some(active) = bar.take() {
                     active.error("status desconhecido");
                 }
+                finish_bar(&mut det_bar, &mut det_state, "status desconhecido", true);
                 return Err(CliError {
                     code: 1,
                     message: format!(
@@ -5399,5 +5532,220 @@ mod tests {
             !matches!(progress_bar_plan(&empty), Some(BarPlan { total: 0, .. })),
             "plano nunca tem total zero"
         );
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum FakeOp {
+        Start(u64, String),
+        Set(u64, String),
+        Stop(String),
+        Error(String),
+    }
+
+    /// Sink fake: registra a sequência de operações e falha se duas barras
+    /// ficarem ativas ao mesmo tempo (a invariante do follow).
+    #[derive(Default)]
+    struct FakeBar {
+        ops: Vec<FakeOp>,
+        active: Option<u64>,
+    }
+
+    impl BarSink for FakeBar {
+        fn start(&mut self, total: u64, msg: &str) {
+            assert!(self.active.is_none(), "duas barras ativas ao mesmo tempo");
+            self.active = Some(total);
+            self.ops.push(FakeOp::Start(total, msg.to_string()));
+        }
+
+        fn set(&mut self, pos: u64, msg: &str) {
+            let total = self.active.expect("set sem barra ativa");
+            assert!(pos <= total, "posicao {pos} acima do total {total}");
+            self.ops.push(FakeOp::Set(pos, msg.to_string()));
+        }
+
+        fn stop(&mut self, msg: &str) {
+            assert!(self.active.is_some(), "stop sem barra ativa");
+            self.active = None;
+            self.ops.push(FakeOp::Stop(msg.to_string()));
+        }
+
+        fn error(&mut self, msg: &str) {
+            assert!(self.active.is_some(), "error sem barra ativa");
+            self.active = None;
+            self.ops.push(FakeOp::Error(msg.to_string()));
+        }
+    }
+
+    fn bar_plan(total: u64, position: u64, message: &str) -> BarPlan {
+        BarPlan {
+            total,
+            position,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn bar_starts_determinate_when_plan_exists() {
+        let mut sink = FakeBar::default();
+        let mut current = None;
+        drive_bar(
+            &mut sink,
+            &mut current,
+            Some(bar_plan(17, 4, "build · 4/17 · 24%")),
+        );
+        assert_eq!(
+            sink.ops,
+            vec![FakeOp::Start(17, "build · 4/17 · 24%".to_string())]
+        );
+        assert_eq!(current, Some((17, 4, "build · 4/17 · 24%".to_string())));
+        assert_eq!(sink.active, Some(17), "exatamente uma barra ativa");
+        // Negativa: o primeiro plano só abre, nunca faz Set antes do Start.
+        assert!(
+            !sink.ops.iter().any(|op| matches!(op, FakeOp::Set(..))),
+            "primeiro plano nao atualiza: {:?}",
+            sink.ops
+        );
+    }
+
+    #[test]
+    fn bar_updates_position_monotonically() {
+        let mut sink = FakeBar::default();
+        let mut current = None;
+        drive_bar(&mut sink, &mut current, Some(bar_plan(17, 9, "a")));
+        // Poll atrasado/retry: completed menor não pode regredir a barra.
+        drive_bar(&mut sink, &mut current, Some(bar_plan(17, 4, "b")));
+        drive_bar(&mut sink, &mut current, Some(bar_plan(17, 12, "c")));
+        let positions: Vec<u64> = sink
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                FakeOp::Set(pos, _) => Some(*pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(positions, vec![9, 12]);
+        assert!(
+            positions.windows(2).all(|pair| pair[0] <= pair[1]),
+            "posicao nunca regride: {positions:?}"
+        );
+        assert!(
+            !positions.contains(&4),
+            "completed menor nao volta a barra: {positions:?}"
+        );
+        // A mensagem nova ainda é aplicada no mesmo high-water mark.
+        assert!(
+            sink.ops.contains(&FakeOp::Set(9, "b".to_string())),
+            "mensagem do plano novo no high-water: {:?}",
+            sink.ops
+        );
+        assert_eq!(current.as_ref().map(|(_, pos, _)| *pos), Some(12));
+    }
+
+    #[test]
+    fn bar_recreates_on_total_change() {
+        let mut sink = FakeBar::default();
+        let mut current = None;
+        drive_bar(&mut sink, &mut current, Some(bar_plan(8, 3, "capture")));
+        drive_bar(&mut sink, &mut current, Some(bar_plan(17, 1, "provision")));
+        assert_eq!(
+            sink.ops,
+            vec![
+                FakeOp::Start(8, "capture".to_string()),
+                FakeOp::Stop("capture".to_string()),
+                FakeOp::Start(17, "provision".to_string()),
+            ]
+        );
+        // Uma única barra viva: a antiga foi encerrada com a última mensagem.
+        assert_eq!(sink.active, Some(17));
+        assert_eq!(
+            sink.ops
+                .iter()
+                .filter(|op| matches!(op, FakeOp::Start(..)))
+                .count(),
+            2
+        );
+        // Negativa: a troca de total não faz Set na barra velha.
+        assert!(
+            !sink.ops.iter().any(|op| matches!(op, FakeOp::Set(..))),
+            "troca de total nao atualiza a barra anterior: {:?}",
+            sink.ops
+        );
+    }
+
+    #[test]
+    fn bar_stops_on_run_finish() {
+        let mut sink = FakeBar::default();
+        let mut current = None;
+        drive_bar(&mut sink, &mut current, Some(bar_plan(3, 2, "gates")));
+        finish_bar(&mut sink, &mut current, "concluido", false);
+        assert!(current.is_none(), "estado da barra encerrado");
+        assert_eq!(sink.active, None, "nenhuma barra ativa depois do fim");
+        assert_eq!(
+            sink.ops.last(),
+            Some(&FakeOp::Stop("concluido".to_string()))
+        );
+        // Idempotente: um segundo fim não repete o stop.
+        let len = sink.ops.len();
+        finish_bar(&mut sink, &mut current, "concluido", false);
+        assert_eq!(sink.ops.len(), len, "fim repetido nao gera operacao");
+        // Negativa: nada de Start/Set depois do encerramento.
+        assert!(
+            !sink.ops[len..]
+                .iter()
+                .any(|op| matches!(op, FakeOp::Start(..) | FakeOp::Set(..))),
+            "nada reabre depois do fim: {:?}",
+            sink.ops
+        );
+        // Caminho de erro fecha igual, com Error em vez de Stop.
+        let mut sink = FakeBar::default();
+        let mut current = None;
+        drive_bar(&mut sink, &mut current, Some(bar_plan(3, 2, "gates")));
+        finish_bar(&mut sink, &mut current, "falhou", true);
+        assert!(current.is_none());
+        assert_eq!(sink.ops.last(), Some(&FakeOp::Error("falhou".to_string())));
+    }
+
+    #[test]
+    fn bar_none_keeps_spinner_path() {
+        let mut sink = FakeBar::default();
+        let mut current = None;
+        drive_bar(&mut sink, &mut current, None);
+        assert!(
+            sink.ops.is_empty(),
+            "sem plano nenhuma operacao de barra: {:?}",
+            sink.ops
+        );
+        assert!(current.is_none());
+        // Com barra viva, None também não mexe (o fim é do finish_bar).
+        drive_bar(&mut sink, &mut current, Some(bar_plan(5, 1, "x")));
+        let before = sink.ops.clone();
+        drive_bar(&mut sink, &mut current, None);
+        assert_eq!(sink.ops, before, "None nao para nem recria a barra");
+        assert_eq!(sink.active, Some(5), "barra viva segue ativa");
+    }
+
+    #[test]
+    fn bar_message_is_redacted() {
+        let token = "tok-secret-123";
+        let plan = bar_plan(17, 9, "provision tok-secret-123 em /srv/segredo");
+        let out = redact_bar_plan(plan, token, &["/srv/segredo".to_string()]);
+        assert!(!out.message.contains(token), "token vazou: {}", out.message);
+        assert!(
+            !out.message.contains("/srv/segredo"),
+            "input secreto vazou: {}",
+            out.message
+        );
+        assert!(
+            out.message.contains("REDACTED"),
+            "sem marca de redacao: {}",
+            out.message
+        );
+        assert!(
+            out.message.contains("provision"),
+            "texto util preservado: {}",
+            out.message
+        );
+        // Contrato: a redação só mexe na mensagem.
+        assert_eq!((out.total, out.position), (17, 9), "total/posicao intactos");
     }
 }
