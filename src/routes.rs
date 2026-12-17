@@ -618,20 +618,26 @@ impl Default for MdnsConfig {
     }
 }
 
-/// `^[a-z0-9._-]+$`, 1..=63 bytes: the canonical DNS-label charset (one owner of the rule).
-///
-/// Shared by the published mDNS names and the logical Nginx instance names.
+/// Validate a single DNS label (no dots allowed), 1..=63 bytes of [a-z0-9_-].
 pub fn dns_label_valid(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=63).contains(&bytes.len())
-        && bytes
-            .iter()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
+        && bytes.iter().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
-/// `^[a-z0-9._-]+$`, 1..=63 bytes: a single DNS label of the published names.
+/// Validate a full mDNS name (can be multiple DNS labels separated by dots).
+/// Each label must be 1..=63 bytes of [a-z0-9_-], total length <= 253 bytes.
 pub fn mdns_name_valid(name: &str) -> bool {
-    dns_label_valid(name)
+    let bytes = name.as_bytes();
+    if !(1..=253).contains(&bytes.len()) {
+        return false;
+    }
+    // Split by dots and validate each label
+    name.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes.iter().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+    })
 }
 
 impl MdnsConfig {
