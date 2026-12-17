@@ -1133,6 +1133,13 @@ async fn attempt_stage(
                                     "MEDIA_DIR".to_string(),
                                     seam_plan.media_dir.to_string_lossy().into_owned(),
                                 );
+                                // The raw input alias wins in the engine's env lookup; override
+                                // it too so the resolved `<stack>/media` path is what reaches
+                                // .env/compose, not the parent Directory input.
+                                builtin_env.insert(
+                                    "EVENT_HUB_INPUT_MEDIA_DIR".to_string(),
+                                    seam_plan.media_dir.to_string_lossy().into_owned(),
+                                );
                                 builtin_env.insert(
                                     "PRODUCT".to_string(),
                                     seam_plan.product.as_str().to_string(),
