@@ -8136,7 +8136,7 @@ fn production_sync_rolls_back_when_a_later_source_read_fails() {
 fn production_sync_rolls_back_when_the_marker_write_fails() {
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
-    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
     seed_restorable_update_destination(stack.path());
     // A directory at the marker path makes the final write fail.
     std::fs::create_dir(root.path().join(".provision-synced.json")).unwrap();
