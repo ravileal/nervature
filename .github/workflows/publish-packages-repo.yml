@@ -1,0 +1,163 @@
+name: publish-packages-repo
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish packages from (e.g. v1.2.3)'
+        required: true
+        type: string
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve tag
+        run: |
+          TAG="${{ github.event.release.tag_name || inputs.tag }}"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Resolved TAG=$TAG"
+
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev createrepo-c
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p assets
+          gh release download "$TAG" --pattern '*.deb' --pattern '*.rpm' --pattern '*.apk' --pattern '*.pkg.tar.zst' --dir assets
+          ls -lh assets/
+
+      - name: Build APT repository
+        run: |
+          set -euxo pipefail
+          mkdir -p public/apt/pool/main public/apt/dists/stable/main/binary-amd64
+          cp assets/*.deb public/apt/pool/main/
+          cd public/apt
+          dpkg-scanpackages --multiversion pool/main /dev/null > dists/stable/main/binary-amd64/Packages
+          gzip -k -f dists/stable/main/binary-amd64/Packages
+          cat > dists/stable/main/binary-amd64/Release <<EOF
+          Archive: stable
+          Component: main
+          Origin: nervature
+          Label: nervature
+          Architecture: amd64
+          EOF
+          {
+            echo "Origin: nervature"
+            echo "Label: nervature"
+            echo "Suite: stable"
+            echo "Codename: stable"
+            echo "Architectures: amd64"
+            echo "Components: main"
+            echo "Date: $(date -Ru)"
+            echo "Description: nervature package repository"
+            echo "MD5Sum:"
+            printf ' %s %8d %s\n' "$(md5sum dists/stable/main/binary-amd64/Packages | awk '{print $1}')" "$(stat -c%s dists/stable/main/binary-amd64/Packages)" "main/binary-amd64/Packages"
+            printf ' %s %8d %s\n' "$(md5sum dists/stable/main/binary-amd64/Packages.gz | awk '{print $1}')" "$(stat -c%s dists/stable/main/binary-amd64/Packages.gz)" "main/binary-amd64/Packages.gz"
+            echo "SHA256:"
+            printf ' %s %8d %s\n' "$(sha256sum dists/stable/main/binary-amd64/Packages | awk '{print $1}')" "$(stat -c%s dists/stable/main/binary-amd64/Packages)" "main/binary-amd64/Packages"
+            printf ' %s %8d %s\n' "$(sha256sum dists/stable/main/binary-amd64/Packages.gz | awk '{print $1}')" "$(stat -c%s dists/stable/main/binary-amd64/Packages.gz)" "main/binary-amd64/Packages.gz"
+          } > dists/stable/Release
+
+      - name: Build RPM repository
+        run: |
+          set -euxo pipefail
+          mkdir -p public/rpm/packages
+          cp assets/*.rpm public/rpm/packages/
+          createrepo_c public/rpm
+
+      - name: Build APK repository
+        run: |
+          set -euxo pipefail
+          mkdir -p public/apk
+          cp assets/*.apk public/apk/
+          docker run --rm -v "$PWD/public/apk:/repo" alpine:3.20 sh -c "apk add --no-cache apk-tools >/dev/null && apk index --allow-untrusted -o /repo/APKINDEX.tar.gz /repo/*.apk"
+
+      - name: Build pacman repository
+        run: |
+          set -euxo pipefail
+          mkdir -p public/pacman
+          cp assets/*.pkg.tar.zst public/pacman/
+          docker run --rm -v "$PWD/public/pacman:/repo" archlinux sh -c "cd /repo && repo-add nervature.db.tar.gz nervature-*.pkg.tar.zst"
+
+      - name: Create index page
+        run: |
+          cat > public/index.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>nervature packages</title>
+            <style>
+              body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+              pre { background: #f5f5f5; padding: 1rem; overflow-x: auto; }
+              code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+            </style>
+          </head>
+          <body>
+            <h1>nervature package repository</h1>
+            <p>Prebuilt <code>.deb</code>, <code>.rpm</code>, <code>.apk</code> and <code>.pkg.tar.zst</code> packages published from GitHub Releases.</p>
+            <p><strong>Note:</strong> packages are currently unsigned. Use the trusted options below until signing is added.</p>
+
+            <h2>APT (Debian/Ubuntu)</h2>
+            <pre><code>echo "deb [trusted=yes] https://ravileal.github.io/nervature/apt stable main" | sudo tee /etc/apt/sources.list.d/nervature.list
+          sudo apt-get update
+          sudo apt-get install nervature</code></pre>
+
+            <h2>RPM (Fedora/RHEL/openSUSE)</h2>
+            <pre><code>sudo tee /etc/yum.repos.d/nervature.repo &lt;&lt;'REPO'
+          [nervature]
+          name=nervature
+          baseurl=https://ravileal.github.io/nervature/rpm
+          enabled=1
+          gpgcheck=0
+          repo_gpgcheck=0
+          REPO
+
+          sudo dnf install nervature</code></pre>
+
+            <h2>APK (Alpine)</h2>
+            <pre><code>echo "https://ravileal.github.io/nervature/apk" | sudo tee -a /etc/apk/repositories
+          sudo apk update --allow-untrusted
+          sudo apk add --allow-untrusted nervature</code></pre>
+            <p><strong>Note:</strong> APK repo/index is currently unsigned.</p>
+
+            <h2>pacman (Arch Linux)</h2>
+            <pre><code>sudo tee -a /etc/pacman.conf &lt;&lt;'EOF'
+          [nervature]
+          SigLevel = Never
+          Server = https://ravileal.github.io/nervature/pacman
+          EOF
+
+          sudo pacman -Sy nervature</code></pre>
+            <p><strong>Note:</strong> pacman repo is currently unsigned (<code>SigLevel = Never</code>).</p>
+
+            <h2>Run as a user service (systemd)</h2>
+            <p>The distro packages ship a systemd <em>user</em> unit (<code>/usr/lib/systemd/user/nervature.service</code>, port 8097, database under <code>~/.local/state/nervature/</code>). Enable it once, then drive the hub with plain <code>nrv</code> — no <code>--port</code>/<code>--db</code> and no manual background process:</p>
+            <pre><code>systemctl --user enable --now nervature
+          nrv pipeline run ...</code></pre>
+          <p>Source and releases: <a href="https://github.com/ravileal/nervature">github.com/ravileal/nervature</a></p>
+          </body>
+          </html>
+          HTML
+
+      - name: Publish to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./public
+          publish_branch: gh-pages
+          force_orphan: true
