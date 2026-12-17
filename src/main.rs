@@ -380,20 +380,66 @@ fn expand_mdns_names_with_envs(mut config: MdnsConfig, routes_config: &Option<Ev
             }
         }
     }
+    // Fallback: explicit environment name(s) from the deployment process env
+    // (generic: NERVATURE_ENV, then docker-compose's COMPOSE_PROJECT_NAME).
+    if envs.is_empty() {
+        if let Ok(raw) = std::env::var("NERVATURE_ENV") {
+            for part in raw.split(',') {
+                let name = part.trim();
+                if !name.is_empty() {
+                    envs.insert(name.to_string());
+                }
+            }
+        }
+    }
+    if envs.is_empty() {
+        if let Ok(project) = std::env::var("COMPOSE_PROJECT_NAME") {
+            let name = project.trim();
+            if !name.is_empty() {
+                envs.insert(name.to_string());
+            }
+        }
+    }
     
     if envs.is_empty() {
         return config;
     }
 
-    // If template is set, use it to generate names
-    let template = config.template.as_ref().expect("template is set");
+    // If template is set, use it to generate names; otherwise fall back to {env} in names
+    let Some(template) = config.template.as_ref() else {
+        // Legacy names list expansion below
+        let mut expanded_names = Vec::new();
+        for name_template in &config.names {
+            if name_template.contains("{env}") {
+                for env in &envs {
+                    expanded_names.push(name_template.replace("{env}", env));
+                }
+            } else {
+                expanded_names.push(name_template.clone());
+            }
+        }
+        config.names = expanded_names;
+        return config;
+    };
     if config.services.is_empty() {
         return config;
     }
     
     let mut expanded_names = Vec::new();
-    let hostname = std::env::var("HOSTNAME")
+    // Hostname for {hostname}: explicit NERVATURE_HOSTNAME wins; otherwise use the
+    // host part of the configured domain when it ends with ".local"; else the process
+    // hostname (inside containers HOSTNAME is the container id, so the domain is safer).
+    let domain = config.domain.trim().trim_start_matches('.');
+    let hostname = std::env::var("NERVATURE_HOSTNAME")
         .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            domain
+                .strip_suffix(".local")
+                .map(str::to_string)
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| std::env::var("HOSTNAME").ok())
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .or_else(|| {
             std::process::Command::new("hostname")
@@ -410,14 +456,22 @@ fn expand_mdns_names_with_envs(mut config: MdnsConfig, routes_config: &Option<Ev
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
         .collect::<String>();
     let sanitized_hostname = sanitized_hostname.trim_matches(|c| c == '.' || c == '-');
+    let domain_suffix = format!(".{domain}");
     
     for service in &config.services {
         for env in &envs {
-            let name = template.as_str()
+            let mut name = template.as_str()
                 .replace("{service}", service.as_str())
                 .replace("{env}", env.as_str())
                 .replace("{hostname}", &sanitized_hostname)
                 .replace("{domain}", config.domain.as_str());
+            // The publisher appends ".<domain>" to every name: when the template already
+            // spells the full FQDN, strip that suffix so we never double it.
+            if !domain.is_empty() {
+                if let Some(stripped) = name.strip_suffix(&domain_suffix) {
+                    name = stripped.to_string();
+                }
+            }
             expanded_names.push(name);
         }
     }

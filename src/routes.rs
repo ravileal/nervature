@@ -702,7 +702,10 @@ impl MdnsConfig {
                 "mdns: invalid domain {domain:?} (no spaces or slashes)"
             ));
         }
-        if self.address.trim().parse::<std::net::Ipv4Addr>().is_err() {
+        // `auto` is resolved at boot by main.rs (resolve_mdns_config); accept it here.
+        if !self.address.trim().eq_ignore_ascii_case("auto")
+            && self.address.trim().parse::<std::net::Ipv4Addr>().is_err()
+        {
             return Err(format!(
                 "mdns: invalid IPv4 `address` {:?} (the hub cannot discover the LAN IP)",
                 self.address
