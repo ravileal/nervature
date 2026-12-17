@@ -1,0 +1,14 @@
+Origin: nervature
+Label: nervature
+Suite: stable
+Codename: stable
+Architectures: amd64
+Components: main
+Date: Thu, 17 Dec 2026 11:23:03 +0000
+Description: nervature package repository
+MD5Sum:
+ 6d959e98f4a551aebaf9b30fb8f2fc5c      515 main/binary-amd64/Packages
+ c695500fc69f5864968756c03f1f0c11      392 main/binary-amd64/Packages.gz
+SHA256:
+ 2cfdaddad4a6bde3b43f9485afdf65656fc85f3c40b968e1ba1453664cd78760      515 main/binary-amd64/Packages
+ 441777f07e578b37c321aea66c3409bba570a1c26da3986f65fee9038601355f      392 main/binary-amd64/Packages.gz

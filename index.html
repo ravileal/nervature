@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nervature packages</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    pre { background: #f5f5f5; padding: 1rem; overflow-x: auto; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body>
+  <h1>nervature package repository</h1>
+  <p>Prebuilt <code>.deb</code>, <code>.rpm</code>, <code>.apk</code> and <code>.pkg.tar.zst</code> packages published from GitHub Releases.</p>
+  <p><strong>Note:</strong> packages are currently unsigned. Use the trusted options below until signing is added.</p>
+
+  <h2>APT (Debian/Ubuntu)</h2>
+  <pre><code>echo "deb [trusted=yes] https://ravileal.github.io/nervature/apt stable main" | sudo tee /etc/apt/sources.list.d/nervature.list
+sudo apt-get update
+sudo apt-get install nervature</code></pre>
+
+  <h2>RPM (Fedora/RHEL/openSUSE)</h2>
+  <pre><code>sudo tee /etc/yum.repos.d/nervature.repo &lt;&lt;'REPO'
+[nervature]
+name=nervature
+baseurl=https://ravileal.github.io/nervature/rpm
+enabled=1
+gpgcheck=0
+repo_gpgcheck=0
+REPO
+
+sudo dnf install nervature</code></pre>
+
+  <h2>APK (Alpine)</h2>
+  <pre><code>echo "https://ravileal.github.io/nervature/apk" | sudo tee -a /etc/apk/repositories
+sudo apk update --allow-untrusted
+sudo apk add --allow-untrusted nervature</code></pre>
+  <p><strong>Note:</strong> APK repo/index is currently unsigned.</p>
+
+  <h2>pacman (Arch Linux)</h2>
+  <pre><code>sudo tee -a /etc/pacman.conf &lt;&lt;'EOF'
+[nervature]
+SigLevel = Never
+Server = https://ravileal.github.io/nervature/pacman
+EOF
+
+sudo pacman -Sy nervature</code></pre>
+  <p><strong>Note:</strong> pacman repo is currently unsigned (<code>SigLevel = Never</code>).</p>
+
+  <h2>Run as a user service (systemd)</h2>
+  <p>The distro packages ship a systemd <em>user</em> unit (<code>/usr/lib/systemd/user/nervature.service</code>, port 8097, database under <code>~/.local/state/nervature/</code>). Enable it once, then drive the hub with plain <code>nrv</code> — no <code>--port</code>/<code>--db</code> and no manual background process:</p>
+  <pre><code>systemctl --user enable --now nervature
+nrv pipeline run ...</code></pre>
+<p>Source and releases: <a href="https://github.com/ravileal/nervature">github.com/ravileal/nervature</a></p>
+</body>
+</html>
