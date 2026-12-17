@@ -48,6 +48,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx semantic-release
+      - name: Mark beta release as prerelease
+        if: steps.semantic.outputs.published == 'true' && contains(steps.semantic.outputs.version, '-')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.semantic.outputs.version }}"
+          ID=$(gh api "repos/{owner}/{repo}/releases/tags/$TAG" --jq '.id')
+          if [ -z "$ID" ] || [ "$ID" = "null" ]; then echo "no release id for $TAG" >&2; exit 1; fi
+          gh api -X PATCH "repos/{owner}/{repo}/releases/$ID" -F prerelease=true -F make_latest=false
+      - name: Mark stable release as latest
+        if: steps.semantic.outputs.published == 'true' && !contains(steps.semantic.outputs.version, '-')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.semantic.outputs.version }}"
+          ID=$(gh api "repos/{owner}/{repo}/releases/tags/$TAG" --jq '.id')
+          if [ -z "$ID" ] || [ "$ID" = "null" ]; then echo "no release id for $TAG" >&2; exit 1; fi
+          gh api -X PATCH "repos/{owner}/{repo}/releases/$ID" -F prerelease=false -f make_latest=true
 
   publish:
     name: Publish image
