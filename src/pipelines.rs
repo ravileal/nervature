@@ -606,6 +606,8 @@ struct Evidence {
     artifact: Option<String>,
     /// TEL-1 container telemetry JSON (already redacted), when observed.
     telemetry: Option<String>,
+    /// FB-1 granular progress snapshot JSON (already redacted), when declared.
+    progress: Option<String>,
 }
 
 /// Serialize TEL-1 events for persistence; empty observation stays absent.
@@ -808,7 +810,10 @@ async fn execute_run(
                 for idx in 0..stages.len() {
                     if state[idx] == SState::Pending && !when_matches(&stages[idx], &input_value) {
                         let step = db::pipelines::start_step(pool, run.id, idx).await?;
-                        db::pipelines::finish_step(pool, step.id, "skipped", None, None, None, None).await?;
+                        db::pipelines::finish_step(
+                            pool, step.id, "skipped", None, None, None, None, None,
+                        )
+                        .await?;
                         state[idx] = SState::CondSkipped;
                     }
                 }
@@ -865,18 +870,18 @@ async fn execute_run(
                                     "SELECT status, error FROM pipeline_steps WHERE id = ?"
                                 ).bind(step2.id).fetch_optional(&pool).await.unwrap_or(None);
                                 match row.as_ref().map(|(s, _)| s.as_str()) {
-                                    Some("succeeded") => break Evidence { code: None, output: "approved".to_string(), error: None, artifact: None, telemetry: None },
+                                    Some("succeeded") => break Evidence { code: None, output: "approved".to_string(), error: None, artifact: None, telemetry: None, progress: None },
                                     Some("failed") => {
                                         let err = row.and_then(|(_, e)| e).unwrap_or_else(|| "rejected".to_string());
-                                        break Evidence { code: None, output: String::new(), error: Some(err), artifact: None, telemetry: None };
+                                        break Evidence { code: None, output: String::new(), error: Some(err), artifact: None, telemetry: None, progress: None };
                                     }
                                     Some("waiting") => continue,
-                                    _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()), artifact: None, telemetry: None },
+                                    _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()), artifact: None, telemetry: None, progress: None },
                                 }
                             }
                         } else {
                             attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref()).await
-                                .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None, telemetry: None })
+                                .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None, telemetry: None, progress: None })
                         };
                         (idx, step2, evidence)
                     });
@@ -910,6 +915,7 @@ async fn execute_run(
                                 Some(&evidence.output),
                                 None,
                                 evidence.telemetry.as_deref(),
+                                evidence.progress.as_deref(),
                             )
                             .await?;
                             state[idx] = SState::Succeeded;
@@ -923,6 +929,7 @@ async fn execute_run(
                                 Some(&evidence.output),
                                 Some(reason),
                                 evidence.telemetry.as_deref(),
+                                evidence.progress.as_deref(),
                             )
                             .await?;
                             state[idx] = SState::Failed;
@@ -1053,6 +1060,7 @@ async fn attempt_stage(
             redactions.to_vec(),
             live_rx,
         ));
+        let mut builtin_progress: Option<String> = None;
         // Provision-engine seam: a stage declaring a builtin `action` (or,
         // for compatibility, whose command is exactly a builtin action
         // name) runs in the engine (sync transport on a blocking thread,
@@ -1064,6 +1072,20 @@ async fn attempt_stage(
             stage.command.as_deref().unwrap_or(""),
         ) {
             Ok(Some(action)) => {
+                // FB-1: structured progress snapshots flow to the DB through
+                // their own channel (same seam, independent of legacy text
+                // PROGRESS) so every real transition is visible while the
+                // step is still running.
+                let (progress_tx, progress_rx) = tokio::sync::mpsc::channel::<String>(256);
+                let progress_sink =
+                    crate::provision_engine::new_shared_progress_with_sink(progress_tx);
+                let progress_forwarder = tokio::spawn(forward_live_progress(
+                    pool.clone(),
+                    step.id,
+                    redactions.to_vec(),
+                    progress_rx,
+                ));
+                let progress_for_ctx = progress_sink.clone();
                 // Take (never clone) the sender for the builtin ctx: it
                 // dies with the ctx inside the blocking closure, so the
                 // forwarder channel closes as soon as the engine returns.
@@ -1081,7 +1103,7 @@ async fn attempt_stage(
                         let configured = ctx.config.writable_root.trim();
                         (!configured.is_empty()).then(|| std::path::PathBuf::from(configured))
                     });
-                match source_root {
+                let exec_run = match source_root {
                     Some(source_root) => {
                         // Per-run base: the bootstrap dir when configured, else the source
                         // root's parent, else the source root. prepare() lands the workspace
@@ -1246,6 +1268,7 @@ async fn attempt_stage(
                                                     ),
                                                 )),
                                                 telemetry: telemetry_for_ctx,
+                                                progress: progress_for_ctx,
                                                 before_rename: None,
                                             };
                                         // Fail closed: without the daemon's published-port
@@ -1335,7 +1358,10 @@ async fn attempt_stage(
                         ),
                         ..Default::default()
                     },
-                }
+                };
+                builtin_progress = finalize_builtin_progress(&progress_sink, &exec_run, redactions);
+                let _ = progress_forwarder.await;
+                exec_run
             }
             Ok(None) => {
                 command::execute_with_access_redacted(
@@ -1400,6 +1426,7 @@ async fn attempt_stage(
                 .telemetry_json
                 .as_deref()
                 .map(|json| redact_secrets(json, redactions)),
+            progress: builtin_progress.take(),
         };
         db::pipelines::add_step_attempt(
             pool,
@@ -1464,6 +1491,66 @@ async fn forward_live_output(
             warn!(step_id, error = %err, "live progress final nao gravado");
         }
     }
+}
+
+/// Persists each FB-1 structured progress snapshot while the step runs,
+/// redacted with the same secret list as the step output. Best-effort: a
+/// failed write logs and never fails the stage; `finish_step` still freezes
+/// the final snapshot.
+async fn forward_live_progress(
+    pool: SqlitePool,
+    step_id: i64,
+    redactions: Vec<String>,
+    mut rx: tokio::sync::mpsc::Receiver<String>,
+) {
+    while let Some(chunk) = rx.recv().await {
+        let json = redact_secrets(&chunk, &redactions);
+        if let Err(err) = db::pipelines::update_step_progress(&pool, step_id, &json).await {
+            warn!(step_id, error = %err, "progresso granular live nao gravado");
+        }
+    }
+}
+
+/// Freezes the attempt's progress snapshot for the final evidence. On any
+/// failed result (timeout, transport/act error, non-zero exit) the cause is
+/// recorded through `fail_step` when the act did not already name the failure;
+/// the collector is sealed so a detached timed-out task cannot mutate it.
+fn finalize_builtin_progress(
+    sink: &crate::provision_engine::SharedProgress,
+    result: &command::ExecRun,
+    redactions: &[String],
+) -> Option<String> {
+    let cause = if let Some(error) = result.error.as_deref() {
+        Some(error.to_string())
+    } else if result.timed_out {
+        Some(format!("timed out: {}", result.detail))
+    } else if result.code != Some(0) {
+        let detail = result
+            .detail
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_string())
+            .unwrap_or_default();
+        Some(match (&result.code, detail.is_empty()) {
+            (Some(code), false) => format!("step exited {code}: {detail}"),
+            (Some(code), true) => format!("step exited {code}"),
+            (None, false) => detail,
+            (None, true) => "step failed".to_string(),
+        })
+    } else {
+        None
+    };
+    let mut collector = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cause) = cause {
+        let cause = redact_secrets(&cause, redactions);
+        collector.fail_step(&cause);
+    }
+    let json = collector
+        .to_json()
+        .map(|json| redact_secrets(&json, redactions));
+    collector.seal();
+    json
 }
 
 /// The names `/nerv/run` recorded in the persisted input: `(declared, secret)`.
@@ -2455,6 +2542,10 @@ stages:
     struct FakeDockerState {
         creates: std::sync::atomic::AtomicUsize,
         log: PathBuf,
+        /// FB-1 seam tests: delay the FIRST `POST /containers/create` response
+        /// so live progress can be observed while the builtin step is blocked.
+        delay_first_create_ms: u64,
+        delay_used: std::sync::atomic::AtomicBool,
     }
 
     fn fake_inspect_json(service: &str, healthy: bool) -> Value {
@@ -2633,6 +2724,15 @@ stages:
                 return;
             }
         }
+        if method == "POST"
+            && path.contains("/containers/create")
+            && state.delay_first_create_ms > 0
+            && !state
+                .delay_used
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(state.delay_first_create_ms));
+        }
         let (status, body) = fake_docker_route(&state, &method, &path);
         {
             use std::io::Write as _;
@@ -2661,11 +2761,17 @@ stages:
     }
 
     fn start_fake_docker(dir: &Path) -> PathBuf {
+        start_fake_docker_with_delay(dir, 0)
+    }
+
+    fn start_fake_docker_with_delay(dir: &Path, delay_first_create_ms: u64) -> PathBuf {
         let socket = dir.join("docker.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind fake docker");
         let state = std::sync::Arc::new(FakeDockerState {
             creates: std::sync::atomic::AtomicUsize::new(0),
             log: dir.join("docker-requests.log"),
+            delay_first_create_ms,
+            delay_used: std::sync::atomic::AtomicBool::new(false),
         });
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -2903,5 +3009,361 @@ stages:
             Some(telemetry_text.as_str())
         );
         assert!(attempts[0].error.is_some(), "attempt recorded as failed");
+    }
+
+    // --- FB-1 Task 1: seam live progress + timeout snapshot ---
+
+    struct Fb1SeamFixture {
+        pool: SqlitePool,
+        run: db::pipelines::Run,
+        step: db::pipelines::Step,
+        stage: StageConfig,
+        ctx: crate::destinations::DeliveryContext,
+        env_overrides: std::collections::BTreeMap<String, String>,
+        redactions: Vec<String>,
+        source: String,
+        media_dir: String,
+    }
+
+    async fn fb1_seam_fixture(
+        tag: &str,
+        delay_first_create_ms: u64,
+        timeout_ms: u64,
+    ) -> Fb1SeamFixture {
+        let stamp = format!(
+            "fb1-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let parent = std::env::temp_dir().join(stamp);
+        std::fs::create_dir_all(&parent).unwrap();
+        let source = seam_fixture_source(&parent);
+        let socket = start_fake_docker_with_delay(&parent, delay_first_create_ms);
+        let pool = crate::db::init(parent.join("hub.db").to_str().expect("path"))
+            .await
+            .expect("db");
+        let cfg: crate::routes::EventsConfig = serde_json::from_value(json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "fb1",
+                "name": "FB1 seam",
+                "stages": [{
+                    "name": "provision",
+                    "command": "provision_stack",
+                    "action": "provision_stack",
+                    "timeout_ms": timeout_ms,
+                    "max_attempts": 1,
+                    "backoff_ms": 0
+                }]
+            }]
+        }))
+        .expect("config parses");
+        crate::provision::aplicar(&pool, &cfg, false, false)
+            .await
+            .expect("seed pipeline");
+        let pipeline = db::pipelines::list_pipelines(&pool)
+            .await
+            .expect("list")
+            .into_iter()
+            .next()
+            .expect("one pipeline");
+        let trigger_key = format!("manual:fb1-{tag}");
+        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", &trigger_key, None)
+            .await
+            .expect("create run");
+        db::pipelines::claim_next_run(&pool)
+            .await
+            .expect("claim")
+            .expect("claimable");
+        let step = db::pipelines::start_step(&pool, run.id, 0)
+            .await
+            .expect("start step");
+        let ctx = crate::destinations::DeliveryContext {
+            http: reqwest::Client::new(),
+            executor: crate::destinations::Executor::Local,
+            config: crate::destinations::ExecutorConfig {
+                socket: socket.to_string_lossy().into_owned(),
+                image: String::new(),
+                network: String::new(),
+                timeout_ms: 30_000,
+                env: Vec::new(),
+                peer_routes: String::new(),
+                scripts: String::new(),
+                bootstrap_dir: String::new(),
+                stack_dir: String::new(),
+                writable_root: String::new(),
+                run_timeout_max_ms: 120_000,
+                limits: std::sync::Arc::new(std::sync::RwLock::new(
+                    crate::destinations::ExecutorLimits::default(),
+                )),
+            },
+            stream: crate::stream::StreamHub::new(),
+            group: None,
+        };
+        let stage: StageConfig = serde_json::from_value(json!({
+            "name": "provision",
+            "command": "provision_stack",
+            "action": "provision_stack",
+            "timeout_ms": timeout_ms,
+            "max_attempts": 1,
+            "backoff_ms": 0
+        }))
+        .expect("stage parses");
+        let mut env_overrides = std::collections::BTreeMap::new();
+        env_overrides.insert("VPN".to_string(), "gluetun".to_string());
+        env_overrides.insert("PLAYER".to_string(), "0".to_string());
+        env_overrides.insert("VPN_HEALTH_TIMEOUT_SECS".to_string(), "5".to_string());
+        env_overrides.insert(
+            "HUB_EXECUTOR_BOOTSTRAP_DIR".to_string(),
+            source
+                .join("executor-bootstrap")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        std::fs::create_dir_all(parent.join("media")).unwrap();
+        let media_dir = parent.join("media").to_string_lossy().into_owned();
+        env_overrides.insert("MEDIA_DIR".to_string(), media_dir.clone());
+        Fb1SeamFixture {
+            pool,
+            run,
+            step,
+            stage,
+            ctx,
+            env_overrides,
+            redactions: vec!["10.99.0.2".to_string()],
+            source: source.to_string_lossy().into_owned(),
+            media_dir,
+        }
+    }
+
+    async fn run_fb1_attempt(fixture: Fb1SeamFixture) -> Evidence {
+        let Fb1SeamFixture {
+            pool,
+            run,
+            step,
+            stage,
+            ctx,
+            env_overrides,
+            redactions,
+            source,
+            media_dir,
+        } = fixture;
+        let fila = crate::fila::FilaAviso::nova();
+        let cache = crate::cache::SubscriberCache::new();
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("MEDIA_DIR".to_string(), media_dir);
+        attempt_stage(
+            &pool,
+            &ctx,
+            &fila,
+            &cache,
+            &run,
+            &step,
+            &stage,
+            0,
+            &env_overrides,
+            None,
+            None,
+            &inputs,
+            &redactions,
+            None,
+            Some(source.as_str()),
+        )
+        .await
+        .expect("attempt_stage evidence")
+    }
+
+    #[tokio::test]
+    async fn seam_streams_progress_live_before_finish_and_freezes_final_snapshot() {
+        let fixture = fb1_seam_fixture("live", 900, 30_000).await;
+        let pool = fixture.pool.clone();
+        let run_id = fixture.run.id;
+        let handle = tokio::spawn(run_fb1_attempt(fixture));
+
+        // DURANTE: step ainda running, cada transição real chega ao detalhe
+        // (espera a transição de `compose config`, travada pela primeira criação).
+        let mut observed: Option<Value> = None;
+        let mut live_snapshots: Vec<Value> = Vec::new();
+        for _ in 0..1000 {
+            let detail = db::pipelines::get_run_detail(&pool, run_id)
+                .await
+                .expect("detail")
+                .expect("run detail");
+            if let Some(progress) = detail.steps[0].progress.as_deref() {
+                assert_eq!(detail.steps[0].status, "running", "live antes do finish");
+                assert!(detail.steps[0].finished_at.is_none());
+                let value: Value = serde_json::from_str(progress).expect("progress json");
+                if live_snapshots.last() != Some(&value) {
+                    live_snapshots.push(value.clone());
+                }
+                if value["current"]["name"] == "compose config" {
+                    observed = Some(value);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let live = observed.expect("live progress must reach the detail while running");
+        assert_eq!(live["total"], 9);
+        assert_eq!(live["completed"], 2);
+        assert_eq!(live["percent"], 22);
+        assert_eq!(live["current"]["name"], "compose config");
+        assert_eq!(live["current"]["waiting"], false);
+        assert_eq!(live["last_completed"], "run env");
+        assert_eq!(live["done"], false);
+        assert!(live["failed"].is_null());
+
+        let evidence = handle.await.expect("join attempt");
+        // Falha real do fake no stack up (sibling 3 wait 500): snapshot final nomeia substep/causa.
+        let progress_text = evidence.progress.clone().expect("final progress evidence");
+        let final_progress: Value = serde_json::from_str(&progress_text).expect("final json");
+        assert_eq!(final_progress["total"], 9);
+        assert_eq!(final_progress["completed"], 5);
+        assert_eq!(final_progress["percent"], 55);
+        assert_eq!(final_progress["current"]["name"], "stack up");
+        assert_eq!(final_progress["last_completed"], "vpn healthy");
+        assert_eq!(final_progress["failed"]["substep"], "stack up");
+        assert!(!final_progress["failed"]["cause"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+        assert_eq!(final_progress["done"], false);
+
+        let step_id = db::pipelines::get_run_detail(&pool, run_id)
+            .await
+            .expect("detail")
+            .expect("run detail")
+            .steps[0]
+            .id;
+        db::pipelines::finish_step(
+            &pool,
+            step_id,
+            "failed",
+            evidence.code,
+            Some(&evidence.output),
+            evidence.error.as_deref(),
+            evidence.telemetry.as_deref(),
+            evidence.progress.as_deref(),
+        )
+        .await
+        .expect("finish step");
+        let detail = db::pipelines::get_run_detail(&pool, run_id)
+            .await
+            .expect("detail")
+            .expect("run detail");
+        let stored: Value = serde_json::from_str(
+            detail.steps[0]
+                .progress
+                .as_deref()
+                .expect("stored progress"),
+        )
+        .expect("stored json");
+        assert_eq!(stored, final_progress, "finish congela o snapshot final");
+        assert_eq!(detail.steps[0].status, "failed");
+    }
+
+    #[tokio::test]
+    async fn seam_timeout_drains_progress_with_current_phase_last_completed_and_cause() {
+        let fixture = fb1_seam_fixture("timeout", 3600, 3000).await;
+        let pool = fixture.pool.clone();
+        let run_id = fixture.run.id;
+        let step_id = fixture.step.id;
+        let evidence = run_fb1_attempt(fixture).await;
+        assert!(
+            evidence
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("timed out"),
+            "timeout error must surface: {:?}",
+            evidence.error
+        );
+        let progress_text = evidence
+            .progress
+            .clone()
+            .expect("timeout progress snapshot");
+        let progress: Value = serde_json::from_str(&progress_text).expect("timeout json");
+        assert_eq!(progress["total"], 9);
+        assert_eq!(progress["completed"], 2);
+        assert_eq!(progress["percent"], 22);
+        assert_eq!(progress["last_completed"], "run env");
+        assert_eq!(progress["current"]["name"], "compose config");
+        assert_eq!(progress["failed"]["substep"], "compose config");
+        let cause = progress["failed"]["cause"].as_str().expect("named cause");
+        assert!(cause.contains("timed out"), "cause must be named: {cause}");
+        assert_eq!(progress["done"], false);
+        // Redação do passo continua aplicada no snapshot final.
+        assert!(!progress_text.contains("10.99.0.2"));
+
+        db::pipelines::finish_step(
+            &pool,
+            step_id,
+            "failed",
+            evidence.code,
+            Some(&evidence.output),
+            evidence.error.as_deref(),
+            evidence.telemetry.as_deref(),
+            evidence.progress.as_deref(),
+        )
+        .await
+        .expect("finish timed out step");
+        let detail = db::pipelines::get_run_detail(&pool, run_id)
+            .await
+            .expect("detail")
+            .expect("run detail");
+        let stored: Value = serde_json::from_str(
+            detail.steps[0]
+                .progress
+                .as_deref()
+                .expect("stored progress"),
+        )
+        .expect("stored json");
+        assert_eq!(
+            stored, progress,
+            "snapshot de timeout congelado no finish_step"
+        );
+    }
+
+    #[test]
+    fn finalize_builtin_progress_redacts_cause_and_seals_collector() {
+        let sink = crate::provision_engine::new_shared_progress();
+        {
+            let mut collector = sink.lock().unwrap();
+            collector.declare_plan(vec![
+                "promote sync files".to_string(),
+                "hub healthy".to_string(),
+            ]);
+            collector.start_substep("promote sync files");
+            collector.complete_substep("promote sync files");
+            collector.enter_wait("hub healthy", Some(600));
+        }
+        let result = command::ExecRun {
+            error: Some("timed out token=secret-value".to_string()),
+            ..Default::default()
+        };
+        let json = finalize_builtin_progress(&sink, &result, &["secret-value".to_string()])
+            .expect("snapshot");
+        let value: Value = serde_json::from_str(&json).expect("json");
+        assert_eq!(value["last_completed"], "promote sync files");
+        assert_eq!(value["current"]["name"], "hub healthy");
+        assert_eq!(value["failed"]["substep"], "hub healthy");
+        let cause = value["failed"]["cause"].as_str().expect("cause");
+        assert!(!cause.contains("secret-value"), "cause leaked: {cause}");
+        assert!(cause.contains("***"), "cause redacted: {cause}");
+        // Collector selado: mutação tardia da thread destacada não altera o snapshot.
+        {
+            let mut collector = sink.lock().unwrap();
+            collector.complete_substep("hub healthy");
+            collector.fail_step("late error");
+        }
+        let after = sink.lock().unwrap().snapshot().expect("snapshot");
+        assert_eq!(after.completed, 1);
+        assert!(after
+            .failed
+            .as_ref()
+            .is_some_and(|f| f.cause.contains("timed out")));
     }
 }

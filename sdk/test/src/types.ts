@@ -144,6 +144,30 @@ export interface PipelineAttempt {
   created_at: string;
 }
 
+/** Progresso do substep ativo (FB-1): `timeout_secs` so quando a espera tem teto conhecido. */
+export interface PipelineProgressCurrent {
+  name: string;
+  waiting: boolean;
+  timeout_secs?: number;
+}
+
+/** Falha nomeada do substep ativo (FB-1), com causa ja redigida pelo hub. */
+export interface PipelineProgressFailure {
+  substep: string;
+  cause: string;
+}
+
+/** Estado estruturado de progresso do step (FB-1), derivado de eventos reais do act. */
+export interface PipelineStepProgress {
+  total: number;
+  completed: number;
+  percent: number | null;
+  current: PipelineProgressCurrent | null;
+  last_completed: string | null;
+  failed: PipelineProgressFailure | null;
+  done: boolean;
+}
+
 export interface PipelineStep {
   id: number;
   idx: number;
@@ -164,6 +188,8 @@ export interface PipelineStep {
   max_attempts: number;
   backoff_ms: number;
   telemetry?: PipelineTelemetryEvent[] | null;
+  /** FB-1: ausente/null em steps legados sem plano declarado. */
+  progress?: PipelineStepProgress | null;
   attempts: PipelineAttempt[];
 }
 

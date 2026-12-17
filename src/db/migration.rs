@@ -524,6 +524,9 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     // TEL-1: structured container telemetry JSON per step/attempt.
     add_column(pool, "pipeline_steps", "telemetry", "TEXT").await?;
     add_column(pool, "pipeline_step_attempts", "telemetry", "TEXT").await?;
+    // FB-1: generic granular progress snapshot JSON per step (nullable: legacy
+    // steps and non-builtin commands have none).
+    add_column(pool, "pipeline_steps", "progress", "TEXT").await?;
     add_column(pool, "mesh_group_state", "preferred_leader_id", "TEXT").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;

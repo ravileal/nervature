@@ -955,6 +955,174 @@ fn progress_percent(n: u64, total: u64) -> u64 {
     }
 }
 
+/// FB-1 structured progress (`step.progress` from `GET /pipeline-runs/{id}`).
+/// Preferred over the legacy textual `PROGRESS n/total` marker when present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StepCurrentProgress {
+    name: String,
+    waiting: bool,
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StepFailureProgress {
+    substep: String,
+    cause: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StepProgress {
+    total: u64,
+    completed: u64,
+    percent: Option<u64>,
+    current: Option<StepCurrentProgress>,
+    last_completed: Option<String>,
+    failed: Option<StepFailureProgress>,
+    done: bool,
+}
+
+impl StepProgress {
+    fn phase_label(&self) -> String {
+        if let Some(current) = &self.current {
+            if current.waiting {
+                match current.timeout_secs {
+                    Some(secs) => format!("{} (aguardando, teto {secs}s)", current.name),
+                    None => format!("{} (aguardando)", current.name),
+                }
+            } else {
+                current.name.clone()
+            }
+        } else if self.done {
+            match &self.last_completed {
+                Some(last) => format!("concluido ({last})"),
+                None => "concluido".to_string(),
+            }
+        } else if let Some(last) = &self.last_completed {
+            format!("ultimo: {last}")
+        } else {
+            "aguardando".to_string()
+        }
+    }
+
+    /// Fingerprint of what the line/spinner actually renders: a failure that
+    /// leaves the visible phase unchanged does not re-emit the same line (the
+    /// failure report carries `failed` separately).
+    fn signature(&self) -> String {
+        format!(
+            "{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
+            self.total,
+            self.completed,
+            self.percent,
+            self.current,
+            self.last_completed,
+            self.done,
+            self.current.as_ref().map(|c| c.waiting).unwrap_or(false)
+        )
+    }
+}
+
+fn parse_step_progress(step: &serde_json::Value) -> Option<StepProgress> {
+    let progress = step.get("progress")?;
+    if !progress.is_object() {
+        return None;
+    }
+    let total = progress.get("total")?.as_u64()?;
+    let completed = progress.get("completed")?.as_u64()?;
+    let percent = progress
+        .get("percent")
+        .and_then(|p| p.as_u64())
+        .or_else(|| (total > 0).then(|| progress_percent(completed, total)));
+    let current = match progress.get("current") {
+        Some(value) if value.is_object() => {
+            let name = value.get("name")?.as_str()?.to_string();
+            let waiting = value
+                .get("waiting")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let timeout_secs = value.get("timeout_secs").and_then(|v| v.as_u64());
+            Some(StepCurrentProgress {
+                name,
+                waiting,
+                timeout_secs,
+            })
+        }
+        _ => None,
+    };
+    let last_completed = progress
+        .get("last_completed")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let failed = match progress.get("failed") {
+        Some(value) if value.is_object() => Some(StepFailureProgress {
+            substep: value
+                .get("substep")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+                .to_string(),
+            cause: value
+                .get("cause")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        }),
+        _ => None,
+    };
+    let done = progress
+        .get("done")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Some(StepProgress {
+        total,
+        completed,
+        percent,
+        current,
+        last_completed,
+        failed,
+        done,
+    })
+}
+
+fn format_structured_progress_line(run_id: i64, step: &str, progress: &StepProgress) -> String {
+    let phase = progress.phase_label();
+    match progress.percent {
+        Some(percent) => format!(
+            "[run {run_id}] {step} {}/{} {percent}% · {phase}",
+            progress.completed, progress.total
+        ),
+        None => format!(
+            "[run {run_id}] {step} {}/{} · {phase}",
+            progress.completed, progress.total
+        ),
+    }
+}
+
+fn format_structured_progress_message(progress: &StepProgress, elapsed_secs: u64) -> String {
+    let phase = progress.phase_label();
+    match progress.percent {
+        Some(percent) => format!(
+            "{phase} · {percent}% ({}/{}) · {elapsed_secs}s",
+            progress.completed, progress.total
+        ),
+        None => format!(
+            "{phase} · {}/{} · {elapsed_secs}s",
+            progress.completed, progress.total
+        ),
+    }
+}
+
+fn format_structured_stop_summary(progress: &StepProgress) -> Option<String> {
+    let percent = progress.percent?;
+    let phase = progress
+        .current
+        .as_ref()
+        .map(|current| current.name.clone())
+        .or_else(|| progress.last_completed.clone())?;
+    Some(format!(
+        "{}/{} {percent}% · {phase}",
+        progress.completed, progress.total
+    ))
+}
+
 /// Fallback de progresso quando o stage nao emite marcadores `PROGRESS`.
 /// Retorna `(done, total, current_idx, current_name)`: `done` conta
 /// `succeeded|failed|skipped`, `current_idx` e `idx+1` do primeiro `running`,
@@ -1015,16 +1183,47 @@ struct PipelineProgress {
     label: String,
 }
 
-/// Per-step high-water mark of emitted markers: the follow renderers only
-/// act when a running step's section advances past what was already shown.
+enum ProgressEvent {
+    Marker(PipelineProgress),
+    Structured {
+        step: String,
+        progress: StepProgress,
+    },
+}
+
+struct StructuredSeen {
+    attempt: String,
+    completed: u64,
+    signature: String,
+}
+
+/// Identidade do attempt do step no payload do hub: um retry (ou reopen)
+/// muda `attempt_count`/`started_at` e o progresso pode recomeçar em 0%.
+fn step_attempt_key(step: &serde_json::Value) -> String {
+    format!(
+        "{}|{}",
+        step.get("attempt_count")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        step.get("started_at")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+    )
+}
+
+/// Per-step high-water mark of emitted progress: the follow renderers only
+/// act when a running step's structured snapshot changes or a legacy marker
+/// advances past what was already shown.
 struct ProgressTracker {
     seen: BTreeMap<String, u64>,
+    seen_structured: BTreeMap<String, StructuredSeen>,
 }
 
 impl ProgressTracker {
     fn new() -> Self {
         Self {
             seen: BTreeMap::new(),
+            seen_structured: BTreeMap::new(),
         }
     }
 
@@ -1041,24 +1240,72 @@ impl ProgressTracker {
             label,
         })
     }
+
+    fn observe_structured(&mut self, step: &str, attempt: &str, progress: &StepProgress) -> bool {
+        let signature = progress.signature();
+        if let Some(seen) = self.seen_structured.get(step) {
+            if seen.attempt == attempt {
+                // Out-of-order/stale polls never regress completed or re-emit.
+                if progress.completed < seen.completed || seen.signature == signature {
+                    return false;
+                }
+            }
+        }
+        self.seen_structured.insert(
+            step.to_string(),
+            StructuredSeen {
+                attempt: attempt.to_string(),
+                completed: progress.completed,
+                signature,
+            },
+        );
+        true
+    }
 }
 
-/// Único ponto de decisão entre marcador e fallback: observa todos os stages
-/// `running` e devolve (avanços do poll, existe_marcador_valido). Quando
-/// `has_marker` é true, a fonte é o marcador e o fallback por status não entra.
+/// Único ponto de decisão entre progresso estruturado, marcador legado e
+/// fallback por status: observa os stages e devolve (eventos do poll,
+/// existe_marcador, existe_progresso_estruturado). Com qualquer fonte
+/// primária presente, o fallback por status não entra.
 fn observe_progress(
     tracker: &mut ProgressTracker,
     steps: &[serde_json::Value],
-) -> (Vec<PipelineProgress>, bool) {
+) -> (Vec<ProgressEvent>, bool, bool) {
     let mut events = Vec::new();
     let mut has_marker = false;
+    let mut has_structured = false;
     for step in steps {
-        if step.get("status").and_then(|s| s.as_str()) != Some("running") {
-            continue;
-        }
         let Some(name) = step.get("name").and_then(|n| n.as_str()) else {
             continue;
         };
+        let status = step.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        if matches!(status, "succeeded" | "failed") {
+            if let Some(progress) = parse_step_progress(step) {
+                has_structured = true;
+                let attempt = step_attempt_key(step);
+                if tracker.observe_structured(name, &attempt, &progress) {
+                    events.push(ProgressEvent::Structured {
+                        step: name.to_string(),
+                        progress,
+                    });
+                }
+            }
+            continue;
+        }
+        if status != "running" {
+            continue;
+        }
+        if let Some(progress) = parse_step_progress(step) {
+            has_structured = true;
+            let attempt = step_attempt_key(step);
+            if tracker.observe_structured(name, &attempt, &progress) {
+                events.push(ProgressEvent::Structured {
+                    step: name.to_string(),
+                    progress,
+                });
+            }
+            continue;
+        }
         let Some(output) = step.get("output").and_then(|o| o.as_str()) else {
             continue;
         };
@@ -1066,10 +1313,10 @@ fn observe_progress(
             has_marker = true;
         }
         if let Some(progress) = tracker.observe(name, output) {
-            events.push(progress);
+            events.push(ProgressEvent::Marker(progress));
         }
     }
-    (events, has_marker)
+    (events, has_marker, has_structured)
 }
 
 /// Polls `GET /pipeline-runs/{run_id}` until the run reaches a terminal status.
@@ -1131,8 +1378,9 @@ async fn follow_run(
         let steps = steps.unwrap_or(&empty_steps);
         // Decisão única: o retorno do observer diz se há marcador válido e
         // quais avanços emitir; o fallback só roda quando não há marcador.
-        let (progress_events, has_marker) = observe_progress(&mut progress_tracker, steps);
-        if !compact && !use_spinner && !has_marker {
+        let (progress_events, has_marker, has_structured) =
+            observe_progress(&mut progress_tracker, steps);
+        if !compact && !use_spinner && !has_marker && !has_structured {
             let (done, total, current_idx, current_name) = stage_progress(steps);
             if total > 0 && !current_name.is_empty() {
                 let elapsed = stage_started
@@ -1189,9 +1437,17 @@ async fn follow_run(
                             .map(|t| t.elapsed().as_secs())
                             .unwrap_or(0);
                         if use_spinner && bar_step == name {
+                            let final_progress = parse_step_progress(step);
                             if let Some(active) = bar.take() {
                                 if step_status == "succeeded" {
-                                    active.stop(format!("{name} concluido em {elapsed}s"));
+                                    let mut text = format!("{name} concluido em {elapsed}s");
+                                    if let Some(summary) = final_progress
+                                        .as_ref()
+                                        .and_then(format_structured_stop_summary)
+                                    {
+                                        text.push_str(&format!(" · {summary}"));
+                                    }
+                                    active.stop(redact_stage_text(&text, token, redactions));
                                 } else {
                                     active.error(format!("{name} falhou apos {elapsed}s"));
                                 }
@@ -1243,39 +1499,80 @@ async fn follow_run(
                 eprintln!("[run {run_id}] … (+{omitted} linhas neste poll)");
             }
             let mut progress_message_set = false;
-            for progress in progress_events {
-                let label = redact_text(&progress.label);
-                let elapsed = stage_started
-                    .get(&progress.step)
-                    .map(|t| t.elapsed().as_secs())
-                    .unwrap_or(0);
-                if use_spinner {
-                    if bar_step == progress.step {
-                        if let Some(active) = &bar {
-                            if active.length() != Some(progress.total) {
-                                active.set_length(progress.total);
+            for event in progress_events {
+                match event {
+                    ProgressEvent::Marker(progress) => {
+                        let label = redact_text(&progress.label);
+                        let elapsed = stage_started
+                            .get(&progress.step)
+                            .map(|t| t.elapsed().as_secs())
+                            .unwrap_or(0);
+                        if use_spinner {
+                            if bar_step == progress.step {
+                                if let Some(active) = &bar {
+                                    if active.length() != Some(progress.total) {
+                                        active.set_length(progress.total);
+                                    }
+                                    active.set_position(progress.n.min(progress.total));
+                                    active.set_message(format_progress_message(
+                                        &label,
+                                        progress.n,
+                                        progress.total,
+                                        elapsed,
+                                    ));
+                                    progress_message_set = true;
+                                }
                             }
-                            active.set_position(progress.n.min(progress.total));
-                            active.set_message(format_progress_message(
-                                &label,
+                        } else {
+                            eprintln!(
+                                "[run {run_id}] PROGRESS {}/{} {}% {}",
                                 progress.n,
                                 progress.total,
-                                elapsed,
-                            ));
-                            progress_message_set = true;
+                                progress_percent(progress.n, progress.total),
+                                label
+                            );
                         }
                     }
-                } else {
-                    eprintln!(
-                        "[run {run_id}] PROGRESS {}/{} {}% {}",
-                        progress.n,
-                        progress.total,
-                        progress_percent(progress.n, progress.total),
-                        label
-                    );
+                    ProgressEvent::Structured { step, progress } => {
+                        let elapsed = stage_started
+                            .get(&step)
+                            .map(|t| t.elapsed().as_secs())
+                            .unwrap_or(0);
+                        if use_spinner {
+                            if bar_step == step {
+                                if let Some(active) = &bar {
+                                    if progress.total > 0 && active.length() != Some(progress.total)
+                                    {
+                                        active.set_length(progress.total);
+                                    }
+                                    let position = if progress.total > 0 {
+                                        progress.completed.min(progress.total)
+                                    } else {
+                                        0
+                                    };
+                                    active.set_position(position);
+                                    active.set_message(redact_stage_text(
+                                        &format_structured_progress_message(&progress, elapsed),
+                                        token,
+                                        redactions,
+                                    ));
+                                    progress_message_set = true;
+                                }
+                            }
+                        } else {
+                            eprintln!(
+                                "{}",
+                                redact_stage_text(
+                                    &format_structured_progress_line(run_id, &step, &progress),
+                                    token,
+                                    redactions,
+                                )
+                            );
+                        }
+                    }
                 }
             }
-            if use_spinner && !progress_message_set && !has_marker {
+            if use_spinner && !progress_message_set && !has_marker && !has_structured {
                 if let Some(active) = &bar {
                     let (done, total, current_idx, current_name) = stage_progress(steps);
                     if total > 0 {
@@ -1399,6 +1696,21 @@ fn follow_failure_message(
                 step_error
             }
         ));
+        if let Some(progress) = parse_step_progress(step) {
+            if let Some(failed) = &progress.failed {
+                let cause = if failed.cause.trim().is_empty() {
+                    "sem detalhe"
+                } else {
+                    failed.cause.as_str()
+                };
+                let last = progress.last_completed.as_deref().unwrap_or("nenhum");
+                message.push_str(&format!(
+                    "\n progresso: substep {:?} falhou (ultimo concluido: {last:?})",
+                    failed.substep
+                ));
+                message.push_str(&format!("\n causa: {cause}"));
+            }
+        }
         let output = step.get("output").and_then(|o| o.as_str()).unwrap_or("");
         if !output.trim().is_empty() {
             let lines: Vec<&str> = output.lines().collect();

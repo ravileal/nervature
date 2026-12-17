@@ -15,6 +15,8 @@ export async function startFakeHub(options = {}) {
     nextEventId: 0,
     deliveryMode: options.deliveryMode || 'delivered', // delivered | permanent | hang
     runMode: options.runMode || 'succeeded', // succeeded | hang
+    runProgress: options.runProgress === true,
+    runProgressSnapshots: [],
     runPolls: 0,
     schemaSupported: options.schemaSupported ?? 1,
     healthBody: options.healthBody ?? { ok: true, version: '0.0.0-fake' },
@@ -107,6 +109,33 @@ export async function startFakeHub(options = {}) {
       const seq = state.runMode === 'hang' ? ['running'] : ['queued', 'running', 'succeeded'];
       const status = seq[Math.min(state.runPolls - 1, seq.length - 1)];
       const stepStatus = status === 'succeeded' ? 'succeeded' : 'running';
+      const step = {
+        id: 1, idx: 0, name: 'stage-a', command: 'true', status: stepStatus,
+        attempt_count: 1, exit_code: status === 'succeeded' ? 0 : null, output: null,
+        error: null, created_at: '2026-01-01T00:00:00Z', started_at: '2026-01-01T00:00:00Z',
+        finished_at: null, timeout_ms: 1000, docker: false, env: [], outputs: [],
+        max_attempts: 1, backoff_ms: 0, attempts: [],
+      };
+      if (state.runProgress) {
+        const progress = status === 'succeeded'
+          ? {
+            total: 8, completed: 8, percent: 100, current: null,
+            last_completed: 'nginx healthy', failed: null, done: true,
+          }
+          : state.runPolls >= 2
+            ? {
+              total: 8, completed: 4, percent: 50,
+              current: { name: 'vpn healthy', waiting: true, timeout_secs: 600 },
+              last_completed: 'vpn up', failed: null, done: false,
+            }
+            : {
+              total: 8, completed: 0, percent: 0,
+              current: { name: 'pre-up artifacts', waiting: false },
+              last_completed: null, failed: null, done: false,
+            };
+        step.progress = progress;
+        state.runProgressSnapshots.push(progress);
+      }
       return send(200, {
         run: {
           id: Number(runMatch[1]), pipeline_slug: 'fake-pipe', trigger: 'manual',
@@ -114,13 +143,7 @@ export async function startFakeHub(options = {}) {
           created_at: '2026-01-01T00:00:00Z', started_at: '2026-01-01T00:00:00Z',
           finished_at: status === 'succeeded' ? '2026-01-01T00:01:00Z' : null,
         },
-        steps: [{
-          id: 1, idx: 0, name: 'stage-a', command: 'true', status: stepStatus,
-          attempt_count: 1, exit_code: status === 'succeeded' ? 0 : null, output: null,
-          error: null, created_at: '2026-01-01T00:00:00Z', started_at: '2026-01-01T00:00:00Z',
-          finished_at: null, timeout_ms: 1000, docker: false, env: [], outputs: [],
-          max_attempts: 1, backoff_ms: 0, attempts: [],
-        }],
+        steps: [step],
       });
     }
 

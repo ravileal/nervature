@@ -64,6 +64,10 @@ impl FakeHub {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let request = read_request(&mut stream);
+                if request.method == "GET" && base_path(&request.path) == "/health" {
+                    write_response(&mut stream, 200, r#"{"ok":true}"#);
+                    continue;
+                }
                 let (status, body) = responder(&request);
                 recorded.lock().expect("lock requests").push(request);
                 write_response(&mut stream, status, &body);
