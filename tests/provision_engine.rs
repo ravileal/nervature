@@ -6865,6 +6865,215 @@ fn production_sync_bails_before_up_on_a_symlink_bind() {
     );
 }
 
+#[test]
+fn production_sync_bind2_keeps_a_regular_hub_underlay_untouched() {
+    // BIND-2: destination `hub-data/events.json` is a regular underlay
+    // (the live hub's normal state) — the guarantee verifies it without
+    // rewriting, and the transport sees those exact bytes at create.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    write_fixture_file(&root.path().join("hub-data/events.json"), "RUN-EVENTS\n");
+    write_fixture_file(&stack.path().join("hub-data/events.json"), "LIVE-EVENTS\n");
+    ctx.transport = Arc::new(DaemonSimTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("events.json"),
+            PathBuf::from("hub-data/events.json"),
+        ],
+        delete_on_call: Vec::new(),
+        delete_first_call: Vec::new(),
+        first_call_seen: Arc::new(Mutex::new(false)),
+    });
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let underlay = stack.path().join("hub-data/events.json");
+    assert!(
+        outcome.output.contains(&format!(
+            "destination bind {}: verified-regular",
+            underlay.display()
+        )),
+        "underlay guarantee telemetry missing: {}",
+        outcome.output
+    );
+    let calls = calls.lock().unwrap();
+    let (kind, bytes) = &calls[0].binds[&PathBuf::from("hub-data/events.json")];
+    assert_eq!(kind, "file");
+    assert_eq!(bytes.as_deref(), Some(b"LIVE-EVENTS\n".as_slice()));
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("hub-data/events.json")).unwrap(),
+        "LIVE-EVENTS\n"
+    );
+}
+
+#[test]
+fn production_sync_bind2_removes_an_empty_underlay_directory_and_recreates_it() {
+    // BIND-2: an empty daemon-created directory at the nested hub
+    // underlay is removed and recreated byte-equal from the valid
+    // run-root source before the transport up.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    write_fixture_file(&root.path().join("hub-data/events.json"), "RUN-EVENTS\n");
+    std::fs::create_dir_all(stack.path().join("hub-data/events.json")).unwrap();
+    ctx.transport = Arc::new(DaemonSimTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("events.json"),
+            PathBuf::from("hub-data/events.json"),
+        ],
+        delete_on_call: Vec::new(),
+        delete_first_call: Vec::new(),
+        first_call_seen: Arc::new(Mutex::new(false)),
+    });
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    let underlay = stack.path().join("hub-data/events.json");
+    assert!(
+        outcome.output.contains(&format!(
+            "destination bind {}: removed-empty-dir+recreated-byte-equal-from-run-root",
+            underlay.display()
+        )),
+        "underlay recreated telemetry missing: {}",
+        outcome.output
+    );
+    let calls = calls.lock().unwrap();
+    let (kind, bytes) = &calls[0].binds[&PathBuf::from("hub-data/events.json")];
+    assert_eq!(kind, "file");
+    assert_eq!(bytes.as_deref(), Some(b"RUN-EVENTS\n".as_slice()));
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("hub-data/events.json")).unwrap(),
+        "RUN-EVENTS\n"
+    );
+}
+
+#[test]
+fn production_sync_bind2_recreates_absent_hub_underlays_from_valid_sources() {
+    // BIND-2: absent `hub-data/events.json` and `hub-data/proxy.json`
+    // are recreated byte-equal when the run root carries valid regular
+    // sources; the transport create sees regular files.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    write_fixture_file(&root.path().join("hub-data/events.json"), "RUN-EVENTS\n");
+    write_fixture_file(&root.path().join("hub-data/proxy.json"), "{\"proxy\":true}\n");
+    ctx.transport = Arc::new(DaemonSimTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("events.json"),
+            PathBuf::from("hub-data/events.json"),
+            PathBuf::from("hub-data/proxy.json"),
+        ],
+        delete_on_call: Vec::new(),
+        delete_first_call: Vec::new(),
+        first_call_seen: Arc::new(Mutex::new(false)),
+    });
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    for (rel, content) in [
+        ("hub-data/events.json", "RUN-EVENTS\n"),
+        ("hub-data/proxy.json", "{\"proxy\":true}\n"),
+    ] {
+        let underlay = stack.path().join(rel);
+        assert!(
+            outcome.output.contains(&format!(
+                "destination bind {}: recreated-byte-equal-from-run-root",
+                underlay.display()
+            )),
+            "absent underlay telemetry missing for {rel}: {}",
+            outcome.output
+        );
+        let calls = calls.lock().unwrap();
+        let (kind, bytes) = &calls[0].binds[&PathBuf::from(rel)];
+        assert_eq!(kind, "file", "{rel} must be regular at create");
+        assert_eq!(bytes.as_deref(), Some(content.as_bytes()));
+        assert_eq!(std::fs::read_to_string(stack.path().join(rel)).unwrap(), content);
+    }
+}
+
+#[test]
+fn production_sync_bind2_bails_before_up_on_a_nonempty_underlay_directory() {
+    // BIND-2 negative: a non-empty directory at the nested underlay is
+    // a named bail with zero transport up calls; its content stays.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    write_fixture_file(&root.path().join("hub-data/events.json"), "RUN-EVENTS\n");
+    write_fixture_file(
+        &stack.path().join("hub-data/events.json/keep-me.txt"),
+        "DO-NOT-DELETE\n",
+    );
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    let underlay = stack.path().join("hub-data/events.json");
+    assert!(
+        err.contains(&underlay.display().to_string()) && err.contains("non-empty directory"),
+        "named underlay bail missing: {err}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        0,
+        "no up transport call may happen with a non-empty underlay directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("hub-data/events.json/keep-me.txt")).unwrap(),
+        "DO-NOT-DELETE\n"
+    );
+}
+
+#[test]
+fn production_sync_bind2_bails_before_up_on_a_symlink_underlay() {
+    // BIND-2 negative: another existing type (symlink) at the underlay
+    // is a named bail with zero transport calls and no write through it.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    write_fixture_file(&root.path().join("hub-data/events.json"), "RUN-EVENTS\n");
+    write_fixture_file(&stack.path().join("keep.txt"), "KEEP\n");
+    std::fs::create_dir_all(stack.path().join("hub-data")).unwrap();
+    std::os::unix::fs::symlink(stack.path().join("keep.txt"), stack.path().join("hub-data/events.json")).unwrap();
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("hub-data/events.json") && err.contains("not a regular file"),
+        "named underlay bail missing: {err}"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 0, "no up on a symlink underlay");
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+}
+
+#[test]
+fn production_sync_bind2_does_not_fabricate_an_absent_underlay_without_source() {
+    // BIND-2: absent destination underlay with no valid run-root source
+    // stays absent (no placeholder invented) and the sync succeeds.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    // Watch list from daemon_sim_ctx does not include underlays here.
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(!stack.path().join("hub-data/events.json").exists());
+    assert!(!stack.path().join("hub-data/proxy.json").exists());
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
 /// Resolve the host bind path for a watched rel the way compose would:
 /// `events.json` goes through `${HUB_EVENTS:-./events.json}` read from
 /// the destination `.env`; every other rel is stack-relative.
