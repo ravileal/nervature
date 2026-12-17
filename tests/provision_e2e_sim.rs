@@ -436,6 +436,7 @@ fn sim_ctx(
         sibling_runner: None,
         service_health: Some(Arc::new(SimServiceHealthProbe { healthy: true })),
         telemetry: nervature::provision_engine::new_shared_telemetry(),
+        progress: nervature::provision_engine::new_shared_progress(),
         before_rename: None,
     }
 }

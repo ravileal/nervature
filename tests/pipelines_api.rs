@@ -421,6 +421,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         Some(r#"{"ok":true}"#),
         None,
         None,
+        None,
     )
     .await
     .expect("finish capture");
@@ -428,9 +429,18 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
     let deploy = db::pipelines::start_step(&pool, run.id, 1)
         .await
         .expect("start deploy");
-    db::pipelines::add_step_attempt(&pool, deploy.id, 1, Some(1), Some("deployed"), None, 30, None)
-        .await
-        .expect("attempt 1");
+    db::pipelines::add_step_attempt(
+        &pool,
+        deploy.id,
+        1,
+        Some(1),
+        Some("deployed"),
+        None,
+        30,
+        None,
+    )
+    .await
+    .expect("attempt 1");
     db::pipelines::finish_step(
         &pool,
         deploy.id,
@@ -438,6 +448,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         Some(1),
         Some("plain output"),
         Some("boom"),
+        None,
         None,
     )
     .await
@@ -597,6 +608,7 @@ async fn run_detail_exposes_telemetry_as_parsed_json_and_legacy_null() {
         Some("plain output"),
         None,
         Some(&telemetry_text),
+        None,
     )
     .await
     .expect("finish provision");
@@ -608,9 +620,18 @@ async fn run_detail_exposes_telemetry_as_parsed_json_and_legacy_null() {
     db::pipelines::add_step_attempt(&pool, verify.id, 1, Some(0), Some("ok"), None, 5, None)
         .await
         .expect("legacy attempt");
-    db::pipelines::finish_step(&pool, verify.id, "succeeded", Some(0), Some("ok"), None, None)
-        .await
-        .expect("finish verify");
+    db::pipelines::finish_step(
+        &pool,
+        verify.id,
+        "succeeded",
+        Some(0),
+        Some("ok"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("finish verify");
 
     let router = app(pool.clone());
     let (status, body) = get(&router, &format!("/pipeline-runs/{}", run.id)).await;
@@ -627,4 +648,114 @@ async fn run_detail_exposes_telemetry_as_parsed_json_and_legacy_null() {
     assert!(steps[1].get("telemetry").is_some());
     assert_eq!(steps[1]["telemetry"], Value::Null);
     assert_eq!(steps[1]["attempts"][0]["telemetry"], Value::Null);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /pipeline-runs/{id} — FB-1 structured progress field.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn run_detail_exposes_progress_while_running_and_after_finish_with_legacy_null() {
+    let pool = pool_test("detail-progress").await;
+    seed_pipeline(
+        &pool,
+        "anime-tracker",
+        json!([
+            {"name": "provision", "command": "provision_stack"},
+            {"name": "verify", "command": "/bin/true"}
+        ]),
+    )
+    .await;
+    let pipeline = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .next()
+        .expect("one pipeline");
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:fb1-detail", None)
+        .await
+        .expect("create run");
+    db::pipelines::claim_next_run(&pool)
+        .await
+        .expect("claim")
+        .expect("claimable run");
+    let provision = db::pipelines::start_step(&pool, run.id, 0)
+        .await
+        .expect("start provision");
+
+    let live = json!({
+        "total": 9,
+        "completed": 4,
+        "percent": 44,
+        "current": {"name": "vpn healthy", "waiting": true, "timeout_secs": 600},
+        "last_completed": "vpn up",
+        "failed": null,
+        "done": false
+    });
+    db::pipelines::update_step_progress(&pool, provision.id, &live.to_string())
+        .await
+        .expect("live progress");
+
+    let router = app(pool.clone());
+    let (status, body) = get(&router, &format!("/pipeline-runs/{}", run.id)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let steps = body["steps"].as_array().expect("steps array");
+    // DURANTE: objeto JSON estruturado exposto enquanto o step roda.
+    assert_eq!(steps[0]["status"], json!("running"));
+    assert_eq!(steps[0]["progress"], live);
+    assert!(steps[0]["progress"].is_object(), "progress e objeto JSON");
+    // Negativo: output textual continua null (nao virou progresso).
+    assert_eq!(steps[0]["output"], Value::Null);
+    assert_eq!(steps[0]["name"], json!("provision"));
+
+    let final_progress = json!({
+        "total": 9,
+        "completed": 9,
+        "percent": 100,
+        "current": null,
+        "last_completed": "nginx healthy",
+        "failed": null,
+        "done": true
+    });
+    db::pipelines::finish_step(
+        &pool,
+        provision.id,
+        "succeeded",
+        Some(0),
+        Some("plain output"),
+        None,
+        None,
+        Some(&final_progress.to_string()),
+    )
+    .await
+    .expect("finish provision");
+
+    // Step legado: sem progresso declarado.
+    let verify = db::pipelines::start_step(&pool, run.id, 1)
+        .await
+        .expect("start verify");
+    db::pipelines::finish_step(
+        &pool,
+        verify.id,
+        "succeeded",
+        Some(0),
+        Some("ok"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("finish verify");
+
+    let (status, body) = get(&router, &format!("/pipeline-runs/{}", run.id)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let steps = body["steps"].as_array().expect("steps array");
+    // DEPOIS: snapshot final congelado exposto; demais campos intactos.
+    assert_eq!(steps[0]["status"], json!("succeeded"));
+    assert_eq!(steps[0]["progress"], final_progress);
+    assert_eq!(steps[0]["output"], json!("plain output"));
+    // Negativo: legado expõe a chave com null explícito, não ausente.
+    assert!(steps[1].get("progress").is_some());
+    assert_eq!(steps[1]["progress"], Value::Null);
+    assert_eq!(steps[1]["output"], json!("ok"));
 }

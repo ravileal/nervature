@@ -336,6 +336,7 @@ async fn transitions_stamp_timestamps_and_clear_the_error() {
         Some("stdout"),
         Some("boom"),
         None,
+        None,
     )
     .await
     .expect("finish step");
@@ -382,9 +383,18 @@ async fn transitions_stamp_timestamps_and_clear_the_error() {
     db::pipelines::add_step_attempt(&pool, ok_step.id, 1, Some(0), Some("ok"), None, 3, None)
         .await
         .expect("attempt");
-    db::pipelines::finish_step(&pool, ok_step.id, "succeeded", Some(0), Some("ok"), None, None)
-        .await
-        .expect("finish step");
+    db::pipelines::finish_step(
+        &pool,
+        ok_step.id,
+        "succeeded",
+        Some(0),
+        Some("ok"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("finish step");
     db::pipelines::finish_run(&pool, ok.id, "succeeded", None)
         .await
         .expect("finish run");
@@ -560,9 +570,18 @@ async fn recover_running_interrupts_only_running_runs_and_steps() {
     let claimed_b = db::pipelines::claim_next_run(&pool).await.expect("claim b").expect("b");
     assert_eq!(claimed_b.id, b.id);
     let step_b = db::pipelines::start_step(&pool, b.id, 0).await.expect("step b");
-    db::pipelines::finish_step(&pool, step_b.id, "succeeded", Some(0), Some("done"), None, None)
-        .await
-        .expect("step b finished");
+    db::pipelines::finish_step(
+        &pool,
+        step_b.id,
+        "succeeded",
+        Some(0),
+        Some("done"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("step b finished");
 
     assert_eq!(
         db::pipelines::recover_running(&pool).await,
@@ -721,8 +740,13 @@ async fn update_step_live_output_only_while_running() {
     let run = db::pipelines::create_run(&pool, anime, "manual", "manual:live", None)
         .await
         .expect("create");
-    db::pipelines::claim_next_run(&pool).await.expect("claim").expect("run");
-    let step = db::pipelines::start_step(&pool, run.id, 0).await.expect("start step");
+    db::pipelines::claim_next_run(&pool)
+        .await
+        .expect("claim")
+        .expect("run");
+    let step = db::pipelines::start_step(&pool, run.id, 0)
+        .await
+        .expect("start step");
 
     let detail = db::pipelines::get_run_detail(&pool, run.id)
         .await
@@ -744,9 +768,18 @@ async fn update_step_live_output_only_while_running() {
     assert_eq!(detail.steps[0].output.as_deref(), Some("PROGRESS 1/17 primeira\n"));
     assert_eq!(detail.steps[0].status, "running", "DURANTE: live nao finaliza o step");
 
-    db::pipelines::finish_step(&pool, step.id, "succeeded", Some(0), Some("saida final"), None, None)
-        .await
-        .expect("finish");
+    db::pipelines::finish_step(
+        &pool,
+        step.id,
+        "succeeded",
+        Some(0),
+        Some("saida final"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("finish");
     db::pipelines::update_step_live_output(&pool, step.id, "PROGRESS 99/99 tardio\n")
         .await
         .expect("live pos-finish nao pode erro");
@@ -808,6 +841,7 @@ async fn step_telemetry_roundtrips_attempt_and_step_with_legacy_null() {
         Some("ok"),
         None,
         Some(telemetry),
+        None,
     )
     .await
     .expect("finish");
@@ -826,4 +860,152 @@ async fn step_telemetry_roundtrips_attempt_and_step_with_legacy_null() {
     // DEPOIS (negative): attempt sem telemetria le null; output intacto.
     assert_eq!(finished.attempts_rows[1].telemetry, None);
     assert_eq!(finished.output.as_deref(), Some("ok"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// FB-1 granular progress persistence
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn update_step_progress_only_while_running_and_finish_freezes_snapshot() {
+    let pool = pool_test("progress").await;
+    seeded(&pool).await;
+    let anime = id(&pool, "anime-tracker").await;
+    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:progress", None)
+        .await
+        .expect("create");
+    db::pipelines::claim_next_run(&pool)
+        .await
+        .expect("claim")
+        .expect("run");
+    let step = db::pipelines::start_step(&pool, run.id, 0)
+        .await
+        .expect("start step");
+
+    // ANTES: step running sem progresso (legado nulo).
+    let detail = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run detail");
+    assert_eq!(detail.steps[0].status, "running");
+    assert_eq!(detail.steps[0].progress, None, "ANTES: sem progresso");
+
+    // DURANTE: update live grava sem finalizar; percentual/estado consultáveis.
+    let live = r#"{"total":9,"completed":2,"percent":22,"current":{"name":"compose config","waiting":false},"last_completed":"run env","failed":null,"done":false}"#;
+    db::pipelines::update_step_progress(&pool, step.id, live)
+        .await
+        .expect("live progress");
+    let detail = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run detail");
+    assert_eq!(detail.steps[0].progress.as_deref(), Some(live));
+    assert_eq!(
+        detail.steps[0].status, "running",
+        "DURANTE: live nao finaliza"
+    );
+    assert_eq!(
+        detail.steps[0].output, None,
+        "live progress nao toca output textual"
+    );
+
+    // DEPOIS: finish_step congela o snapshot final (inclusive falha/timeout).
+    let final_snapshot = r#"{"total":9,"completed":4,"percent":44,"current":{"name":"vpn healthy","waiting":true,"timeout_secs":600},"last_completed":"vpn up","failed":{"substep":"vpn healthy","cause":"timed out after 600s"},"done":false}"#;
+    db::pipelines::finish_step(
+        &pool,
+        step.id,
+        "failed",
+        None,
+        Some("timeout output"),
+        Some("timed out"),
+        None,
+        Some(final_snapshot),
+    )
+    .await
+    .expect("finish");
+    // Snapshot tardio depois do término é ignorado pelo regime status='running'.
+    db::pipelines::update_step_progress(&pool, step.id, r#"{"total":9,"completed":9,"percent":100,"current":null,"last_completed":"nginx healthy","failed":null,"done":true}"#)
+        .await
+        .expect("late update must not error");
+    let detail = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run detail");
+    assert_eq!(
+        detail.steps[0].progress.as_deref(),
+        Some(final_snapshot),
+        "DEPOIS: finish congela e live tardio nao sobrescreve"
+    );
+    assert_eq!(detail.steps[0].status, "failed");
+    assert_eq!(detail.steps[0].output.as_deref(), Some("timeout output"));
+
+    // Step legado sem progresso continua gravável e lê None.
+    let legacy = db::pipelines::start_step(&pool, run.id, 1)
+        .await
+        .expect("legacy step");
+    db::pipelines::finish_step(
+        &pool,
+        legacy.id,
+        "succeeded",
+        Some(0),
+        Some("ok"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("finish legacy");
+    let detail = db::pipelines::get_run_detail(&pool, run.id)
+        .await
+        .expect("detail")
+        .expect("run detail");
+    assert_eq!(
+        detail.steps[1].progress, None,
+        "legado sem progresso le None"
+    );
+    assert_eq!(detail.steps[1].output.as_deref(), Some("ok"));
+}
+
+#[tokio::test]
+async fn migration_adds_nullable_progress_text_to_legacy_pipeline_steps() {
+    let path = std::env::temp_dir().join(format!(
+        "hub-pipelines-db-migrate-progress-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePool::connect_with(options)
+            .await
+            .expect("legacy db connect");
+        sqlx::query(
+            "CREATE TABLE pipeline_steps (\
+             id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL, idx INTEGER NOT NULL, \
+             name TEXT NOT NULL, command TEXT NOT NULL, status TEXT NOT NULL, \
+             attempts INTEGER NOT NULL DEFAULT 0, exit_code INTEGER, output TEXT, error TEXT, \
+             created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .expect("legacy table");
+        pool.close().await;
+    }
+    let pool = db::init(path.to_str().expect("path"))
+        .await
+        .expect("init migrates legacy db");
+    let columns: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT name, type, \"notnull\" FROM pragma_table_info('pipeline_steps')")
+            .fetch_all(&pool)
+            .await
+            .expect("pragma");
+    let progress = columns
+        .iter()
+        .find(|(name, _, _)| name == "progress")
+        .expect("progress column added");
+    assert_eq!(progress.1, "TEXT");
+    assert_eq!(progress.2, 0, "nullable progress");
+    pool.close().await;
+    let _ = std::fs::remove_file(&path);
 }

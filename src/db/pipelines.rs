@@ -63,6 +63,8 @@ pub struct Step {
     pub error: Option<String>,
     /// TEL-1 structured container telemetry (JSON text), when observed.
     pub telemetry: Option<String>,
+    /// FB-1 granular progress snapshot (JSON text), when the step declared a plan.
+    pub progress: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -125,6 +127,7 @@ struct StepRow {
     output: Option<String>,
     error: Option<String>,
     telemetry: Option<String>,
+    progress: Option<String>,
     created_at: String,
     started_at: Option<String>,
     finished_at: Option<String>,
@@ -172,6 +175,7 @@ fn step_from(row: StepRow, stages: &[StageConfig]) -> Step {
         output: row.output,
         error: row.error,
         telemetry: row.telemetry,
+        progress: row.progress,
         created_at: row.created_at,
         started_at: row.started_at,
         finished_at: row.finished_at,
@@ -621,7 +625,8 @@ pub async fn start_step(pool: &SqlitePool, run_id: i64, idx: usize) -> Result<St
              status = 'running', \
              started_at = excluded.started_at, \
              finished_at = NULL, \
-             error = NULL",
+             error = NULL, \
+             progress = NULL",
     )
     .bind(run_id)
     .bind(idx_db)
@@ -652,10 +657,11 @@ pub async fn finish_step(
     output: Option<&str>,
     error: Option<&str>,
     telemetry: Option<&str>,
+    progress: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE pipeline_steps \
-         SET status = ?, exit_code = ?, output = ?, error = ?, telemetry = ?, finished_at = ? \
+         SET status = ?, exit_code = ?, output = ?, error = ?, telemetry = ?, progress = ?, finished_at = ? \
          WHERE id = ?",
     )
     .bind(status)
@@ -663,6 +669,7 @@ pub async fn finish_step(
     .bind(output)
     .bind(error)
     .bind(telemetry)
+    .bind(progress)
     .bind(crate::db::now())
     .bind(step_id)
     .execute(pool)
@@ -681,6 +688,19 @@ pub async fn update_step_live_output(pool: &SqlitePool, step_id: i64, output: &s
         .execute(pool)
         .await
         .with_context(|| format!("gravando progresso vivo do step {step_id}"))?;
+    Ok(())
+}
+
+/// Stores a live structured progress snapshot of a still-running step;
+/// updates only while `status='running'` so a late snapshot can never
+/// overwrite the final snapshot frozen by [`finish_step`].
+pub async fn update_step_progress(pool: &SqlitePool, step_id: i64, progress: &str) -> Result<()> {
+    sqlx::query("UPDATE pipeline_steps SET progress = ? WHERE id = ? AND status = 'running'")
+        .bind(progress)
+        .bind(step_id)
+        .execute(pool)
+        .await
+        .with_context(|| format!("gravando progresso granular do step {step_id}"))?;
     Ok(())
 }
 

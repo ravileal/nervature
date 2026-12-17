@@ -483,6 +483,229 @@ fn snapshot_matches(a: &ContainerSnapshot, b: &ContainerSnapshot) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Generic granular progress collector (FB-1). No product/service names here:
+// acts declare their own plan and report real substep transitions.
+// ---------------------------------------------------------------------------
+
+/// One active substep shown to the operator. `timeout_secs` is present only
+/// when the wait has a known ceiling (the real wait deadline of the act).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProgressCurrent {
+    pub name: String,
+    pub waiting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Named failure of the active substep (or step), already redacted by the
+/// persistence seam before it reaches storage/API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProgressFailure {
+    pub substep: String,
+    pub cause: String,
+}
+
+/// Structured progress snapshot persisted as JSON in `pipeline_steps.progress`
+/// and exposed by `GET /pipeline-runs/{id}`. `percent` is integer division of
+/// `completed * 100 / total` only when `total > 0`; derived from real observed
+/// substep completions, never from elapsed time or polling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProgressSnapshot {
+    pub total: usize,
+    pub completed: usize,
+    pub percent: Option<u32>,
+    pub current: Option<ProgressCurrent>,
+    pub last_completed: Option<String>,
+    pub failed: Option<ProgressFailure>,
+    pub done: bool,
+}
+
+/// Shared collector handle carried by [`BuiltinCtx`] (same pattern as
+/// [`SharedTelemetry`]); the pipelines seam retains a clone so it can stream
+/// live transitions and freeze the final snapshot on timeout/error.
+pub type SharedProgress = Arc<Mutex<ProgressCollector>>;
+
+/// Generic progress collector owned by the builtin context. Acts declare a
+/// plan and emit real transitions through the methods below; the collector
+/// only computes the contract shape and forwards snapshots to the optional
+/// live sink (raw JSON — the sink applies the step's secret redaction).
+#[derive(Debug, Default)]
+pub struct ProgressCollector {
+    plan: Vec<String>,
+    declared: bool,
+    completed_names: BTreeSet<String>,
+    last_completed: Option<String>,
+    current: Option<ProgressCurrent>,
+    failed: Option<ProgressFailure>,
+    sealed: bool,
+    sink: Option<tokio::sync::mpsc::Sender<String>>,
+}
+
+impl ProgressCollector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_sink(sender: tokio::sync::mpsc::Sender<String>) -> Self {
+        Self {
+            sink: Some(sender),
+            ..Self::default()
+        }
+    }
+
+    /// Declares the conditional plan for this act: exactly the substeps that
+    /// will really execute. Re-declaring resets the tracked state.
+    pub fn declare_plan(&mut self, substeps: Vec<String>) {
+        if self.sealed {
+            return;
+        }
+        self.plan = substeps;
+        self.declared = true;
+        self.completed_names.clear();
+        self.last_completed = None;
+        self.current = None;
+        self.failed = None;
+        self.emit();
+    }
+
+    /// Marks a non-waiting substep as active (completed/percent unchanged).
+    pub fn start_substep(&mut self, name: &str) {
+        if self.sealed || !self.declared || self.failed.is_some() {
+            return;
+        }
+        self.current = Some(ProgressCurrent {
+            name: name.to_string(),
+            waiting: false,
+            timeout_secs: None,
+        });
+        self.emit();
+    }
+
+    /// Marks the active substep as waiting with an optional named ceiling.
+    /// Entering/leaving a wait only changes `current`, never completed/percent.
+    pub fn enter_wait(&mut self, name: &str, timeout_secs: Option<u64>) {
+        if self.sealed || !self.declared || self.failed.is_some() {
+            return;
+        }
+        self.current = Some(ProgressCurrent {
+            name: name.to_string(),
+            waiting: true,
+            timeout_secs,
+        });
+        self.emit();
+    }
+
+    /// Records a successfully observed completion of one planned substep.
+    /// Unknown or duplicate completions are ignored (no invented progress).
+    pub fn complete_substep(&mut self, name: &str) {
+        if self.sealed || !self.declared || self.failed.is_some() {
+            return;
+        }
+        if !self.plan.iter().any(|planned| planned == name) {
+            return;
+        }
+        if !self.completed_names.insert(name.to_string()) {
+            return;
+        }
+        self.last_completed = Some(name.to_string());
+        self.current = None;
+        self.emit();
+    }
+
+    /// Marks one named substep as failed with a named cause.
+    pub fn fail_substep(&mut self, name: &str, cause: &str) {
+        if self.sealed {
+            return;
+        }
+        self.failed = Some(ProgressFailure {
+            substep: name.to_string(),
+            cause: cause.to_string(),
+        });
+        self.emit();
+    }
+
+    /// Marks the step failed, naming the active substep (or the next
+    /// uncompleted planned one / the last completed) when none is active.
+    pub fn fail_step(&mut self, cause: &str) {
+        if self.sealed || !self.declared || self.failed.is_some() {
+            return;
+        }
+        let substep = self
+            .current
+            .as_ref()
+            .map(|current| current.name.clone())
+            .or_else(|| {
+                self.plan
+                    .iter()
+                    .find(|name| !self.completed_names.contains(*name))
+                    .cloned()
+            })
+            .or_else(|| self.last_completed.clone())
+            .unwrap_or_else(|| "step".to_string());
+        self.failed = Some(ProgressFailure {
+            substep,
+            cause: cause.to_string(),
+        });
+        self.emit();
+    }
+
+    /// Freezes the collector and drops the live sink: a detached blocking
+    /// task from a timed-out step can no longer mutate the persisted snapshot.
+    pub fn seal(&mut self) {
+        self.sealed = true;
+        self.sink = None;
+    }
+
+    pub fn snapshot(&self) -> Option<ProgressSnapshot> {
+        if !self.declared {
+            return None;
+        }
+        let total = self.plan.len();
+        let completed = self.completed_names.len();
+        let percent = if total > 0 {
+            Some((completed as u64 * 100 / total as u64) as u32)
+        } else {
+            None
+        };
+        let done = completed == total && self.failed.is_none();
+        Some(ProgressSnapshot {
+            total,
+            completed,
+            percent,
+            current: if done { None } else { self.current.clone() },
+            last_completed: self.last_completed.clone(),
+            failed: self.failed.clone(),
+            done,
+        })
+    }
+
+    pub fn to_json(&self) -> Option<String> {
+        self.snapshot()
+            .and_then(|snapshot| serde_json::to_string(&snapshot).ok())
+    }
+
+    fn emit(&self) {
+        if let (Some(sender), Some(json)) = (&self.sink, self.to_json()) {
+            let _ = sender.try_send(json);
+        }
+    }
+}
+
+pub fn new_shared_progress() -> SharedProgress {
+    Arc::new(Mutex::new(ProgressCollector::new()))
+}
+
+pub fn new_shared_progress_with_sink(sender: tokio::sync::mpsc::Sender<String>) -> SharedProgress {
+    Arc::new(Mutex::new(ProgressCollector::with_sink(sender)))
+}
+
+fn lock_progress(ctx: &BuiltinCtx) -> MutexGuard<'_, ProgressCollector> {
+    ctx.progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Shared collector handle carried by [`BuiltinCtx`]; the pipelines seam
 /// mints it before the blocking closure and retains a clone so the
 /// error path can drain what the act observed before failing.
@@ -588,6 +811,10 @@ pub struct BuiltinCtx {
     /// TEL-1 telemetry collector shared with the pipelines seam, which
     /// retains a clone to drain on the error path (spec/24 D1).
     pub telemetry: SharedTelemetry,
+    /// FB-1 generic granular progress collector shared with the pipelines
+    /// seam, which retains a clone to stream live transitions and freeze the
+    /// final snapshot on timeout/error.
+    pub progress: SharedProgress,
     /// Test seam: runs after the pre-rename gate of a promoted file and
     /// before its rename, so a test can simulate a concurrent actor moving
     /// the destination parent. `None` in production.
@@ -1611,13 +1838,31 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
         })?,
         None => VERIFY_TIMEOUT_SECS,
     };
+    let ports = [http_port, alt_port];
+    let pending_wait_name = |settled: &[bool; 2]| -> Vec<String> {
+        [0usize, 1]
+            .iter()
+            .filter(|index| !settled[**index])
+            .map(|index| format!("probe {}", access.verify_url(ports[*index])))
+            .collect()
+    };
+    lock_progress(ctx).declare_plan(vec![
+        format!("probe {}", access.verify_url(http_port)),
+        format!("probe {}", access.verify_url(alt_port)),
+    ]);
     let deadline = std::time::Instant::now() + Duration::from_secs(verify_timeout_secs);
     let mut lines: Vec<String> = Vec::new();
     let mut all_healthy = true;
     let mut settled = [false; 2];
     let mut healthy_ports = [false; 2];
     loop {
-        for (index, port) in [http_port, alt_port].iter().enumerate() {
+        let pending_names = pending_wait_name(&settled);
+        if pending_names.is_empty() {
+            break;
+        }
+        let wait_name = pending_names.join(" + ");
+        lock_progress(ctx).enter_wait(&wait_name, Some(verify_timeout_secs));
+        for (index, port) in ports.iter().enumerate() {
             if settled[index] {
                 continue;
             }
@@ -1625,13 +1870,35 @@ fn verify_impl(ctx: &BuiltinCtx, check: &VerifyCheck<'_>) -> Result<ActionOutcom
             if check(&project, *port, &url, access.connect_host()) {
                 settled[index] = true;
                 healthy_ports[index] = true;
+                lock_progress(ctx).complete_substep(&format!("probe {url}"));
+                let remaining_names = pending_wait_name(&settled);
+                if !remaining_names.is_empty() {
+                    lock_progress(ctx)
+                        .enter_wait(&remaining_names.join(" + "), Some(verify_timeout_secs));
+                }
             }
         }
         if settled.iter().all(|done| *done) {
             break;
         }
+        let remaining_names = pending_wait_name(&settled);
+        let remaining_wait_name = remaining_names.join(" + ");
+        lock_progress(ctx).enter_wait(&remaining_wait_name, Some(verify_timeout_secs));
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
+            let pending_urls: Vec<String> = [0usize, 1]
+                .iter()
+                .filter(|index| !settled[**index])
+                .map(|index| access.verify_url(ports[*index]))
+                .collect();
+            let cause = redact_secrets(
+                &format!(
+                    "verify timed out after {verify_timeout_secs}s waiting for {}",
+                    pending_urls.join(", ")
+                ),
+                &ctx.redactions,
+            );
+            lock_progress(ctx).fail_step(&cause);
             break;
         }
         std::thread::sleep(HUB_HEALTH_POLL.min(remaining));
@@ -3699,7 +3966,9 @@ fn wait_for_hub_health(
         })?,
         None => HUB_HEALTH_TIMEOUT_SECS,
     };
+    lock_progress(ctx).enter_wait("hub healthy", Some(timeout));
     wait_for_service_health(ctx, values, "hub", timeout, "hub-health", parts)?;
+    lock_progress(ctx).complete_substep("hub healthy");
     Ok(())
 }
 
@@ -3885,6 +4154,13 @@ fn sync_production(
     values: &BTreeMap<String, String>,
     parts: &mut Vec<String>,
 ) -> Result<()> {
+    lock_progress(ctx).declare_plan(vec![
+        "promote sync files".to_string(),
+        "rebuild hub executor".to_string(),
+        "destination up".to_string(),
+        "hub healthy".to_string(),
+    ]);
+    lock_progress(ctx).start_substep("promote sync files");
     // Absence is decided before `canonical_stack_dir` creates the
     // declared destination (DEST-1): any existing entry (directory,
     // regular file, symlink) keeps the selective plan — unless it has
@@ -3932,6 +4208,7 @@ fn sync_production(
         &dest_ports,
         parts,
     )?;
+    lock_progress(ctx).complete_substep("promote sync files");
     // The destination `.env` just promoted (already merged with the
     // destination identity) is authoritative for the up project and the
     // hub health candidates — never the ephemeral generated values.
@@ -3941,11 +4218,19 @@ fn sync_production(
     // post-failure re-stat) into the returned error.
     let bind_telemetry_from = parts.len();
     let mut up_attempted = false;
+    lock_progress(ctx).start_substep("rebuild hub executor");
     let mut finish = rebuild_hub_executor(ctx, stack_dir, parts);
     if finish.is_ok() {
+        lock_progress(ctx).complete_substep("rebuild hub executor");
+    }
+    if finish.is_ok() {
         up_attempted = true;
-        finish = up_destination_stack(ctx, stack_dir, &dest_values, &canonical_stack, parts)
-            .and_then(|()| wait_for_hub_health(ctx, &dest_values, parts));
+        lock_progress(ctx).start_substep("destination up");
+        finish = up_destination_stack(ctx, stack_dir, &dest_values, &canonical_stack, parts);
+        if finish.is_ok() {
+            lock_progress(ctx).complete_substep("destination up");
+            finish = wait_for_hub_health(ctx, &dest_values, parts);
+        }
     }
     if let Err(err) = finish {
         // Flatten the cause: the stage output and failure summary must name
@@ -4014,6 +4299,8 @@ fn sync_local(
     values: &BTreeMap<String, String>,
     parts: &mut Vec<String>,
 ) -> Result<Option<ActionOutcome>> {
+    lock_progress(ctx).declare_plan(vec!["validate sync artifacts".to_string()]);
+    lock_progress(ctx).start_substep("validate sync artifacts");
     let files = values
         .get("COMPOSE_FILE")
         .map(|raw| {
@@ -4053,6 +4340,7 @@ fn sync_local(
             "sync artifacts validated at {}",
             ctx.workspace.host_root.display()
         ));
+        lock_progress(ctx).complete_substep("validate sync artifacts");
     }
     Ok(terminal)
 }
@@ -4967,7 +5255,9 @@ fn wait_for_vpn_health(
         })?,
         None => VPN_HEALTH_TIMEOUT_SECS,
     };
+    lock_progress(ctx).enter_wait("vpn healthy", Some(timeout));
     wait_for_service_health(ctx, values, "vpn", timeout, "vpn-health", parts)?;
+    lock_progress(ctx).complete_substep("vpn healthy");
     Ok(())
 }
 
@@ -5002,6 +5292,7 @@ fn normalize_nginx_after_app_healthy(
         .ok_or_else(|| {
             anyhow!("nginx normalize requires the profile media_server service name")
         })?;
+    lock_progress(ctx).enter_wait("app healthy", Some(timeout));
     let app_name = wait_for_service_health(
         ctx,
         values,
@@ -5010,6 +5301,8 @@ fn normalize_nginx_after_app_healthy(
         "nginx-normalize",
         parts,
     )?;
+    lock_progress(ctx).complete_substep("app healthy");
+    lock_progress(ctx).start_substep("nginx recreate");
     // TEL-1 (D3): the recreate `before` is the nginx entry of a project
     // sweep matched by compose service label — never a guessed
     // candidate name, which could be stale or absent.
@@ -5034,6 +5327,8 @@ fn normalize_nginx_after_app_healthy(
     if let Some(outcome) = run_act(BuiltinAction::ProvisionStack, ctx, &req, "act", parts)? {
         return Ok(Some(outcome));
     }
+    lock_progress(ctx).complete_substep("nginx recreate");
+    lock_progress(ctx).enter_wait("nginx healthy", Some(timeout));
     let nginx_name = wait_for_service_health(
         ctx,
         values,
@@ -5042,6 +5337,7 @@ fn normalize_nginx_after_app_healthy(
         "nginx-normalize",
         parts,
     )?;
+    lock_progress(ctx).complete_substep("nginx healthy");
     if let Some(before_nginx) = &before_nginx {
         if let Some(after_nginx) = snapshot_for(ctx, &nginx_name) {
             record_diff_telemetry(
@@ -5091,6 +5387,26 @@ fn provision_act(
     plan: &AniDeckPlan,
     parts: &mut Vec<String>,
 ) -> Result<Option<ActionOutcome>> {
+    // Declare the conditional plan from the real facts of this act: only
+    // substeps that this execution will actually run.
+    let mut substeps = vec![
+        "pre-up artifacts".to_string(),
+        "run env".to_string(),
+        "compose config".to_string(),
+    ];
+    if plan.vpn_enabled {
+        substeps.push("vpn up".to_string());
+        substeps.push("vpn healthy".to_string());
+    }
+    substeps.push("stack up".to_string());
+    if plan.anime() {
+        substeps.push("app healthy".to_string());
+        substeps.push("nginx recreate".to_string());
+        substeps.push("nginx healthy".to_string());
+    }
+    lock_progress(ctx).declare_plan(substeps);
+    lock_progress(ctx).start_substep("pre-up artifacts");
+
     // Effective env values first (bind sources resolve from them), then
     // the pre-up artifacts — the setup shell generated these before `up`;
     // without them the daemon creates empty directories at the bind paths
@@ -5105,15 +5421,19 @@ fn provision_act(
         ));
     }
     provision_pre_up_artifacts(ctx, plan, &values, parts)?;
+    lock_progress(ctx).complete_substep("pre-up artifacts");
 
+    lock_progress(ctx).start_substep("run env");
     write_run_env(&ctx.workspace.host_root, &values)?;
     parts.push(format!(
         "run env written (project {}, http {}, alt {})",
         plan.project_name, plan.http_port, plan.alt_port
     ));
+    lock_progress(ctx).complete_substep("run env");
 
     // Only the generated values reach compose — never the raw ctx env
     // (which may carry a caller-provided token).
+    lock_progress(ctx).start_substep("compose config");
     let config_req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
         project_name: ctx.project_name.clone(),
@@ -5130,6 +5450,7 @@ fn provision_act(
     )? {
         return Ok(Some(outcome));
     }
+    lock_progress(ctx).complete_substep("compose config");
     // With the tunnel up first, wait for its own healthcheck loop to
     // report healthy within the named deadline before the full `up`
     // lets compose judge the dependency: compose otherwise aborts the
@@ -5140,6 +5461,7 @@ fn provision_act(
     // invocation, or a tunnel that needs that peer to become healthy
     // can never pass the wait below.
     if plan.vpn_enabled {
+        lock_progress(ctx).start_substep("vpn up");
         let vpn_req = ComposeRequest {
             workspace_host: ctx.workspace.host_root.clone(),
             project_name: ctx.project_name.clone(),
@@ -5147,12 +5469,15 @@ fn provision_act(
             args: vec!["up".to_string(), "-d".to_string(), "vpn".to_string()],
             env: compose_request_env(ctx),
         };
-        if let Some(outcome) = run_act(BuiltinAction::ProvisionStack, ctx, &vpn_req, "act", parts)? {
+        if let Some(outcome) = run_act(BuiltinAction::ProvisionStack, ctx, &vpn_req, "act", parts)?
+        {
             return Ok(Some(outcome));
         }
+        lock_progress(ctx).complete_substep("vpn up");
         wait_for_vpn_health(ctx, &values, parts)?;
     }
     // The first local run actually brings the stack up after validating it.
+    lock_progress(ctx).start_substep("stack up");
     let up_req = ComposeRequest {
         workspace_host: ctx.workspace.host_root.clone(),
         project_name: ctx.project_name.clone(),
@@ -5166,6 +5491,7 @@ fn provision_act(
         sweep_project_telemetry(ctx, &ctx.project_name, "provision-final");
         return Ok(terminal);
     }
+    lock_progress(ctx).complete_substep("stack up");
     if !plan.anime() {
         let post_up = sweep_project_telemetry(ctx, &ctx.project_name, "provision-final");
         record_diff_telemetry(ctx, "act:provision-up", &pre_up, &post_up);
@@ -5258,6 +5584,30 @@ pub fn execute_builtin(action: BuiltinAction, ctx: &BuiltinCtx) -> Result<Action
     // workspace, the transport or the manifest teardown.
     execution_profile(ctx)?;
     let mut result = execute_builtin_inner(action, ctx);
+    match &result {
+        Ok(outcome) if outcome.code != Some(0) => {
+            let detail = outcome
+                .output
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .map(|line| line.trim().to_string())
+                .unwrap_or_default();
+            let cause = match (&outcome.code, detail.is_empty()) {
+                (Some(code), false) => format!("step exited {code}: {detail}"),
+                (Some(code), true) => format!("step exited {code}"),
+                (None, false) => detail,
+                (None, true) => "step failed".to_string(),
+            };
+            let cause = redact_secrets(&cause, &ctx.redactions);
+            lock_progress(ctx).fail_step(&cause);
+        }
+        Err(err) => {
+            let cause = redact_secrets(&err.to_string(), &ctx.redactions);
+            lock_progress(ctx).fail_step(&cause);
+        }
+        _ => {}
+    }
     let succeeded = matches!(&result, Ok(outcome) if outcome.code == Some(0));
     if teardown_should_run(ctx.teardown.as_ref(), action, succeeded) {
         run_teardown(ctx, action, &mut result);
