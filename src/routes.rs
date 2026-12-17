@@ -961,6 +961,11 @@ pub struct PipelineConfig {
     /// hash; absent means the worker falls back to the persisted manifest source (if any).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor_source: Option<ExecutorSourceConfig>,
+    /// Default environment name used by `nrv pipeline run` when no `--environment` flag
+    /// is provided and no TTY is available for the interactive prompt. Must be a key
+    /// present in `environments`; validated at parse time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_environment: Option<String>,
 }
 
 /// Where the generic executor bootstrap clones the stage commands from. Declared by the
@@ -1197,6 +1202,17 @@ impl PipelineConfig {
     pub fn validate(&self) -> Result<(), String> {
         if let Some(source) = &self.executor_source {
             source.validate(&self.slug)?;
+        }
+        // Validate default_environment: if present, must be a declared environment
+        if let Some(ref default_env) = self.default_environment {
+            if !self.environments.contains_key(default_env) {
+                return Err(format!(
+                    "pipeline '{}': default_environment {:?} is not declared in environments (declared: {})",
+                    self.slug,
+                    default_env,
+                    self.environments.keys().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
         }
         let mut names: BTreeSet<&str> = BTreeSet::new();
         for input in &self.inputs {
@@ -2001,6 +2017,7 @@ mod tests {
     fn validar_recusa_data_dir_relativo_em_stage() {
         let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.pipelines.push(PipelineConfig {
+            default_environment: None,
             slug: "pipe".to_string(),
             name: "Pipe".to_string(),
             description: None,
@@ -2030,6 +2047,7 @@ mod tests {
     fn config_with_one_stage(command: &str, action: Option<&str>) -> EventsConfig {
         let mut c: EventsConfig = serde_json::from_str(EXEMPLO_TOPICOS).expect("config");
         c.pipelines.push(PipelineConfig {
+            default_environment: None,
             slug: "pipe".to_string(),
             name: "Pipe".to_string(),
             description: None,

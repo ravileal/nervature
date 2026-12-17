@@ -637,6 +637,7 @@ mod tests {
         // activity always failed validate_manifest ("pipeline not declared").
         let mut m = sample_manifest();
         m.pipelines.push(crate::routes::PipelineConfig {
+            default_environment: None,
             slug: "pipe1".into(),
             name: "Pipe".into(),
             description: None,

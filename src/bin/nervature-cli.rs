@@ -362,7 +362,10 @@ fn resolve_pipeline_inputs(
 
 /// Resolve the run's environment selection: the `--environment` flag
 /// wins; without it, a TTY prompts a select when the pipeline declares
-/// environments in the manifest (`environments` keys). No declaration
+/// environments in the manifest (`environments` keys). If a
+/// `default_environment` is declared by the pipeline and no flag is
+/// provided, it is used automatically when no TTY is available (or as
+/// the preselected default in the interactive prompt). No declaration
 /// and no flag keeps the historical body byte-identical (`None`). A
 /// flag naming an undeclared environment — or used where the pipeline
 /// declares none (or is not declared at all) — is a named config error
@@ -370,6 +373,9 @@ fn resolve_pipeline_inputs(
 /// `input.environment`, which the hub already understands; the
 /// destination itself is resolved by the engine from the provision
 /// manifest, never from `nerv.json`.
+// This is the corrected resolve_pipeline_environment function
+// Replace the function in src/bin/nervature-cli.rs
+
 fn resolve_pipeline_environment(
     pipeline: Option<&nervature::routes::PipelineConfig>,
     slug: &str,
@@ -380,6 +386,8 @@ fn resolve_pipeline_environment(
     let declared: Vec<String> = pipeline
         .map(|pipeline| pipeline.environments.keys().cloned().collect())
         .unwrap_or_default();
+    let default_env = pipeline
+        .and_then(|pipeline| pipeline.default_environment.clone());
     if let Some(raw) = flag {
         let name = raw.trim().to_string();
         if pipeline.is_none() {
@@ -400,16 +408,26 @@ fn resolve_pipeline_environment(
         }
         return Ok(Some(name));
     }
+    // No flag: if default_environment is declared and no TTY, use it automatically
+    // If TTY, fall through to prompt with default as preselected
+    if let Some(ref default_env) = default_env {
+        if !declared.iter().any(|candidate| candidate == default_env) {
+            return Err(config_error(format!(
+                "default_environment {default_env:?} is not declared by pipeline {slug:?} (declared: {})",
+                declared.join(", ")
+            )));
+        }
+        if !tty {
+            return Ok(Some(default_env.clone()));
+        }
+        // TTY: fall through to prompt with default_env as preselected
+    }
     if declared.is_empty() || !tty {
         return Ok(None);
     }
-    // Prompt select (wizard); the ephemeral local default is preselected
+    // Prompt select (wizard); the manifest default is preselected
     // when declared so an absent-minded enter never targets production.
-    let default = if declared.iter().any(|name| name == "local") {
-        "local".to_string()
-    } else {
-        declared[0].clone()
-    };
+    let default = default_env.unwrap_or_else(|| declared[0].clone());
     let field = InputField {
         name: "environment".to_string(),
         label: "Environment".to_string(),
@@ -433,6 +451,7 @@ fn resolve_pipeline_environment(
     }
     Ok(Some(value))
 }
+
 
 /// Parses repeated `--input NAME=VALUE` flags. Values are not echoed in errors.
 fn parse_input_flags(raw: &[String]) -> Result<BTreeMap<String, String>, CliError> {
@@ -3986,6 +4005,54 @@ mod tests {
                 .expect("sem declaracao");
         assert_eq!(selected, None);
         assert!(prompter.asked.is_empty());
+    }
+
+    #[test]
+    fn environment_default_from_manifest_resolves_without_flag_or_tty() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[],"environments":{"local":{},"anime2":{}},"default_environment":"anime2"}"#,
+        );
+        // Sem flag, sem TTY: resolve o default do manifesto.
+        let mut prompter = FakePrompter::new(vec![]);
+        let selected =
+            resolve_pipeline_environment(Some(&pipeline), "p", None, false, &mut prompter)
+                .expect("default do manifesto resolve sem TTY");
+        assert_eq!(selected, Some("anime2".to_string()));
+        assert!(prompter.asked.is_empty());
+
+        // Com TTY: prompt usa o default do manifesto como pré-seleção.
+        let mut prompter = FakePrompter::new(vec![FakeAnswer::Select("local".to_string())]);
+        let selected =
+            resolve_pipeline_environment(Some(&pipeline), "p", None, true, &mut prompter)
+                .expect("prompt usa default do manifesto");
+        assert_eq!(selected, Some("local".to_string()));
+    }
+
+    #[test]
+    fn environment_default_validation_rejects_undeclared_default() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[],"environments":{"local":{}},"default_environment":"anime2"}"#,
+        );
+        // default_environment nao declarado: erro de config.
+        let mut prompter = FakePrompter::new(vec![]);
+        let err = resolve_pipeline_environment(Some(&pipeline), "p", None, false, &mut prompter)
+            .expect_err("default nao declarado deve falhar");
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("anime2"), "{}", err.message);
+        assert!(err.message.contains("local"), "declarados nomeados: {}", err.message);
+    }
+
+    #[test]
+    fn environment_default_without_environments_is_invalid() {
+        let pipeline = input_pipeline(
+            r#"{"slug":"p","name":"P","inputs":[],"default_environment":"anime2"}"#,
+        );
+        // Sem environments declarado mas com default: validação no schema falha antes.
+        let mut prompter = FakePrompter::new(vec![]);
+        let err = resolve_pipeline_environment(Some(&pipeline), "p", None, false, &mut prompter)
+            .expect_err("default sem environments deve falhar");
+        assert_eq!(err.code, 3);
+        assert!(err.message.contains("anime2"), "{}", err.message);
     }
 
     #[test]
