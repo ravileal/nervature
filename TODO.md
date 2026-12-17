@@ -1,3 +1,16 @@
+# Frente cli progress bar (branch `feat/cli-progress-bar`, base `origin/develop@06c0723`, worktree `~/projects/.worktrees/nervature-cli-progress-bar`)
+
+Plano: `docs/superpowers/plans/2026-12-17-cli-progress-bar.md`. Regra dura: código e testes escritos, SEM compilar e SEM rodar testes nesta frente; prova de cada item = gate do gestor após reviewer.
+
+PB-1. [done] Task 1: `BarPlan` + `progress_bar_plan` puro ao lado dos helpers de progresso em `src/bin/nervature-cli.rs`, com 6 testes nomeados no `#[cfg(test)]` do mesmo arquivo.
+   - Escrito: primeiro step running decide (estruturado > marcador legado > stages x/y), posição clampada ao total, total zero = `None`; commit `7a353f4`.
+   - Prova declarada: testes `bar_plan_*` cobrem fonte preferida, legado, fallback, ausência de total, clamp e total zero com assertivas positivas e negativas; execução pendente gate do gestor. `git diff --check` EXIT=0; `rustfmt --check` sem diff novo (13 diffs pré-existentes no arquivo, mesmo número antes e depois do diff).
+PB-2. [done] Task 2: `trait BarSink` + `CliclackBar` (único ponto que toca `cliclack`) + `drive_bar`/`finish_bar`/`redact_bar_plan`, fiação no `follow_run` só em TTY, com `FakeBar` e 6 testes nomeados.
+   - Escrito: no máximo uma barra ativa, recriação na troca de total (stop com a última mensagem + start), posição monotônica por total, mensagem redigida por `redact_stage_text` e stop no fim; sem plano o spinner atual permanece e não-TTY/`--compact`/`--json` intocados. `finish_bar` é a metade terminal (a assinatura de `drive_bar` não carrega o desfecho). Commit `2f3af25`.
+   - Prova declarada: testes `bar_*` com `FakeBar` (o fake falha se duas barras ficarem ativas) cobrem start, monotonicidade, recriação, fim, `None` e redação; execução pendente gate do gestor. `git diff --check` EXIT=0; `rustfmt --check` sem diff novo.
+PB-3. [done] Task 3: registrar a frente no TODO e commitar `docs(cli): track the progress bar front`.
+   - Prova declarada: este registro + commit com caminho explícito (`TODO.md`); sem merge/push/deploy.
+
 # Frente hub-smooth-deploy — Tasks 1–3 + parte nervature da Task 4 (branch `feat/hub-smooth-deploy`, worktree `.worktrees/nervature-hub-smooth-deploy`)
 
 Plano: `docs/superpowers/plans/2026-12-14-hub-smooth-deploy.md`; spec: `docs/superpowers/specs/2026-12-14-hub-smooth-deploy-design.md`. Regra dura do gestor: código e testes escritos, SEM compilar e SEM rodar testes nesta frente — prova de cada item = "pendente gate do gestor". Um commit por task, caminhos explícitos, sem merge/push/deploy.
