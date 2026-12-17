@@ -4152,45 +4152,115 @@ fn up_destination_stack(
     Ok(())
 }
 
-/// Restore-up after a rollback: overlay the restored destination `.env`
-/// values over the generated ones (the restored file is authoritative
-/// for identity/ports; the generated map only supplies fileset keys a
-/// restored file lacks) and bring the destination stack up again from
-/// the restored files.
+/// Outcome of the rollback restore-up decision: either the destination
+/// stack was actually brought up from its restored files, or the restore
+/// was skipped by name without touching the transport.
+enum RestoreUpOutcome {
+    Restored,
+    Skipped(String),
+}
+
+/// Restore-up after a rollback: bring the destination stack up again
+/// strictly from the restored destination `.env` and its compose files.
+/// The project identity comes from the restored `.env` (fallback
+/// `ENVIRONMENT_PROJECT_NAME`), never from the ephemeral generated values
+/// or `ctx.project_name`; without a restorable project or with a missing
+/// restored `.env`/compose file the transport is not called and the skip
+/// is named.
 fn restore_destination_up(
     ctx: &BuiltinCtx,
     stack_dir: &Path,
-    generated_values: &BTreeMap<String, String>,
     canonical_stack: &Path,
     parts: &mut Vec<String>,
-) -> Result<()> {
-    let mut values = generated_values.clone();
-    if let Ok(restored) = read_run_env(&stack_dir.join(".env")) {
-        values.extend(restored);
+) -> Result<RestoreUpOutcome> {
+    let env_path = stack_dir.join(".env");
+    let env_is_regular = std::fs::symlink_metadata(&env_path)
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false);
+    if !env_is_regular {
+        return Ok(RestoreUpOutcome::Skipped(format!(
+            "no restored .env at {}",
+            env_path.display()
+        )));
     }
-    up_destination_stack(ctx, stack_dir, &values, canonical_stack, parts)
+    let mut values = match read_run_env(&env_path) {
+        Ok(values) => values,
+        Err(err) => return Ok(RestoreUpOutcome::Skipped(format!("{err:#}"))),
+    };
+    let project = values
+        .get("COMPOSE_PROJECT_NAME")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| env_value(ctx, &["ENVIRONMENT_PROJECT_NAME"]).map(str::to_string));
+    let Some(project) = project else {
+        return Ok(RestoreUpOutcome::Skipped(
+            "no restorable destination project in restored .env or ENVIRONMENT_PROJECT_NAME"
+                .to_string(),
+        ));
+    };
+    values.insert("COMPOSE_PROJECT_NAME".to_string(), project);
+    let files = match restart_compose_files(ctx, &values) {
+        Ok(files) if !files.is_empty() => files,
+        Ok(_) => {
+            return Ok(RestoreUpOutcome::Skipped(
+                "restored destination names no compose files".to_string(),
+            ));
+        }
+        Err(err) => return Ok(RestoreUpOutcome::Skipped(format!("{err:#}"))),
+    };
+    let missing: Vec<String> = files
+        .iter()
+        .filter(|file| {
+            !std::fs::symlink_metadata(stack_dir.join(file))
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false)
+        })
+        .map(|file| file.display().to_string())
+        .collect();
+    if !missing.is_empty() {
+        return Ok(RestoreUpOutcome::Skipped(format!(
+            "required compose files missing: {}",
+            missing.join(", ")
+        )));
+    }
+    up_destination_stack(ctx, stack_dir, &values, canonical_stack, parts)?;
+    Ok(RestoreUpOutcome::Restored)
 }
 
 /// Roll the promoted files back and, when a destination up was already
-/// attempted (the live containers may be on the new or a failed config),
-/// bring the destination stack up again from the restored files. The
-/// outcome note names both halves; a failed restore never masks the
-/// primary error.
+/// attempted and the destination had a restorable stack before the sync
+/// (a regular `.env` in an existing destination), bring the destination
+/// stack up again from the restored files. First install or a partial
+/// destination without a previous `.env` never calls restore-up (named
+/// skip note). The outcome note names both halves; a failed restore never
+/// masks the primary error.
 fn rollback_writes_and_restore(
     ctx: &BuiltinCtx,
     canonical_stack: &Path,
     stack_dir: &Path,
-    generated_values: &BTreeMap<String, String>,
     writes: &[SyncWrite],
     up_attempted: bool,
+    had_restorable_stack: bool,
     parts: &mut Vec<String>,
 ) -> String {
     let failures = rollback_sync_writes(canonical_stack, writes);
     let mut note = rollback_note(&failures);
     if up_attempted {
-        match restore_destination_up(ctx, stack_dir, generated_values, canonical_stack, parts) {
-            Ok(()) => note.push_str("; destination stack restored up after rollback"),
-            Err(err) => note.push_str(&format!("; destination restore up failed: {err:#}")),
+        if !had_restorable_stack {
+            note.push_str(
+                "; destination restore up skipped: no previous destination stack to restore",
+            );
+        } else {
+            match restore_destination_up(ctx, stack_dir, canonical_stack, parts) {
+                Ok(RestoreUpOutcome::Restored) => {
+                    note.push_str("; destination stack restored up after rollback")
+                }
+                Ok(RestoreUpOutcome::Skipped(reason)) => {
+                    note.push_str(&format!("; destination restore up skipped: {reason}"))
+                }
+                Err(err) => note.push_str(&format!("; destination restore up failed: {err:#}")),
+            }
         }
     }
     note
@@ -4222,6 +4292,12 @@ fn sync_production(
     // first attempt leaves behind), which seeds like a fresh
     // destination so missing underlays are re-created.
     let destination_existed = stack_dir.symlink_metadata().is_ok();
+    // Decided once before any write: only an existing destination with a
+    // regular `.env` had a restorable stack. First install or a partial
+    // destination without `.env` must never trigger restore-up.
+    let had_restorable_stack = std::fs::symlink_metadata(stack_dir.join(".env"))
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false);
     let seed_destination = !destination_existed || !stack_dir.join(".env").is_file();
     // DEST-4: the destination subnet is decided once, before the plan
     // or any write (a listing failure refuses here, still unwritten).
@@ -4294,9 +4370,9 @@ fn sync_production(
             ctx,
             &canonical_stack,
             stack_dir,
-            values,
             &writes,
             up_attempted,
+            had_restorable_stack,
             parts,
         );
         let telemetry = bind_telemetry_suffix(parts, bind_telemetry_from, &post_failure);
@@ -4324,9 +4400,9 @@ fn sync_production(
             ctx,
             &canonical_stack,
             stack_dir,
-            values,
             &writes,
             up_attempted,
+            had_restorable_stack,
             parts,
         );
         let telemetry = bind_telemetry_suffix(parts, bind_telemetry_from, &post_failure);
