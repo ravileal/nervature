@@ -227,6 +227,93 @@ struct Args {
     stream_journal_path: String,
 }
 
+/// Resolve the local mesh token for boot: explicit flag wins untouched; otherwise the
+/// `mesh-token` file beside `--db` is reused, or auto-provisioned (0600, parent created)
+/// so a clean install needs no manual token. `no_auto_token` (opt-out env) neither reads
+/// nor creates the file. Logs name the path only — never the value. Any read/write failure
+/// warns by name and returns `None` (boot stays fail-closed, never crashes).
+fn resolve_local_mesh_token(
+    flag: &str,
+    db_path: &std::path::Path,
+    no_auto_token: bool,
+) -> Option<String> {
+    let flag = flag.trim();
+    if !flag.is_empty() {
+        return Some(flag.to_string());
+    }
+    if no_auto_token {
+        return None;
+    }
+
+    let parent = match db_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        Some(_) => PathBuf::from("."),
+        None => {
+            warn!(
+                db = %db_path.display(),
+                "mesh token: cannot derive token file from --db; starting without mesh token"
+            );
+            return None;
+        }
+    };
+    let token_path = parent.join("mesh-token");
+
+    match std::fs::read_to_string(&token_path) {
+        Ok(contents) if !contents.trim().is_empty() => {
+            info!(path = %token_path.display(), "mesh token: reusing local token file");
+            return Some(contents.trim().to_string());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            warn!(
+                path = %token_path.display(),
+                error = %err,
+                "mesh token: failed to read local token file; starting without mesh token"
+            );
+            return None;
+        }
+    }
+
+    let secret = nervature::mesh::generate_placeholder_secret();
+    let write_result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&parent)?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&token_path)?;
+            file.write_all(secret.as_bytes())?;
+            file.write_all(b"\n")?;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&token_path, format!("{secret}\n"))?;
+        }
+        Ok(())
+    })();
+    match write_result {
+        Ok(()) => {
+            info!(path = %token_path.display(), "mesh token: generated local token file");
+            Some(secret)
+        }
+        Err(err) => {
+            warn!(
+                path = %token_path.display(),
+                error = %err,
+                "mesh token: failed to write auto-provisioned token file; starting without mesh token"
+            );
+            None
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -283,11 +370,23 @@ async fn main() -> Result<()> {
         }
     };
 
+    // Single owner of the local mesh token: `--mesh-token` wins untouched; opt-out
+    // `NERVATURE_NO_AUTO_TOKEN=1` keeps the explicit-only boot; otherwise the token beside
+    // `--db` is reused or auto-provisioned (path logged, value never).
+    let no_auto_token = std::env::var("NERVATURE_NO_AUTO_TOKEN")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    let resolved_mesh_token = resolve_local_mesh_token(
+        &args.mesh_token,
+        std::path::Path::new(&args.db),
+        no_auto_token,
+    );
+
     let mesh_config = nervature::mesh::MeshConfig {
         name: (!args.mesh_name.trim().is_empty()).then(|| args.mesh_name.trim().to_string()),
         namespace: (!args.mesh_namespace.trim().is_empty())
             .then(|| args.mesh_namespace.trim().to_string()),
-        token: (!args.mesh_token.trim().is_empty()).then(|| args.mesh_token.trim().to_string()),
+        token: resolved_mesh_token,
         peers: args
             .mesh_peer
             .iter()
@@ -1191,5 +1290,142 @@ async fn wait_shutdown() {
     tokio::select! {
         _ = finish.recv() => info!("SIGTERM received, encerrando"),
         _ = interromper.recv() => info!("SIGINT received, encerrando"),
+    }
+}
+
+#[cfg(test)]
+mod zero_token_tests {
+    use super::resolve_local_mesh_token;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn flag_wins_without_touching_disk() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = dir.path().join("state").join("nervature.db");
+        let token_file = dir.path().join("state").join("mesh-token");
+
+        // ANTES: no file exists; DURANTE: flag resolves; DEPOIS: still no file.
+        assert!(!token_file.exists());
+        let resolved = resolve_local_mesh_token("  flag-token  ", &db, false);
+        assert_eq!(resolved.as_deref(), Some("flag-token"));
+        assert!(!token_file.exists(), "flag must not create the token file");
+
+        // Existing file stays byte-identical when the flag wins.
+        std::fs::create_dir_all(token_file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&token_file, "file-token\n").expect("seed token file");
+        let resolved = resolve_local_mesh_token("flag-token", &db, false);
+        assert_eq!(resolved.as_deref(), Some("flag-token"));
+        assert_eq!(
+            std::fs::read_to_string(&token_file).expect("read back"),
+            "file-token\n"
+        );
+    }
+
+    #[test]
+    fn existing_token_file_is_reused_trimmed() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = dir.path().join("nervature.db");
+        let token_file = dir.path().join("mesh-token");
+        std::fs::write(&token_file, "  existing-token\n").expect("seed token file");
+
+        let resolved = resolve_local_mesh_token("", &db, false);
+        assert_eq!(resolved.as_deref(), Some("existing-token"));
+        assert_eq!(
+            std::fs::read_to_string(&token_file).expect("read back"),
+            "  existing-token\n",
+            "reuse must not rewrite the file"
+        );
+    }
+
+    #[test]
+    fn missing_token_file_is_created_0600_and_reused_on_second_boot() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        // Parent dir does not exist yet: boot must create it (clean-install path).
+        let db = dir.path().join("state").join("nervature.db");
+        let token_file = dir.path().join("state").join("mesh-token");
+        assert!(!token_file.exists());
+
+        let first = resolve_local_mesh_token("", &db, false).expect("auto-provisioned token");
+        assert!(
+            !first.trim().is_empty(),
+            "generated token must be non-empty"
+        );
+        assert!(
+            first.len() >= 32,
+            "generated token must carry >=128 bits: {}",
+            first.len()
+        );
+        assert!(token_file.exists(), "token file created beside the db");
+        let mode = std::fs::metadata(&token_file)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "token file must be 0600");
+        assert_eq!(
+            std::fs::read_to_string(&token_file)
+                .expect("read back")
+                .trim(),
+            first
+        );
+
+        let second = resolve_local_mesh_token("", &db, false).expect("reused token");
+        assert_eq!(second, first, "second boot reuses the same token");
+    }
+
+    #[test]
+    fn empty_token_file_is_replaced_with_a_generated_token() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = dir.path().join("nervature.db");
+        let token_file = dir.path().join("mesh-token");
+        std::fs::write(&token_file, "  \n").expect("seed empty token file");
+
+        let resolved = resolve_local_mesh_token("", &db, false).expect("generated token");
+        assert!(!resolved.trim().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&token_file)
+                .expect("read back")
+                .trim(),
+            resolved
+        );
+        let mode = std::fs::metadata(&token_file)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "replaced token file must be 0600");
+    }
+
+    #[test]
+    fn opt_out_neither_creates_nor_reads_token_file() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = dir.path().join("state").join("nervature.db");
+        let token_file = dir.path().join("state").join("mesh-token");
+
+        let resolved = resolve_local_mesh_token("", &db, true);
+        assert_eq!(resolved, None);
+        assert!(!token_file.exists(), "opt-out must not create the file");
+
+        std::fs::create_dir_all(token_file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&token_file, "file-token\n").expect("seed token file");
+        let resolved = resolve_local_mesh_token("", &db, true);
+        assert_eq!(resolved, None, "opt-out must not read the file");
+        assert_eq!(
+            std::fs::read_to_string(&token_file).expect("read back"),
+            "file-token\n"
+        );
+    }
+
+    #[test]
+    fn unwritable_token_location_fails_soft_to_none() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        // Parent path is a regular file: creating the token beside the db must fail soft.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("seed blocker file");
+        let db = blocker.join("nervature.db");
+
+        let resolved = resolve_local_mesh_token("", &db, false);
+        assert_eq!(
+            resolved, None,
+            "write failure boots without token, never crashes"
+        );
     }
 }

@@ -3,9 +3,10 @@
 //! The route layer (`require_configured_token_layer` in `api.rs`) is the only auth: without a
 //! configured `x-mesh-token` both routes are closed before the body is read. The allowlist that
 //! decides whether a `source` is trusted always comes from the **active hub config**
-//! (`state.routes`), never from the submitted manifest — fail closed when no config is loaded.
-//! A loaded config with NO `nerv_sources` section accepts the authenticated operator's source
-//! (WARN names it); only a present section enforces its list (`nerv_source_access`).
+//! (`state.routes`), never from the submitted manifest. With no hub config loaded at all, the
+//! authenticated operator's source is accepted (WARN names it, same semantics as below); a
+//! loaded config with NO `nerv_sources` section likewise accepts it (WARN names it); only a
+//! present section enforces its list (`nerv_source_access`).
 
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -160,6 +161,28 @@ fn source_allowed(
     }
 }
 
+/// Single no-config decision for `/nerv/run` + `/nerv/update`: with no hub config loaded
+/// (`state.routes` is `None`, clean install) the already token-authenticated operator's source
+/// is accepted with a WARN naming it — the same semantics as a loaded config without a
+/// `nerv_sources` section. A loaded config keeps deciding via [`source_allowed`].
+fn source_allowed_from_routes(
+    routes: Option<&crate::routes::EventsConfig>,
+    spec: &crate::routes::NervSourceSpec,
+) -> bool {
+    match routes {
+        Some(routes) => source_allowed(routes, spec),
+        None => {
+            tracing::warn!(
+                source = %spec.canonical_url,
+                "accepting manifest source without hub config loaded; authenticated operator \
+                 source accepted without an allowlist; load a hub config with nerv_sources to \
+                 restrict trusted sources"
+            );
+            true
+        }
+    }
+}
+
 /// `POST /nerv/update` — re-fetch the stored source and apply it only when the hash pin allows.
 async fn update(State(state): State<AppState>, body: Bytes) -> Response {
     let req: NervUpdateRequest = match serde_json::from_slice(&body) {
@@ -200,14 +223,13 @@ async fn update(State(state): State<AppState>, body: Bytes) -> Response {
         }
     };
 
-    // Allowlist is the hub's, never the stored record's provenance.
-    let allowed = state
-        .routes
-        .read()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .map(|routes| source_allowed(routes.as_ref(), &spec))
-        .unwrap_or(false);
+    // Allowlist is the hub's, never the stored record's provenance. No config loaded
+    // accepts the authenticated operator (single owner: `source_allowed_from_routes`);
+    // a poisoned lock stays fail-closed.
+    let allowed = match state.routes.read() {
+        Ok(guard) => source_allowed_from_routes(guard.as_deref(), &spec),
+        Err(_) => false,
+    };
     if !allowed {
         return error(
             StatusCode::BAD_REQUEST,
@@ -471,13 +493,10 @@ async fn run(State(state): State<AppState>, body: Bytes) -> Response {
                 Ok(spec) => spec,
                 Err(err) => return error(StatusCode::BAD_REQUEST, "invalid_source", err),
             };
-            let allowed = state
-                .routes
-                .read()
-                .ok()
-                .and_then(|guard| guard.clone())
-                .map(|routes| source_allowed(routes.as_ref(), &spec))
-                .unwrap_or(false);
+            let allowed = match state.routes.read() {
+                Ok(guard) => source_allowed_from_routes(guard.as_deref(), &spec),
+                Err(_) => false,
+            };
             if !allowed {
                 return error(
                     StatusCode::BAD_REQUEST,
@@ -771,5 +790,45 @@ mod tests {
         let after = store.get("anime2").await.expect("get").expect("row");
         assert_eq!(after.hash, record.hash);
         assert_eq!(after.updated_at, record.updated_at);
+    }
+
+    fn spec_fixture() -> crate::routes::NervSourceSpec {
+        parse_nerv_source("https://github.com/ravileal/nervature@v1:nerv.json")
+            .expect("valid source fixture")
+    }
+
+    fn routes_with_allowed(allowed: Value) -> crate::routes::EventsConfig {
+        serde_json::from_value(json!({"nerv_sources": {"allowed": allowed}}))
+            .expect("routes config fixture")
+    }
+
+    #[test]
+    fn source_allowed_from_routes_without_config_accepts_authenticated_source() {
+        // ANTES: no hub config loaded (clean install). DURANTE: authenticated operator.
+        // DEPOIS: accepted (never source_not_allowed); negative below pins the deny path.
+        assert!(source_allowed_from_routes(None, &spec_fixture()));
+    }
+
+    #[test]
+    fn source_allowed_from_routes_without_section_accepts() {
+        let routes = crate::routes::EventsConfig::default();
+        assert!(routes.nerv_sources.is_none());
+        assert!(source_allowed_from_routes(Some(&routes), &spec_fixture()));
+    }
+
+    #[test]
+    fn source_allowed_from_routes_with_present_section_not_listing_source_denies() {
+        let routes = routes_with_allowed(json!([
+            {"domain":"https://raw.githubusercontent.com","repos":["other/repo"]}
+        ]));
+        assert!(!source_allowed_from_routes(Some(&routes), &spec_fixture()));
+    }
+
+    #[test]
+    fn source_allowed_from_routes_with_listed_source_accepts() {
+        let routes = routes_with_allowed(json!([
+            {"domain":"https://raw.githubusercontent.com","repos":["ravileal/nervature"]}
+        ]));
+        assert!(source_allowed_from_routes(Some(&routes), &spec_fixture()));
     }
 }
