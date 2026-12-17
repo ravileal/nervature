@@ -4419,6 +4419,7 @@ fn production_sync_names_the_health_deadline_and_rolls_back() {
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, false);
+    seed_restorable_update_destination(stack.path());
     ctx.env
         .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
 
@@ -4445,7 +4446,7 @@ fn production_sync_names_the_health_deadline_and_rolls_back() {
     assert!(!harness.health_calls.lock().unwrap().is_empty());
     assert_eq!(
         std::fs::read_to_string(stack.path().join(".env")).unwrap(),
-        "OLD-ENV\n"
+        RESTORABLE_UPDATE_ENV
     );
     assert!(!stack.path().join("executor/scripts/run.sh").exists());
     assert!(!root.path().join(".provision-synced.json").exists());
@@ -5770,12 +5771,18 @@ fn production_sync_seeding_refuses_a_symlink_alias_to_an_excluded_file() {
 fn production_sync_rolls_back_seeded_files_when_a_later_step_fails() {
     // DEST-3 negative: a failure after seeding/up (hub health deadline)
     // rolls the seeded creations back — existed_before=false files are
-    // removed and only manifest/rollback telemetry remains.
+    // removed and only manifest/rollback telemetry remains. First install
+    // has no previous stack: the rollback must not call restore-up (the
+    // fake fails if docker-compose.yml is absent, like real compose).
     let root = tempfile::tempdir().unwrap();
     let seed_stack = tempfile::tempdir().unwrap();
     let (mut ctx, _seed_calls) = recording_ctx(root.path(), seed_stack.path(), false);
     ctx.env
         .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+    ctx.env.insert(
+        "ENVIRONMENT_PROJECT_NAME".to_string(),
+        "seed-project".to_string(),
+    );
     write_fixture_file(
         &root.path().join("docker-compose.yml"),
         "NEW-MAIN-COMPOSE\n",
@@ -5792,9 +5799,10 @@ fn production_sync_rolls_back_seeded_files_when_a_later_step_fails() {
     let parent = tempfile::tempdir().unwrap();
     let stack = parent.path().join("media-stack-teste");
     let calls = Arc::new(Mutex::new(Vec::new()));
-    ctx.transport = Arc::new(RecordingTransport {
+    ctx.transport = Arc::new(ComposeFileRequiredTransport {
         calls: Arc::clone(&calls),
         stack_dir: stack.clone(),
+        required: PathBuf::from("docker-compose.yml"),
         watch: vec![
             PathBuf::from("docker-compose.yml"),
             PathBuf::from("executor/Dockerfile"),
@@ -5813,17 +5821,33 @@ fn production_sync_rolls_back_seeded_files_when_a_later_step_fails() {
         err.contains("rollback restored"),
         "the failure must roll the seeding back: {err}"
     );
+    assert!(
+        err.contains("did not become healthy within 0s") && err.contains("deadline hub-health"),
+        "the original health cause must be preserved: {err}"
+    );
+    assert!(
+        err.contains("no previous destination stack to restore"),
+        "the skip must be named: {err}"
+    );
+    assert!(
+        !err.contains("restore up failed"),
+        "no failed restore-up may mask the original cause: {err}"
+    );
 
-    // DURANTE: the first up saw the seeded files; the restore up (after
-    // rollback) no longer sees docker-compose.yml.
+    // DURANTE: exactly one transport call (the original up); no restore-up
+    // against the empty destination and never the ephemeral project.
     {
         let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 2, "first up + restore up");
+        assert_eq!(calls.len(), 1, "only the original failed-health up");
+        assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+        assert_eq!(calls[0].request.project_name, "seed-project");
+        assert_ne!(
+            calls[0].request.project_name, "media-stack-42",
+            "no ephemeral project may reach restore-up"
+        );
         let (kind, bytes) = &calls[0].binds[&PathBuf::from("docker-compose.yml")];
         assert_eq!(kind, "file", "the first up must see the seeded compose");
         assert_eq!(bytes.as_deref(), Some(b"NEW-MAIN-COMPOSE\n".as_slice()));
-        let (kind, _) = &calls[1].binds[&PathBuf::from("docker-compose.yml")];
-        assert_eq!(kind, "absent", "rollback removes the seeded compose");
     }
 
     // DEPOIS: seeded creations removed (existed_before=false), no marker.
@@ -5840,6 +5864,220 @@ fn production_sync_rolls_back_seeded_files_when_a_later_step_fails() {
         .expect("manifest must record the seeded compose");
     assert_eq!(entry["existed_before"], false);
     assert_eq!(entry["backup"], serde_json::Value::Null);
+}
+
+#[test]
+fn production_sync_first_install_failure_skips_restore_up_without_previous_stack() {
+    // First install into an absent destination: the seed writes the full
+    // tree, up succeeds and hub health fails. The rollback removes the
+    // created files and must not call restore-up: the fake fails when
+    // docker-compose.yml is missing, like real compose on an empty dir.
+    let root = tempfile::tempdir().unwrap();
+    let seed_stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), seed_stack.path(), 0, false);
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+    ctx.env.insert(
+        "ENVIRONMENT_PROJECT_NAME".to_string(),
+        "clean-install-proj".to_string(),
+    );
+    write_fixture_file(
+        &root.path().join("docker-compose.yml"),
+        "NEW-MAIN-COMPOSE\n",
+    );
+    write_fixture_file(
+        &root.path().join("executor/Dockerfile"),
+        "FROM python:3.12-slim\nCOPY runner.py /runner.py\n",
+    );
+    write_fixture_file(&root.path().join("executor/runner.py"), "# runner\n");
+    let parent = tempfile::tempdir().unwrap();
+    let stack = parent.path().join("media-stack-new");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(ComposeFileRequiredTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.clone(),
+        required: PathBuf::from("docker-compose.yml"),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("docker-compose.yml"),
+            PathBuf::from("executor/Dockerfile"),
+        ],
+    });
+    ctx.env.insert(
+        "ENVIRONMENT_STACK_DIR".to_string(),
+        stack.to_string_lossy().into_owned(),
+    );
+    // ANTES: destination absent, no calls.
+    assert!(!stack.exists());
+    assert!(calls.lock().unwrap().is_empty());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    // O erro preserva a causa original e registra a nota nomeada de skip.
+    assert!(
+        err.contains("did not become healthy within 0s") && err.contains("deadline hub-health"),
+        "original health cause must survive: {err}"
+    );
+    assert!(err.contains("rollback restored"), "{err}");
+    assert!(
+        err.contains("no previous destination stack to restore"),
+        "skip note must be named: {err}"
+    );
+    assert!(
+        !err.contains("restore up failed"),
+        "no failed restore-up may mask the cause: {err}"
+    );
+    // DURANTE: exactly one call (the original up that failed health); no
+    // restore-up call and no ephemeral project in any call.
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the original up may reach the transport: {:?}",
+            calls
+                .iter()
+                .map(|call| (&call.request.project_name, &call.request.files))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+        assert_eq!(calls[0].request.project_name, "clean-install-proj");
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.request.project_name != "media-stack-42"),
+            "ephemeral project never reaches restore-up"
+        );
+        let (kind, bytes) = &calls[0].binds[&PathBuf::from("docker-compose.yml")];
+        assert_eq!(kind, "file");
+        assert_eq!(bytes.as_deref(), Some(b"NEW-MAIN-COMPOSE\n".as_slice()));
+    }
+    // DEPOIS: files created by the seed are gone, no sync marker.
+    assert!(!stack.join(".env").exists());
+    assert!(!stack.join("docker-compose.yml").exists());
+    assert!(!stack.join("executor/Dockerfile").exists());
+    assert!(!stack.join("executor/scripts/run.sh").exists());
+    assert!(!root.path().join(".provision-synced.json").exists());
+    let manifest = read_manifest(root.path());
+    let files = manifest["files"].as_array().expect("files array");
+    let entry = files
+        .iter()
+        .find(|entry| entry["path"] == "docker-compose.yml")
+        .expect("manifest must record the seeded compose");
+    assert_eq!(entry["existed_before"], false);
+    assert_eq!(entry["backup"], serde_json::Value::Null);
+}
+
+#[test]
+fn production_sync_partial_destination_without_env_skips_restore_up() {
+    // First install over an existing partial directory without `.env`:
+    // the seed restores previous bytes and removes created files, but the
+    // rollback must not call restore-up and must keep the original cause.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, false);
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+    ctx.env.insert(
+        "ENVIRONMENT_PROJECT_NAME".to_string(),
+        "partial-project".to_string(),
+    );
+    write_fixture_file(
+        &root.path().join("docker-compose.yml"),
+        "NEW-MAIN-COMPOSE\n",
+    );
+    // Partial destination: no `.env` before the sync; some previous files
+    // must be restored, others (created by the seed) removed.
+    std::fs::remove_file(stack.path().join(".env")).unwrap();
+    std::fs::remove_file(stack.path().join("nginx/nginx.generated.conf")).unwrap();
+    std::fs::remove_file(stack.path().join("transmission/config/settings.json")).unwrap();
+    write_fixture_file(&stack.path().join("events.json"), "PREV-EVENTS\n");
+    write_fixture_file(&stack.path().join("docker-compose.hub.yml"), "PREV-HUB\n");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    ctx.transport = Arc::new(ComposeFileRequiredTransport {
+        calls: Arc::clone(&calls),
+        stack_dir: stack.path().to_path_buf(),
+        required: PathBuf::from("docker-compose.yml"),
+        watch: vec![
+            PathBuf::from(".env"),
+            PathBuf::from("docker-compose.yml"),
+            PathBuf::from("events.json"),
+            PathBuf::from("docker-compose.hub.yml"),
+        ],
+    });
+    // ANTES: partial destination without `.env`; previous bytes present,
+    // compose/seed-only files absent.
+    assert!(!stack.path().join(".env").exists());
+    assert!(!stack.path().join("docker-compose.yml").exists());
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("events.json")).unwrap(),
+        "PREV-EVENTS\n"
+    );
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("did not become healthy within 0s") && err.contains("deadline hub-health"),
+        "original health cause must be preserved: {err}"
+    );
+    assert!(err.contains("rollback restored"), "{err}");
+    assert!(
+        err.contains("no previous destination stack to restore"),
+        "skip must be named: {err}"
+    );
+    assert!(
+        !err.contains("restore up failed"),
+        "no restore-up failure may mask the cause: {err}"
+    );
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the original up, no restore-up");
+        assert_eq!(calls[0].request.args, ["up", "-d", "--force-recreate"]);
+        assert_eq!(calls[0].request.project_name, "partial-project");
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.request.project_name != "media-stack-42"),
+            "ephemeral project never reaches a call"
+        );
+    }
+    // DEPOIS: previous bytes restored, created files removed.
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("events.json")).unwrap(),
+        "PREV-EVENTS\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("docker-compose.hub.yml")).unwrap(),
+        "PREV-HUB\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("keep.txt")).unwrap(),
+        "KEEP\n"
+    );
+    assert!(!stack.path().join(".env").exists());
+    assert!(!stack.path().join("docker-compose.yml").exists());
+    assert!(!stack.path().join("nginx/nginx.generated.conf").exists());
+    assert!(!stack
+        .path()
+        .join("transmission/config/settings.json")
+        .exists());
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+    assert!(!root.path().join(".provision-synced.json").exists());
+    let manifest = read_manifest(root.path());
+    let files = manifest["files"].as_array().expect("files array");
+    let entry = files
+        .iter()
+        .find(|entry| entry["path"] == "events.json")
+        .expect("manifest must record the previous events");
+    assert_eq!(entry["existed_before"], true);
+    let created = files
+        .iter()
+        .find(|entry| entry["path"] == "docker-compose.yml")
+        .expect("manifest must record the created compose");
+    assert_eq!(created["existed_before"], false);
+    assert_eq!(created["backup"], serde_json::Value::Null);
 }
 
 #[test]
@@ -6637,6 +6875,54 @@ impl ComposeTransport for RecordingTransport {
     }
 }
 
+/// Transport that models the real compose requirement: a call fails when
+/// the required compose file is absent at call time (the empty-destination
+/// restore-up from the first-install bug). Every call is recorded before
+/// the check so an improper call is visible even when it fails.
+struct ComposeFileRequiredTransport {
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+    stack_dir: PathBuf,
+    required: PathBuf,
+    watch: Vec<PathBuf>,
+}
+
+impl ComposeTransport for ComposeFileRequiredTransport {
+    fn run_compose(&self, req: &ComposeRequest) -> anyhow::Result<ComposeOutput> {
+        let binds = self
+            .watch
+            .iter()
+            .map(|rel| (rel.clone(), bind_snapshot(&self.stack_dir.join(rel))))
+            .collect();
+        self.calls.lock().unwrap().push(RecordedCall {
+            request: req.clone(),
+            binds,
+        });
+        let required = self.stack_dir.join(&self.required);
+        if !required.is_file() {
+            return Ok(ComposeOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("open {}: no such file or directory", required.display()),
+            });
+        }
+        Ok(ComposeOutput {
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+/// Destination that already had a restorable stack before the sync: a
+/// regular `.env` naming its own project and compose files, plus those
+/// compose files on disk.
+const RESTORABLE_UPDATE_ENV: &str = "COMPOSE_PROJECT_NAME=anime2\nCOMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\nOLD-ENV\n";
+
+fn seed_restorable_update_destination(stack: &Path) {
+    write_fixture_file(&stack.join("docker-compose.yml"), "OLD-MAIN-COMPOSE\n");
+    write_fixture_file(&stack.join(".env"), RESTORABLE_UPDATE_ENV);
+}
+
 /// Sibling runner whose rebuild step mutates one destination bind path
 /// before the up runs (external actor between promotion and up).
 enum BindSwap {
@@ -6737,6 +7023,7 @@ fn production_sync_restore_up_sees_promoted_bind_content_after_rollback_removed_
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (mut ctx, calls) = recording_ctx(root.path(), stack.path(), false);
+    seed_restorable_update_destination(stack.path());
     ctx.env
         .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
     // Destination starts without the two binds (absent-before cohort).
@@ -6769,12 +7056,12 @@ fn production_sync_restore_up_sees_promoted_bind_content_after_rollback_removed_
     let (kind0, env0) = &calls[0].binds[&PathBuf::from(".env")];
     assert_eq!(kind0, "file");
     assert!(
-        String::from_utf8_lossy(env0.as_ref().unwrap()).contains("media-stack-42"),
+        String::from_utf8_lossy(env0.as_ref().unwrap()).contains("COMPOSE_PROJECT_NAME=anime2"),
         "first up must see the promoted merged .env"
     );
     let (kind1, env1) = &calls[1].binds[&PathBuf::from(".env")];
     assert_eq!(kind1, "file");
-    assert_eq!(env1.as_deref(), Some(b"OLD-ENV\n".as_slice()));
+    assert_eq!(env1.as_deref(), Some(RESTORABLE_UPDATE_ENV.as_bytes()));
 }
 
 #[test]
@@ -6805,6 +7092,7 @@ fn production_sync_bails_before_any_up_on_a_nonempty_bind_directory() {
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (mut ctx, calls) = recording_ctx(root.path(), stack.path(), true);
+    seed_restorable_update_destination(stack.path());
     let _builds = install_swap(&mut ctx, stack.path(), BindSwap::MakeNonEmptyDir);
 
     let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
@@ -6840,6 +7128,7 @@ fn production_sync_bails_before_up_on_a_symlink_bind() {
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (mut ctx, calls) = recording_ctx(root.path(), stack.path(), true);
+    seed_restorable_update_destination(stack.path());
     std::fs::remove_file(stack.path().join("events.json")).unwrap();
     let _builds = install_swap(&mut ctx, stack.path(), BindSwap::MakeSymlinkToKeep);
 
@@ -7220,6 +7509,7 @@ fn production_sync_restore_up_sees_regular_binds_at_daemon_create() {
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), false);
+    seed_restorable_update_destination(stack.path());
     ctx.env
         .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
     std::fs::remove_file(stack.path().join("events.json")).unwrap();
@@ -7242,7 +7532,7 @@ fn production_sync_restore_up_sees_regular_binds_at_daemon_create() {
     }
     // .env exclusion holds at create too: restore sees the old backup.
     let (_, env1) = &calls[1].binds[&PathBuf::from(".env")];
-    assert_eq!(env1.as_deref(), Some(b"OLD-ENV\n".as_slice()));
+    assert_eq!(env1.as_deref(), Some(RESTORABLE_UPDATE_ENV.as_bytes()));
     // BIND-1 telemetry: summary tail carries per-bind state lines.
     let summary: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(root.path().join(".provision-failure.json")).unwrap(),
@@ -7363,6 +7653,7 @@ fn production_sync_error_carries_bind_telemetry_when_bind_vanishes_before_create
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    seed_restorable_update_destination(stack.path());
     ctx.transport = Arc::new(DaemonSimTransport {
         calls: Arc::clone(&calls),
         stack_dir: stack.path().to_path_buf(),
@@ -7419,6 +7710,7 @@ fn production_sync_post_up_telemetry_distinguishes_first_and_restore_up_states()
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (mut ctx, calls) = daemon_sim_ctx(root.path(), stack.path(), true);
+    seed_restorable_update_destination(stack.path());
     ctx.transport = Arc::new(DaemonSimTransport {
         calls: Arc::clone(&calls),
         stack_dir: stack.path().to_path_buf(),
@@ -7495,6 +7787,7 @@ fn production_sync_rolls_back_and_restores_the_destination_up_after_a_failed_up(
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, false);
+    seed_restorable_update_destination(stack.path());
     ctx.env
         .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
 
@@ -7509,22 +7802,173 @@ fn production_sync_rolls_back_and_restores_the_destination_up_after_a_failed_up(
         err.contains("restored up"),
         "restore up must be named: {err}"
     );
-    // DURANTE: update up attempted, then restore up after the rollback.
+    // DURANTE: update up attempted, then restore up after the rollback,
+    // both with the restored destination project (never the ephemeral one).
     {
         let requests = harness.requests.lock().unwrap();
         assert_eq!(requests.len(), 2, "update up + restore up: {requests:?}");
         for request in requests.iter() {
             assert_eq!(request.workspace_host, stack.path());
+            assert_eq!(request.project_name, "anime2");
+            assert_ne!(request.project_name, "media-stack-42");
             assert_eq!(request.args, ["up", "-d", "--force-recreate"]);
         }
     }
     // DEPOIS: destination files are the pre-sync bytes again.
     assert_eq!(
         std::fs::read_to_string(stack.path().join(".env")).unwrap(),
-        "OLD-ENV\n"
+        RESTORABLE_UPDATE_ENV
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("docker-compose.yml")).unwrap(),
+        "OLD-MAIN-COMPOSE\n"
     );
     assert!(!stack.path().join("executor/scripts/run.sh").exists());
     assert!(!root.path().join(".provision-synced.json").exists());
+}
+
+#[test]
+fn production_sync_restore_up_uses_environment_project_when_restored_env_lacks_project() {
+    // Update of an existing destination whose restored `.env` carries no
+    // COMPOSE_PROJECT_NAME: the restore-up project comes from
+    // ENVIRONMENT_PROJECT_NAME, never the ephemeral run project.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, false);
+    seed_restorable_update_destination(stack.path());
+    write_fixture_file(
+        &stack.path().join(".env"),
+        "COMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\nOLD-ENV\n",
+    );
+    write_fixture_file(
+        &root.path().join("docker-compose.yml"),
+        "NEW-MAIN-COMPOSE\n",
+    );
+    ctx.env.insert(
+        "ENVIRONMENT_PROJECT_NAME".to_string(),
+        "env-project".to_string(),
+    );
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("did not become healthy within 0s") && err.contains("deadline hub-health"),
+        "original health cause must be preserved: {err}"
+    );
+    assert!(err.contains("restored up"), "restore up named: {err}");
+    {
+        let requests = harness.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "update up + restore up");
+        for request in requests.iter() {
+            assert_eq!(request.project_name, "env-project");
+            assert_ne!(request.project_name, "media-stack-42");
+            assert_eq!(
+                request.files,
+                [
+                    PathBuf::from("docker-compose.yml"),
+                    PathBuf::from("docker-compose.hub.yml"),
+                ]
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "COMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\nOLD-ENV\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join("docker-compose.yml")).unwrap(),
+        "OLD-MAIN-COMPOSE\n"
+    );
+    assert!(!stack.path().join("executor/scripts/run.sh").exists());
+}
+
+#[test]
+fn production_sync_existing_destination_without_restorable_project_skips_restore_up() {
+    // Restored `.env` with no COMPOSE_PROJECT_NAME and no
+    // ENVIRONMENT_PROJECT_NAME: no restorable project, so restore-up is
+    // skipped with a named note and never falls back to the ephemeral one.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, false);
+    seed_restorable_update_destination(stack.path());
+    write_fixture_file(
+        &stack.path().join(".env"),
+        "COMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\nOLD-ENV\n",
+    );
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("did not become healthy within 0s") && err.contains("deadline hub-health"),
+        "original health cause must be preserved: {err}"
+    );
+    assert!(err.contains("rollback restored"), "{err}");
+    assert!(
+        err.contains("no restorable destination project"),
+        "skip must be named: {err}"
+    );
+    assert!(
+        !err.contains("restore up failed"),
+        "skip must not be reported as a failed restore-up: {err}"
+    );
+    let requests = harness.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "only the original up reached the transport"
+    );
+    assert_eq!(requests[0].args, ["up", "-d", "--force-recreate"]);
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        "COMPOSE_FILE=docker-compose.yml:docker-compose.hub.yml\nOLD-ENV\n"
+    );
+}
+
+#[test]
+fn production_sync_existing_destination_missing_compose_files_skips_restore_up() {
+    // Restored `.env` names compose files, but one is absent at the
+    // destination after rollback: no transport call, named skip.
+    let root = tempfile::tempdir().unwrap();
+    let stack = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, false);
+    seed_restorable_update_destination(stack.path());
+    std::fs::remove_file(stack.path().join("docker-compose.yml")).unwrap();
+    ctx.env
+        .insert("HUB_HEALTH_TIMEOUT_SECS".to_string(), "0".to_string());
+
+    let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("did not become healthy within 0s") && err.contains("deadline hub-health"),
+        "original health cause must be preserved: {err}"
+    );
+    assert!(err.contains("rollback restored"), "{err}");
+    assert!(
+        err.contains("required compose files missing"),
+        "skip must name the missing compose files: {err}"
+    );
+    assert!(
+        !err.contains("restore up failed"),
+        "skip must not be reported as a failed restore-up: {err}"
+    );
+    let requests = harness.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "only the original up reached the transport"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stack.path().join(".env")).unwrap(),
+        RESTORABLE_UPDATE_ENV
+    );
+    assert!(!stack.path().join("docker-compose.yml").exists());
 }
 
 #[test]
@@ -7692,7 +8136,8 @@ fn production_sync_rolls_back_when_a_later_source_read_fails() {
 fn production_sync_rolls_back_when_the_marker_write_fails() {
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
-    let (ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    let (mut ctx, harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
+    seed_restorable_update_destination(stack.path());
     // A directory at the marker path makes the final write fail.
     std::fs::create_dir(root.path().join(".provision-synced.json")).unwrap();
 
@@ -7712,7 +8157,7 @@ fn production_sync_rolls_back_when_the_marker_write_fails() {
     );
     assert_eq!(
         std::fs::read_to_string(stack.path().join(".env")).unwrap(),
-        "OLD-ENV\n"
+        RESTORABLE_UPDATE_ENV
     );
     assert!(!stack.path().join("executor/scripts/run.sh").exists());
     assert_eq!(harness.build_calls.lock().unwrap().len(), 1);
