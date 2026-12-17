@@ -1155,6 +1155,64 @@ fn stage_progress(steps: &[serde_json::Value]) -> (u64, u64, u64, String) {
     (done, total, current_idx, current_name)
 }
 
+/// Plano da barra determinada do follow: total/posicao/mensagem derivados da
+/// mesma hierarquia do observer (estruturado > marcador legado > stages x/y).
+/// Puro: nao toca terminal nem cliclack, e nunca devolve barra de total zero.
+#[derive(Debug, Clone, PartialEq)]
+struct BarPlan {
+    total: u64,
+    position: u64,
+    message: String,
+}
+
+fn progress_bar_plan(steps: &[serde_json::Value]) -> Option<BarPlan> {
+    // 1+2: so o primeiro step running alimenta a barra; step terminal nao
+    // reabre progresso ja concluido.
+    let running = steps
+        .iter()
+        .find(|step| step.get("status").and_then(|status| status.as_str()) == Some("running"));
+    if let Some(step) = running {
+        let name = step
+            .get("name")
+            .and_then(|name| name.as_str())
+            .unwrap_or("?");
+        if let Some(progress) = parse_step_progress(step) {
+            let total = progress.total.max(1);
+            let percent = progress
+                .percent
+                .unwrap_or_else(|| progress_percent(progress.completed, progress.total));
+            return Some(BarPlan {
+                total,
+                position: progress.completed.min(progress.total),
+                message: format!("{name} · {}/{} · {percent}%", progress.completed, total),
+            });
+        }
+        if let Some((n, total, label)) = step
+            .get("output")
+            .and_then(|output| output.as_str())
+            .and_then(parse_progress)
+        {
+            let total = total.max(1);
+            return Some(BarPlan {
+                total,
+                position: n.min(total),
+                message: format!("{label} · {n}/{total} · {}%", progress_percent(n, total)),
+            });
+        }
+    }
+    // 3: fallback por status; total zero nunca vira barra (o spinner assume).
+    let (done, total, current_idx, current_name) = stage_progress(steps);
+    if total > 0 {
+        return Some(BarPlan {
+            total,
+            position: done.min(total),
+            message: format!("[{current_idx}/{total}] {current_name}"),
+        });
+    }
+    // 4
+    None
+}
+
 /// So linhas completas e ainda nao emitidas de `output` (a ultima linha sem
 /// `\n` final e parcial e ignorada). Atualiza `emitted` com o total de linhas
 /// completas; se `output` encolheu, reseta o contador e devolve tudo de novo.
@@ -5207,5 +5265,139 @@ mod tests {
         assert!(msg.contains("52%"), "pct: {msg}");
         assert!(msg.contains("(9/17)"), "n/total: {msg}");
         assert!(msg.contains("3s"), "elapsed: {msg}");
+    }
+
+    #[test]
+    fn bar_plan_prefers_structured_step_progress() {
+        let steps = vec![serde_json::json!({
+            "idx": 0,
+            "name": "build",
+            "status": "running",
+            "progress": {"total": 17, "completed": 4, "percent": 24},
+            "output": "PROGRESS 9/17 legado\n",
+        })];
+        let plan = progress_bar_plan(&steps).expect("plano estruturado");
+        assert_eq!(plan.total, 17);
+        assert_eq!(plan.position, 4);
+        assert!(
+            plan.message.contains("build"),
+            "nome do step: {}",
+            plan.message
+        );
+        assert!(plan.message.contains("4/17"), "n/total: {}", plan.message);
+        assert!(
+            plan.message.contains("24%"),
+            "percent do payload: {}",
+            plan.message
+        );
+        // Negativas: o marcador legado nao entra quando o estruturado existe.
+        assert!(
+            !plan.message.contains("legado"),
+            "marcador venceu o estruturado: {}",
+            plan.message
+        );
+        assert_ne!(plan.position, 9, "posicao do marcador nao pode ser usada");
+    }
+
+    #[test]
+    fn bar_plan_uses_legacy_marker_when_no_structured() {
+        let steps = vec![
+            serde_json::json!({
+                "idx": 0,
+                "name": "provision",
+                "status": "running",
+                "output": "ruido\nPROGRESS 9/17 settings do transmission\n",
+            }),
+            serde_json::json!({
+                "idx": 1,
+                "name": "build",
+                "status": "queued",
+                "progress": {"total": 5, "completed": 5, "percent": 100},
+            }),
+        ];
+        let plan = progress_bar_plan(&steps).expect("plano do marcador");
+        assert_eq!((plan.total, plan.position), (17, 9));
+        assert!(
+            plan.message.contains("settings do transmission"),
+            "label do marcador: {}",
+            plan.message
+        );
+        assert!(
+            plan.message.contains("52%"),
+            "percent derivado: {}",
+            plan.message
+        );
+        // Negativas: step nao-running nao e primado nem com estruturado.
+        assert_ne!(plan.total, 5, "step queued nao pode definir o total");
+        assert!(
+            !plan.message.contains("build"),
+            "step queued nao entra: {}",
+            plan.message
+        );
+    }
+
+    #[test]
+    fn bar_plan_falls_back_to_stage_xy() {
+        let steps = vec![
+            serde_json::json!({"idx": 0, "name": "checkout", "status": "succeeded"}),
+            serde_json::json!({"idx": 1, "name": "gates", "status": "running", "output": "sem marcador\n"}),
+            serde_json::json!({"idx": 2, "name": "build", "status": "queued"}),
+        ];
+        let plan = progress_bar_plan(&steps).expect("fallback por status");
+        assert_eq!(plan.total, 3);
+        assert_eq!(plan.position, 1);
+        assert_eq!(plan.message, "[2/3] gates");
+        // Negativas: nao inventa percentual de step nem marcador.
+        assert!(
+            !plan.message.contains('%'),
+            "fallback nao tem percentual: {}",
+            plan.message
+        );
+        assert_ne!(plan.position, 3, "done conta 1 (succeeded), nao 3");
+    }
+
+    #[test]
+    fn bar_plan_none_without_any_total() {
+        let empty: Vec<serde_json::Value> = Vec::new();
+        let plan = progress_bar_plan(&empty);
+        // Positiva: sem stages, nenhum plano e a resposta correta.
+        assert!(plan.is_none(), "sem stages nao ha barra: {plan:?}");
+        // Negativa: nunca devolve barra degenerada de total zero.
+        assert!(
+            !matches!(plan, Some(BarPlan { total: 0, .. })),
+            "total zero nao vira barra"
+        );
+    }
+
+    #[test]
+    fn bar_plan_clamps_position_to_total() {
+        let steps = vec![serde_json::json!({
+            "idx": 0,
+            "name": "publish",
+            "status": "running",
+            "progress": {"total": 10, "completed": 14},
+        })];
+        let plan = progress_bar_plan(&steps).expect("plano com total");
+        assert_eq!(plan.total, 10);
+        assert_eq!(plan.position, 10, "posicao clampa no total");
+        assert!(plan.position <= plan.total);
+        // Negativa: o completed cru nao vaza para a posicao.
+        assert_ne!(plan.position, 14, "posicao nunca passa do total");
+    }
+
+    #[test]
+    fn bar_plan_zero_total_is_none() {
+        // stage_progress sem nenhum stage: total 0 -> sem barra (spinner atual).
+        let empty: Vec<serde_json::Value> = Vec::new();
+        assert_eq!(stage_progress(&empty).1, 0, "premissa: fallback sem total");
+        assert!(
+            progress_bar_plan(&empty).is_none(),
+            "total zero nunca vira barra"
+        );
+        // Negativa: nenhum plano de total zero e devolvido.
+        assert!(
+            !matches!(progress_bar_plan(&empty), Some(BarPlan { total: 0, .. })),
+            "plano nunca tem total zero"
+        );
     }
 }
