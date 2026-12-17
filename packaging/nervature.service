@@ -1,0 +1,9 @@
+[Unit]
+Description=Nervature hub
+
+[Service]
+ExecStart=/usr/bin/nervature --port 8097 --db %h/.local/state/nervature/nervature.db
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
