@@ -1567,3 +1567,15 @@ Contrato (manager id 10, brief operador id 9): `nrv pipeline run setup-apply` po
 - ENVU-6. [done] Suites focadas verdes medidas: `provision_engine` 106/106, `run_workspace` 12/12, binario CLI 63/63, `nrv_pipeline_run` 22/22, `nrv_pipeline_inputs` 20/20, `provision_e2e_sim` 44/44, `pipelines_api` 20/20, `pipeline_worker` 4/4, `nerv_api` 10/10 (rodada final pos-formatacao nas cinco primeiras; workspace inteiro compilou com `cargo build --all-targets`). `git diff --check` EXIT=0; hunks proprios formatados (repo nao e rustfmt-limpo no HEAD — diffs pre-existentes intocados). Disco: `cargo clean` removeu 30.9GiB de `target/` apos o build amplo; servicos nao disparados contra `/opt/stacks/anime2` em nenhum momento (so fakes/tempdirs). Commit convencional com caminhos explicitos neste fechamento, sem merge/push.
 - Dependencia declarada (gate executor-2, manager id 15): no `nerv.json` da setup-apply, `environments` e o mapa nome->env vars do `PipelineConfig`; a forma esperada e `{"local": {}, "anime2": {}}` (conjuntos vazios) — destino (`stack_dir`/`project_name`) vem sempre do `provision.yaml`, nunca do `nerv.json`; nada de `STACK_DIR`/`COMPOSE_PROJECT_NAME` no manifesto nerv. Ate essa declaracao existir no media-stack, flag/prompt ficam inertes la (erro nomeado se a flag for usada sem declaracao).
 - BAN-LIST: `~/projects/media-stack`, `/opt/stacks/anime2` real, push/merge, `git add -A`, prune de `hub-executor:*`, builds com disco < 10.5GiB livres.
+
+---
+
+# Frente release-linux-asset (branch `feat/release-linux`, base `origin/develop@bb7d75d`, worktree `.worktrees/nervature-release-linux`)
+
+Plano: `docs/superpowers/plans/2026-12-16-release-linux-asset.md` (Task 1). Regra dura desta frente: sem cargo/build/teste e sem rodar o workflow nesta lane; código e YAML escritos, prova de execução fica no gate do gestor.
+
+RA-1. [done] Task 1: job `publish-linux` no `.github/workflows/release.yml`, inserido entre `publish-macos` e `bump-homebrew-tap`, publicando `nerv-linux-x86_64.tar.gz` (`nervature`, `nrv`, `nerv_mcp`) + `SHA256SUMS-linux-x86_64.txt` na release da tag.
+   - Espelhado do `publish-macos`: checkout da tag `v${{ needs.release.outputs.version }}`, `dtolnay/rust-toolchain@stable`, `Swatinem/rust-cache@v2`, "Apply release version" com o mesmo guard `n != 1`, `cargo build --release --locked`, stage em `$RUNNER_TEMP`, tar.gz dos 3 binários, checksum e `gh release upload ... --clobber` com `GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}`; `needs: [release]`, mesmo `if: needs.release.outputs.published == 'true'` e `permissions: contents: write`.
+   - Difere só no que a plataforma exige: `runs-on: ubuntu-latest`, `sed -i` sem `''` (GNU), `sha256sum` no lugar de `shasum - a 256`, nomes `linux-x86_64`.
+   - Prova declarada (pendente do gestor): `git diff --check` limpo nesta lane; validação do YAML (jobs preservados, +1) e empacotamento local reproduzível são do gate do gestor. `bump-homebrew-tap` intocado (`needs: [release, publish-macos]`).
+   - BAN-LIST: merge/push/deploy, rodar o workflow, tocar outros repos, `git add -A`.

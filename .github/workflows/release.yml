@@ -415,6 +415,44 @@ jobs:
           V='${{ needs.release.outputs.version }}'
           gh release upload "v$V" "$RUNNER_TEMP/nerv-macos-arm64.tar.gz" "$RUNNER_TEMP/SHA256SUMS-macos-arm64.txt" --clobber
 
+  publish-linux:
+    name: Publish Linux x86_64 binaries
+    needs: [release]
+    if: needs.release.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Apply release version
+        run: |
+          n=$(grep -c '^version = ' Cargo.toml)
+          if [ "$n" != "1" ]; then echo "expected exactly 1 '^version = ' line, found $n"; exit 1; fi
+          sed -i 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' Cargo.toml
+          grep -m1 '^version = ' Cargo.toml
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Pack tarball and checksum
+        run: |
+          STAGE="$RUNNER_TEMP/nerv-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/nervature target/release/nrv target/release/nerv_mcp "$STAGE/"
+          tar -czf "$RUNNER_TEMP/nerv-linux-x86_64.tar.gz" -C "$STAGE" nervature nrv nerv_mcp
+          (cd "$RUNNER_TEMP" && sha256sum nerv-linux-x86_64.tar.gz > SHA256SUMS-linux-x86_64.txt)
+      - name: Upload binaries to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          gh release upload "v$V" "$RUNNER_TEMP/nerv-linux-x86_64.tar.gz" "$RUNNER_TEMP/SHA256SUMS-linux-x86_64.txt" --clobber
+
   bump-homebrew-tap:
     name: Bump Homebrew tap
     needs: [release, publish-macos]
