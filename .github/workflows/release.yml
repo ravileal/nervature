@@ -49,7 +49,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx semantic-release
       - name: Mark release as latest
-        if: steps.semantic.outputs.published == 'true'
+        if: steps.semantic.outputs.published == 'true' && !contains(steps.semantic.outputs.version, '-')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
