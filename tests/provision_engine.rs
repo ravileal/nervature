@@ -2971,6 +2971,193 @@ fn seam_plan_respects_environment_and_manifest_preferences() {
 }
 
 #[test]
+fn seam_plan_without_environment_uses_the_deterministic_stack_dir_template() {
+    // Manifest without environments, destination template in execution.
+    let templated = SEAM_SPEC_YAML
+        .replace(
+            "  project_name: media-stack-{run_id}\n",
+            "  project_name: media-stack-{uuid8}\n  stack_dir: \"{media_dir}/media-stack-{uuid8}\"\n",
+        );
+    let templated = templated.replace(
+        "environments:\n  local:\n    stack_dir: null\n    project_name: null\n  anime2:\n    stack_dir: /opt/stacks/anime2\n    project_name: custom-stack\n",
+        "",
+    );
+    assert!(
+        !templated.contains("environments:"),
+        "fixture must not declare environments"
+    );
+    let spec = ProvisionSpec::parse(&templated).unwrap();
+    let mut inputs = BTreeMap::new();
+    inputs.insert("MEDIA_DIR".to_string(), "/data/media".to_string());
+
+    // All three stages of the same run resolve the same destination identity.
+    let provision = resolve_seam_plan(
+        &spec,
+        None,
+        7,
+        &inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    let sync = resolve_seam_plan(
+        &spec,
+        None,
+        7,
+        &inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    let verify = resolve_seam_plan(
+        &spec,
+        None,
+        7,
+        &inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    assert_eq!(provision, sync);
+    assert_eq!(sync, verify);
+
+    let uuid8 = sha256("7:/data/media")[..8].to_string();
+    assert_eq!(uuid8.len(), 8);
+    assert!(uuid8.chars().all(|ch| ch.is_ascii_hexdigit()));
+    assert_eq!(
+        provision.environment_stack_dir,
+        Some(PathBuf::from(format!("/data/media/media-stack-{uuid8}")))
+    );
+    assert_eq!(
+        provision.environment_project_name,
+        Some(format!("media-stack-{uuid8}"))
+    );
+    // Validation clone keeps the ephemeral run-based name, separate from
+    // the destination identity.
+    assert_eq!(provision.project_name, "media-stack-7");
+
+    // Deterministic per run+media_dir: a different run or media dir differs.
+    let other_run = resolve_seam_plan(
+        &spec,
+        None,
+        8,
+        &inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    assert_ne!(
+        other_run.environment_stack_dir,
+        provision.environment_stack_dir
+    );
+    let mut other_inputs = BTreeMap::new();
+    other_inputs.insert("MEDIA_DIR".to_string(), "/data/other".to_string());
+    let other_media = resolve_seam_plan(
+        &spec,
+        None,
+        7,
+        &other_inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap();
+    assert_ne!(
+        other_media.environment_stack_dir,
+        provision.environment_stack_dir
+    );
+
+    // A relative MEDIA_DIR cannot produce an absolute destination: fail closed.
+    let mut relative_inputs = BTreeMap::new();
+    relative_inputs.insert("MEDIA_DIR".to_string(), "relative/media".to_string());
+    let err = resolve_seam_plan(
+        &spec,
+        None,
+        7,
+        &relative_inputs,
+        std::path::Path::new("/workdir"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("stack_dir") && err.contains("absolute"),
+        "relative destination must fail by name: {err}"
+    );
+}
+
+#[test]
+fn production_sync_and_verify_target_the_templated_destination_identity() {
+    // The destination comes from the seam plan (no environment selected),
+    // and sync/verify share that same directory and project name.
+    let templated = SEAM_SPEC_YAML
+        .replace(
+            "  project_name: media-stack-{run_id}\n",
+            "  project_name: media-stack-{uuid8}\n  stack_dir: \"{media_dir}/media-stack-{uuid8}\"\n",
+        )
+        .replace(
+            "environments:\n  local:\n    stack_dir: null\n    project_name: null\n  anime2:\n    stack_dir: /opt/stacks/anime2\n    project_name: custom-stack\n",
+            "",
+        );
+    let spec = ProvisionSpec::parse(&templated).unwrap();
+    let media = tempfile::tempdir().unwrap();
+    let mut inputs = BTreeMap::new();
+    inputs.insert(
+        "MEDIA_DIR".to_string(),
+        media.path().to_string_lossy().into_owned(),
+    );
+    let plan = resolve_seam_plan(&spec, None, 42, &inputs, std::path::Path::new("/workdir")).unwrap();
+    let uuid8 = sha256(&format!("42:{}", media.path().display()))[..8].to_string();
+    let destination = media.path().join(format!("media-stack-{uuid8}"));
+    assert_eq!(
+        plan.environment_stack_dir.as_deref(),
+        Some(destination.as_path())
+    );
+    assert_eq!(
+        plan.environment_project_name.as_deref(),
+        Some(format!("media-stack-{uuid8}").as_str())
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let (mut ctx, harness) = production_sync_ctx(root.path(), &destination, 0, true);
+    // Make the destination fresh: only the templated destination path remains.
+    std::fs::remove_dir_all(&destination).unwrap();
+    assert!(!destination.exists());
+    ctx.env.insert(
+        "ENVIRONMENT_PROJECT_NAME".to_string(),
+        plan.environment_project_name.clone().unwrap(),
+    );
+
+    // ANTES: no destination, no backup manifest.
+    assert!(!destination.join(".env").exists());
+    assert!(!root.path().join(".provision-sync-backup.json").exists());
+
+    let outcome = execute_builtin(BuiltinAction::SyncStack, &ctx).unwrap();
+    assert_eq!(outcome.code, Some(0));
+
+    // DEPOIS: fresh destination created with the templated project identity.
+    let dest_values = read_run_env(&destination.join(".env")).unwrap();
+    assert_eq!(
+        dest_values["COMPOSE_PROJECT_NAME"],
+        format!("media-stack-{uuid8}")
+    );
+    assert_eq!(
+        dest_values["NAME_PREFIX"],
+        format!("media-stack-{uuid8}-")
+    );
+    {
+        let requests = harness.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].workspace_host, destination);
+        assert_eq!(requests[0].project_name, format!("media-stack-{uuid8}"));
+    }
+
+    // VERIFY uses that same destination .env (destination project/ports),
+    // never the ephemeral run workspace.
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let prober = FakeProber {
+        urls: Arc::clone(&urls),
+        healthy: true,
+    };
+    let outcome = verify_stack_with(&ctx, &prober).unwrap();
+    assert_eq!(outcome.code, Some(0));
+    assert!(!urls.lock().unwrap().is_empty());
+}
+
+#[test]
 fn seam_plan_never_names_the_validation_clone_after_a_selected_environment() {
     // ENVU RED: even with a production environment selected, the project
     // the validation clone runs under stays the ephemeral per-run name;

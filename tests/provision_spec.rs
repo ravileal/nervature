@@ -204,6 +204,61 @@ fn profile_image_is_optional_but_must_be_a_trimmed_registry_reference() {
 }
 
 #[test]
+fn execution_stack_dir_template_parses_and_requires_project_name() {
+    let templated = VALID_YAML.replace(
+        "  project_name: media-stack-{run_id}\n",
+        "  project_name: media-stack-{uuid8}\n  stack_dir: \"{media_dir}/media-stack-{uuid8}\"\n",
+    );
+    let spec = ProvisionSpec::parse(&templated).expect("stack_dir template parses");
+    assert_eq!(
+        spec.execution.project_name.as_deref(),
+        Some("media-stack-{uuid8}")
+    );
+    assert_eq!(
+        spec.execution.stack_dir.as_deref(),
+        Some("{media_dir}/media-stack-{uuid8}")
+    );
+
+    // Blank stack_dir fails by name.
+    let blank = VALID_YAML.replace(
+        "  project_name: media-stack-{run_id}\n",
+        "  project_name: media-stack-{uuid8}\n  stack_dir: \"  \"\n",
+    );
+    let err = ProvisionSpec::parse(&blank).unwrap_err().to_string();
+    assert!(err.contains("stack_dir"), "error must name stack_dir: {err}");
+
+    // A destination template without a project identity fails closed.
+    let without_project = VALID_YAML.replace(
+        "  project_name: media-stack-{run_id}\n",
+        "  stack_dir: \"{media_dir}/media-stack-{uuid8}\"\n",
+    );
+    let err = ProvisionSpec::parse(&without_project)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("project_name"),
+        "error must name project_name: {err}"
+    );
+
+    // The real media-stack manifest (no environments, template destination)
+    // parses whenever the sibling checkout is present.
+    let sibling = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media-stack/provision.yaml");
+    if sibling.is_file() {
+        let text = std::fs::read_to_string(&sibling).unwrap();
+        let spec = ProvisionSpec::parse(&text).expect("media-stack provision.yaml parses");
+        assert!(spec.environments.is_empty(), "no environments declared");
+        assert_eq!(
+            spec.execution.project_name.as_deref(),
+            Some("media-stack-{uuid8}")
+        );
+        assert_eq!(
+            spec.execution.stack_dir.as_deref(),
+            Some("{media_dir}/media-stack-{uuid8}")
+        );
+    }
+}
+
+#[test]
 fn unknown_requires_secret_fails_validation() {
     let yaml = VALID_YAML.replace("requires_secret: plex_claim", "requires_secret: nope_claim");
     let err = ProvisionSpec::parse(&yaml).unwrap_err().to_string();

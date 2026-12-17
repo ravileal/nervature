@@ -338,6 +338,13 @@ pub struct ExecutionPolicy {
     /// resolved name itself is owned by `run_workspace::project_name_for`.
     #[serde(default)]
     pub project_name: Option<String>,
+    /// Optional destination stack directory template for a run with no
+    /// selected environment. Placeholders: `{media_dir}`, `{run_id}`,
+    /// `{uuid8}` (deterministic 8-hex per run+media_dir). When set, the
+    /// run behaves like a production destination at that path (fresh
+    /// install on first sync), so a manifest needs no named environments.
+    #[serde(default)]
+    pub stack_dir: Option<String>,
     #[serde(default)]
     pub ports: PortPreferences,
     #[serde(default)]
@@ -542,6 +549,27 @@ impl ProvisionSpec {
         if let Some(name) = &self.execution.project_name {
             if name.trim().is_empty() {
                 bail!("execution project_name must not be empty");
+            }
+            if name.contains('\n') || name.contains('\r') {
+                bail!("execution project_name must not contain newlines");
+            }
+        }
+        if let Some(stack_dir) = &self.execution.stack_dir {
+            if stack_dir.trim().is_empty() {
+                bail!("execution stack_dir must not be empty");
+            }
+            if stack_dir.contains('\n') || stack_dir.contains('\r') {
+                bail!("execution stack_dir must not contain newlines");
+            }
+            if self
+                .execution
+                .project_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .is_none()
+            {
+                bail!("execution stack_dir requires a non-empty execution project_name");
             }
         }
         for (label, preference) in [

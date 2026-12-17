@@ -1866,6 +1866,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
+/// Deterministic 8-hex identity of a run's destination stack, keyed by
+/// `run_id` + normalized `media_dir` so every stage of the same run renders
+/// the same `<media_dir>/media-stack-<uuid8>` and project name.
+fn destination_uuid8(run_id: i64, media_dir: &Path) -> String {
+    let digest = sha256_hex(format!("{run_id}:{}", media_dir.display()).as_bytes());
+    digest[..8].to_string()
+}
+
 /// Atomic write inside the destination: tmp file in the same directory,
 /// permissions applied to the tmp **before** the rename (a restricted
 /// `.env` must never be readable through the umask window), then rename.
@@ -5672,12 +5680,51 @@ pub fn resolve_seam_plan(
         ),
         _ => None,
     };
-    let environment_stack_dir = environment.and_then(|environment| environment.stack_dir.clone());
-    let environment_project_name = environment
+    let mut environment_stack_dir = environment.and_then(|environment| environment.stack_dir.clone());
+    let mut environment_project_name = environment
         .and_then(|environment| environment.project_name.as_deref())
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_string);
+    // A manifest may declare its destination template in `execution.stack_dir`
+    // (used only when no named environment was selected) so a fresh install
+    // creates `<base>/media-stack-<uuid8>` without environments in provision.yaml.
+    // The template renders identically at every stage of the same run because
+    // `run_id` and the resolved `MEDIA_DIR` are stable across provision/sync/verify.
+    if environment.is_none() {
+        if let Some(template) = spec
+            .execution
+            .stack_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            let media_dir = normalize_lexical(&resolved.media_dir);
+            let uuid8 = destination_uuid8(run_id, &media_dir);
+            let render = |raw: &str| {
+                raw.replace("{media_dir}", &media_dir.to_string_lossy())
+                    .replace("{run_id}", &run_id.to_string())
+                    .replace("{uuid8}", &uuid8)
+            };
+            let rendered_dir = render(template);
+            let destination = PathBuf::from(rendered_dir.trim());
+            if !destination.is_absolute() {
+                bail!(
+                    "rendered execution stack_dir {} must be absolute (check MEDIA_DIR and the manifest template)",
+                    destination.display()
+                );
+            }
+            environment_stack_dir = Some(destination);
+            environment_project_name = spec
+                .execution
+                .project_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(render)
+                .filter(|name| !name.is_empty());
+        }
+    }
     Ok(SeamPlan {
         // The validation clone is ALWAYS the ephemeral per-run project,
         // whatever environment was selected for the destination.
