@@ -646,6 +646,77 @@ fn nerv_run_body(
     Ok(body)
 }
 
+/// Orçamento da espera pelo hub em `pipeline run`: constante interna, sem flag nova.
+const HUB_HEALTH_BUDGET: Duration = Duration::from_secs(30);
+/// Intervalo entre sondas de saúde enquanto o hub está subindo.
+const HUB_HEALTH_INTERVAL: Duration = Duration::from_millis(250);
+/// Timeout curto por tentativa: uma sonda nunca segura a espera inteira.
+const HUB_HEALTH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Detalha a cadeia de causas de um erro: o `Display` do reqwest para no
+/// nível superior ("error sending request...") e esconderia a causa real
+/// (ex.: "Connection refused") que o erro código 4 precisa nomear.
+fn health_error_detail(err: &dyn std::error::Error) -> String {
+    let mut detail = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        detail.push_str(": ");
+        detail.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    detail
+}
+
+/// Espera o hub ficar pronto sondando `GET {base}/health` sem token: conexão
+/// recusada, timeout por tentativa e resposta não-2xx são transitórios e são
+/// repetidos até `budget` estourar; um 2xx na primeira sonda retorna já.
+/// Estourado o orçamento, o erro (código 4) nomeia base, orçamento e último
+/// erro — a sonda nunca envia token, então nada dele pode vazar aqui.
+async fn wait_for_hub_health(
+    base_url: &str,
+    budget: Duration,
+    interval: Duration,
+) -> Result<(), CliError> {
+    let url = format!("{}/health", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(HUB_HEALTH_ATTEMPT_TIMEOUT)
+        .build()
+        .map_err(|err| CliError {
+            code: 4,
+            message: format!(
+                "hub health check failed for {base_url} after {budget:?}: {}",
+                health_error_detail(&err)
+            ),
+        })?;
+    let deadline = Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let attempt_timeout = remaining.min(HUB_HEALTH_ATTEMPT_TIMEOUT);
+        let failure = match timeout(attempt_timeout, client.get(&url).send()).await {
+            Ok(Ok(response)) => {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(());
+                }
+                format!("HTTP {status}")
+            }
+            Ok(Err(err)) => health_error_detail(&err),
+            Err(_) => format!("timeout after {attempt_timeout:?}"),
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(CliError {
+                code: 4,
+                message: format!(
+                    "hub health check failed for {base_url} after {budget:?}: {failure}"
+                ),
+            });
+        }
+        let sleep_for = interval.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
 /// `nrv pipeline run`: reads `./nerv.json` (or `--from`), validates it locally with the library,
 /// sends `POST /nerv/run` and prints the `{run_id}` contract.
 ///
@@ -744,6 +815,8 @@ async fn pipeline_run(
         &inputs,
         selected_environment.as_deref(),
     )?;
+
+    wait_for_hub_health(base, HUB_HEALTH_BUDGET, HUB_HEALTH_INTERVAL).await?;
 
     let value = request_json(base, "/nerv/run", Some(body), Some(secret)).await?;
     if value.get("run_id").and_then(|v| v.as_i64()).is_none() {
@@ -2947,6 +3020,194 @@ mod tests {
             }
         });
         format!("http://{addr}/nerv.json")
+    }
+
+    /// Fake `/health` server in the `serve_once` pattern: with a delay the port
+    /// stays closed until the delay elapses (probes get connection refused);
+    /// without one the listener is already bound when the URL is returned.
+    /// Serves `statuses` in order (the last one repeats) and records hits and
+    /// the last request so tests can pin retry behaviour and token absence.
+    fn serve_health_plan(
+        delay: StdDuration,
+        statuses: &[u16],
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::Mutex<String>>,
+    ) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let requests = Arc::new(Mutex::new(String::new()));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (port, ready_listener) = if delay.is_zero() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health fake");
+            let port = listener.local_addr().expect("addr").port();
+            (port, Some(listener))
+        } else {
+            let port = {
+                let listener =
+                    std::net::TcpListener::bind("127.0.0.1:0").expect("reserve health port");
+                listener.local_addr().expect("addr").port()
+            };
+            (port, None)
+        };
+        let statuses: Vec<u16> = statuses.to_vec();
+        let thread_requests = Arc::clone(&requests);
+        let thread_hits = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let listener = match ready_listener {
+                Some(listener) => listener,
+                None => {
+                    std::thread::sleep(delay);
+                    match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                        Ok(listener) => listener,
+                        Err(_) => return,
+                    }
+                }
+            };
+            let _ = listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + StdDuration::from_secs(10);
+            let mut index = 0usize;
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 2048];
+                        let read = stream.read(&mut buf).unwrap_or(0);
+                        if let Ok(mut captured) = thread_requests.lock() {
+                            *captured = String::from_utf8_lossy(&buf[..read]).into_owned();
+                        }
+                        thread_hits.fetch_add(1, Ordering::SeqCst);
+                        let status = if statuses.is_empty() {
+                            200
+                        } else {
+                            statuses[index.min(statuses.len() - 1)]
+                        };
+                        index += 1;
+                        let reason = match status {
+                            200 => "OK",
+                            503 => "Service Unavailable",
+                            _ => "Other",
+                        };
+                        let body: &[u8] = if (200..300).contains(&status) {
+                            br#"{"status":"ok"}"#
+                        } else {
+                            b"{}"
+                        };
+                        let headers = format!(
+                            "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(headers.as_bytes());
+                        let _ = stream.write_all(body);
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                    }
+                    Err(_) => {
+                        std::thread::sleep(StdDuration::from_millis(5));
+                    }
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), hits, requests)
+    }
+
+    fn closed_port_base() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve closed port");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn wait_for_hub_health_retries_until_delayed_hub_answers_health() {
+        // Antes/durante: port closed for >=600ms (connection refused); depois: 200.
+        let (base, _hits, request) = serve_health_plan(StdDuration::from_millis(650), &[200]);
+        let started = std::time::Instant::now();
+        wait_for_hub_health(&base, Duration::from_secs(5), Duration::from_millis(50))
+            .await
+            .expect("delayed hub must become healthy within the budget");
+        assert!(
+            started.elapsed() >= StdDuration::from_millis(600),
+            "respondeu antes do atraso do fake: {:?}",
+            started.elapsed()
+        );
+        let captured = request.lock().expect("captured request").clone();
+        assert!(
+            captured.starts_with("GET /health "),
+            "sonda deve ser GET /health: {captured}"
+        );
+        assert!(
+            !captured.to_ascii_lowercase().contains("x-mesh-token"),
+            "sonda nao pode enviar token: {captured}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_hub_health_times_out_naming_budget_against_closed_port() {
+        let base = closed_port_base();
+        let started = std::time::Instant::now();
+        let err = wait_for_hub_health(&base, Duration::from_millis(300), Duration::from_millis(50))
+            .await
+            .expect_err("closed port must exhaust the budget");
+        assert_eq!(err.code, 4, "codigo de rede: {}", err.message);
+        assert!(
+            err.message.contains(&base),
+            "erro deve nomear a base {base}: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("300ms"),
+            "erro deve nomear o orcamento: {}",
+            err.message
+        );
+        assert!(
+            err.message.to_ascii_lowercase().contains("refused"),
+            "erro deve nomear o ultimo erro (connection refused): {}",
+            err.message
+        );
+        assert!(
+            started.elapsed() < StdDuration::from_secs(2),
+            "orcamento curto nao pode estourar para o timeout por tentativa: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_hub_health_retries_non_2xx_until_ready() {
+        // Durante: 503; depois: 200 (exactly two probes reach the fake).
+        let (base, hits, _request) = serve_health_plan(StdDuration::ZERO, &[503, 200]);
+        wait_for_hub_health(&base, Duration::from_secs(5), Duration::from_millis(50))
+            .await
+            .expect("503 then 200 must become healthy");
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "deve sondar de novo apos o 503 e parar no 200"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_hub_health_ready_hub_needs_single_probe_without_sleep() {
+        // Hub ja pronto: uma sonda so, sem sleep artificial de um intervalo.
+        let (base, hits, _request) = serve_health_plan(StdDuration::ZERO, &[200]);
+        let started = std::time::Instant::now();
+        wait_for_hub_health(&base, Duration::from_secs(5), Duration::from_millis(500))
+            .await
+            .expect("ready hub must pass on the first probe");
+        assert!(
+            started.elapsed() < StdDuration::from_millis(500),
+            "hub pronto nao pode esperar um intervalo: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "hub pronto deve receber exatamente uma sonda"
+        );
     }
 
     #[tokio::test]
