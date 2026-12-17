@@ -1579,3 +1579,7 @@ RA-1. [done] Task 1: job `publish-linux` no `.github/workflows/release.yml`, ins
    - Difere só no que a plataforma exige: `runs-on: ubuntu-latest`, `sed -i` sem `''` (GNU), `sha256sum` no lugar de `shasum - a 256`, nomes `linux-x86_64`.
    - Prova declarada (pendente do gestor): `git diff --check` limpo nesta lane; validação do YAML (jobs preservados, +1) e empacotamento local reproduzível são do gate do gestor. `bump-homebrew-tap` intocado (`needs: [release, publish-macos]`).
    - BAN-LIST: merge/push/deploy, rodar o workflow, tocar outros repos, `git add -A`.
+
+# Frente hub-smooth-deploy / autopair (fechamento 2026-12-16)
+
+AP-FINAL. [done] `feat/autopair-token` superseded: o `develop` já tinha a feature (69717e3, `resolve_local_mesh_token` com opt-out `NERVATURE_NO_AUTO_TOKEN`, 0600 via `set_permissions`, CLI default `~/.local/state/nervature/mesh-token`). Merge abortado (redundante); portado só o fix exclusivo do guard `--db` sem diretório real (`event-hub.db`/`./event-hub.db` não grava `mesh-token` no cwd) com teste `bare_db_name_never_pairs_into_cwd` (7/0 nos `zero_token_tests`). `feat/release-linux` mergeada em 1fdc41e (YAML ok, 10 jobs).

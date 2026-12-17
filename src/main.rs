@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{watch, Mutex};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use nervature::api::{self, AppState};
@@ -245,13 +245,22 @@ fn resolve_local_mesh_token(
         return None;
     }
 
+    // `--db event-hub.db` gives `parent() == Some("")` and `./event-hub.db`
+    // gives `Some(".")`: pairing there would write the token into the process
+    // cwd (the default DB path would litter every start). Only a real
+    // directory enables the auto-provision.
     let parent = match db_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        Some(_) => PathBuf::from("."),
-        None => {
-            warn!(
+        Some(parent)
+            if parent
+                .components()
+                .any(|c| !matches!(c, std::path::Component::CurDir)) =>
+        {
+            parent.to_path_buf()
+        }
+        _ => {
+            debug!(
                 db = %db_path.display(),
-                "mesh token: cannot derive token file from --db; starting without mesh token"
+                "mesh token: --db has no directory; starting without auto token"
             );
             return None;
         }
@@ -1426,6 +1435,27 @@ mod zero_token_tests {
         assert_eq!(
             resolved, None,
             "write failure boots without token, never crashes"
+        );
+    }
+
+    #[test]
+    fn bare_db_name_never_pairs_into_cwd() {
+        // ANTES: snapshot of the cwd token file.
+        let before = std::path::Path::new("mesh-token").exists();
+        // `event-hub.db` (parent "") and `./event-hub.db` (parent ".") have no
+        // real directory: no read, no generation, no write into the cwd.
+        for db in ["event-hub.db", "./event-hub.db"] {
+            assert_eq!(
+                resolve_local_mesh_token("", std::path::Path::new(db), false),
+                None,
+                "bare --db must not auto-pair ({db})"
+            );
+        }
+        // DEPOIS: nothing was created in the cwd.
+        assert_eq!(
+            std::path::Path::new("mesh-token").exists(),
+            before,
+            "bare --db must never write mesh-token into the cwd"
         );
     }
 }
