@@ -48,6 +48,25 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx semantic-release
+      - name: Mark release as latest
+        if: steps.semantic.outputs.published == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.semantic.outputs.version }}"
+          if ! ID=$(gh api "repos/{owner}/{repo}/releases/tags/$TAG" --jq '.id'); then
+            echo "failed to GET release by tag $TAG" >&2
+            exit 1
+          fi
+          if [ -z "$ID" ] || [ "$ID" = "null" ]; then
+            echo "failed to resolve release id for GET tag $TAG (empty id)" >&2
+            exit 1
+          fi
+          if ! gh api -X PATCH "repos/{owner}/{repo}/releases/$ID" -f make_latest=true; then
+            echo "failed to PATCH make_latest=true for release $TAG (id $ID)" >&2
+            exit 1
+          fi
+          echo "release $TAG (id $ID) marked as latest"
 
   publish:
     name: Publish image
