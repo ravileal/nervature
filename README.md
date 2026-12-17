@@ -493,6 +493,40 @@ A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
 (retry, reenvio manual ou recuperação após restart). Deduplique pela key
 `X-Event-Hub-Event`, **nunca** pelo número da attempt.
 
+## Instalação (binários do hub)
+
+Pacotes de distro (`.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`) são publicados a cada
+release no [site de pacotes](https://ravileal.github.io/nervature/), junto dos
+repositórios apt/rpm/apk/pacman correspondentes (pacotes unsigned por enquanto).
+O pacote instala `nervature`, `nrv` e `nerv_mcp` em `/usr/bin` e um serviço
+systemd de usuário (`nervature.service`, porta 8097, estado em
+`~/.local/state/nervature`).
+
+```bash
+# Arch/CachyOS (uma vez)
+sudo tee -a /etc/pacman.conf <<'EOF'
+[nervature]
+SigLevel = Never
+Server = https://ravileal.github.io/nervature/pacman
+EOF
+sudo pacman -Sy nervature
+
+# Debian/Ubuntu (uma vez)
+echo "deb [trusted=yes] https://ravileal.github.io/nervature/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/nervature.list
+sudo apt-get update && sudo apt-get install nervature
+
+systemctl --user enable --now nervature   # sobe o hub local
+nrv --help                                # CLI no PATH
+```
+
+Sem gerenciador de pacotes, baixe o tarball
+`nerv-linux-x86_64-<commit>.tar.gz` do release mais recente em
+<https://github.com/ravileal/nervature/releases/latest> e extraia para
+`~/.local/bin` (com o diretório no `PATH`, `nrv` e `nervature` ficam
+disponíveis). Detalhes de montagem e instalação por família em
+[`packaging/README.md`](packaging/README.md).
+
 ## Pacotes cliente
 
 Dois clientes finos para a API da Nervature (publicar um event, chamadas de
