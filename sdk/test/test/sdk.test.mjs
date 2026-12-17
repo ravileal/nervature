@@ -165,6 +165,64 @@ test('waitRun atravessa queued->running->succeeded e nomeia timeout', async () =
   } finally { await hanging.close(); }
 });
 
+test('waitRun carrega progresso estruturado intermediario e final', async () => {
+  const fake = await startFakeHub({ runProgress: true });
+  try {
+    const nerv = await connect({ baseUrl: fake.baseUrl, tokenFile: tokenFile() });
+    const detail = await nerv.pipelines.waitRun(42, { timeoutMs: 5000, pollMs: 10 });
+    assert.equal(detail.run.status, 'succeeded');
+    const progress = detail.steps[0].progress;
+    assert.ok(progress, 'progress presente no detalhe final');
+    assert.equal(progress.total, 8);
+    assert.equal(progress.completed, 8);
+    assert.equal(progress.percent, 100);
+    assert.equal(progress.done, true);
+    assert.equal(progress.current, null);
+    assert.equal(progress.last_completed, 'nginx healthy');
+    assert.equal(progress.failed, null);
+    // O polling atravessou os estados intermediarios antes do final.
+    assert.ok(Array.isArray(fake.state.runProgressSnapshots), 'historico de snapshots servidos');
+    const waiting = fake.state.runProgressSnapshots.find((p) => p.current && p.current.waiting);
+    assert.ok(waiting, 'snapshot de espera intermediario observado');
+    assert.equal(waiting.total, 8);
+    assert.equal(waiting.completed, 4);
+    assert.equal(waiting.percent, 50);
+    assert.equal(waiting.current.name, 'vpn healthy');
+    assert.equal(waiting.current.timeout_secs, 600);
+    assert.equal(waiting.last_completed, 'vpn up');
+    assert.equal(waiting.done, false);
+  } finally { await fake.close(); }
+
+  const hanging = await startFakeHub({ runMode: 'hang', runProgress: true });
+  try {
+    const nerv = await connect({ baseUrl: hanging.baseUrl, tokenFile: tokenFile() });
+    await assert.rejects(
+      nerv.pipelines.waitRun(42, { timeoutMs: 250, pollMs: 10 }),
+      (e) => e instanceof NervTimeoutError
+        && e.lastObserved.steps[0].progress.total === 8
+        && e.lastObserved.steps[0].progress.completed === 4
+        && e.lastObserved.steps[0].progress.percent === 50
+        && e.lastObserved.steps[0].progress.current.name === 'vpn healthy'
+        && e.lastObserved.steps[0].progress.current.waiting === true
+        && e.lastObserved.steps[0].progress.current.timeout_secs === 600
+        && e.lastObserved.steps[0].progress.last_completed === 'vpn up'
+        && e.lastObserved.steps[0].progress.failed === null
+        && e.lastObserved.steps[0].progress.done === false,
+    );
+  } finally { await hanging.close(); }
+});
+
+test('waitRun aceita detalhe antigo sem campo progress', async () => {
+  const fake = await startFakeHub();
+  try {
+    const nerv = await connect({ baseUrl: fake.baseUrl, tokenFile: tokenFile() });
+    const detail = await nerv.pipelines.waitRun(42, { timeoutMs: 5000, pollMs: 10 });
+    assert.equal(detail.run.status, 'succeeded');
+    assert.equal(detail.steps[0].name, 'stage-a');
+    assert.equal(detail.steps[0].progress, undefined);
+  } finally { await fake.close(); }
+});
+
 test('traces.get devolve spans tipados; id invalido e 401 nomeados sem vazar token', async () => {
   const fake = await startFakeHub();
   try {
