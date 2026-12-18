@@ -4209,12 +4209,12 @@ fn sync_production(
     parts: &mut Vec<String>,
 ) -> Result<()> {
     lock_progress(ctx).declare_plan(vec![
+        "precreate destination dirs".to_string(),
         "promote sync files".to_string(),
         "rebuild hub executor".to_string(),
         "destination up".to_string(),
         "hub healthy".to_string(),
     ]);
-    lock_progress(ctx).start_substep("promote sync files");
     // Absence is decided before `canonical_stack_dir` creates the
     // declared destination (DEST-1): any existing entry (directory,
     // regular file, symlink) keeps the selective plan — unless it has
@@ -4236,6 +4236,7 @@ fn sync_production(
     // DEST-6: pre-create the source-tree dirs in the destination
     // (0755, as the hub user) before any write/rebuild/up, so the
     // daemon never creates a missing bind dir root-owned at the up.
+    lock_progress(ctx).start_substep("precreate destination dirs");
     let created_dirs =
         precreate_destination_dirs(&ctx.workspace.host_root, stack_dir, &canonical_stack)?;
     let created_names = if created_dirs.is_empty() {
@@ -4253,6 +4254,8 @@ fn sync_production(
         stack_dir.display(),
         created_names
     ));
+    lock_progress(ctx).complete_substep("precreate destination dirs");
+    lock_progress(ctx).start_substep("promote sync files");
     let writes = apply_production_sync(
         ctx,
         stack_dir,

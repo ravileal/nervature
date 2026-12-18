@@ -10146,7 +10146,7 @@ fn progress_sync_production_plan_success_failure_and_wait_timeout() {
         .expect("sync snapshot");
     assert_eq!(
         (snap.total, snap.completed, snap.percent),
-        (4, 4, Some(100))
+        (5, 5, Some(100))
     );
     assert!(snap.done);
     assert!(snap.current.is_none());
@@ -10167,7 +10167,7 @@ fn progress_sync_production_plan_success_failure_and_wait_timeout() {
         .unwrap()
         .snapshot()
         .expect("rebuild fail snapshot");
-    assert_eq!((snap.total, snap.completed, snap.percent), (4, 1, Some(25)));
+    assert_eq!((snap.total, snap.completed, snap.percent), (5, 2, Some(40)));
     assert_eq!(snap.last_completed.as_deref(), Some("promote sync files"));
     assert_eq!(
         snap.current.as_ref().map(|c| c.name.as_str()),
@@ -10196,7 +10196,7 @@ fn progress_sync_production_plan_success_failure_and_wait_timeout() {
         .unwrap()
         .snapshot()
         .expect("hub timeout snapshot");
-    assert_eq!((snap.total, snap.completed, snap.percent), (4, 3, Some(75)));
+    assert_eq!((snap.total, snap.completed, snap.percent), (5, 4, Some(80)));
     assert_eq!(snap.last_completed.as_deref(), Some("destination up"));
     let current = snap.current.as_ref().expect("hub wait current");
     assert_eq!(current.name, "hub healthy");
@@ -10395,7 +10395,7 @@ fn progress_sync_production_captures_transitions_at_each_fake_operation() {
     let rebuild = snapshot_at(&recorded, "rebuild hub executor");
     assert_eq!(
         (rebuild.total, rebuild.completed, rebuild.percent),
-        (4, 1, Some(25))
+        (5, 2, Some(40))
     );
     assert_eq!(
         rebuild.last_completed.as_deref(),
@@ -10416,7 +10416,7 @@ fn progress_sync_production_captures_transitions_at_each_fake_operation() {
 
     // DURANTE destination up: rebuild concluído (50%), up ativo, hub healthy ainda ausente.
     let up = snapshot_at(&recorded, "up -d --force-recreate");
-    assert_eq!((up.total, up.completed, up.percent), (4, 2, Some(50)));
+    assert_eq!((up.total, up.completed, up.percent), (5, 3, Some(60)));
     assert_eq!(up.last_completed.as_deref(), Some("rebuild hub executor"));
     let up_current = up.current.as_ref().expect("destination up current");
     assert_eq!(up_current.name, "destination up");
@@ -10434,7 +10434,7 @@ fn progress_sync_production_captures_transitions_at_each_fake_operation() {
     let healthy = snapshot_at(&recorded, "media-stack-42-hub");
     assert_eq!(
         (healthy.total, healthy.completed, healthy.percent),
-        (4, 3, Some(75))
+        (5, 4, Some(80))
     );
     assert_eq!(healthy.last_completed.as_deref(), Some("destination up"));
     let healthy_current = healthy.current.as_ref().expect("hub healthy current");
@@ -10462,7 +10462,7 @@ fn progress_sync_production_captures_transitions_at_each_fake_operation() {
             final_snapshot.completed,
             final_snapshot.percent
         ),
-        (4, 4, Some(100))
+        (5, 5, Some(100))
     );
     assert!(final_snapshot.done);
     assert!(final_snapshot.current.is_none());
@@ -10596,7 +10596,7 @@ fn progress_sync_production_marker_write_failure_names_step_not_last_substep() {
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
-    // Diretório no lugar do marcador: a escrita final falha depois de 4/4.
+    // Diretório no lugar do marcador: a escrita final falha depois de 5/5.
     let marker = root.path().join(".provision-synced.json");
     std::fs::create_dir(&marker).unwrap();
     let err = execute_builtin(BuiltinAction::SyncStack, &ctx)
@@ -10611,7 +10611,7 @@ fn progress_sync_production_marker_write_failure_names_step_not_last_substep() {
         .expect("marker failure snapshot");
     assert_eq!(
         (snap.total, snap.completed, snap.percent),
-        (4, 4, Some(100))
+        (5, 5, Some(100))
     );
     assert_eq!(snap.last_completed.as_deref(), Some("hub healthy"));
     assert!(snap.current.is_none());
