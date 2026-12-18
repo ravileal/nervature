@@ -1640,4 +1640,5 @@ PB-DEPLOY. [done] Merge `feat/cli-progress-bar` em `develop` (2cc301e, conflito 
 
 AI-1. [done] Criar `Dockerfile.alpine` (builder `rust:1-alpine`, runtime `alpine:3.22`) com `nervature`, `nrv`, `event-hub` e `nerv-mcp`; provar com build local e container descartavel (binarios + `/health` + `/ready` + `nerv-mcp`).
    - Prova medida: `nrv --version` e `nervature --version` = 1.1.0; `sqlite3`/`curl`/`nft`/`ip`/`avahi-browse` presentes; `nerv-mcp` respondeu `initialize` JSON-RPC; container temp na porta 18095: `/health` `{"ok":true,"version":"1.1.0"}` e `/ready` `{"ready":true,"version":"1.1.0"}` (dentro e via host); imagem 99.6MB.
-AI-2. [in progress] Publicar no Docker Hub `tronirix/nervature` (`alpine`, `1.1.0-alpine`, `ed24374-alpine`) e registrar digests; commit local do `Dockerfile.alpine` + `TODO.md`.
+AI-2. [done] Publicar no Docker Hub `tronirix/nervature` (`alpine`, `1.1.0-alpine`, `ed24374-alpine`) e registrar digests; commit local do `Dockerfile.alpine` + `TODO.md`.
+   - Prova medida: push aceito para as tres tags; indice OCI `sha256:20b705100656d7a127fd102030d40f37e001b52a60f0f91990fc33840d12b2e7` (config `sha256:4a4096367b410fb8bcef43456fa9358f8b309bc80c57863c74ecd73ffb9fa9f9`); build local da worktree `feat/alpine-image` commit `f6f9b06` (`Dockerfile.alpine`).
