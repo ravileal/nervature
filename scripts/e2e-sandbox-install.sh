@@ -15,6 +15,7 @@
 #   E2E_SANDBOX_BUILD=1  roda docker/build-sandbox.sh antes do teste
 #   E2E_KEEP=1       preserva container/home/stacks para debug e imprime limpeza manual
 #   E2E_PIPELINE_TIMEOUT  teto em segundos do `nrv pipeline run` (default 1800)
+#   E2E_SKIP_NEGATIVES=1  roda somente o caminho positivo (default 0: positivos + negativos)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,6 +27,18 @@ FFMPEG_TOOLS_IMAGE="${FFMPEG_TOOLS_IMAGE:-ffmpeg-tools:local}"
 E2E_SANDBOX_BUILD="${E2E_SANDBOX_BUILD:-0}"
 E2E_KEEP="${E2E_KEEP:-0}"
 E2E_PIPELINE_TIMEOUT="${E2E_PIPELINE_TIMEOUT:-1800}"
+E2E_SKIP_NEGATIVES="${E2E_SKIP_NEGATIVES:-0}"
+
+HUB_LOCAL_TAG="ghcr.io/ravileal/nervature:local"
+TAG_LOCK_FILE="${TMPDIR:-/tmp}/nerv-e2e-sandbox-hub-tag.lock"
+TAG_LOCK_FD=""
+TAG_LOCK_HELD=0
+TAG_ORIGINAL_ID=""
+TAG_TOUCHED=0
+POISON_IMAGE=""
+NEG_FAIL_PARENT=""
+NEG_FAIL_PROJECT=""
+COMPOSE_ARGS=()
 
 CHECKS=0
 FAILS=0
@@ -112,6 +125,79 @@ protected_stacks_signature() {
     -printf '%p|%s|%T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}'
 }
 
+compose_file_args() { # dir envf -> COMPOSE_ARGS (-f ...)
+  local dir="$1" envf="$2" cf f _files=()
+  COMPOSE_ARGS=()
+  cf=$(env_val COMPOSE_FILE "$envf")
+  if [ -n "$cf" ]; then
+    IFS=':' read -r -a _files <<< "$cf"
+    for f in "${_files[@]}"; do
+      [ -n "$f" ] || continue
+      case "$f" in
+        /*) COMPOSE_ARGS+=(-f "$f") ;;
+        *) COMPOSE_ARGS+=(-f "$dir/$f") ;;
+      esac
+    done
+  fi
+}
+
+source_to_raw_url() { # fonte github@ref:path -> URL raw
+  local src="$1"
+  case "$src" in
+    https://github.com/*@*:*)
+      local rest="${src#https://github.com/}"
+      local repo="${rest%%@*}"
+      local after="${rest#*@}"
+      local ref="${after%%:*}"
+      local path="${after#*:}"
+      printf 'https://raw.githubusercontent.com/%s/%s/%s\n' "$repo" "$ref" "$path"
+      ;;
+    *) printf '%s\n' "$src" ;;
+  esac
+}
+
+acquire_tag_lock() {
+  command -v flock >/dev/null 2>&1 || return 1
+  exec {TAG_LOCK_FD}>"$TAG_LOCK_FILE" || return 1
+  if ! flock -w 120 "$TAG_LOCK_FD"; then
+    exec {TAG_LOCK_FD}>&- 2>/dev/null || true
+    TAG_LOCK_FD=""
+    return 1
+  fi
+  TAG_LOCK_HELD=1
+  return 0
+}
+
+release_tag_lock() {
+  if [ "$TAG_LOCK_HELD" = "1" ]; then
+    if [ -n "$TAG_LOCK_FD" ]; then
+      flock -u "$TAG_LOCK_FD" >/dev/null 2>&1 || true
+      exec {TAG_LOCK_FD}>&- 2>/dev/null || true
+    fi
+    TAG_LOCK_HELD=0
+    TAG_LOCK_FD=""
+  fi
+}
+
+restore_original_hub_tag() {
+  local cur="" rc=0
+  if [ "$TAG_TOUCHED" = "1" ] && [ -n "$TAG_ORIGINAL_ID" ]; then
+    cur=$(docker image inspect "$HUB_LOCAL_TAG" --format '{{.Id}}' 2>/dev/null || true)
+    if [ "$cur" != "$TAG_ORIGINAL_ID" ]; then
+      docker tag "$TAG_ORIGINAL_ID" "$HUB_LOCAL_TAG" >/dev/null 2>&1 || true
+    fi
+    cur=$(docker image inspect "$HUB_LOCAL_TAG" --format '{{.Id}}' 2>/dev/null || true)
+    if [ "$cur" = "$TAG_ORIGINAL_ID" ]; then
+      TAG_TOUCHED=0
+      rc=0
+    else
+      rc=1
+    fi
+  fi
+  release_tag_lock
+  return "$rc"
+}
+
 discover_projects() {
   {
     local cid wd proj envf
@@ -176,6 +262,10 @@ cleanup() {
   local had_e=0
   case $- in *e*) had_e=1 ;; esac
   set +e
+
+  if [ "$TAG_TOUCHED" = "1" ] || [ "$TAG_LOCK_HELD" = "1" ]; then
+    restore_original_hub_tag || true
+  fi
 
   if [ "$E2E_KEEP" = "1" ]; then
     if [ "$CREATED_HOME" = "1" ] || [ "$CREATED_CONTAINER" = "1" ]; then
@@ -673,6 +763,357 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# NEGATIVOS (default): cache velho do hub e falha de sync/primeiro install.
+# ---------------------------------------------------------------------------
+if [ "$E2E_SKIP_NEGATIVES" = "1" ]; then
+  printf '# negativos: pulados por E2E_SKIP_NEGATIVES=1\n'
+else
+  # -------------------------------------------------------------------------
+  # NEGATIVO 1: tag local envenenada -> compose com pull_policy always puxa
+  # a imagem corrigida do registry e o hub fica healthy. Controle negativo:
+  # com pull_policy missing o cache velho nao sobe. A tag global do daemon
+  # fica sob lock exclusivo e e restaurada ao ID original no trap.
+  # -------------------------------------------------------------------------
+  NEG_CACHE_READY=1
+  if [ -n "$STACK_DIR" ] && [ -f "$STACK_DIR/.env" ] \
+    && [ "$(container_state "${STACK_PREFIX}hub")" = "running" ] \
+    && [ "$(container_health "${STACK_PREFIX}hub")" = "healthy" ]; then
+    ok "neg1 antes: hub da stack positiva healthy antes do cenario de cache velho"
+  else
+    fail "neg1 antes: hub da stack positiva healthy antes do cenario de cache velho"
+    NEG_CACHE_READY=0
+  fi
+  for cand in alpine:3.20 archlinux:latest alpine:latest; do
+    if docker image inspect "$cand" >/dev/null 2>&1; then
+      POISON_IMAGE="$cand"
+      break
+    fi
+  done
+  if [ -z "$POISON_IMAGE" ]; then
+    fail "neg1 antes: imagem local invalida disponivel para envenenar a tag do hub"
+    NEG_CACHE_READY=0
+  fi
+  if ! command -v flock >/dev/null 2>&1; then
+    fail "neg1 antes: flock disponivel para serializar a tag global do hub"
+    NEG_CACHE_READY=0
+  fi
+  if [ "$NEG_CACHE_READY" = "1" ]; then
+    if acquire_tag_lock; then
+      ok "neg1 antes: lock exclusivo da tag global do hub adquirido"
+    else
+      fail "neg1 antes: lock exclusivo da tag global do hub adquirido"
+      NEG_CACHE_READY=0
+    fi
+  fi
+  if [ "$NEG_CACHE_READY" = "1" ]; then
+    ORIG_ID=$(docker image inspect "$HUB_LOCAL_TAG" --format '{{.Id}}' 2>/dev/null || true)
+    POISON_ID=$(docker image inspect "$POISON_IMAGE" --format '{{.Id}}' 2>/dev/null || true)
+    if [ -n "$ORIG_ID" ] && [ -n "$POISON_ID" ] && [ "$ORIG_ID" != "$POISON_ID" ]; then
+      TAG_ORIGINAL_ID="$ORIG_ID"
+      ok "neg1 antes: tag $HUB_LOCAL_TAG existe com imagem valida distinta da invalida"
+    else
+      fail "neg1 antes: tag $HUB_LOCAL_TAG existe com imagem valida distinta da invalida"
+      NEG_CACHE_READY=0
+    fi
+  fi
+  if [ "$NEG_CACHE_READY" = "1" ]; then
+    compose_file_args "$STACK_DIR" "$STACK_DIR/.env"
+    HUB_CFG_JSON=""
+    if [ "${#COMPOSE_ARGS[@]}" -gt 0 ]; then
+      HUB_CFG_JSON=$(env -u HUB_IMAGE -u HUB_PULL_POLICY docker compose \
+        -p "$STACK_PROJECT" --project-directory "$STACK_DIR" \
+        --env-file "$STACK_DIR/.env" "${COMPOSE_ARGS[@]}" \
+        config --format json 2>/dev/null || true)
+    fi
+    if printf '%s' "$HUB_CFG_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d.get("services",{}).get("hub",{}).get("pull_policy"); sys.exit(0 if p=="always" else 1)' 2>/dev/null; then
+      ok "neg1 antes: compose do hub declara pull_policy always"
+    else
+      fail "neg1 antes: compose do hub declara pull_policy always"
+      NEG_CACHE_READY=0
+    fi
+  fi
+  if [ "$NEG_CACHE_READY" = "1" ]; then
+    if docker tag "$POISON_IMAGE" "$HUB_LOCAL_TAG" >/dev/null 2>&1; then
+      TAG_TOUCHED=1
+    fi
+    POISONED_TAG_ID=$(docker image inspect "$HUB_LOCAL_TAG" --format '{{.Id}}' 2>/dev/null || true)
+    if [ "$POISONED_TAG_ID" = "$POISON_ID" ] && [ "$POISONED_TAG_ID" != "$TAG_ORIGINAL_ID" ]; then
+      ok "neg1 durante: tag local envenenada aponta para imagem invalida ($POISON_IMAGE)"
+    else
+      fail "neg1 durante: tag local envenenada aponta para imagem invalida"
+      NEG_CACHE_READY=0
+    fi
+  fi
+  if [ "$NEG_CACHE_READY" = "1" ]; then
+    mkdir -p "$E2E_DIR/neg-nopull"
+    NOPULL_PROJ="e2e-neg-nopull-${RUN_ID}"
+    NOPULL_CONT="${NOPULL_PROJ}-hub"
+    cat >"$E2E_DIR/neg-nopull/docker-compose.yml" <<EOF
+services:
+  hub:
+    image: ${HUB_LOCAL_TAG}
+    pull_policy: missing
+    container_name: ${NOPULL_CONT}
+    command: ["/bin/sh", "-c", "exit 1"]
+EOF
+    env -u HUB_IMAGE -u HUB_PULL_POLICY docker compose -p "$NOPULL_PROJ" \
+      --project-directory "$E2E_DIR/neg-nopull" \
+      -f "$E2E_DIR/neg-nopull/docker-compose.yml" up -d >/dev/null 2>&1 || true
+    for _ in $(seq 1 50); do
+      [ "$(container_state "$NOPULL_CONT")" = "exited" ] && break
+      sleep 0.1
+    done
+    NOPULL_IMG=$(docker inspect "$NOPULL_CONT" --format '{{.Image}}' 2>/dev/null || true)
+    NOPULL_TAG_ID=$(docker image inspect "$HUB_LOCAL_TAG" --format '{{.Id}}' 2>/dev/null || true)
+    NOPULL_STATE=$(container_state "$NOPULL_CONT")
+    if [ "$NOPULL_IMG" = "$POISON_ID" ] && [ "$NOPULL_IMG" != "$TAG_ORIGINAL_ID" ] \
+      && [ "$NOPULL_TAG_ID" = "$POISON_ID" ] && [ "$NOPULL_STATE" = "exited" ]; then
+      ok "neg1 controle negativo: compose com pull_policy missing usa cache velho invalido e nao sobe"
+    else
+      fail "neg1 controle negativo: compose com pull_policy missing usa cache velho invalido e nao sobe (imagem=${NOPULL_IMG:0:12} tag=${NOPULL_TAG_ID:0:12} estado=${NOPULL_STATE:-?})"
+    fi
+    env -u HUB_IMAGE -u HUB_PULL_POLICY docker compose -p "$NOPULL_PROJ" \
+      --project-directory "$E2E_DIR/neg-nopull" \
+      -f "$E2E_DIR/neg-nopull/docker-compose.yml" down -v --remove-orphans >/dev/null 2>&1 || true
+    docker rm -f "$NOPULL_CONT" >/dev/null 2>&1 || true
+  fi
+  if [ "$NEG_CACHE_READY" = "1" ]; then
+    compose_file_args "$STACK_DIR" "$STACK_DIR/.env"
+    N1_UP_RC=0
+    if timeout --foreground 180 env -u HUB_IMAGE -u HUB_PULL_POLICY docker compose \
+      -p "$STACK_PROJECT" --project-directory "$STACK_DIR" \
+      --env-file "$STACK_DIR/.env" "${COMPOSE_ARGS[@]}" \
+      up -d --force-recreate --no-deps hub >"$E2E_DIR/neg1-compose-up.log" 2>&1; then
+      N1_UP_RC=0
+    else
+      N1_UP_RC=$?
+    fi
+    N1_TAG_ID=$(docker image inspect "$HUB_LOCAL_TAG" --format '{{.Id}}' 2>/dev/null || true)
+    N1_HUB_IMG=$(docker inspect "${STACK_PREFIX}hub" --format '{{.Image}}' 2>/dev/null || true)
+    if [ "$N1_UP_RC" -eq 0 ] && [ -n "$N1_TAG_ID" ] && [ "$N1_TAG_ID" != "$POISON_ID" ] \
+      && [ "$N1_TAG_ID" != "$POISON_IMAGE" ] && [ "$N1_HUB_IMG" = "$N1_TAG_ID" ]; then
+      ok "neg1 durante: compose com pull_policy always puxou imagem corrigida do registry e recriou hub"
+    else
+      fail "neg1 durante: compose com pull_policy always puxou imagem corrigida do registry e recriou hub (rc=$N1_UP_RC tag=${N1_TAG_ID:0:12} hub=${N1_HUB_IMG:0:12})"
+    fi
+    N1_HEALTH_OK=0
+    N1_ST=""
+    N1_HL=""
+    for _ in $(seq 1 120); do
+      N1_ST=$(container_state "${STACK_PREFIX}hub")
+      N1_HL=$(container_health "${STACK_PREFIX}hub")
+      if [ "$N1_ST" = "running" ] && [ "$N1_HL" = "healthy" ]; then
+        N1_HEALTH_OK=1
+        break
+      fi
+      sleep 1
+    done
+    N1_READY_OK=0
+    if [ "$N1_HEALTH_OK" = "1" ]; then
+      N1_READY_BODY=$(docker exec "${STACK_PREFIX}hub" curl -fsS --max-time 5 \
+        http://127.0.0.1:8095/ready 2>/dev/null || true)
+      if printf '%s' "$N1_READY_BODY" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ready") is True else 1)' 2>/dev/null; then
+        N1_READY_OK=1
+      fi
+    fi
+    if [ "$N1_HEALTH_OK" = "1" ] && [ "$N1_READY_OK" = "1" ]; then
+      ok "neg1 depois: hub healthy e /ready ready:true com imagem corrigida do registry"
+    else
+      fail "neg1 depois: hub healthy e /ready ready:true com imagem corrigida do registry (estado=${N1_ST:-?} health=${N1_HL:-?} ready=$N1_READY_OK)"
+    fi
+  fi
+  if [ "$TAG_LOCK_HELD" = "1" ] || [ "$TAG_TOUCHED" = "1" ]; then
+    if restore_original_hub_tag; then
+      ok "neg1 depois: tag global do hub restaurada ao ID original"
+    else
+      fail "neg1 depois: tag global do hub restaurada ao ID original"
+    fi
+  fi
+
+  # -------------------------------------------------------------------------
+  # NEGATIVO 2: sync/primeiro install falha com hub unhealthy (environment
+  # derivado com HUB_HEALTH_TIMEOUT_SECS=0): erro nomeado, rollback sem
+  # restore-up em first install, zero arquivo parcial e cleanup total.
+  # -------------------------------------------------------------------------
+  NEG_FAIL_PARENT="$TMP_HOME/.e2e/fail-parent"
+  mkdir -p "$NEG_FAIL_PARENT"
+  FAIL_PRE_COUNT=$(find "$NEG_FAIL_PARENT" -mindepth 1 -maxdepth 1 -name 'media-stack-*' 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$FAIL_PRE_COUNT" -eq 0 ] && [ ! -e "$NEG_FAIL_PARENT/.env" ] && [ ! -e "$NEG_FAIL_PARENT/docker-compose.yml" ]; then
+    ok "neg2 antes: destino de falha vazio sem media-stack-* previo"
+  else
+    fail "neg2 antes: destino de falha vazio sem media-stack-* previo"
+  fi
+  FAIL_MANIFEST_DIR="$E2E_DIR/fail-manifest"
+  mkdir -p "$FAIL_MANIFEST_DIR"
+  FAIL_MANIFEST_READY=0
+  RAW_MANIFEST_URL=$(source_to_raw_url "$E2E_SOURCE")
+  if curl -fsSL --max-time 30 "$RAW_MANIFEST_URL" -o "$FAIL_MANIFEST_DIR/nerv.base.json" 2>/dev/null \
+    && python3 - "$FAIL_MANIFEST_DIR/nerv.base.json" "$FAIL_MANIFEST_DIR/nerv.json" <<'PY' 2>/dev/null
+import json, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+pipelines = cfg.get("pipelines") or []
+if len(pipelines) != 1:
+    raise SystemExit(1)
+pipeline = pipelines[0]
+stages = pipeline.get("stages") or []
+sync_stage = next((s for s in stages if s.get("name") == "sync-stack"), None)
+if sync_stage is None:
+    raise SystemExit(1)
+for stage in stages:
+    stage["max_attempts"] = 1
+env_list = list(sync_stage.get("env") or [])
+if "HUB_HEALTH_TIMEOUT_SECS" not in env_list:
+    env_list.append("HUB_HEALTH_TIMEOUT_SECS")
+sync_stage["env"] = env_list
+inputs = pipeline.get("inputs") or []
+if not any(item.get("name") == "HUB_DATA" for item in inputs if isinstance(item, dict)):
+    inputs.append({
+        "name": "HUB_DATA",
+        "label": "Hub data dir",
+        "kind": "text",
+        "required": False,
+        "hidden": True,
+    })
+pipeline["inputs"] = inputs
+with open(dst, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+PY
+  then
+    FAIL_MANIFEST_READY=1
+    ok "neg2 antes: manifesto de falha derivado com HUB_HEALTH_TIMEOUT_SECS no sync-stack, max_attempts=1 e input HUB_DATA"
+  else
+    fail "neg2 antes: manifesto de falha derivado com HUB_HEALTH_TIMEOUT_SECS no sync-stack, max_attempts=1 e input HUB_DATA"
+  fi
+  NEG_FAIL_HUB_DATA="$E2E_DIR/fail-hub-data"
+  mkdir -p "$NEG_FAIL_HUB_DATA/nervature.db"
+  if [ -d "$NEG_FAIL_HUB_DATA/nervature.db" ]; then
+    ok "neg2 antes: HUB_DATA invalido preparado para deixar o hub unhealthy no up"
+  else
+    fail "neg2 antes: HUB_DATA invalido preparado para deixar o hub unhealthy no up"
+  fi
+  NEG2_HUB_READY=0
+  if [ "$FAIL_MANIFEST_READY" = "1" ] && [ "$CREATED_CONTAINER" = "1" ] \
+    && [ "$(container_state "$CONTAINER")" = "running" ]; then
+    docker exec "$CONTAINER" bash -c '
+      pkill -x nervature >/dev/null 2>&1 || true
+      for _ in $(seq 1 50); do
+        pgrep -x nervature >/dev/null 2>&1 || break
+        sleep 0.1
+      done
+      mkdir -p "$HOME/.local/state/nervature"
+      HUB_HEALTH_TIMEOUT_SECS=0 nohup /usr/bin/nervature --port 8097 --db "$HOME/.local/state/nervature/nervature.db" >/tmp/nervature-hub-fail.log 2>&1 </dev/null &
+    ' >/dev/null 2>&1 || true
+    for _ in $(seq 1 150); do
+      NEG2_READY_RESP=$(docker exec "$CONTAINER" python3 -c '
+import json, urllib.request
+try:
+    with urllib.request.urlopen("http://127.0.0.1:8097/ready", timeout=2) as r:
+        print(r.status)
+        print(r.read().decode("utf-8", "replace"))
+except Exception as e:
+    print(getattr(e, "code", 0))
+    print("")
+' 2>/dev/null || true)
+      if [ "$(printf '%s\n' "$NEG2_READY_RESP" | sed -n '1p')" = "200" ] \
+        && printf '%s\n' "$NEG2_READY_RESP" | sed -n '2p' | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("ready") is True else 1)' 2>/dev/null; then
+        NEG2_HUB_READY=1
+        break
+      fi
+      sleep 0.2
+    done
+  fi
+  if [ "$NEG2_HUB_READY" = "1" ]; then
+    ok "neg2 antes: hub do sandbox reiniciado com HUB_HEALTH_TIMEOUT_SECS=0 e /ready 200"
+  else
+    fail "neg2 antes: hub do sandbox reiniciado com HUB_HEALTH_TIMEOUT_SECS=0 e /ready 200"
+  fi
+  FAIL_OUT="$E2E_DIR/neg-fail.out"
+  FAIL_ERR="$E2E_DIR/neg-fail.err"
+  FAIL_RC=1
+  FAIL_DURING_DIR=""
+  FAIL_DURING_PROJECT=""
+  FAIL_DURING_ENV=0
+  FAIL_DURING_CONTAINERS=0
+  if [ "$FAIL_MANIFEST_READY" = "1" ] && [ "$CREATED_CONTAINER" = "1" ] \
+    && [ "$(container_state "$CONTAINER")" = "running" ]; then
+    set +e
+    timeout --foreground "$E2E_PIPELINE_TIMEOUT" docker exec "$CONTAINER" \
+      bash -c 'cd "$HOME/.e2e/fail-manifest" && nrv pipeline run --input MEDIA_DIR="$HOME/.e2e/fail-parent" --input STACK=anideck --input HUB_DATA="$HOME/.e2e/fail-hub-data"' \
+      >"$FAIL_OUT" 2>"$FAIL_ERR" &
+    FAIL_PID=$!
+    FAIL_POLLS=0
+    while kill -0 "$FAIL_PID" 2>/dev/null; do
+      DURING_DIR=$(find "$NEG_FAIL_PARENT" -mindepth 1 -maxdepth 1 -type d -name 'media-stack-*' 2>/dev/null | head -1 || true)
+      if [ -n "$DURING_DIR" ]; then
+        if [ -z "$FAIL_DURING_DIR" ]; then
+          FAIL_DURING_DIR="$DURING_DIR"
+          FAIL_DURING_PROJECT=$(basename "$DURING_DIR")
+        fi
+        if [ -f "$DURING_DIR/.env" ] && [ -f "$DURING_DIR/docker-compose.yml" ]; then
+          FAIL_DURING_ENV=1
+        fi
+        if [ -n "$FAIL_DURING_PROJECT" ]; then
+          DURING_CONTAINERS=$(docker ps -aq --filter "label=com.docker.compose.project=$FAIL_DURING_PROJECT" 2>/dev/null | wc -l | tr -d ' ')
+          if [ "${DURING_CONTAINERS:-0}" -gt 0 ]; then
+            FAIL_DURING_CONTAINERS="$DURING_CONTAINERS"
+          fi
+        fi
+      fi
+      if [ "$FAIL_DURING_ENV" = "1" ] && [ "$FAIL_DURING_CONTAINERS" -gt 0 ]; then
+        break
+      fi
+      FAIL_POLLS=$((FAIL_POLLS + 1))
+      if [ "$FAIL_POLLS" -ge 6000 ]; then
+        break
+      fi
+      sleep 0.05
+    done
+    wait "$FAIL_PID"
+    FAIL_RC=$?
+    set -e
+  fi
+  if [ -n "$FAIL_DURING_PROJECT" ]; then
+    NEG_FAIL_PROJECT="$FAIL_DURING_PROJECT"
+  fi
+  if [ -n "$FAIL_DURING_DIR" ] && [ "$FAIL_DURING_ENV" = "1" ] && [ "$FAIL_DURING_CONTAINERS" -gt 0 ]; then
+    ok "neg2 durante: sync escreveu destino temporario e tentou subir containers antes do rollback"
+  else
+    fail "neg2 durante: sync escreveu destino temporario e tentou subir containers antes do rollback (dir=${FAIL_DURING_DIR:-nenhum} env=$FAIL_DURING_ENV containers=$FAIL_DURING_CONTAINERS)"
+  fi
+  if [ "$FAIL_RC" -ne 0 ]; then
+    ok "neg2 depois: run de falha termina exit != 0 (rc=$FAIL_RC)"
+  else
+    fail "neg2 depois: run de falha termina exit != 0 (rc=$FAIL_RC)"
+  fi
+  if grep -Fq 'hub did not become healthy within 0s (deadline hub-health)' "$FAIL_ERR" "$FAIL_OUT" 2>/dev/null; then
+    ok "neg2 depois: erro nomeado de hub unhealthy (deadline hub-health)"
+  else
+    fail "neg2 depois: erro nomeado de hub unhealthy (deadline hub-health)"
+  fi
+  if grep -Fq 'production sync failed after writing' "$FAIL_ERR" "$FAIL_OUT" 2>/dev/null \
+    && grep -Fq 'destination restore up skipped: no previous destination stack to restore' "$FAIL_ERR" "$FAIL_OUT" 2>/dev/null; then
+    ok "neg2 depois: rollback nomeado sem restore-up em first install"
+  else
+    fail "neg2 depois: rollback nomeado sem restore-up em first install"
+  fi
+  if grep -Fq '"status": "succeeded"' "$FAIL_OUT" "$FAIL_ERR" 2>/dev/null; then
+    fail "neg2 depois: saida do run de falha nao contem status succeeded"
+  else
+    ok "neg2 depois: saida do run de falha nao contem status succeeded"
+  fi
+  FAIL_PARTIAL_TRIPLE=$(find "$NEG_FAIL_PARENT" -type f \( -name '.env' -o -name 'docker-compose*.yml' \) 2>/dev/null | wc -l | tr -d ' ')
+  FAIL_PARTIAL_ANY=$(find "$NEG_FAIL_PARENT" -type f 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$FAIL_PARTIAL_TRIPLE" -eq 0 ]; then
+    ok "neg2 depois: zero stack/arquivo parcial no destino de falha (.env/docker-compose.yml ausentes)"
+  else
+    fail "neg2 depois: zero stack/arquivo parcial no destino de falha (.env/docker-compose.yml ausentes; env/compose=$FAIL_PARTIAL_TRIPLE arquivos_totais=$FAIL_PARTIAL_ANY)"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # Cleanup + verificação final dos protegidos.
 # ---------------------------------------------------------------------------
 if [ "$E2E_KEEP" = "1" ]; then
@@ -715,6 +1156,20 @@ else
     ok "cleanup: container de teste e home temporario removidos"
   else
     fail "cleanup: container de teste e home temporario removidos"
+  fi
+  if [ "$E2E_SKIP_NEGATIVES" != "1" ]; then
+    neg_fail_left=0
+    if [ -n "$NEG_FAIL_PROJECT" ]; then
+      neg_c=$(docker ps -aq --filter "label=com.docker.compose.project=$NEG_FAIL_PROJECT" 2>/dev/null | wc -l | tr -d ' ')
+      neg_v=$(docker volume ls -q --filter "label=com.docker.compose.project=$NEG_FAIL_PROJECT" 2>/dev/null | wc -l | tr -d ' ')
+      neg_n=$(docker network ls -q --filter "label=com.docker.compose.project=$NEG_FAIL_PROJECT" 2>/dev/null | wc -l | tr -d ' ')
+      neg_fail_left=$((neg_c + neg_v + neg_n))
+    fi
+    if [ -n "$NEG_FAIL_PROJECT" ] && [ "$neg_fail_left" -eq 0 ]; then
+      ok "cleanup: zero containers/volumes/redes do cenario de falha do primeiro install"
+    else
+      fail "cleanup: zero containers/volumes/redes do cenario de falha do primeiro install (projeto=${NEG_FAIL_PROJECT:-nenhum} residuos=$neg_fail_left)"
+    fi
   fi
 fi
 
