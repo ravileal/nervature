@@ -495,12 +495,16 @@ A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
 
 ## Instalação (binários do hub)
 
-Pacotes de distro (`.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`) são publicados a cada
-release no [site de pacotes](https://ravileal.github.io/nervature/), junto dos
-repositórios apt/rpm/apk/pacman correspondentes (pacotes unsigned por enquanto).
-O pacote instala `nervature`, `nrv` e `nerv_mcp` em `/usr/bin` e um serviço
-systemd de usuário (`nervature.service`, porta 8097, estado em
-`~/.local/state/nervature`).
+Pacotes de distro (`.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`) são publicados
+pela pipeline de release do hub no
+[site de pacotes](https://ravileal.github.io/nervature/), junto dos
+repositórios apt/rpm/apk/pacman correspondentes (pacotes unsigned por
+enquanto; `SHA256SUMS` é obrigatório e a assinatura GPG é decisão separada).
+Release estável promove os índices estáveis só depois do smoke; pré-release
+publica apenas arquivos da versão exata, sem mover canal mutável; a poda
+remove versões antigas depois do verde. O pacote instala `nervature`, `nrv` e
+`nerv_mcp` em `/usr/bin` e um serviço systemd de usuário
+(`nervature.service`, porta 8097, estado em `~/.local/state/nervature`).
 
 ```bash
 # Arch/CachyOS (uma vez)

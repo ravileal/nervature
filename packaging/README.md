@@ -16,30 +16,35 @@ repo já declara — badge no `README.md`, `license = { text = "MIT" }` em
 (conferido em 2026-12-17): o campo MIT é só metadado do pacote e nenhum
 texto de licença é embarcado neles.
 
-## Serviço systemd de usuário
+## Versão e build
 
-`packaging/nervature.service` roda o hub sem flags manuais
-(`[Unit] Description=Nervature hub`; `ExecStart=/usr/bin/nervature
---port 8097 --db %h/.local/state/nervature/nervature.db` —
-`%h` é o specifier systemd para a home do usuário dono do manager,
-válido em user units; `Restart=on-failure`; `WantedBy=default.target`).
-A unidade vai nos quatro formatos (.deb/.rpm/.apk/.pkg.tar.zst), sem
-scripts de pós-instalação e **sem enable automático** — habilita uma vez:
+O `Cargo.toml` do repo fica na versão de desenvolvimento (hoje `1.1.0`); não
+há bump de versão no repo. A versão da release vem do input/tag pinada da
+pipeline e é injetada no build (mesmo `sed` em `Cargo.toml` antes do
+`cargo build --release --locked` que o histórico `publish-linux` usava), de
+modo que binários, `/health` e os pacotes nfpm (`VERSION=<versão>`) carreguem
+a versão exata da release.
 
-```sh
-systemctl --user enable --now nervature
-nrv pipeline run ...   # puro: sem --port/--db, sem background manual
-```
+Build comum (commit/branch/PR) gera apenas artefatos locais no executor/hub,
+sem push; publicação só existe em release explícita pela pipeline do hub
+(`nrv pipeline run`), nunca por cron ou rotina automática.
 
-Em sistemas sem manager systemd de usuário (ex.: Alpine/OpenRC) a unidade
-é instalada mas inerte; o fluxo acima vale onde há `systemctl --user`.
+## Gerar os pacotes (local / pipeline)
 
-## Gerar os pacotes
+O caminho normal é o estágio de build de pacotes da pipeline no `media-stack`
+(`media-stack/executor/scripts/pipeline-package-build.sh`): checkout do
+commit/tag em diretório temporário, injeção da versão da release, `cargo
+build --release --locked`, tarball `nerv-linux-x86_64.tar.gz` +
+`SHA256SUMS-linux-x86_64.txt`, os quatro pacotes nfpm e smoke local de
+instalação/execução.
+
+Reprodução manual interna (mesmos passos do script; não é caminho de
+publicação):
 
 ```sh
 cargo build --release --locked   # deixa os binários em target/release/
 
-# nfpm pela última release do goreleaser (mesmo método do workflow):
+# nfpm pela última release do goreleaser (mesmo método do antigo workflow):
 NFPM_URL=$(curl -sSfL https://api.github.com/repos/goreleaser/nfpm/releases/latest \
   | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print([a['browser_download_url'] for a in assets if a['name'].endswith('_Linux_x86_64.tar.gz')][0])")
 curl -sSfL "$NFPM_URL" -o /tmp/nfpm.tar.gz
@@ -55,17 +60,43 @@ VERSION=1.14.0 nfpm package -f packaging/nfpm.yaml -p archlinux  -t .
 Isso produz `nervature_1.14.0_amd64.deb`,
 `nervature-1.14.0-1.x86_64.rpm`, `nervature_1.14.0_x86_64.apk` e
 `nervature-1.14.0-1-x86_64.pkg.tar.zst` (versão via `${VERSION}`).
-No CI, o job `publish-linux` do `.github/workflows/release.yml` faz o
-build a partir da tag, monta o tarball `nerv-linux-x86_64.tar.gz` +
-`SHA256SUMS-linux-x86_64.txt` (mesmo desenho do `publish-macos`) e sobe
-os quatro pacotes como assets do release com `gh release upload --clobber`.
+
+## Publicação pela pipeline (4 formatos, `gh-pages`)
+
+- **Build + publish:** `pipeline-package-build.sh` gera os pacotes e smoke
+  local; `pipeline-package-publish.sh` monta `public/` com o layout
+  `apt/`, `rpm/`, `apk/`, `pacman/` e `index.html`, gera `SHA256SUMS`
+  obrigatório cobrindo os 4 pacotes e os arquivos de índice, valida o tree
+  localmente e faz o smoke local.
+- **Git HTTPS com `GITHUB_TOKEN`:** o publish lê o estado atual do
+  `gh-pages` do `ravileal/nervature`, registra o SHA do commit anterior como
+  backup e cria um commit normal (sem `force_orphan`, preservando o
+  histórico). O push usa HTTPS com `GITHUB_TOKEN` do ambiente do hub via
+  header `git` (credencial só em env/arquivo; nunca em URL, argv ou log).
+- **Smoke pós-push e rollback:** depois do push, o smoke instala cada formato
+  em container limpo pela URL do repo; em falha, faz `force-push` com lease
+  para o commit anterior e verifica que o índice antigo voltou. Não há
+  rollback por GitHub API nem dependência de Actions.
+- **Canais:** release estável publica os pacotes e promove os índices
+  estáveis (`stable`/dists/repo metadata) só depois do smoke verde; release
+  pré-release publica somente arquivos/metadados da versão exata, sem alterar
+  o índice estável nem criar canal mutável.
+- **Poda (cleanup):** depois do verde, `pipeline-package-prune.sh` reconstrói
+  o tree mantendo somente a versão mais recente publicada (mais a tag de
+  rollback imediato apenas se decisão explícita do operador), lista as
+  versões removidas e bloqueia a remoção de versão ainda referenciada por
+  stack/nó em uso. O push do tree limpo é o commit de cleanup após o verde.
+- **SHA256 e assinatura:** `SHA256SUMS` dos 4 artefatos e dos índices é
+  obrigatório e verificado no smoke (falha se faltar/divergir); pacote
+  corrompido ou índice ausente/quebrado falha de forma nomeada. Assinatura
+  GPG continua fora desta frente como decisão separada do operador — os
+  repositórios seguem unsigned e o índice declara as opções confiáveis
+  (`trusted=yes`, `gpgcheck=0`, `--allow-untrusted`, `SigLevel = Never`).
 
 ## Repositórios publicados (GitHub Pages)
 
-O workflow `.github/workflows/publish-packages-repo.yml` (em
-`release: [published]` ou `workflow_dispatch` com a tag) baixa os assets
-do release e monta `public/` para publicar no branch `gh-pages` com
-`force_orphan: true` (cada publicação substitui o branch):
+O branch `gh-pages` do `ravileal/nervature` é publicado pela pipeline com o
+layout abaixo (o mesmo do antigo workflow, sem `force_orphan`):
 
 | Repo | Layout | Índice |
 |---|---|---|
@@ -104,15 +135,33 @@ Depois de instalar por qualquer família, o fluxo de uso é sempre o mesmo:
 `systemctl --user enable --now nervature` uma vez; daí em diante,
 `nrv pipeline run ...` puro.
 
-## Actions desligado — publicação manual
+## Serviço systemd de usuário
 
-O GitHub Actions está `disabled_manually` nestes repos
-(AGENTS-DEVELOPMENT.md): os workflows acima **não disparam sozinhos**.
-Reativar é decisão explícita (`gh workflow enable`). Enquanto isso, a
-publicação manual repete exatamente os mesmos passos: gerar os quatro
-pacotes e subir como assets do release da tag, montar os índices em
-`public/` com as ferramentas acima e publicar `public/` no `gh-pages`
-com `force_orphan`.
+`packaging/nervature.service` roda o hub sem flags manuais
+(`[Unit] Description=Nervature hub`; `ExecStart=/usr/bin/nervature
+--port 8097 --db %h/.local/state/nervature/nervature.db` —
+`%h` é o specifier systemd para a home do usuário dono do manager,
+válido em user units; `Restart=on-failure`; `WantedBy=default.target`).
+A unidade vai nos quatro formatos (.deb/.rpm/.apk/.pkg.tar.zst), sem
+scripts de pós-instalação e **sem enable automático** — habilita uma vez:
+
+```sh
+systemctl --user enable --now nervature
+nrv pipeline run ...   # puro: sem --port/--db, sem background manual
+```
+
+Em sistemas sem manager systemd de usuário (ex.: Alpine/OpenRC) a unidade
+é instalada mas inerte; o fluxo acima vale onde há `systemctl --user`.
+
+## Workflows históricos (desligados)
+
+GitHub Actions está `disabled_manually` neste repo e **não** é caminho de
+publicação/deploy. `.github/workflows/release.yml` (mantido com esse nome por
+causa da identidade OIDC dos trusted publishers PyPI) e
+`.github/workflows/publish-packages-repo.yml` ficam apenas como referência
+histórica desligada; o antigo `force_orphan: true` sem SHA256/rollback não é
+o caminho. Reativar Actions é decisão explícita do operador e, mesmo assim,
+publicação/deploy seguem pela pipeline do hub.
 
 ## Validação local (2026-12-17, binários do release v1.14.0)
 

@@ -1,6 +1,20 @@
+# HISTORICAL / DISABLED REFERENCE — not a publish or deploy path.
+# GitHub Actions is disabled_manually in this repo (see ~/AGENTS.md). The
+# canonical publication path is the media-stack hub pipeline:
+# - hub image: build local -> publish (immutable exact tag/digest) -> smoke in
+#   a clean daemon -> separate promote of `latest` only after green smoke.
+#   `latest` is never pushed implicitly by the build or the publish stage.
+# - distro packages: media-stack pipeline-package-build.sh ->
+#   pipeline-package-publish.sh (git push HTTPS to gh-pages with GITHUB_TOKEN;
+#   mandatory SHA256SUMS; backup/commit/rollback) -> pipeline-package-prune.sh.
+# Common builds stay local. This file keeps its name release.yml because the
+# PyPI trusted publishers (nervature, full-event-hub) are registered with this
+# workflow filename for OIDC. Do not re-enable Actions as a publish/deploy path.
 name: Release
 
 on:
+  # Manual-only historical reference; Actions is disabled_manually and is not
+  # a trigger or proof path for release publication.
   workflow_dispatch:
 
 permissions:
@@ -28,6 +42,9 @@ jobs:
   release:
     name: Semantic release
     needs: [verify]
+    # HISTORICAL/DISABLED: releasing/publishing runs from the hub pipeline,
+    # not GitHub Actions. The make_latest step is kept only as reference.
+    if: false
     runs-on: ubuntu-latest
     outputs:
       published: ${{ steps.semantic.outputs.published }}
@@ -71,7 +88,10 @@ jobs:
   publish:
     name: Publish image
     needs: [release]
-    if: needs.release.outputs.published == 'true'
+    # HISTORICAL/DISABLED: canonical image publication is the hub pipeline
+    # publish stage (exact immutable tag + digest), followed by a separate
+    # promote stage that moves `latest` only after a green smoke test.
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout release commit
@@ -88,13 +108,11 @@ jobs:
         id: tags
         run: |
           V='${{ needs.release.outputs.version }}'
-          # Canonical name first; event-hub is kept as a deprecated alias for at
-          # least one release so existing pull commands keep working.
-          TAGS="ghcr.io/ravileal/nervature:${V},ghcr.io/ravileal/event-hub:${V}"
-          case "$V" in
-            *-*) ;;   # pre-release: somente a versao exata
-            *)   TAGS="${TAGS},ghcr.io/ravileal/nervature:${V%.*},ghcr.io/ravileal/nervature:latest,ghcr.io/ravileal/event-hub:${V%.*},ghcr.io/ravileal/event-hub:latest" ;;
-          esac
+          # HISTORICAL/DISABLED reference only: canonical pipeline publishes
+          # the immutable exact tag (vX.Y.Z / vX.Y.Z-beta.N) plus digest and
+          # never pushes `latest` or mutable X.Y tags in the same step.
+          # `latest` promotion is a separate audited step after a green smoke.
+          TAGS="ghcr.io/ravileal/nervature:v${V}"
           echo "tags=${TAGS}" >> $GITHUB_OUTPUT
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -115,7 +133,9 @@ jobs:
   sdk-e2e:
     name: SDK end-to-end against published image
     needs: [release, publish]
-    if: needs.release.outputs.published == 'true'
+    # HISTORICAL/DISABLED: post-publish smoke belongs to the hub pipeline
+    # (clean daemon pulling the exact published tag/digest before promotion).
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -134,7 +154,7 @@ jobs:
       - name: Start the published hub
         run: |
           docker run -d --name hub --network host \
-            ghcr.io/ravileal/nervature:${{ needs.release.outputs.version }} \
+            ghcr.io/ravileal/nervature:v${{ needs.release.outputs.version }} \
             --port 18095 --db /tmp/hub.db
       - name: Wait for the hub to be ready
         run: |
@@ -176,8 +196,10 @@ jobs:
   publish-npm:
     name: Publish npm package
     needs: [release, sdk-e2e]
-    # PUBLISH_NPM is the opt-in switch for npm; leave it unset until the npm trusted publisher is registered.
-    if: needs.release.outputs.published == 'true' && vars.PUBLISH_NPM == 'true'
+    # HISTORICAL/DISABLED: release publication belongs to the hub pipeline.
+    # PUBLISH_NPM was the old opt-in switch; leave off until the npm trusted
+    # publisher (if any) is registered.
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -273,8 +295,8 @@ jobs:
   publish-pypi:
     name: Publish PyPI package
     needs: [release, sdk-e2e]
-    # PUBLISH_PYPI is the opt-in switch for PyPI; leave it unset until the PyPI pending publisher is created.
-    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PYPI == 'true'
+    # HISTORICAL/DISABLED: release publication belongs to the hub pipeline.
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -358,9 +380,8 @@ jobs:
   publish-pypi-legacy:
     name: Publish PyPI legacy alias
     needs: [release, publish-pypi]
-    # One pypa/gh-action-pypi-publish invocation per job: the upstream action
-    # explicitly does not support being called twice in the same job.
-    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PYPI == 'true'
+    # HISTORICAL/DISABLED: see publish-pypi.
+    if: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -380,7 +401,8 @@ jobs:
   publish-macos:
     name: Publish macOS arm64 binaries
     needs: [release]
-    if: needs.release.outputs.published == 'true'
+    # HISTORICAL/DISABLED: release asset publication belongs to the hub pipeline.
+    if: false
     runs-on: macos-14
     permissions:
       contents: write
@@ -415,48 +437,11 @@ jobs:
           V='${{ needs.release.outputs.version }}'
           gh release upload "v$V" "$RUNNER_TEMP/nerv-macos-arm64.tar.gz" "$RUNNER_TEMP/SHA256SUMS-macos-arm64.txt" --clobber
 
-  publish-linux:
-    name: Publish Linux x86_64 binaries
-    needs: [release]
-    if: needs.release.outputs.published == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout release commit
-        uses: actions/checkout@v4
-        with:
-          ref: v${{ needs.release.outputs.version }}
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-      - name: Apply release version
-        run: |
-          n=$(grep -c '^version = ' Cargo.toml)
-          if [ "$n" != "1" ]; then echo "expected exactly 1 '^version = ' line, found $n"; exit 1; fi
-          sed -i 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' Cargo.toml
-          grep -m1 '^version = ' Cargo.toml
-      - name: Build release binaries
-        run: cargo build --release --locked
-      - name: Pack tarball and checksum
-        run: |
-          STAGE="$RUNNER_TEMP/nerv-linux-x86_64"
-          mkdir -p "$STAGE"
-          cp target/release/nervature target/release/nrv target/release/nerv_mcp "$STAGE/"
-          tar -czf "$RUNNER_TEMP/nerv-linux-x86_64.tar.gz" -C "$STAGE" nervature nrv nerv_mcp
-          (cd "$RUNNER_TEMP" && sha256sum nerv-linux-x86_64.tar.gz > SHA256SUMS-linux-x86_64.txt)
-      - name: Upload binaries to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          V='${{ needs.release.outputs.version }}'
-          gh release upload "v$V" "$RUNNER_TEMP/nerv-linux-x86_64.tar.gz" "$RUNNER_TEMP/SHA256SUMS-linux-x86_64.txt" --clobber
-
   bump-homebrew-tap:
     name: Bump Homebrew tap
     needs: [release, publish-macos]
-    if: needs.release.outputs.published == 'true'
+    # HISTORICAL/DISABLED: tap bump belongs to the release pipeline, not Actions.
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Check tap token
@@ -512,7 +497,12 @@ jobs:
   publish-linux:
     name: Publish Linux x86_64 binaries and distro packages
     needs: [release]
-    if: needs.release.outputs.published == 'true'
+    # HISTORICAL/DISABLED: distro packages are built/published by the
+    # media-stack hub pipeline (pipeline-package-build.sh ->
+    # pipeline-package-publish.sh with mandatory SHA256 and backup/rollback;
+    # pipeline-package-prune.sh after green). GitHub Releases/Actions are not
+    # the package repository path.
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
