@@ -1635,3 +1635,9 @@ PG-GATE. [done] Gate do gestor: `cargo test --test provision_engine progress` 11
 # Deploy progress bar + granularidade (2026-12-18)
 
 PB-DEPLOY. [done] Merge `feat/cli-progress-bar` em `develop` (2cc301e, conflito só em TODO resolvido preservando os dois lados) e push. Focados no mergeado: provision_engine progress 11/0; nervature-cli bar_ 15/0. Imagem `nervature:local-2cc301e` (sqlite3 ok) e binarios buildados; deploy: anime2 via hub-deploy (gate/snapshot ok; after-gate deu red falso por timeout de 65s contra stop_grace 90s — hub novo subiu saudavel em 02:16:22; `.env` HUB_IMAGE atualizado), host via hub-deploy apply exit 0 (try 1/90; ~/.local/bin/{nervature,nrv} e ~/.opencode/bin/nrv atualizados), plex hub ressuscitado com a imagem nova apos endpoint orfao na rede removido (hub estava ausente; snapshot manual com sha). 3/3 `/ready` 200; rotas 200/301. Sem push de binario no release (asset Linux da v1.14.0 segue bb7d75d).
+
+# Frente alpine-image (branch `feat/alpine-image`, worktree `~/projects/.worktrees/nervature-alpine-image`)
+
+AI-1. [done] Criar `Dockerfile.alpine` (builder `rust:1-alpine`, runtime `alpine:3.22`) com `nervature`, `nrv`, `event-hub` e `nerv-mcp`; provar com build local e container descartavel (binarios + `/health` + `/ready` + `nerv-mcp`).
+   - Prova medida: `nrv --version` e `nervature --version` = 1.1.0; `sqlite3`/`curl`/`nft`/`ip`/`avahi-browse` presentes; `nerv-mcp` respondeu `initialize` JSON-RPC; container temp na porta 18095: `/health` `{"ok":true,"version":"1.1.0"}` e `/ready` `{"ready":true,"version":"1.1.0"}` (dentro e via host); imagem 99.6MB.
+AI-2. [in progress] Publicar no Docker Hub `tronirix/nervature` (`alpine`, `1.1.0-alpine`, `ed24374-alpine`) e registrar digests; commit local do `Dockerfile.alpine` + `TODO.md`.

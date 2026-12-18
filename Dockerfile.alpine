@@ -1,0 +1,40 @@
+FROM rust:1-alpine AS build
+
+# Quantos jobs paralelos o cargo usa. Build com -j livre satura a maquina inteira
+# (12 nucleos aqui) e trava o uso interativo; 3 mantem o build andando rapido o
+# bastante sem monopolizar a CPU. Para mudar: docker build --build-arg CARGO_BUILD_JOBS=N
+ARG CARGO_BUILD_JOBS=3
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+WORKDIR /app
+
+COPY Cargo.toml Cargo.lock* ./
+COPY src ./src
+COPY tests ./tests
+# a pagina do dashboard entra por include_str! (src/dashboard.rs) — precisa estar no contexto
+COPY static ./static
+# a skill embutida do MCP entra por include_str! (src/mcp_hub_skill.rs)
+COPY skills ./skills
+
+RUN cargo build --release
+
+# O binario e compilado para musl (rust:1-alpine) e sai estatico, sem depender da
+# glibc do builder. Runtime Alpine fixado em 3.22 com os equivalentes dos pacotes
+# do Dockerfile Debian (avahi-utils -> avahi-tools, sqlite3 -> sqlite).
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates curl avahi-tools iproute2 nftables sqlite
+
+COPY --from=build /app/target/release/nervature /usr/local/bin/nervature
+# CLI principal da stack (o Dockerfile Debian nao o copia; aqui acompanha a imagem).
+COPY --from=build /app/target/release/nrv /usr/local/bin/nrv
+# Alias historico: permite `docker exec <hub> event-hub ...` dentro do container.
+COPY --from=build /app/target/release/event-hub /usr/local/bin/event-hub
+# Servidor MCP (stdio): agentes conectam via `docker exec -i <hub> nerv-mcp`.
+COPY --from=build /app/target/release/nerv_mcp /usr/local/bin/nerv-mcp
+
+RUN mkdir -p /data
+
+ENV RUST_LOG=info
+EXPOSE 8095
+
+ENTRYPOINT ["nervature"]
+CMD ["--port", "8095", "--db", "/data/nervature.db"]
