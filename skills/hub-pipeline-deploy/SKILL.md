@@ -102,28 +102,9 @@ never force through.
   inspect shows missing, and repeat the full proof against the old
   digest. Never `down -v`, never delete data volumes.
 
-## Bans (no nuance clauses)
+## Bans e exceções
 
-- No hand `docker build/pull/run`, `docker compose up`, binary `cp`,
-  or live compose/`.env` edits to ship a service. Change the repo
-  template; the pipeline syncs it. (`nrv nginx apply` exists for
-  nginx config — same principle: template → apply, never hand-edit
-  the live conf.)
-- No pruning `hub-executor:trace-95538a3` or `hub-executor:local` —
-  the gated capture spawns executors by those tags.
-- No GitHub Actions as a deploy/publish path (workflows are disabled
-  deliberately; CI/deploy is the hub pipeline or manual-by-this-skill).
-- No token in argv, URL, log, or artifact.
+Os bans globais de deploy/publicação e as exceções estão centralizados em
+`/home/ravi/AGENTS.md` (`## Deploy e publicação (ban global)`). Esta skill não
+duplica o texto; leia a regra central antes de qualquer deploy.
 
-## Conditional exceptions (observable predicate → own path)
-
-- **The hub itself is the thing being deployed** → the
-  "smooth-deploy the hub itself" case in skill
-  `nervature-hub-context` (`hub-deploy.sh`), never this pipeline's
-  restart stage and never a hand recreate.
-- **No pipeline exists for the service** (proven by
-  `pipelines.list` on the target hub) → report the absence and ask
-  the operator before any manual step; a by-hand bootstrap needs the
-  same snapshot, gates, and proof, done explicitly.
-- **First bootstrap of a stack** → `setup-apply` pipeline
-  (provision → sync-stack → verify), not hand-run compose chains.

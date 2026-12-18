@@ -52,7 +52,8 @@ new version. Rollback: redeploy the previous digest (or restore the
 timestamped compose backup and recreate only the affected service).
 Shipping a service version goes through its hub pipeline — load skill
 `hub-pipeline-deploy` for the pipeline trigger, gates, publish opt-in
-and proof checklist; never hand-run compose/build to deploy.
+and proof checklist; os bans globais de deploy e exceções vivem em
+`/home/ravi/AGENTS.md` (`## Deploy e publicação (ban global)`).
 
 ## Case: roll back a bad deploy
 
