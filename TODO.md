@@ -1,3 +1,14 @@
+# Frente cli progress granularity (branch `feat/cli-progress-bar`, worktree `~/projects/.worktrees/nervature-cli-progress-bar`)
+
+Plano: `docs/superpowers/plans/2026-12-17-cli-progress-granularity.md`. Regra dura: código e testes escritos, SEM compilar e SEM rodar testes; prova de cada item = gate do gestor após reviewer.
+
+PG-1. [done] Task 1: `provision_act`/`provision_pre_up_artifacts` com os 5 artefatos de pré-up como subpassos reais (`events render`, `bind sources`, `vpn warp conf` só com VPN, `transmission settings`, `nginx conf`) e sem o `pre-up artifacts` externo; totais 13/10/10/7 (vpn+anime / sem vpn+anime / vpn sem anime / sem vpn sem anime). Commit `08f023f`.
+   - Prova declarada: `provision_progress_advances_exactly_and_waiting_phase_keeps_percent` com total 13 (config 6/46%, vpn up 7/53%, stack up 9/69%, nginx recreate 11/84%; esperas vpn 8/61%, app 10/76%, nginx 12/92%; final 13/13); `progress_conditional_plans_only_count_substeps_that_execute` com 13/10/10/7; `progress_failure_preserves_last_completed_names_substep_and_redacts_cause` com (13,8,61) e (6,46). Nenhuma assertiva removida. Execução pendente gate do gestor; `git diff --check` EXIT=0; `rustfmt --check` sem diff novo.
+PG-2. [done] Task 2: `sync_production` com plano de 5 (`precreate destination dirs`, `promote sync files`, `rebuild hub executor`, `destination up`, `hub healthy`), `precreate` com start/complete próprios antes do apply. Commit `9dd8803`.
+   - Prova declarada: testes do sync atualizados para total 5 (sucesso 5/5; rebuild 2/40%; up 3/60%; espera hub 4/80%; falha do marcador 5/5), `precreate` conclui antes de `promote` e falha no apply nomeia `promote sync files` ativo com `precreate destination dirs` como último concluído. Nenhuma assertiva removida. Execução pendente gate do gestor.
+PG-3. [done] Task 3: `progress_bar_plan` acrescenta ` · {phase_label}` quando há `current` ou `last_completed`; caso mínimo mantém o formato anterior. Commit `827e7e8`.
+   - Prova declarada: `bar_plan_message_carries_current_substep`, `bar_plan_message_shows_waiting_timeout` (aguardando + teto 180s) e assertiva exata do caso mínimo em `bar_plan_prefers_structured_step_progress`; execução pendente gate do gestor.
+
 # Frente cli progress bar (branch `feat/cli-progress-bar`, base `origin/develop@06c0723`, worktree `~/projects/.worktrees/nervature-cli-progress-bar`)
 
 Plano: `docs/superpowers/plans/2026-12-17-cli-progress-bar.md`. Regra dura: código e testes escritos, SEM compilar e SEM rodar testes nesta frente; prova de cada item = gate do gestor após reviewer.
