@@ -3207,9 +3207,9 @@ stages:
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let live = observed.expect("live progress must reach the detail while running");
-        assert_eq!(live["total"], 9);
-        assert_eq!(live["completed"], 2);
-        assert_eq!(live["percent"], 22);
+        assert_eq!(live["total"], 13);
+        assert_eq!(live["completed"], 6);
+        assert_eq!(live["percent"], 46);
         assert_eq!(live["current"]["name"], "compose config");
         assert_eq!(live["current"]["waiting"], false);
         assert_eq!(live["last_completed"], "run env");
@@ -3220,9 +3220,9 @@ stages:
         // Falha real do fake no stack up (sibling 3 wait 500): snapshot final nomeia substep/causa.
         let progress_text = evidence.progress.clone().expect("final progress evidence");
         let final_progress: Value = serde_json::from_str(&progress_text).expect("final json");
-        assert_eq!(final_progress["total"], 9);
-        assert_eq!(final_progress["completed"], 5);
-        assert_eq!(final_progress["percent"], 55);
+        assert_eq!(final_progress["total"], 13);
+        assert_eq!(final_progress["completed"], 9);
+        assert_eq!(final_progress["percent"], 69);
         assert_eq!(final_progress["current"]["name"], "stack up");
         assert_eq!(final_progress["last_completed"], "vpn healthy");
         assert_eq!(final_progress["failed"]["substep"], "stack up");
@@ -3286,9 +3286,9 @@ stages:
             .clone()
             .expect("timeout progress snapshot");
         let progress: Value = serde_json::from_str(&progress_text).expect("timeout json");
-        assert_eq!(progress["total"], 9);
-        assert_eq!(progress["completed"], 2);
-        assert_eq!(progress["percent"], 22);
+        assert_eq!(progress["total"], 13);
+        assert_eq!(progress["completed"], 6);
+        assert_eq!(progress["percent"], 46);
         assert_eq!(progress["last_completed"], "run env");
         assert_eq!(progress["current"]["name"], "compose config");
         assert_eq!(progress["failed"]["substep"], "compose config");
