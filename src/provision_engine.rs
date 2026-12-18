@@ -4279,12 +4279,12 @@ fn sync_production(
     parts: &mut Vec<String>,
 ) -> Result<()> {
     lock_progress(ctx).declare_plan(vec![
+        "precreate destination dirs".to_string(),
         "promote sync files".to_string(),
         "rebuild hub executor".to_string(),
         "destination up".to_string(),
         "hub healthy".to_string(),
     ]);
-    lock_progress(ctx).start_substep("promote sync files");
     // Absence is decided before `canonical_stack_dir` creates the
     // declared destination (DEST-1): any existing entry (directory,
     // regular file, symlink) keeps the selective plan — unless it has
@@ -4312,6 +4312,7 @@ fn sync_production(
     // DEST-6: pre-create the source-tree dirs in the destination
     // (0755, as the hub user) before any write/rebuild/up, so the
     // daemon never creates a missing bind dir root-owned at the up.
+    lock_progress(ctx).start_substep("precreate destination dirs");
     let created_dirs =
         precreate_destination_dirs(&ctx.workspace.host_root, stack_dir, &canonical_stack)?;
     let created_names = if created_dirs.is_empty() {
@@ -4329,6 +4330,8 @@ fn sync_production(
         stack_dir.display(),
         created_names
     ));
+    lock_progress(ctx).complete_substep("precreate destination dirs");
+    lock_progress(ctx).start_substep("promote sync files");
     let writes = apply_production_sync(
         ctx,
         stack_dir,
@@ -5361,11 +5364,28 @@ fn provision_pre_up_artifacts(
         .as_deref()
         .map(|runner| runner as &dyn ArgvRunner)
         .unwrap_or(&default_runner);
+    // One real substep per artifact, in execution order: the structured
+    // progress names what is actually happening, never a bundled label.
+    lock_progress(ctx).start_substep("events render");
     ensure_events_rendered(ctx, plan, runner, parts)?;
+    lock_progress(ctx).complete_substep("events render");
+    lock_progress(ctx).start_substep("bind sources");
     ensure_bind_sources(ctx, values, parts)?;
-    ensure_vpn_warp_conf(ctx, plan, runner, parts)?;
+    lock_progress(ctx).complete_substep("bind sources");
+    // `ensure_vpn_warp_conf` returns early without VPN: neither the plan nor
+    // the markers may name a substep that did not execute.
+    if plan.vpn_enabled {
+        lock_progress(ctx).start_substep("vpn warp conf");
+        ensure_vpn_warp_conf(ctx, plan, runner, parts)?;
+        lock_progress(ctx).complete_substep("vpn warp conf");
+    }
+    lock_progress(ctx).start_substep("transmission settings");
     ensure_transmission_settings(ctx, plan, parts)?;
-    ensure_nginx_conf(ctx, plan, runner, parts)
+    lock_progress(ctx).complete_substep("transmission settings");
+    lock_progress(ctx).start_substep("nginx conf");
+    ensure_nginx_conf(ctx, plan, runner, parts)?;
+    lock_progress(ctx).complete_substep("nginx conf");
+    Ok(())
 }
 
 /// Wait for the VPN service container to report healthy before the
@@ -5519,11 +5539,14 @@ fn provision_act(
 ) -> Result<Option<ActionOutcome>> {
     // Declare the conditional plan from the real facts of this act: only
     // substeps that this execution will actually run.
-    let mut substeps = vec![
-        "pre-up artifacts".to_string(),
-        "run env".to_string(),
-        "compose config".to_string(),
-    ];
+    let mut substeps = vec!["events render".to_string(), "bind sources".to_string()];
+    if plan.vpn_enabled {
+        substeps.push("vpn warp conf".to_string());
+    }
+    substeps.push("transmission settings".to_string());
+    substeps.push("nginx conf".to_string());
+    substeps.push("run env".to_string());
+    substeps.push("compose config".to_string());
     if plan.vpn_enabled {
         substeps.push("vpn up".to_string());
         substeps.push("vpn healthy".to_string());
@@ -5535,7 +5558,6 @@ fn provision_act(
         substeps.push("nginx healthy".to_string());
     }
     lock_progress(ctx).declare_plan(substeps);
-    lock_progress(ctx).start_substep("pre-up artifacts");
 
     // Effective env values first (bind sources resolve from them), then
     // the pre-up artifacts — the setup shell generated these before `up`;
@@ -5551,7 +5573,6 @@ fn provision_act(
         ));
     }
     provision_pre_up_artifacts(ctx, plan, &values, parts)?;
-    lock_progress(ctx).complete_substep("pre-up artifacts");
 
     lock_progress(ctx).start_substep("run env");
     write_run_env(&ctx.workspace.host_root, &values)?;
