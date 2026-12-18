@@ -154,3 +154,100 @@ CHECKS=31 FAILS=0
 ```
 
 Verificação independente após a segunda execução: sem `/home/ravi/nerv-install-e2e-*`, sem containers/volumes/redes dos projetos de teste; `nerv-sandbox` `running` e `/ready` 200 `{"ready":true,"version":"1.1.0"}`; `media-stack-dcf2a958` com `hub`/`anideck`/`player`/`translator` healthy e `nginx`/`transmission` running; `/opt/stacks` com os mesmos diretórios e hash de configuração antes/depois (coberto pela checagem de protegidos do próprio script).
+
+## Resultado dos negativos (spec 42, 2026-12-18)
+
+`scripts/e2e-sandbox-install.sh` estendido com os dois casos negativos de
+regressão do spec 42 (default roda positivos + negativos; `E2E_SKIP_NEGATIVES=1`
+roda só positivos, medido `CHECKS=31 FAILS=0`):
+
+- **Negativo 1 (cache velho do hub):** sob `flock` em
+  `/tmp/nerv-e2e-sandbox-hub-tag.lock`, captura o ID original da tag
+  `ghcr.io/ravileal/nervature:local`, envenena a tag com `alpine:3.20`,
+  verifica o contrato `pull_policy: always` do compose do hub, prova o controle
+  negativo com `pull_policy: missing` (usa o cache inválido e não sobe), recria
+  o hub pela composição real (`up -d --force-recreate --no-deps hub`) provando
+  que a tag/container passam para a imagem corrigida do registry e o hub fica
+  `healthy` + `/ready` `ready:true`, e restaura o ID original no fluxo normal e
+  no `trap` de cleanup.
+- **Negativo 2 (falha de sync/primeiro install):** deriva o `nerv.json` em
+  `$HOME/.e2e/fail-manifest` adicionando o input oculto `HUB_DATA`, o nome
+  `HUB_HEALTH_TIMEOUT_SECS` no `env` do `sync-stack` e `max_attempts=1` em
+  todos os stages; reinicia apenas o hub do container sandbox de teste com
+  `HUB_HEALTH_TIMEOUT_SECS=0`; prepara `HUB_DATA` inválido (`nervature.db` como
+  diretório) para o hub não ficar healthy; roda o pipeline em background
+  medindo antes (destino vazio), durante (destino promovido com `.env` +
+  `docker-compose.yml` e containers do projeto criados) e depois (exit 1, erro
+  nomeado `hub did not become healthy within 0s (deadline hub-health)` +
+  `production sync failed after writing ...; rollback restored every replaced
+  file; destination restore up skipped: no previous destination stack to
+  restore`, sem `"status": "succeeded"` e sem `.env`/`docker-compose*.yml` no
+  destino). Os containers/volumes/redes do cenário de falha são removidos pelo
+  cleanup total e a checagem específica de zero resíduos fica verde; arquivos
+  de runtime criados pelo app que subiu (`anideck.db*`) ficam sob diretórios
+  pré-criados até o cleanup apagar o home temporário, sem config promovida
+  restante.
+
+Saída medida da primeira execução completa default (a segunda execução
+imediatamente seguinte repetiu `CHECKS=51 FAILS=0`, RC=0):
+
+```text
+ok - antes: home temporario criado com uid 1000
+ok - antes: container sandbox sobe e GET /ready responde HTTP 200 ready:true
+ok - antes: pacman -Qi nervature tem versao instalada (1.14.2-1)
+ok - antes: /usr/lib/systemd/user/nervature.service existe
+ok - antes: nrv --version funciona (nrv 1.1.0)
+ok - antes: home temporario sem media-stack-* previo
+ok - durante: nrv pipeline run nao-interativo termina exit 0
+ok - durante: corpo do run contem "status": "succeeded"
+ok - durante: existe exatamente um <temp-home>/media-stack-<8 hex>
+ok - durante: .env COMPOSE_PROJECT_NAME igual ao basename do diretorio
+ok - durante: .env define NGINX_ALT_PORT (32564)
+ok - durante: .env COMPOSE_FILE inclui docker-compose.ffmpeg.yml
+ok - depois: container hub em runtime/healthy
+ok - depois: container anideck em runtime/healthy
+ok - depois: container nginx em runtime/healthy
+ok - depois: container player em runtime/healthy
+ok - depois: container translator em runtime/healthy
+ok - depois: container transmission em runtime/healthy
+ok - depois: container ffmpeg-tools exited 0
+ok - depois: imagem do player e a versao publicada esperada (ghcr.io/ravileal/liveplay:v0.6.17)
+ok - depois: hub usa a imagem de hub atual (ghcr.io/ravileal/nervature:local) e esta healthy
+ok - depois: URL raiz http://127.0.0.1:<NGINX_ALT_PORT>/ responde 200
+ok - depois: Host anime.localhost:<port> /tv responde 200
+ok - depois: Host transmission.localhost:<port> /transmission/web/ responde 200
+ok - depois: Host player.localhost:<port> /api/health responde 200
+ok - depois: fixture mkv gerado em <stack>/media/ via ffmpeg-tools
+ok - depois: /thumb/local/<base64url(/animes/e2e-fixture.mkv)>?token=...&t=30 responde 200 image/jpeg
+ok - depois: /hls/local/<base64url(/animes/e2e-fixture.mkv)>/master.m3u8?token=... responde 200 com playlist
+ok - neg1 antes: hub da stack positiva healthy antes do cenario de cache velho
+ok - neg1 antes: lock exclusivo da tag global do hub adquirido
+ok - neg1 antes: tag ghcr.io/ravileal/nervature:local existe com imagem valida distinta da invalida
+ok - neg1 antes: compose do hub declara pull_policy always
+ok - neg1 durante: tag local envenenada aponta para imagem invalida (alpine:3.20)
+ok - neg1 controle negativo: compose com pull_policy missing usa cache velho invalido e nao sobe
+ok - neg1 durante: compose com pull_policy always puxou imagem corrigida do registry e recriou hub
+ok - neg1 depois: hub healthy e /ready ready:true com imagem corrigida do registry
+ok - neg1 depois: tag global do hub restaurada ao ID original
+ok - neg2 antes: destino de falha vazio sem media-stack-* previo
+ok - neg2 antes: manifesto de falha derivado com HUB_HEALTH_TIMEOUT_SECS no sync-stack, max_attempts=1 e input HUB_DATA
+ok - neg2 antes: HUB_DATA invalido preparado para deixar o hub unhealthy no up
+ok - neg2 antes: hub do sandbox reiniciado com HUB_HEALTH_TIMEOUT_SECS=0 e /ready 200
+ok - neg2 durante: sync escreveu destino temporario e tentou subir containers antes do rollback
+ok - neg2 depois: run de falha termina exit != 0 (rc=1)
+ok - neg2 depois: erro nomeado de hub unhealthy (deadline hub-health)
+ok - neg2 depois: rollback nomeado sem restore-up em first install
+ok - neg2 depois: saida do run de falha nao contem status succeeded
+ok - neg2 depois: zero stack/arquivo parcial no destino de falha (.env/docker-compose.yml ausentes)
+ok - cleanup: zero containers/volumes/redes originados do home temporario
+ok - cleanup: container de teste e home temporario removidos
+ok - cleanup: zero containers/volumes/redes do cenario de falha do primeiro install
+ok - protegidos: nerv-sandbox e media-stack-dcf2a958 healthy/intactos e /opt/stacks intocado
+CHECKS=51 FAILS=0
+```
+
+Verificação independente após as execuções: sem `/home/ravi/nerv-install-e2e-*`
+nem containers de teste; tag `ghcr.io/ravileal/nervature:local` de volta a
+`sha256:aea280f9fbf03ca418ba3843266edf6a22db6faf42f4730b2721e6783f8211d7`;
+`nerv-sandbox` running e `media-stack-dcf2a958-hub` running/healthy;
+`bash -n scripts/e2e-sandbox-install.sh` e `git diff --check` EXIT=0.
