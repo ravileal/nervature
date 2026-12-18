@@ -1187,10 +1187,16 @@ fn progress_bar_plan(steps: &[serde_json::Value]) -> Option<BarPlan> {
                 .percent
                 .map(|percent| percent.min(100))
                 .unwrap_or_else(|| progress_percent(completed, total));
+            let mut message = format!("{name} · {completed}/{total} · {percent}%");
+            // A fase/subpasso atual só entra quando o payload a declara: um
+            // progresso mínimo (só completed/total) mantém o formato anterior.
+            if progress.current.is_some() || progress.last_completed.is_some() {
+                message.push_str(&format!(" · {}", progress.phase_label()));
+            }
             return Some(BarPlan {
                 total,
                 position: completed,
-                message: format!("{name} · {completed}/{total} · {percent}%"),
+                message,
             });
         }
         if let Some((n, total, label)) = step
@@ -5443,6 +5449,8 @@ mod tests {
             plan.message
         );
         assert_ne!(plan.position, 9, "posicao do marcador nao pode ser usada");
+        // Caso mínimo: sem current nem last_completed, formato atual sem sufixo.
+        assert_eq!(plan.message, "build · 4/17 · 24%");
     }
 
     #[test]
@@ -5565,6 +5573,60 @@ mod tests {
             "percent coerente: {}",
             plan.message
         );
+    }
+
+    #[test]
+    fn bar_plan_message_carries_current_substep() {
+        let steps = vec![serde_json::json!({
+            "idx": 0,
+            "name": "provision",
+            "status": "running",
+            "progress": {
+                "total": 13,
+                "completed": 9,
+                "current": {"name": "stack up", "waiting": false},
+            },
+        })];
+        let plan = progress_bar_plan(&steps).expect("plano com fase");
+        assert!(
+            plan.message.ends_with(" · stack up"),
+            "sufixo da fase atual: {}",
+            plan.message
+        );
+        assert!(
+            !plan.message.contains("aguardando"),
+            "sem espera nao inventa aguardando: {}",
+            plan.message
+        );
+        // A fração continua a do passo, não a da fase.
+        assert_eq!((plan.total, plan.position), (13, 9));
+        assert!(
+            plan.message.contains("9/13"),
+            "fracao preservada: {}",
+            plan.message
+        );
+    }
+
+    #[test]
+    fn bar_plan_message_shows_waiting_timeout() {
+        let steps = vec![serde_json::json!({
+            "idx": 0,
+            "name": "provision",
+            "status": "running",
+            "progress": {
+                "total": 13,
+                "completed": 10,
+                "current": {"name": "app healthy", "waiting": true, "timeout_secs": 180},
+            },
+        })];
+        let plan = progress_bar_plan(&steps).expect("plano de espera");
+        assert!(plan.message.contains("app healthy"), "{}", plan.message);
+        assert!(plan.message.contains("aguardando"), "{}", plan.message);
+        assert!(plan.message.contains("180s"), "{}", plan.message);
+        assert!(plan.message.contains("10/13"), "{}", plan.message);
+        // Negativa: espera não inventa conclusão nem antecipa 100%.
+        assert!(!plan.message.contains("concluido"), "{}", plan.message);
+        assert!(!plan.message.contains("100%"), "{}", plan.message);
     }
 
     #[test]
