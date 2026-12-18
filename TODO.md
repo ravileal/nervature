@@ -1646,4 +1646,4 @@ AI-2. [done] Publicar no Docker Hub `tronirix/nervature` (`alpine`, `1.1.0-alpin
 # ffmpeg overlay profile/env no provision engine (2026-12-18)
 
 - [done] NE-1 — `build_anideck_env` escreve `COMPOSE_PROFILES=ffmpeg-player`, `FFMPEG_BIN=/opt/ffmpeg/ffmpeg` e `FFPROBE_BIN=/opt/ffmpeg/ffprobe` quando `PLAYER=1` (sem eles o overlay ffmpeg deixa o player atrás de profile e o compose up pula o serviço) — prova: teste `declared_player_input_pulls_conditional_player_overlays_and_token` falhou antes (`no entry found for key`), passou depois; `cargo test --test provision_engine` 194 passed, 0 failed.
-- [in progress] NE-2 — commit/push no `develop` — prova: `git log` e `ls-remote`.
+- [done] NE-2 — commit/push no `develop` — prova: `3d5cea9` em `origin/develop` (`3d5cea990c90`); sandbox local reconstruído com `nervature 1.14.2-1` (binários novos `e144e282`/`e52f7b7a`, hub `/ready` 200) e stack preservada.
