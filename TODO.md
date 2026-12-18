@@ -3,7 +3,7 @@
 Spec: `spec/39-sandbox-install-e2e.md`. E2E black-box da jornada de instalação no sandbox Arch com `nerv-sandbox:latest`; sem push/merge, sem tocar `nerv-sandbox`, `media-stack-dcf2a958` nem `/opt/stacks`.
 
 SIE-1. [done] `scripts/e2e-sandbox-install.sh`: precondições nomeadas, container sandbox próprio e home temporário `/home/ravi/nerv-install-e2e-<id>` (bind no mesmo path, uid 1000, socket + group-add), snapshots dos protegidos.
-   - Prova: `bash -n scripts/e2e-sandbox-install.sh` EXIT=0; execução real pendente do teste.
+   - Prova: `bash -n scripts/e2e-sandbox-install.sh` EXIT=0; duas execuções reais com `CHECKS=31 FAILS=0` (ver SIE-2/SIE-4).
 SIE-2. [done] Jornada e asserções ANTES/DURANTE/DEPOIS (9 itens): `/ready`, pacote/unit/nrv, home vazio, `nrv pipeline run` não-interativo, `.env`/stack dir, containers/imagens/health, URLs `NGINX_ALT_PORT`, fixture mkv + thumb JPEG/HLS pelo ingress `player.localhost`.
    - Prova: duas execuções reais consecutivas com `nerv-sandbox:latest` → `CHECKS=31 FAILS=0` nas duas; `.env` do stack com `NGINX_ALT_PORT=32564`, `PLAYER_VERSION`/fallback `v0.6.17`, hub `ghcr.io/ravileal/nervature:local` healthy; thumb 200 `image/jpeg` e `master.m3u8` 200 `#EXTM3U`. Ajuste medido no caminho: espera até 120s o healthcheck do player (`start_period=20s`/`interval=30s`).
 SIE-3. [done] Cleanup em `trap` (EXIT/INT/TERM): descobre projetos pelo label `working_dir` sob o home temporário e `.env` (clones de validação + destino), `docker compose ... down -v --remove-orphans` com `config_files` reais, remove resíduos por labels/mounts sob o home, container de teste e home temporário (helper root); `E2E_KEEP=1` preserva e imprime limpeza manual.
