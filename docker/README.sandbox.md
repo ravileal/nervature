@@ -11,25 +11,33 @@ nrv pipeline run --from https://github.com/ravileal/media-server-stack@develop:n
 ## O que a imagem contém
 
 - base `archlinux:latest`;
-- repositório `[nervature]` do `pacman.conf` + pacote `nervature` oficial
-  (instala `/usr/bin/nervature`, `/usr/bin/nrv`, `/usr/bin/nerv_mcp` e a unit
-  `/usr/lib/systemd/user/nervature.service`; a dependência `git` é resolvida
-  pelo pacote);
+- `nervature` instalado a partir de um pacote Arch **gerado localmente** do
+  código deste checkout (via nfpm; `pacman -U`), sem baixar do repo remoto;
+  instala `/usr/bin/nervature`, `/usr/bin/nrv`, `/usr/bin/nerv_mcp` e a unit
+  `/usr/lib/systemd/user/nervature.service` (dependência `git`);
+- o repo `[nervature]` também fica no `pacman.conf`, como numa máquina real
+  (a publicação/atualização remota é responsabilidade da pipeline);
 - dependências para instalar o media-stack: `python` (python3), `docker`,
   `docker-compose`, `docker-buildx`;
 - usuário comum `ravi` (uid 1000), sem media-stack pré-instalado.
 
-A imagem tem ~1,67 GB. Ela **não** é publicada no GHCR/Docker Hub — é
-construída localmente a partir deste Dockerfile. Para atualizar o nerv dentro
-de um sandbox em execução basta `pacman -Sy nervature` (~17 MB).
+A imagem tem ~1,67 GB. Ela **não** é publicada em registry — é construída
+localmente. Para atualizar o nerv dentro de um sandbox em execução:
+`docker exec nerv-sandbox pacman -Sy nervature`.
 
-## Build
-
-Da raiz do repo:
+## Build (local, sem depender do Pages)
 
 ```bash
-docker build -f docker/Dockerfile.sandbox -t nerv-sandbox:latest .
+docker/build-sandbox.sh
+# opcional: VERSION=1.15.0 docker/build-sandbox.sh
 ```
+
+O script roda `cargo build --release --locked`, gera o pacote Arch com `nfpm`
+(baixa o binário para `~/.cache/nervature-tools/` se não houver no PATH) e
+monta `nerv-sandbox:latest` num contexto temporário. O `Dockerfile.sandbox` é
+em duas camadas (base com deps/usuário + camada fina com o pacote local): num
+update do nerv, só a camada pequena do pacote é refeita (o resto fica em
+cache), sem esperar propagação do GitHub Pages.
 
 ## Run
 
