@@ -1,3 +1,18 @@
+# Frente sandbox-install-e2e (branch `feat/sandbox-install-e2e`, worktree `~/projects/.worktrees/nervature-sandbox-e2e`)
+
+Spec: `spec/39-sandbox-install-e2e.md`. E2E black-box da jornada de instalação no sandbox Arch com `nerv-sandbox:latest`; sem push/merge, sem tocar `nerv-sandbox`, `media-stack-dcf2a958` nem `/opt/stacks`.
+
+SIE-1. [done] `scripts/e2e-sandbox-install.sh`: precondições nomeadas, container sandbox próprio e home temporário `/home/ravi/nerv-install-e2e-<id>` (bind no mesmo path, uid 1000, socket + group-add), snapshots dos protegidos.
+   - Prova: `bash -n scripts/e2e-sandbox-install.sh` EXIT=0; execução real pendente do teste.
+SIE-2. [done] Jornada e asserções ANTES/DURANTE/DEPOIS (9 itens): `/ready`, pacote/unit/nrv, home vazio, `nrv pipeline run` não-interativo, `.env`/stack dir, containers/imagens/health, URLs `NGINX_ALT_PORT`, fixture mkv + thumb JPEG/HLS pelo ingress `player.localhost`.
+   - Prova: duas execuções reais consecutivas com `nerv-sandbox:latest` → `CHECKS=31 FAILS=0` nas duas; `.env` do stack com `NGINX_ALT_PORT=32564`, `PLAYER_VERSION`/fallback `v0.6.17`, hub `ghcr.io/ravileal/nervature:local` healthy; thumb 200 `image/jpeg` e `master.m3u8` 200 `#EXTM3U`. Ajuste medido no caminho: espera até 120s o healthcheck do player (`start_period=20s`/`interval=30s`).
+SIE-3. [done] Cleanup em `trap` (EXIT/INT/TERM): descobre projetos pelo label `working_dir` sob o home temporário e `.env` (clones de validação + destino), `docker compose ... down -v --remove-orphans` com `config_files` reais, remove resíduos por labels/mounts sob o home, container de teste e home temporário (helper root); `E2E_KEEP=1` preserva e imprime limpeza manual.
+   - Prova: `ok - cleanup: zero containers/volumes/redes originados do home temporario` e `ok - cleanup: container de teste e home temporario removidos` nas duas execuções; verificação independente sem `/home/ravi/nerv-install-e2e-*`.
+SIE-4. [done] Executar E2E duas vezes seguidas com `nerv-sandbox:latest`; provar `media-stack-dcf2a958` e `nerv-sandbox` healthy/intactos e `/opt/stacks` intocado depois; anotar saída medida no spec.
+   - Prova: `CHECKS=31 FAILS=0` nas duas execuções consecutivas; `ok - protegidos: nerv-sandbox e media-stack-dcf2a958 healthy/intactos e /opt/stacks intocado` nas duas; verificação independente `nerv-sandbox` running + `/ready` 200 `ready:true` e `media-stack-dcf2a958-hub` healthy; `bash -n scripts/e2e-sandbox-install.sh` EXIT=0; `git diff --check` EXIT=0.
+SIE-5. [done] Registrar prova/limites em `spec/39-sandbox-install-e2e.md` e commit explícito dos owner paths na branch `feat/sandbox-install-e2e`.
+   - Prova: saída anexada no spec e seção de resultado atualizada; commit com `scripts/e2e-sandbox-install.sh`, `spec/39-sandbox-install-e2e.md`, `TODO.md` na branch `feat/sandbox-install-e2e`; sem push/merge.
+
 # Frente cli progress granularity (branch `feat/cli-progress-bar`, worktree `~/projects/.worktrees/nervature-cli-progress-bar`)
 
 Plano: `docs/superpowers/plans/2026-12-17-cli-progress-granularity.md`. Regra dura: código e testes escritos, SEM compilar e SEM rodar testes; prova de cada item = gate do gestor após reviewer.
