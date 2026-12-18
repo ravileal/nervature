@@ -58,6 +58,8 @@ fn enabled_mdns() -> MdnsConfig {
     MdnsConfig {
         enabled: true,
         names: vec!["plex".into()],
+        services: Vec::new(),
+        template: None,
         domain: "ravipc-cachy.local".into(),
         address: "192.168.1.12".into(),
         refresh_secs: MDNS_REFRESH_SECS_DEFAULT,

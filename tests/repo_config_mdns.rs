@@ -169,6 +169,8 @@ fn events_config_validate_also_checks_the_mdns_block() {
     events.mdns = MdnsConfig {
         enabled: true,
         names: vec!["plex".into()],
+        services: Vec::new(),
+        template: None,
         domain: "ravipc-cachy.local".into(),
         address: "192.168.1.12".into(),
         refresh_secs: 15,

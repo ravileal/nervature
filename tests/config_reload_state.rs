@@ -17,6 +17,8 @@ fn mdns(enabled: bool, name: &str, domain: &str, address: &str) -> MdnsConfig {
     MdnsConfig {
         enabled,
         names: vec![name.to_string()],
+        services: Vec::new(),
+        template: None,
         domain: domain.to_string(),
         address: address.to_string(),
         refresh_secs: 5,

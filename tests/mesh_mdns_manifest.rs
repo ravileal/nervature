@@ -21,6 +21,8 @@ fn valid_mdns() -> MdnsConfig {
     MdnsConfig {
         enabled: true,
         names: vec!["hub".into()],
+        services: Vec::new(),
+        template: None,
         domain: "lab.local".into(),
         address: "192.0.2.10".into(),
         refresh_secs: 15,

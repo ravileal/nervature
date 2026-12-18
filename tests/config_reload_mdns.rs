@@ -147,6 +147,8 @@ fn managed(names: &[&str], address: &str) -> MdnsConfig {
     MdnsConfig {
         enabled: true,
         names: names.iter().map(|name| name.to_string()).collect(),
+        services: Vec::new(),
+        template: None,
         domain: "ravipc-cachy.local".to_string(),
         address: address.to_string(),
         refresh_secs: 60,
