@@ -1642,3 +1642,8 @@ AI-1. [done] Criar `Dockerfile.alpine` (builder `rust:1-alpine`, runtime `alpine
    - Prova medida: `nrv --version` e `nervature --version` = 1.1.0; `sqlite3`/`curl`/`nft`/`ip`/`avahi-browse` presentes; `nerv-mcp` respondeu `initialize` JSON-RPC; container temp na porta 18095: `/health` `{"ok":true,"version":"1.1.0"}` e `/ready` `{"ready":true,"version":"1.1.0"}` (dentro e via host); imagem 99.6MB.
 AI-2. [done] Publicar no Docker Hub `tronirix/nervature` (`alpine`, `1.1.0-alpine`, `ed24374-alpine`) e registrar digests; commit local do `Dockerfile.alpine` + `TODO.md`.
    - Prova medida: push aceito para as tres tags; indice OCI `sha256:20b705100656d7a127fd102030d40f37e001b52a60f0f91990fc33840d12b2e7` (config `sha256:4a4096367b410fb8bcef43456fa9358f8b309bc80c57863c74ecd73ffb9fa9f9`); build local da worktree `feat/alpine-image` commit `f6f9b06` (`Dockerfile.alpine`).
+
+# ffmpeg overlay profile/env no provision engine (2026-12-18)
+
+- [done] NE-1 — `build_anideck_env` escreve `COMPOSE_PROFILES=ffmpeg-player`, `FFMPEG_BIN=/opt/ffmpeg/ffmpeg` e `FFPROBE_BIN=/opt/ffmpeg/ffprobe` quando `PLAYER=1` (sem eles o overlay ffmpeg deixa o player atrás de profile e o compose up pula o serviço) — prova: teste `declared_player_input_pulls_conditional_player_overlays_and_token` falhou antes (`no entry found for key`), passou depois; `cargo test --test provision_engine` 194 passed, 0 failed.
+- [in progress] NE-2 — commit/push no `develop` — prova: `git log` e `ls-remote`.

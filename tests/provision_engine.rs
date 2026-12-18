@@ -743,7 +743,11 @@ fn vpn_is_opt_in_default_off_and_declared_input_enables_gluetun() {
 fn declared_player_input_pulls_conditional_player_overlays_and_token() {
     use nervature::provision_spec::ConditionalComposeFile;
     let root = tempfile::tempdir().unwrap();
-    for f in ["docker-compose.translator.yml", "docker-compose.player.yml"] {
+    for f in [
+        "docker-compose.ffmpeg.yml",
+        "docker-compose.translator.yml",
+        "docker-compose.player.yml",
+    ] {
         std::fs::write(root.path().join(f), "services: {}\n").unwrap();
     }
     let fake = succeed_transport();
@@ -754,6 +758,11 @@ fn declared_player_input_pulls_conditional_player_overlays_and_token() {
     );
     ctx.env.remove("VPN");
     ctx.profile.conditional_compose_files = vec![
+        ConditionalComposeFile {
+            file: PathBuf::from("docker-compose.ffmpeg.yml"),
+            input: "PLAYER".to_string(),
+            equals: "1".to_string(),
+        },
         ConditionalComposeFile {
             file: PathBuf::from("docker-compose.translator.yml"),
             input: "PLAYER".to_string(),
@@ -776,6 +785,7 @@ fn declared_player_input_pulls_conditional_player_overlays_and_token() {
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     let pos = |n: &str| names.iter().position(|x| x == n).unwrap();
+    assert!(pos("docker-compose.ffmpeg.yml") < pos("docker-compose.translator.yml"));
     assert!(pos("docker-compose.translator.yml") < pos("docker-compose.player.yml"));
     assert!(pos("docker-compose.player.yml") < pos("docker-compose.nginx-conf.yml"));
     // Through the builtin the wrapper generates the player token (the
@@ -785,6 +795,11 @@ fn declared_player_input_pulls_conditional_player_overlays_and_token() {
     let values = read_run_env(&root.path().join(".env")).unwrap();
     assert_eq!(values["PLAYER"], "1");
     assert_eq!(values["PLAYER_TOKEN"].len(), 32);
+    // The ffmpeg overlay's player service is behind profiles:[ffmpeg-player];
+    // without COMPOSE_PROFILES the player would be skipped by compose up.
+    assert_eq!(values["COMPOSE_PROFILES"], "ffmpeg-player");
+    assert_eq!(values["FFMPEG_BIN"], "/opt/ffmpeg/ffmpeg");
+    assert_eq!(values["FFPROBE_BIN"], "/opt/ffmpeg/ffprobe");
     // Declared PLAYER=0: no conditional overlays, no token written.
     ctx.env
         .insert("EVENT_HUB_INPUT_PLAYER".to_string(), "0".to_string());
@@ -799,6 +814,9 @@ fn declared_player_input_pulls_conditional_player_overlays_and_token() {
     assert_eq!(outcome.code, Some(0));
     let values = read_run_env(&root.path().join(".env")).unwrap();
     assert!(!values.contains_key("PLAYER_TOKEN"));
+    assert!(!values.contains_key("COMPOSE_PROFILES"));
+    assert!(!values.contains_key("FFMPEG_BIN"));
+    assert!(!values.contains_key("FFPROBE_BIN"));
 }
 
 fn write_verify_env(root: &Path, http_port: u16, alt_port: u16) {
@@ -1171,7 +1189,8 @@ fn provision_env_records_absolute_hub_scripts_dir_and_no_other_key() {
         "HUB_SCRIPTS_DIR must point to an existing dir: {recorded:?}"
     );
 
-    // Contract 3: the addition introduces no other env key.
+    // Contract 3: the addition introduces no other env key beyond the
+    // PLAYER=1 contract (ffmpeg overlay profile and binary paths).
     let keys: Vec<&str> = values.keys().map(String::as_str).collect();
     assert_eq!(
         keys,
@@ -1181,8 +1200,11 @@ fn provision_env_records_absolute_hub_scripts_dir_and_no_other_key() {
             "ANIME_IMAGE",
             "ANIME_IMPORT_MODE",
             "COMPOSE_FILE",
+            "COMPOSE_PROFILES",
             "COMPOSE_PROJECT_NAME",
             "DOWNLOAD_DIR",
+            "FFMPEG_BIN",
+            "FFPROBE_BIN",
             "HUB_EXECUTOR_BOOTSTRAP_DIR",
             "HUB_EXECUTOR_NETWORK",
             "HUB_SCRIPTS_DIR",

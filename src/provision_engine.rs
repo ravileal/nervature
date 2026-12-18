@@ -68,6 +68,13 @@ use crate::run_workspace::{assert_destination_allowed, normalize_lexical, RunWor
 
 /// Default WireGuard config path inside the run root (warp).
 pub const VPN_CONF_DEFAULT: &str = "vpn/warp.conf";
+/// ffmpeg/ffprobe paths inside the shared read-only `ffmpeg-bin` volume
+/// (mirrors media-stack setup.sh's generated .env).
+pub const FFMPEG_BIN_DEFAULT: &str = "/opt/ffmpeg/ffmpeg";
+pub const FFPROBE_BIN_DEFAULT: &str = "/opt/ffmpeg/ffprobe";
+/// Compose profile that enables the ffmpeg overlay's `player` service when
+/// PLAYER=1 (media-stack setup.sh exports the same value).
+pub const FFMPEG_PLAYER_PROFILE: &str = "ffmpeg-player";
 /// Shell flavor of the AniDeck (headless) profile, mirroring the setup's
 /// `STACK=headless` chain: the events render is filtered for this stack.
 /// Historical fallback only, used when the AniDeck profile omits
@@ -1551,6 +1558,12 @@ pub fn build_anideck_env(ctx: &BuiltinCtx, plan: &AniDeckPlan) -> Result<BTreeMa
                 if let Some(token) = env_value(ctx, &["PLAYER_TOKEN"]) {
                     insert("PLAYER_TOKEN", token.to_string());
                 }
+                // The ffmpeg overlay defines the player service behind
+                // `profiles: [ffmpeg-player]`; compose skips it unless the
+                // profile is enabled. setup.sh exports the same values.
+                insert("COMPOSE_PROFILES", FFMPEG_PLAYER_PROFILE.to_string());
+                insert("FFMPEG_BIN", FFMPEG_BIN_DEFAULT.to_string());
+                insert("FFPROBE_BIN", FFPROBE_BIN_DEFAULT.to_string());
             }
         }
     }
