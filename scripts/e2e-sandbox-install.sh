@@ -825,10 +825,23 @@ else
         --env-file "$STACK_DIR/.env" "${COMPOSE_ARGS[@]}" \
         config --format json 2>/dev/null || true)
     fi
-    if printf '%s' "$HUB_CFG_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); p=d.get("services",{}).get("hub",{}).get("pull_policy"); sys.exit(0 if p=="always" else 1)' 2>/dev/null; then
-      ok "neg1 antes: compose do hub declara pull_policy always"
+    if printf '%s' "$HUB_CFG_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); h=d.get("services",{}).get("hub",{}); img=str(h.get("image") or ""); sys.exit(0 if "@sha256:" in img and h.get("pull_policy")=="missing" else 1)' 2>/dev/null; then
+      ok "neg1 antes: compose default do hub usa pin imutavel por digest com pull_policy missing"
     else
-      fail "neg1 antes: compose do hub declara pull_policy always"
+      fail "neg1 antes: compose default do hub usa pin imutavel por digest com pull_policy missing"
+      NEG_CACHE_READY=0
+    fi
+    HUB_CFG_OVERRIDE_JSON=""
+    if [ "${#COMPOSE_ARGS[@]}" -gt 0 ]; then
+      HUB_CFG_OVERRIDE_JSON=$(HUB_IMAGE="$HUB_LOCAL_TAG" HUB_PULL_POLICY=always docker compose \
+        -p "$STACK_PROJECT" --project-directory "$STACK_DIR" \
+        --env-file "$STACK_DIR/.env" "${COMPOSE_ARGS[@]}" \
+        config --format json 2>/dev/null || true)
+    fi
+    if printf '%s' "$HUB_CFG_OVERRIDE_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); h=d.get("services",{}).get("hub",{}); sys.exit(0 if str(h.get("image") or "").endswith(":local") and h.get("pull_policy")=="always" else 1)' 2>/dev/null; then
+      ok "neg1 antes: override mutavel explicito (HUB_IMAGE=:local + HUB_PULL_POLICY=always) declara pull_policy always"
+    else
+      fail "neg1 antes: override mutavel explicito (HUB_IMAGE=:local + HUB_PULL_POLICY=always) declara pull_policy always"
       NEG_CACHE_READY=0
     fi
   fi
@@ -880,7 +893,7 @@ EOF
   if [ "$NEG_CACHE_READY" = "1" ]; then
     compose_file_args "$STACK_DIR" "$STACK_DIR/.env"
     N1_UP_RC=0
-    if timeout --foreground 180 env -u HUB_IMAGE -u HUB_PULL_POLICY docker compose \
+    if timeout --foreground 180 env HUB_IMAGE="$HUB_LOCAL_TAG" HUB_PULL_POLICY=always docker compose \
       -p "$STACK_PROJECT" --project-directory "$STACK_DIR" \
       --env-file "$STACK_DIR/.env" "${COMPOSE_ARGS[@]}" \
       up -d --force-recreate --no-deps hub >"$E2E_DIR/neg1-compose-up.log" 2>&1; then
