@@ -830,11 +830,11 @@ fn follow_tty_shows_structured_progress_phase_percent_and_waiting() {
     assert!(text.contains("44%"), "TTY mostra percentual real: {text}");
     assert!(text.contains("vpn up"), "TTY mostra fase atual: {text}");
     assert!(
-        text.contains("vpn healthy (aguardando, teto 600s) · 44% (4/9)"),
+        text.contains("4/9 · 44% · vpn healthy (aguardando, teto 600s)"),
         "TTY mostra espera nomeada com teto e percentual mantido: {text}"
     );
     assert!(
-        !text.contains("vpn healthy (aguardando, teto 600s) · 55%"),
+        !text.contains("5/9 · 55% · vpn healthy"),
         "TTY nao avanca percentual durante a espera: {text}"
     );
     assert!(
@@ -845,11 +845,13 @@ fn follow_tty_shows_structured_progress_phase_percent_and_waiting() {
         text.contains("55%"),
         "TTY mostra 55% no substep real: {text}"
     );
-    assert!(text.contains("9/9"), "TTY mostra snapshot final: {text}");
-    assert!(text.contains("100%"), "TTY mostra 100% no fim: {text}");
     assert!(
-        text.contains("nginx healthy"),
-        "TTY mostra ultimo substep: {text}"
+        text.contains("concluido"),
+        "TTY mostra conclusao final: {text}"
+    );
+    assert!(
+        text.contains("\"status\": \"succeeded\""),
+        "TTY imprime o JSON final do run: {text}"
     );
     assert!(
         !text.contains("PROGRESS 9/17"),

@@ -753,6 +753,13 @@ where
     if let Some(token) = initial.filter(|token| !token.trim().is_empty()) {
         return Ok(Some(token));
     }
+    // Token file (and its late generation during hub boot) only applies to a
+    // loopback hub; a non-loopback URL without a flag/env token fails fast
+    // with the token-required error instead of waiting for a health that
+    // cannot supply one.
+    if !is_loopback_base_url(base_url) {
+        return Ok(None);
+    }
     wait_for_hub_health(base_url, budget, interval).await?;
     Ok(resolve_again())
 }

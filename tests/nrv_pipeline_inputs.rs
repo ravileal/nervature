@@ -110,7 +110,9 @@ impl FakeHub {
                 let Ok(mut stream) = stream else { continue };
                 let request = read_request(&mut stream);
                 let path = request.path.split('?').next().unwrap_or(&request.path);
-                let (status, body) = if request.method == "GET" && path == "/pipeline-runs/11" {
+                let (status, body) = if request.method == "GET" && path == "/health" {
+                    (200, r#"{"ok":true}"#.to_string())
+                } else if request.method == "GET" && path == "/pipeline-runs/11" {
                     (200, RUN_SUCCEEDED_JSON.to_string())
                 } else {
                     (202, RUN_JSON.to_string())
@@ -126,7 +128,13 @@ impl FakeHub {
     }
 
     fn requests(&self) -> Vec<Recorded> {
-        self.requests.lock().expect("lock requests").clone()
+        self.requests
+            .lock()
+            .expect("lock requests")
+            .iter()
+            .filter(|request| !(request.method == "GET" && request.path == "/health"))
+            .cloned()
+            .collect()
     }
 }
 
