@@ -9936,11 +9936,11 @@ fn provision_progress_advances_exactly_and_waiting_phase_keeps_percent() {
     assert_eq!(outcome.code, Some(0));
     let recorded = snapshots.lock().unwrap();
 
-    // DURANTE cada chamada real: completed/percent exatos (total 9 com vpn+anime).
+    // DURANTE cada chamada real: completed/percent exatos (total 13 com vpn+anime).
     let config = snapshot_at(&recorded, "config --quiet");
     assert_eq!(
         (config.total, config.completed, config.percent),
-        (9, 2, Some(22))
+        (13, 6, Some(46))
     );
     assert_eq!(
         config.current.as_ref().map(|c| c.name.as_str()),
@@ -9949,14 +9949,14 @@ fn provision_progress_advances_exactly_and_waiting_phase_keeps_percent() {
     assert!(!config.done);
 
     let vpn_up = snapshot_at(&recorded, "up -d vpn");
-    assert_eq!((vpn_up.completed, vpn_up.percent), (3, Some(33)));
+    assert_eq!((vpn_up.completed, vpn_up.percent), (7, Some(53)));
     assert_eq!(
         vpn_up.current.as_ref().map(|c| c.name.as_str()),
         Some("vpn up")
     );
 
     let stack_up = snapshot_at(&recorded, "up -d");
-    assert_eq!((stack_up.completed, stack_up.percent), (5, Some(55)));
+    assert_eq!((stack_up.completed, stack_up.percent), (9, Some(69)));
     assert_eq!(
         stack_up.current.as_ref().map(|c| c.name.as_str()),
         Some("stack up")
@@ -9965,7 +9965,7 @@ fn provision_progress_advances_exactly_and_waiting_phase_keeps_percent() {
     let nginx_recreate = snapshot_at(&recorded, "up -d --no-deps --force-recreate nginx");
     assert_eq!(
         (nginx_recreate.completed, nginx_recreate.percent),
-        (7, Some(77))
+        (11, Some(84))
     );
     assert_eq!(
         nginx_recreate.current.as_ref().map(|c| c.name.as_str()),
@@ -9974,7 +9974,7 @@ fn provision_progress_advances_exactly_and_waiting_phase_keeps_percent() {
 
     // DURANTE esperas longas: fase nomeada, waiting=true, teto real, percentual inalterado.
     let vpn_wait = snapshot_at(&recorded, "media-stack-42-vpn");
-    assert_eq!((vpn_wait.completed, vpn_wait.percent), (4, Some(44)));
+    assert_eq!((vpn_wait.completed, vpn_wait.percent), (8, Some(61)));
     let vpn_current = vpn_wait.current.as_ref().expect("vpn current");
     assert_eq!(vpn_current.name, "vpn healthy");
     assert!(vpn_current.waiting);
@@ -9983,14 +9983,14 @@ fn provision_progress_advances_exactly_and_waiting_phase_keeps_percent() {
     assert!(vpn_wait.failed.is_none());
 
     let app_wait = snapshot_at(&recorded, "media-stack-42-anideck");
-    assert_eq!((app_wait.completed, app_wait.percent), (6, Some(66)));
+    assert_eq!((app_wait.completed, app_wait.percent), (10, Some(76)));
     let app_current = app_wait.current.as_ref().expect("app current");
     assert_eq!(app_current.name, "app healthy");
     assert!(app_current.waiting);
     assert_eq!(app_current.timeout_secs, Some(180));
 
     let nginx_wait = snapshot_at(&recorded, "media-stack-42-nginx");
-    assert_eq!((nginx_wait.completed, nginx_wait.percent), (8, Some(88)));
+    assert_eq!((nginx_wait.completed, nginx_wait.percent), (12, Some(92)));
     let nginx_current = nginx_wait.current.as_ref().expect("nginx current");
     assert_eq!(nginx_current.name, "nginx healthy");
     assert!(nginx_current.waiting);
@@ -10009,7 +10009,7 @@ fn provision_progress_advances_exactly_and_waiting_phase_keeps_percent() {
             final_snapshot.completed,
             final_snapshot.percent
         ),
-        (9, 9, Some(100))
+        (13, 13, Some(100))
     );
     assert!(final_snapshot.done);
     assert!(final_snapshot.current.is_none());
@@ -10023,10 +10023,10 @@ fn provision_progress_advances_exactly_and_waiting_phase_keeps_percent() {
 #[test]
 fn progress_conditional_plans_only_count_substeps_that_execute() {
     let cases = [
-        (true, true, 9usize, "nginx healthy"),
-        (false, true, 7, "nginx healthy"),
-        (true, false, 6, "stack up"),
-        (false, false, 4, "stack up"),
+        (true, true, 13usize, "nginx healthy"),
+        (false, true, 10, "nginx healthy"),
+        (true, false, 10, "stack up"),
+        (false, false, 7, "stack up"),
     ];
     for (vpn, anime, expected_total, expected_last) in cases {
         let root = tempfile::tempdir().unwrap();
@@ -10076,7 +10076,10 @@ fn progress_failure_preserves_last_completed_names_substep_and_redacts_cause() {
         "err: {err}"
     );
     let snap = ctx.progress.lock().unwrap().snapshot().expect("snapshot");
-    assert_eq!((snap.total, snap.completed, snap.percent), (9, 4, Some(44)));
+    assert_eq!(
+        (snap.total, snap.completed, snap.percent),
+        (13, 8, Some(61))
+    );
     assert_eq!(snap.last_completed.as_deref(), Some("vpn up"));
     assert!(!snap.done);
     let current = snap.current.as_ref().expect("failing wait kept current");
@@ -10110,7 +10113,7 @@ fn progress_failure_preserves_last_completed_names_substep_and_redacts_cause() {
     assert!(err2.contains("boom"));
     assert!(!err2.contains("claim-secret"));
     let snap2 = ctx2.progress.lock().unwrap().snapshot().expect("snapshot2");
-    assert_eq!((snap2.completed, snap2.percent), (2, Some(22)));
+    assert_eq!((snap2.completed, snap2.percent), (6, Some(46)));
     assert_eq!(snap2.last_completed.as_deref(), Some("run env"));
     let failed2 = snap2.failed.as_ref().expect("failed2");
     assert_eq!(failed2.substep, "compose config");
@@ -10129,7 +10132,7 @@ fn progress_failure_preserves_last_completed_names_substep_and_redacts_cause() {
 
 #[test]
 fn progress_sync_production_plan_success_failure_and_wait_timeout() {
-    // Sucesso: os 4 substeps reais do sync de produção, done ao final.
+    // Sucesso: os 5 substeps reais do sync de produção, done ao final.
     let root = tempfile::tempdir().unwrap();
     let stack = tempfile::tempdir().unwrap();
     let (ctx, _harness) = production_sync_ctx(root.path(), stack.path(), 0, true);
