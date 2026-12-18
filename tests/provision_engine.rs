@@ -10391,7 +10391,7 @@ fn progress_sync_production_captures_transitions_at_each_fake_operation() {
         "cada operação real do sync captura exatamente um snapshot, em ordem"
     );
 
-    // DURANTE rebuild: promote já concluído (25%), rebuild ativo, ainda não done.
+    // DURANTE rebuild: promote já concluído (40%), rebuild ativo, ainda não done.
     let rebuild = snapshot_at(&recorded, "rebuild hub executor");
     assert_eq!(
         (rebuild.total, rebuild.completed, rebuild.percent),
@@ -10414,7 +10414,7 @@ fn progress_sync_production_captures_transitions_at_each_fake_operation() {
         "negativo: fase futura ainda não aparece"
     );
 
-    // DURANTE destination up: rebuild concluído (50%), up ativo, hub healthy ainda ausente.
+    // DURANTE destination up: rebuild concluído (60%), up ativo, hub healthy ainda ausente.
     let up = snapshot_at(&recorded, "up -d --force-recreate");
     assert_eq!((up.total, up.completed, up.percent), (5, 3, Some(60)));
     assert_eq!(up.last_completed.as_deref(), Some("rebuild hub executor"));
@@ -10430,7 +10430,7 @@ fn progress_sync_production_captures_transitions_at_each_fake_operation() {
         "negativo: hub healthy ainda não é a fase durante o up"
     );
 
-    // DURANTE hub healthy: destination up concluído (75%), espera nomeada com teto real.
+    // DURANTE hub healthy: destination up concluído (80%), espera nomeada com teto real.
     let healthy = snapshot_at(&recorded, "media-stack-42-hub");
     assert_eq!(
         (healthy.total, healthy.completed, healthy.percent),
