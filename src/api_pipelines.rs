@@ -145,6 +145,11 @@ fn run_json(run: &db::pipelines::Run) -> Value {
         "created_at": run.created_at,
         "started_at": run.started_at,
         "finished_at": run.finished_at,
+        "commit": run.commit,
+        "environment": run.environment,
+        "waiting_reason": run.waiting_reason,
+        "blocked_on": stored_json(run.blocked_on.as_deref()),
+        "cancel_requested": run.cancel_requested,
     })
 }
 
@@ -359,6 +364,16 @@ async fn run(
     };
     if !enabled {
         return not_found("pipeline_not_found");
+    }
+
+    // Queue dependency graph validation (spec 45): reject missing/disabled/cycle with a named 400.
+    match db::pipelines::queue_entries(&state.pool).await {
+        Ok(entries) => {
+            if let Err(err) = crate::pipeline_queue::validate_dependency_graph(&entries) {
+                return bad_request(&err.to_string());
+            }
+        }
+        Err(err) => return internal(&err),
     }
 
     let input = match parse_input(&body) {

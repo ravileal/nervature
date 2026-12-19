@@ -10,7 +10,10 @@
 use anyhow::{anyhow, bail, Context, Result};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
+use std::collections::BTreeMap;
+
 use crate::outputs::OutputSink;
+use crate::pipeline_queue::PipelineQueueConfig;
 use crate::routes::{ExecutorSourceConfig, PipelineConfig, StageConfig};
 
 /// Stage defaults from the spec, applied on read so the worker never has to guess.
@@ -28,6 +31,10 @@ pub struct Pipeline {
     pub stages: Vec<StageConfig>,
     pub executor_source: Option<ExecutorSourceConfig>,
     pub enabled: i64,
+    /// Persisted queue config (`locks`, `depends_on`, `service`, `stack`).
+    pub queue: PipelineQueueConfig,
+    /// Default environment name used to label runs without an explicit input environment.
+    pub default_environment: Option<String>,
 }
 
 /// One queued/running/finished execution. `pipeline_slug` is carried so the API can render a run
@@ -45,6 +52,22 @@ pub struct Run {
     pub created_at: String,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
+    /// Commit pinned for this run (filled by the request resolver or the worker).
+    pub commit: Option<String>,
+    /// Environment label: input `environment` or the pipeline's `default_environment`.
+    pub environment: Option<String>,
+    /// Human-readable reason while the run is waiting in the queue.
+    pub waiting_reason: Option<String>,
+    /// JSON blocker detail (`resources` or `dependencies`) while waiting in the queue.
+    pub blocked_on: Option<String>,
+    pub cancel_requested: bool,
+}
+
+/// One pipeline queue head ready to be evaluated by the scheduler: the run plus its queue config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueHead {
+    pub run: Run,
+    pub queue: PipelineQueueConfig,
 }
 
 /// One step of a run, including the execution settings taken from the stage config.
@@ -112,6 +135,11 @@ struct RunRow {
     created_at: String,
     started_at: Option<String>,
     finished_at: Option<String>,
+    commit: Option<String>,
+    environment: Option<String>,
+    waiting_reason: Option<String>,
+    blocked_on: Option<String>,
+    cancel_requested: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -135,7 +163,8 @@ struct StepRow {
 
 const RUN_SELECT: &str = "SELECT r.id, r.pipeline_id, p.slug AS pipeline_slug, \
      r.trigger, r.trigger_key, r.status, r.input, r.error, r.created_at, \
-     r.started_at, r.finished_at \
+     r.started_at, r.finished_at, r.\"commit\", r.environment, r.waiting_reason, \
+     r.blocked_on, r.cancel_requested \
      FROM pipeline_runs r JOIN pipelines p ON p.id = r.pipeline_id";
 
 // ---------------------------------------------------------------------------------------------
@@ -155,6 +184,11 @@ fn run_from(row: RunRow) -> Run {
         created_at: row.created_at,
         started_at: row.started_at,
         finished_at: row.finished_at,
+        commit: row.commit,
+        environment: row.environment,
+        waiting_reason: row.waiting_reason,
+        blocked_on: row.blocked_on,
+        cancel_requested: row.cancel_requested != 0,
     }
 }
 
@@ -201,6 +235,11 @@ async fn load_run(pool: &SqlitePool, run_id: i64) -> Result<Option<Run>> {
         .await
         .with_context(|| format!("lendo o run {run_id}"))?;
     Ok(row.map(run_from))
+}
+
+/// Public wrapper for loading a run row (used by the queue scheduler).
+pub async fn get_run(pool: &SqlitePool, run_id: i64) -> Result<Option<Run>> {
+    load_run(pool, run_id).await
 }
 
 /// Stages stored for a pipeline, from the same JSON the boot reconcile normalized. The worker
@@ -295,10 +334,21 @@ pub fn normalize_stages(stages: &[StageConfig]) -> Vec<StageConfig> {
         .collect()
 }
 
-type PipelineRow = (i64, String, String, Option<String>, String, Option<String>, i64);
+type PipelineRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+);
 
 fn pipeline_from(row: PipelineRow) -> Pipeline {
-    let (id, slug, name, description, stages, executor_source, enabled) = row;
+    let (id, slug, name, description, stages, executor_source, enabled, default_environment, queue) =
+        row;
     Pipeline {
         id,
         slug,
@@ -308,18 +358,21 @@ fn pipeline_from(row: PipelineRow) -> Pipeline {
         executor_source: executor_source
             .and_then(|text| serde_json::from_str(&text).ok()),
         enabled,
+        queue: PipelineQueueConfig::from_json(queue.as_deref()),
+        default_environment,
     }
 }
+
+const PIPELINE_SELECT: &str = "SELECT id, slug, name, description, stages, executor_source, \
+     enabled, default_environment, queue FROM pipelines";
 
 /// All pipelines in the order the boot reconcile first inserted them (that is the declared
 /// config order). `id` survives upserts and disables, so later reboots do not shuffle the list.
 pub async fn list_pipelines(pool: &SqlitePool) -> Result<Vec<Pipeline>> {
-    let rows: Vec<PipelineRow> = sqlx::query_as(
-        "SELECT id, slug, name, description, stages, executor_source, enabled FROM pipelines ORDER BY id",
-    )
-    .fetch_all(pool)
-    .await
-    .context("listando pipelines")?;
+    let rows: Vec<PipelineRow> = sqlx::query_as(&format!("{PIPELINE_SELECT} ORDER BY id"))
+        .fetch_all(pool)
+        .await
+        .context("listando pipelines")?;
 
     Ok(rows.into_iter().map(pipeline_from).collect())
 }
@@ -327,13 +380,11 @@ pub async fn list_pipelines(pool: &SqlitePool) -> Result<Vec<Pipeline>> {
 /// One pipeline by slug, regardless of `enabled`: disabled pipelines keep their history and must
 /// still be readable by the API. `None` means no row, not a database error.
 pub async fn get_pipeline(pool: &SqlitePool, slug: &str) -> Result<Option<Pipeline>> {
-    let row: Option<PipelineRow> = sqlx::query_as(
-        "SELECT id, slug, name, description, stages, executor_source, enabled FROM pipelines WHERE slug = ?",
-    )
-    .bind(slug)
-    .fetch_optional(pool)
-    .await
-    .with_context(|| format!("lendo o pipeline {slug}"))?;
+    let row: Option<PipelineRow> = sqlx::query_as(&format!("{PIPELINE_SELECT} WHERE slug = ?"))
+        .bind(slug)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| format!("lendo o pipeline {slug}"))?;
     Ok(row.map(pipeline_from))
 }
 
@@ -362,16 +413,21 @@ pub async fn upsert_pipeline(pool: &SqlitePool, cfg: &PipelineConfig) -> Result<
         .map(serde_json::to_string)
         .transpose()
         .context("serializando executor_source")?;
+    let queue = PipelineQueueConfig::from_config(cfg);
+    let queue_json = queue.to_json();
     let now = crate::db::now();
     sqlx::query(
-        "INSERT INTO pipelines (slug, name, description, stages, environments, executor_source, enabled, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)
+        "INSERT INTO pipelines (slug, name, description, stages, environments, executor_source, \
+         default_environment, queue, enabled, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)
          ON CONFLICT(slug) DO UPDATE SET
              name = excluded.name,
              description = excluded.description,
              stages = excluded.stages,
              environments = excluded.environments,
              executor_source = excluded.executor_source,
+             default_environment = excluded.default_environment,
+             queue = excluded.queue,
              enabled = 1,
              updated_at = excluded.updated_at",
     )
@@ -381,6 +437,8 @@ pub async fn upsert_pipeline(pool: &SqlitePool, cfg: &PipelineConfig) -> Result<
     .bind(&stages)
     .bind(&environments)
     .bind(&executor_source)
+    .bind(cfg.default_environment.as_deref())
+    .bind(&queue_json)
     .bind(&now)
     .execute(pool)
     .await
@@ -421,9 +479,11 @@ pub async fn create_run(
     input: Option<&str>,
 ) -> Result<Run> {
     let now = crate::db::now();
+    let environment = run_environment(pool, pipeline_id, input).await?;
     let inserted: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO pipeline_runs (pipeline_id, trigger, trigger_key, status, input, created_at)
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5)
+        "INSERT INTO pipeline_runs \
+         (pipeline_id, trigger, trigger_key, status, input, environment, created_at) \
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)
          ON CONFLICT(trigger_key) DO NOTHING
          RETURNING id",
     )
@@ -431,6 +491,7 @@ pub async fn create_run(
     .bind(trigger)
     .bind(trigger_key)
     .bind(input)
+    .bind(environment.as_deref())
     .bind(&now)
     .fetch_optional(pool)
     .await
@@ -447,6 +508,130 @@ pub async fn create_run(
     load_run(pool, id)
         .await?
         .ok_or_else(|| anyhow!("pipeline_run_not_found: {id}"))
+}
+
+/// Canonical environment rule for a run: explicit `input.environment` (non-blank string, the same
+/// key injected as `EVENT_HUB_INPUT_ENVIRONMENT`) wins; otherwise the pipeline's stored
+/// `default_environment`; otherwise `None`.
+async fn run_environment(
+    pool: &SqlitePool,
+    pipeline_id: i64,
+    input: Option<&str>,
+) -> Result<Option<String>> {
+    let from_input = input
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| {
+            value
+                .get("environment")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        });
+    if from_input.is_some() {
+        return Ok(from_input);
+    }
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT default_environment FROM pipelines WHERE id = ?")
+            .bind(pipeline_id)
+            .fetch_optional(pool)
+            .await
+            .with_context(|| format!("lendo o default_environment do pipeline {pipeline_id}"))?;
+    Ok(stored
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty()))
+}
+
+/// Claimable queue heads: non-terminal runs ordered by `id`, keeping only the first non-terminal
+/// run of each pipeline (FIFO head). A head that is `running`/`waiting` is not returned, so later
+/// runs of the same pipeline stay untouched until it finishes.
+pub async fn queue_heads(pool: &SqlitePool) -> Result<Vec<QueueHead>> {
+    let sql = format!(
+        "{RUN_SELECT} \
+         WHERE r.status IN ('queued','waiting_dependencies','waiting_lock') \
+           AND r.id = ( \
+               SELECT MIN(x.id) FROM pipeline_runs x \
+               WHERE x.pipeline_id = r.pipeline_id \
+                 AND x.status IN ('queued','waiting_dependencies','waiting_lock','running','waiting') \
+           ) \
+         ORDER BY r.id"
+    );
+    let rows = sqlx::query_as::<_, RunRow>(&sql)
+        .fetch_all(pool)
+        .await
+        .context("lendo cabecas da fila de pipelines")?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let queues: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, queue FROM pipelines ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .context("lendo configs de fila dos pipelines")?;
+    let by_id: BTreeMap<i64, PipelineQueueConfig> = queues
+        .into_iter()
+        .map(|(id, queue)| (id, PipelineQueueConfig::from_json(queue.as_deref())))
+        .collect();
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let queue = by_id
+                .get(&row.pipeline_id)
+                .cloned()
+                .unwrap_or_default();
+            QueueHead {
+                queue,
+                run: run_from(row),
+            }
+        })
+        .collect())
+}
+
+/// All stored pipelines as validation entries `(slug, enabled, config)` for
+/// `pipeline_queue::validate_dependency_graph`.
+pub async fn queue_entries(pool: &SqlitePool) -> Result<Vec<(String, bool, PipelineConfig)>> {
+    let pipelines = list_pipelines(pool).await?;
+    Ok(pipelines
+        .into_iter()
+        .map(|pipeline| {
+            let enabled = pipeline.enabled != 0;
+            let slug = pipeline.slug.clone();
+            let config = PipelineConfig {
+                slug: pipeline.slug,
+                name: pipeline.name,
+                description: pipeline.description,
+                stages: pipeline.stages,
+                environments: Default::default(),
+                inputs: Vec::new(),
+                executor_source: pipeline.executor_source,
+                default_environment: pipeline.default_environment,
+                service: pipeline.queue.service,
+                stack: pipeline.queue.stack,
+                locks: pipeline.queue.locks,
+                depends_on: pipeline.queue.depends_on,
+            };
+            (slug, enabled, config)
+        })
+        .collect())
+}
+
+/// Most recent finished run `(id, status)` of a pipeline slug, terminal statuses only.
+pub async fn latest_finished_run(
+    pool: &SqlitePool,
+    pipeline_slug: &str,
+) -> Result<Option<(i64, String)>> {
+    let row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT r.id, r.status FROM pipeline_runs r \
+         JOIN pipelines p ON p.id = r.pipeline_id \
+         WHERE p.slug = ? \
+           AND r.status IN ('succeeded','failed','interrupted','cancelled') \
+         ORDER BY r.id DESC LIMIT 1",
+    )
+    .bind(pipeline_slug)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("lendo o ultimo run finalizado de {pipeline_slug}"))?;
+    Ok(row)
 }
 
 /// Atomically moves the oldest claimable run to `running`.
@@ -569,6 +754,8 @@ pub async fn reject_waiting_step(pool: &SqlitePool, run_id: i64, reason: &str) -
         .execute(pool)
         .await
         .with_context(|| format!("falhando run {run_id} por rejeição"))?;
+    // Terminal run never keeps a lease.
+    let _ = crate::db::pipeline_queue::release_locks(pool, run_id).await;
     Ok(true)
 }
 
@@ -588,6 +775,8 @@ pub async fn finish_run(
     .execute(pool)
     .await
     .with_context(|| format!("finalizando o run {run_id}"))?;
+    // Terminal run never keeps a lease (spec 45: release on every terminal path).
+    let _ = crate::db::pipeline_queue::release_locks(pool, run_id).await;
     Ok(())
 }
 
@@ -776,6 +965,15 @@ async fn try_recover_running(pool: &SqlitePool) -> Result<i64> {
     .execute(&mut *tx)
     .await
     .context("interrompendo steps em running")?;
+    // A crashed process leaves leases behind; the interrupted run is terminal, so its locks go
+    // with it in the same transaction.
+    sqlx::query(
+        "DELETE FROM pipeline_run_locks \
+         WHERE run_id IN (SELECT id FROM pipeline_runs WHERE status = 'running')",
+    )
+    .execute(&mut *tx)
+    .await
+    .context("liberando locks dos runs interrompidos")?;
     let runs = sqlx::query(
         "UPDATE pipeline_runs SET status = 'interrupted', finished_at = ? \
          WHERE status = 'running'",

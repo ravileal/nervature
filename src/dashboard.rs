@@ -266,16 +266,19 @@ pub async fn activities(pool: &SqlitePool) -> Result<Vec<ActivityLine>> {
 // Contagens de runs por status (gate de deploy do hub: leitura exata, sem limite de pagina).
 // ---------------------------------------------------------------------------------------------
 
-/// Status reais de `pipeline_runs` hoje no codigo: `queued` na criacao, `running` no claim,
-/// `waiting` aguardando aprovacao, `succeeded`/`failed` no fim, `interrupted` no recovery de
-/// boot. Nao existe status de cancelamento.
-const PIPELINE_RUN_STATUSES: [&str; 6] = [
+/// Status reais de `pipeline_runs`: `queued`/`waiting_dependencies`/`waiting_lock` na fila,
+/// `running` no claim, `waiting` aguardando aprovacao manual, `succeeded`/`failed`/`interrupted`
+/// no fim, `cancelled` por cancelamento.
+const PIPELINE_RUN_STATUSES: [&str; 9] = [
     "running",
     "queued",
     "waiting",
     "succeeded",
     "failed",
     "interrupted",
+    "waiting_dependencies",
+    "waiting_lock",
+    "cancelled",
 ];
 
 /// Status reais de `activity_runs`: `running`, `published`, `error`, `interrupted` (recovery).

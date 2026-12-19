@@ -306,10 +306,15 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
     assert_eq!(runs.len(), 50, "default limit");
     assert_eq!(runs[0]["id"], json!(52));
     assert_eq!(runs[49]["id"], json!(3));
+    // Spec 45 extends run shape with queue fields; summary still has no steps/pipeline_id.
     assert_eq!(
         sorted_keys(&runs[0]),
         [
+            "blocked_on",
+            "cancel_requested",
+            "commit",
             "created_at",
+            "environment",
             "error",
             "finished_at",
             "id",
@@ -318,7 +323,8 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
             "started_at",
             "status",
             "trigger",
-            "trigger_key"
+            "trigger_key",
+            "waiting_reason"
         ],
         "run summary has no steps and no internal pipeline_id"
     );

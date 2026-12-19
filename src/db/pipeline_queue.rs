@@ -294,14 +294,16 @@ pub async fn expire_locks(pool: &SqlitePool, now: &str) -> Result<Vec<i64>> {
 }
 
 /// Renews every lease whose holder run is in `running|waiting`, setting `renewed_at = now` and
-/// `expires_at = now + ttl_ms`. Returns how many lock rows were renewed.
+/// `expires_at = now + ttl_ms`. Only non-expired leases are renewed (an expired lease means the
+/// holder is abandoned and must be reclaimed by expiry).
 pub async fn renew_locks(pool: &SqlitePool, now: &str, ttl_ms: u64) -> Result<u64> {
     let (now, dt) = parse_now(now)?;
     let expires = expires_at(dt, ttl_ms);
     let result = sqlx::query(
         "UPDATE pipeline_run_locks \
          SET renewed_at = ?1, expires_at = ?2 \
-         WHERE run_id IN (SELECT id FROM pipeline_runs WHERE status IN ('running','waiting'))",
+         WHERE expires_at > ?1 \
+           AND run_id IN (SELECT id FROM pipeline_runs WHERE status IN ('running','waiting'))",
     )
     .bind(&now)
     .bind(&expires)

@@ -26,12 +26,60 @@ use crate::destinations::command::{self, Capture};
 use crate::destinations::DeliveryContext;
 use crate::fila::FilaAviso;
 use crate::outputs::{self, OutputSink};
-use crate::routes::StageConfig;
+use crate::pipeline_queue::{normalize_locks, PipelineQueueConfig};
+use crate::routes::{PipelineDependency, StageConfig};
 use crate::service;
 use crate::stream;
 
 /// Fallback polling interval: the normal path is the in-memory notification.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
+
+/// Default scheduler cadence (`NERVATURE_PIPELINE_QUEUE_TICK_MS`).
+pub const QUEUE_TICK_DEFAULT_MS: u64 = 500;
+/// Default lock lease TTL (`NERVATURE_PIPELINE_LOCK_TTL_MS`).
+pub const LOCK_TTL_DEFAULT_MS: u64 = 60_000;
+/// Default health probe timeout for a dependency without `health_timeout_ms`.
+pub const HEALTH_TIMEOUT_DEFAULT_MS: u64 = 2_000;
+
+/// Queue scheduler knobs. `from_env` reads the documented env vars; tests pass explicit values.
+#[derive(Debug, Clone, Copy)]
+pub struct QueueOptions {
+    pub tick: Duration,
+    pub lock_ttl: Duration,
+    pub health_timeout: Duration,
+}
+
+fn env_ms(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+impl QueueOptions {
+    pub fn from_env() -> Self {
+        Self {
+            tick: Duration::from_millis(env_ms(
+                "NERVATURE_PIPELINE_QUEUE_TICK_MS",
+                QUEUE_TICK_DEFAULT_MS,
+            )),
+            lock_ttl: Duration::from_millis(env_ms(
+                "NERVATURE_PIPELINE_LOCK_TTL_MS",
+                LOCK_TTL_DEFAULT_MS,
+            )),
+            health_timeout: Duration::from_millis(HEALTH_TIMEOUT_DEFAULT_MS),
+        }
+    }
+
+    pub fn new(tick_ms: u64, lock_ttl_ms: u64) -> Self {
+        Self {
+            tick: Duration::from_millis(tick_ms.max(1)),
+            lock_ttl: Duration::from_millis(lock_ttl_ms.max(1)),
+            health_timeout: Duration::from_millis(HEALTH_TIMEOUT_DEFAULT_MS),
+        }
+    }
+}
 
 /// Conservative default: each in-flight run can hold a SQLite connection and a container.
 pub const MAX_RUNS_PADRAO: usize = 2;
@@ -140,6 +188,8 @@ pub struct PipelineWorker {
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// Detached run tasks. Tracked so `shutdown()` can drain runs that are still in flight.
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// Heartbeat task (renews lock leases). Joined on shutdown.
+    heartbeat: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl PipelineWorker {
@@ -151,7 +201,14 @@ impl PipelineWorker {
         fila: FilaAviso,
         max_runs: usize,
     ) -> Self {
-        Self::new(pool, ctx, fila, max_runs, None)
+        Self::new(
+            pool,
+            ctx,
+            fila,
+            max_runs,
+            None,
+            QueueOptions::from_env(),
+        )
     }
 
     /// Same as `spawn`, but the external `watch` also stops the loop (the binary's shutdown).
@@ -162,7 +219,37 @@ impl PipelineWorker {
         max_runs: usize,
         encerrar: watch::Receiver<bool>,
     ) -> Self {
-        Self::new(pool, ctx, fila, max_runs, Some(encerrar))
+        Self::new(
+            pool,
+            ctx,
+            fila,
+            max_runs,
+            Some(encerrar),
+            QueueOptions::from_env(),
+        )
+    }
+
+    /// Starts the worker with an explicit queue config (tests use short ticks/TTLs).
+    pub fn spawn_with_options(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        options: QueueOptions,
+    ) -> Self {
+        Self::new(pool, ctx, fila, max_runs, None, options)
+    }
+
+    /// Same as `spawn_with_options`, tied to an external process-wide shutdown signal.
+    pub fn spawn_with_shutdown_and_options(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        encerrar: watch::Receiver<bool>,
+        options: QueueOptions,
+    ) -> Self {
+        Self::new(pool, ctx, fila, max_runs, Some(encerrar), options)
     }
 
     fn new(
@@ -171,6 +258,7 @@ impl PipelineWorker {
         fila: FilaAviso,
         max_runs: usize,
         encerrar: Option<watch::Receiver<bool>>,
+        options: QueueOptions,
     ) -> Self {
         let max_runs = max_runs.max(1);
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -195,6 +283,29 @@ impl PipelineWorker {
         let cache = Arc::new(SubscriberCache::new());
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let secrets = Arc::new(SecretStore::new());
+
+        // Heartbeat: renew active leases every TTL/3 (min 50ms) so a healthy long run
+        // never loses its lock; stops cleanly on shutdown.
+        let hb_pool = pool.clone();
+        let mut hb_shutdown = shutdown_rx.clone();
+        let hb_ttl_ms = options.lock_ttl.as_millis() as u64;
+        let hb_every = Duration::from_millis((hb_ttl_ms / 3).max(50));
+        let heartbeat = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(hb_every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let now = db::now();
+                        if let Err(err) = db::pipeline_queue::renew_locks(&hb_pool, &now, hb_ttl_ms).await {
+                            warn!(error = %err, "pipeline worker: lock heartbeat failed");
+                        }
+                    }
+                    _ = hb_shutdown.changed() => break,
+                }
+            }
+        });
+
         let task = tokio::spawn(run_loop(
             loop_pool,
             loop_ctx,
@@ -204,6 +315,7 @@ impl PipelineWorker {
             max_runs,
             shutdown_rx,
             tasks.clone(),
+            options,
         ));
         info!(max_runs, "pipeline worker: awaiting queued runs");
 
@@ -216,6 +328,7 @@ impl PipelineWorker {
             shutdown,
             task: Arc::new(Mutex::new(Some(task))),
             tasks,
+            heartbeat: Arc::new(Mutex::new(Some(heartbeat))),
         }
     }
 
@@ -276,6 +389,14 @@ impl PipelineWorker {
                 }
                 None => break,
             }
+        }
+        let heartbeat = self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(task) = heartbeat {
+            let _ = task.await;
         }
     }
 
@@ -417,8 +538,183 @@ pub fn trigger_key_for(pipeline_slug: &str, trigger: &str, input: &Value) -> Str
     }
 }
 
-/// Single coordinator loop. The permit is acquired BEFORE the claim: claiming a run and then
-/// waiting for a slot would leave it `running` while doing nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DepBlock {
+    pipeline: String,
+    service: String,
+    reason: String,
+    run_id: Option<i64>,
+    health_url: Option<String>,
+}
+
+fn dep_blocked_on(blocks: &[DepBlock]) -> String {
+    let deps: Vec<serde_json::Value> = blocks
+        .iter()
+        .map(|b| {
+            let mut m = serde_json::Map::new();
+            m.insert("pipeline".into(), serde_json::Value::String(b.pipeline.clone()));
+            m.insert("service".into(), serde_json::Value::String(b.service.clone()));
+            m.insert("reason".into(), serde_json::Value::String(b.reason.clone()));
+            if let Some(id) = b.run_id {
+                m.insert("run_id".into(), serde_json::Value::Number(id.into()));
+            }
+            if let Some(url) = &b.health_url {
+                m.insert("health_url".into(), serde_json::Value::String(url.clone()));
+            }
+            serde_json::Value::Object(m)
+        })
+        .collect();
+    serde_json::json!({ "dependencies": deps }).to_string()
+}
+
+fn lock_blocked_on(blockers: &[db::pipeline_queue::LockBlocker]) -> String {
+    let resources: Vec<serde_json::Value> = blockers
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "resource": b.resource,
+                "run_id": b.run_id,
+                "pipeline": b.pipeline,
+                "expires_at": b.expires_at,
+            })
+        })
+        .collect();
+    serde_json::json!({ "resources": resources }).to_string()
+}
+
+async fn health_ok(client: &reqwest::Client, dep: &PipelineDependency, default_timeout: Duration) -> Result<(), String> {
+    let Some(url) = dep.health_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(());
+    };
+    let timeout = dep
+        .health_timeout_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| Duration::from_millis(ms as u64))
+        .unwrap_or(default_timeout);
+    match client.get(url).timeout(timeout).send().await {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) => Err(format!("health_url {} returned HTTP {}", url, resp.status().as_u16())),
+        Err(err) => {
+            if err.is_timeout() {
+                Err(format!("health_url {} timed out", url))
+            } else {
+                Err(format!("health_url {} unreachable: {}", url, err))
+            }
+        }
+    }
+}
+
+async fn evaluate_dependencies(
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+    default_timeout: Duration,
+    queue: &PipelineQueueConfig,
+) -> Result<Option<(String, String)>> {
+    let mut blocks: Vec<DepBlock> = Vec::new();
+    for dep in &queue.depends_on {
+        let slug = dep.pipeline.trim();
+        if slug.is_empty() {
+            continue;
+        }
+        let service = dep
+            .service
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug)
+            .to_string();
+        let latest = db::pipelines::latest_finished_run(pool, slug).await?;
+        match latest {
+            Some((run_id, status)) if status == "succeeded" => {
+                if let Err(reason) = health_ok(client, dep, default_timeout).await {
+                    blocks.push(DepBlock {
+                        pipeline: slug.to_string(),
+                        service,
+                        reason: format!("dependency {slug}: {reason}"),
+                        run_id: Some(run_id),
+                        health_url: dep.health_url.clone(),
+                    });
+                }
+            }
+            Some((run_id, status)) => {
+                blocks.push(DepBlock {
+                    pipeline: slug.to_string(),
+                    service,
+                    reason: format!("latest finished run #{} of {} is '{}' (needs succeeded)", run_id, slug, status),
+                    run_id: Some(run_id),
+                    health_url: dep.health_url.clone(),
+                });
+            }
+            None => {
+                blocks.push(DepBlock {
+                    pipeline: slug.to_string(),
+                    service,
+                    reason: format!("pipeline {} has no finished run yet", slug),
+                    run_id: None,
+                    health_url: dep.health_url.clone(),
+                });
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    let reason = blocks.iter().map(|b| b.reason.clone()).collect::<Vec<_>>().join("; ");
+    Ok(Some((reason, dep_blocked_on(&blocks))))
+}
+
+async fn expire_and_fail_holders(pool: &SqlitePool) {
+    let now = db::now();
+    let holders = match db::pipeline_queue::expire_locks(pool, &now).await {
+        Ok(h) => h,
+        Err(err) => {
+            warn!(error = %err, "pipeline worker: lock expiry failed");
+            return;
+        }
+    };
+    for run_id in holders {
+        let status = match db::pipelines::get_run(pool, run_id).await {
+            Ok(Some(run)) => Some(run.status),
+            Ok(None) => None,
+            Err(err) => {
+                warn!(run_id, error = %err, "pipeline worker: failed to load expired lock holder");
+                None
+            }
+        };
+        if matches!(status.as_deref(), Some("running") | Some("waiting")) {
+            let now = db::now();
+            if let Err(err) = sqlx::query(
+                "UPDATE pipeline_steps SET status = 'interrupted', error = ?, finished_at = ? \
+                 WHERE run_id = ? AND status = 'running'",
+            )
+            .bind("lock lease expired")
+            .bind(&now)
+            .bind(run_id)
+            .execute(pool)
+            .await
+            {
+                warn!(run_id, error = %err, "pipeline worker: failed to interrupt steps of expired holder");
+            }
+            if let Err(err) = sqlx::query(
+                "UPDATE pipeline_runs SET status = 'failed', error = ?, finished_at = ? \
+                 WHERE id = ? AND status IN ('running','waiting')",
+            )
+            .bind("lock lease expired")
+            .bind(&now)
+            .bind(run_id)
+            .execute(pool)
+            .await
+            {
+                warn!(run_id, error = %err, "pipeline worker: failed to close expired holder");
+            }
+        }
+        // Holder is terminal (or just closed): ensure no lease remains.
+        let _ = db::pipeline_queue::release_locks(pool, run_id).await;
+    }
+}
+
+/// Single coordinator loop (queue scheduler). Evaluates heads in FIFO order, checks
+/// dependencies then locks, and claims a run only when a permit is available immediately.
 async fn run_loop(
     pool: SqlitePool,
     ctx: Arc<DeliveryContext>,
@@ -428,8 +724,14 @@ async fn run_loop(
     max_runs: usize,
     mut shutdown: watch::Receiver<bool>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    options: QueueOptions,
 ) {
     let semaphore = Arc::new(Semaphore::new(max_runs));
+    let http = reqwest::Client::builder()
+        .timeout(options.health_timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let ttl_ms = options.lock_ttl.as_millis() as u64;
     loop {
         if *shutdown.borrow() {
             break;
@@ -438,92 +740,154 @@ async fn run_loop(
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .retain(|task| !task.is_finished());
-        // Read the generation BEFORE claiming: a notify that arrives mid-work must not be lost.
-        let vista = fila.geracao();
 
-        // Host-group gate: atomically admit this claim window so an idle
-        // transition cannot slip between the check and the DB claim. The
-        // guard is held across the whole run (moved into the task on success).
-        let work_guard = match ctx.group_begin_work() {
-            p if p.is_blocked() => {
-                tokio::select! {
-                    _ = fila.esperar(vista, POLL_INTERVAL) => {}
-                    _ = shutdown.changed() => break,
-                }
-                continue;
+        expire_and_fail_holders(&pool).await;
+
+        let vista = fila.geracao();
+        let mut claimed_any = false;
+        let heads = match db::pipelines::queue_heads(&pool).await {
+            Ok(h) => h,
+            Err(err) => {
+                error!(error = %err, "pipeline worker: failed to list queue heads");
+                Vec::new()
             }
-            p => p.into_guard(),
         };
 
-        let permit = tokio::select! {
-            permit = semaphore.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => {
-                    drop(work_guard);
-                    break;
-                }
-            },
-            _ = shutdown.changed() => {
-                drop(work_guard);
+        for head in heads {
+            if *shutdown.borrow() {
                 break;
             }
-        };
-
-        match db::pipelines::claim_next_run(&pool).await {
-            Ok(Some(run)) => {
-                let run_id = run.id;
-                let run_pool = pool.clone();
-                let run_ctx = ctx.clone();
-                let run_fila = fila.clone();
-                let run_cache = cache.clone();
-                let run_secrets = secrets.clone();
-                let run_tasks = tasks.clone();
-                let handle = tokio::spawn(async move {
-                    // Claimed work counts against the group gate's idle
-                    // deadline and blocks sleep until the run drains.
-                    let _work = work_guard;
-                    if let Some(gate) = &run_ctx.group {
-                        gate.note_work();
-                    }
-                    // `supervise_run` catches both Err and panic. Without it a panic would skip
-                    // cleanup and wedge the pipeline behind its still-`running` run.
-                    supervise_run(
-                        &run_pool,
-                        run_id,
-                        execute_run(
-                            &run_pool,
-                            &run_ctx,
-                            &run_fila,
-                            &run_cache,
-                            &run_secrets,
-                            run,
-                        ),
+            // 1) Dependencies first (no permit, no lock).
+            match evaluate_dependencies(&pool, &http, options.health_timeout, &head.queue).await {
+                Ok(Some((reason, blocked))) => {
+                    let _ = db::pipeline_queue::set_run_waiting(
+                        &pool,
+                        head.run.id,
+                        "waiting_dependencies",
+                        &reason,
+                        Some(&blocked),
                     )
                     .await;
-                    // Success, failure and panic all leave the run terminal here: the volatile
-                    // secret has no reason to outlive it.
-                    run_secrets.remove(run_id);
-                    drop(permit); // frees the slot for the next queued run
-                });
-                run_tasks
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .push(handle);
-                continue; // there may be more claimable runs
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(run_id = head.run.id, error = %err, "pipeline worker: dependency evaluation failed");
+                    continue;
+                }
             }
-            Ok(None) => {
-                drop(work_guard);
-                drop(permit);
-            }
-            Err(err) => {
-                error!(error = %err, "pipeline worker: claim failed");
-                drop(work_guard);
-                drop(permit);
+
+            // 2) Host-group gate (only when deps are satisfied).
+            let work_guard = match ctx.group_begin_work() {
+                p if p.is_blocked() => {
+                    drop(p);
+                    break;
+                }
+                p => p.into_guard(),
+            };
+
+            // 3) Global max_runs: take permit only for an immediately-claimable run.
+            let permit = match semaphore.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    drop(work_guard);
+                    break; // saturated
+                }
+            };
+
+            let now = db::now();
+            let resources = normalize_locks(&head.queue.locks);
+            match db::pipeline_queue::claim_run_with_locks(&pool, head.run.id, &resources, ttl_ms, &now).await {
+                Ok(db::pipeline_queue::LockAcquire::Acquired) => {
+                    let run = match db::pipelines::get_run(&pool, head.run.id).await {
+                        Ok(Some(r)) => r,
+                        Ok(None) => {
+                            drop(work_guard);
+                            drop(permit);
+                            let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
+                            continue;
+                        }
+                        Err(err) => {
+                            error!(run_id = head.run.id, error = %err, "pipeline worker: failed to reload claimed run");
+                            drop(work_guard);
+                            drop(permit);
+                            let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
+                            continue;
+                        }
+                    };
+                    let run_id = run.id;
+                    let run_pool = pool.clone();
+                    let run_ctx = ctx.clone();
+                    let run_fila = fila.clone();
+                    let run_cache = cache.clone();
+                    let run_secrets = secrets.clone();
+                    let run_tasks = tasks.clone();
+                    let handle = tokio::spawn(async move {
+                        let _work = work_guard;
+                        if let Some(gate) = &run_ctx.group {
+                            gate.note_work();
+                        }
+                        supervise_run(
+                            &run_pool,
+                            run_id,
+                            execute_run(
+                                &run_pool,
+                                &run_ctx,
+                                &run_fila,
+                                &run_cache,
+                                &run_secrets,
+                                run,
+                            ),
+                        )
+                        .await;
+                        // Success, failure and panic all leave the run terminal here.
+                        run_secrets.remove(run_id);
+                        let _ = db::pipeline_queue::release_locks(&run_pool, run_id).await;
+                        drop(permit);
+                    });
+                    run_tasks
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(handle);
+                    claimed_any = true;
+                    continue;
+                }
+                Ok(db::pipeline_queue::LockAcquire::Busy(blockers)) => {
+                    drop(work_guard);
+                    drop(permit);
+                    if !blockers.is_empty() {
+                        let reason = blockers
+                            .iter()
+                            .map(|b| format!("resource {} held by run {} ({})", b.resource, b.run_id, b.pipeline))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let blocked = lock_blocked_on(&blockers);
+                        let _ = db::pipeline_queue::set_run_waiting(
+                            &pool,
+                            head.run.id,
+                            "waiting_lock",
+                            &reason,
+                            Some(&blocked),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    error!(run_id = head.run.id, error = %err, "pipeline worker: claim failed");
+                    drop(work_guard);
+                    drop(permit);
+                    continue;
+                }
             }
         }
 
+        if claimed_any {
+            continue;
+        }
+
         tokio::select! {
-            _ = fila.esperar(vista, POLL_INTERVAL) => {}
+            _ = fila.esperar(vista, options.tick) => {}
             _ = shutdown.changed() => break,
         }
     }
@@ -594,6 +958,8 @@ async fn close_failed_run(pool: &SqlitePool, run_id: i64, reason: &str) {
     {
         warn!(run_id, error = %err, "failed to close the run after worker failure");
     }
+    // Terminal run never keeps a lease (spec 45: release on every terminal path).
+    let _ = db::pipeline_queue::release_locks(pool, run_id).await;
 }
 
 /// Evidence of the last execution of a stage. `error` is `None` only when the stage succeeded.
@@ -1983,6 +2349,11 @@ mod tests {
             created_at: "2026-12-11T00:00:00Z".to_string(),
             started_at: None,
             finished_at: None,
+            commit: None,
+            environment: None,
+            waiting_reason: None,
+            blocked_on: None,
+            cancel_requested: false,
         }
     }
 

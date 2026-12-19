@@ -291,6 +291,8 @@ CREATE TABLE IF NOT EXISTS pipelines (
     description TEXT,
     stages TEXT NOT NULL DEFAULT '[]',
     executor_source TEXT,
+    default_environment TEXT,
+    queue TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -582,6 +584,9 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     )
     .await?;
     add_column(pool, "pipelines", "executor_source", "TEXT").await?;
+    // Queue config persisted alongside the pipeline row (scheduler reads it after boot).
+    add_column(pool, "pipelines", "queue", "TEXT").await?;
+    add_column(pool, "pipelines", "default_environment", "TEXT").await?;
     // TEL-1: structured container telemetry JSON per step/attempt.
     add_column(pool, "pipeline_steps", "telemetry", "TEXT").await?;
     add_column(pool, "pipeline_step_attempts", "telemetry", "TEXT").await?;

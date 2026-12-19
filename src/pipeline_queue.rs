@@ -6,7 +6,67 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::routes::PipelineConfig;
+use serde::{Deserialize, Serialize};
+
+use crate::routes::{PipelineConfig, PipelineDependency};
+
+/// Queue-relevant slice of a `PipelineConfig`, persisted with the pipeline row so the scheduler
+/// and the run API read one canonical copy instead of re-parsing manifests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineQueueConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<PipelineDependency>,
+}
+
+fn trimmed(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+impl PipelineQueueConfig {
+    /// Extracts and normalizes the queue fields of a declared pipeline config.
+    pub fn from_config(cfg: &PipelineConfig) -> Self {
+        Self {
+            service: trimmed(&cfg.service),
+            stack: trimmed(&cfg.stack),
+            locks: normalize_locks(&cfg.locks),
+            depends_on: cfg
+                .depends_on
+                .iter()
+                .filter(|dep| !dep.pipeline.trim().is_empty())
+                .map(|dep| PipelineDependency {
+                    pipeline: dep.pipeline.trim().to_string(),
+                    service: trimmed(&dep.service),
+                    health_url: trimmed(&dep.health_url),
+                    health_timeout_ms: dep.health_timeout_ms,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn from_json(text: Option<&str>) -> Self {
+        text.and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Service label for blockers/events: declared `service` or the pipeline slug.
+    pub fn service_or<'a>(&'a self, slug: &'a str) -> &'a str {
+        self.service.as_deref().unwrap_or(slug)
+    }
+}
 
 /// Canonical lock names: trimmed, empty entries dropped, duplicates removed while preserving the
 /// first occurrence order (deterministic for a given input).
