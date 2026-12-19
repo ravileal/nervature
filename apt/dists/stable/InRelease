@@ -1,0 +1,33 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA256
+
+Origin: nervature
+Label: nervature
+Suite: stable
+Codename: stable
+Architectures: amd64
+Components: main
+Date: Sat, 19 Dec 2026 15:14:34 +0000
+Description: nervature package repository
+MD5Sum:
+ 96be1fadd070d0e31043529c462a54d4     1035 main/binary-amd64/Packages
+ 9580e1c51fe164fdcb9a11ec3920cf06      516 main/binary-amd64/Packages.gz
+SHA256:
+ 7d20805535ec9a2ef62be033bcbddc64f020a7fcce78085ba1c36b3e75de2b06     1035 main/binary-amd64/Packages
+ 1c17a4f34d2f54cb588fc9f2ebf30b97b36ceac07a5c94a0cb6ffa8a511891b4      516 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCAAdFiEEwVc29N3Euis42OMmV3nIjiPoOlkFAmsmn1oACgkQV3nIjiPo
+OlmE8xAAlnuFDYsPX5W1tuDkCBPq5T8mxGvbc5t3gseSO5+7oGqaTWvMUsdfL+Lu
+rKYpbYb0657dGIaM9r3/afhWLYXe59mH8LDP9tQQxMV2Jtaotp6Mji1YTpk2CNd5
+IxkMepqO2hbUpoPpdLa8Dls2j9CCPhS/31UIRPOUTU09k051czDuXt1zea3q5oTi
+DSIMR3FhN58MasOe246tAzGBRW74JSyVxN++b6giA5ojdH/8AUn3VXwKOYjUefl5
+0q/PhkjOGoBVEndHsL1EwlmzuS7qhtrZ8IS/2QcBICLlBcLiC4w6mWmYzb/fu/vZ
+PtVGJIpLeAHgR+9B4gaepf2XnHBq5gId3Gqgj97sdaBnVpMk2ee3Szsf44XezMgA
+S9gJ4Pm0cygyRmXAxzOyFALW+9tFZbpdYw+jZpNvf6Z71D1Hhp5QXbxUxlMEoQFd
+/C21diFryuhRaQN83k0gERJdckD1ik84srRfLrrABbzxQxZrbtn9pb7ApCgBWVuV
+Zyhbh4VFvkfAS3dYwGWedFidXZVxjIpwwFsNZwh/KIKKJqIUFS9sY49UKKS2Y3tQ
+qXQwuDPBFPOd5H1sKNqSH1TzqSfvKJgZqR6H+sMwWEqT/AbdZZ6AfoP796+rxNH0
+rNofqdeCWyOfkNYvOdsdAXY6/c5Dcq3vPtJBj11qgaMiv99Ms5w=
+=6jUu
+-----END PGP SIGNATURE-----
