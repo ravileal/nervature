@@ -157,6 +157,7 @@ fn t1_empty_mount_resolves_nothing_and_bootstrap_resolves_all_three() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("bootstrap resolve a partir da fonte declarada");
 
@@ -191,6 +192,7 @@ fn t1_empty_mount_resolves_nothing_and_bootstrap_resolves_all_three() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("cache reutilizado");
     assert!(matches!(again, BootstrapOutcome::Scripts { .. }));
@@ -238,6 +240,7 @@ fn mutable_ref_advance_serves_new_clone_not_cached_old_scripts() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("primeira resolucao serve o clone v1");
     let BootstrapOutcome::Scripts {
@@ -278,6 +281,7 @@ fn mutable_ref_advance_serves_new_clone_not_cached_old_scripts() {
         &commands2,
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("ref avancada deve servir o clone novo, nao o cache velho");
     let BootstrapOutcome::Scripts {
@@ -336,6 +340,7 @@ fn t2_fallback_derives_url_and_ref_from_persisted_source() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("fallback deriva da fonte persistida");
     assert!(matches!(outcome, BootstrapOutcome::Scripts { .. }));
@@ -357,6 +362,7 @@ fn t3_declared_without_bootstrap_dir_is_named_error() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         None,
         &cloner,
+        None,
     )
     .expect_err("declarado sem diretorio deve falhar antes de qualquer stage");
     assert!(err.contains("bootstrap"), "erro sem nome: {err}");
@@ -391,6 +397,7 @@ fn t3_clone_without_scripts_is_named_error_and_no_stage_file_appears() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect_err("clone sem executor/scripts deve falhar com erro nomeado");
     assert!(err.contains("scripts"), "erro sem nome: {err}");
@@ -407,6 +414,7 @@ fn t3_clone_failure_is_named_with_url_and_ref() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         Some(&bootstrap_dir),
         &FailingCloner,
+        None,
     )
     .expect_err("falha de clone deve virar erro nomeado");
     assert!(err.contains("example/stack"), "erro sem url: {err}");
@@ -428,6 +436,7 @@ fn t3_no_source_anywhere_keeps_legacy_behaviour() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         None,
         &cloner,
+        None,
     )
     .expect("sem fonte declarada nem persistida, comportamento legado intacto");
     assert!(matches!(outcome, BootstrapOutcome::Legacy));
@@ -488,6 +497,7 @@ fn t4_concurrent_clones_use_distinct_staging_dirs() {
                     &commands,
                     Some(&bootstrap_dir),
                     cloner.as_ref(),
+                    None,
                 )
             }));
         }
@@ -709,6 +719,7 @@ fn bootstrap_outcome_carries_clone_root_ref_and_commit() {
         &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
         Some(&root.join("cache")),
         &cloner,
+        None,
     )
     .expect("bootstrap resolve");
     let BootstrapOutcome::Scripts {
@@ -730,8 +741,9 @@ fn bootstrap_outcome_carries_clone_root_ref_and_commit() {
     assert_eq!(git_ref, declared().git_ref.expect("ref declarado"));
     // O contrato do artifact do sync le `ref` como URL do clone.
     assert_eq!(url, declared().url);
-    // FakeCloner nao cria .git: commit degrada p/ vazio, nunca inventa hash.
-    assert_eq!(commit, "");
+    // FakeCloner nao cria .git, mas a resolucao ja devolveu o SHA: o outcome carrega o
+    // SHA resolvido (nao inventa hash; a resolucao ja o conhece).
+    assert_eq!(commit, RESOLVED_SHA_V1);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -761,6 +773,7 @@ fn full_sha_ref_reuses_cache_without_reclone() {
         &commands,
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("primeira chamada clona por SHA");
     let second = ensure_executor_scripts(
@@ -769,6 +782,7 @@ fn full_sha_ref_reuses_cache_without_reclone() {
         &commands,
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("segunda chamada reusa o dest imutavel do SHA");
     let root_of = |outcome: &BootstrapOutcome| match outcome {
@@ -948,6 +962,7 @@ fn ensure_with_real_git_cloner_serves_advanced_ref() {
         &commands,
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("bootstrap real resolve v1");
     let BootstrapOutcome::Scripts {
@@ -974,6 +989,7 @@ fn ensure_with_real_git_cloner_serves_advanced_ref() {
         &commands2,
         Some(&bootstrap_dir),
         &cloner,
+        None,
     )
     .expect("ref avancada serve o clone novo");
     let BootstrapOutcome::Scripts {
@@ -1002,5 +1018,28 @@ fn ensure_with_real_git_cloner_serves_advanced_ref() {
         "dest v1 antigo deve ficar intacto"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pinned_commit_mismatch_is_named_error() {
+    let root = tmpdir("pinned-mismatch");
+    let fixture = fixture_repo(&root.join("fixture-src"));
+    let bootstrap_dir = root.join("bootstrap-cache");
+    let cloner = FakeCloner {
+        source: fixture,
+        calls: AtomicUsize::new(0),
+        resolved_sha: std::sync::Mutex::new(RESOLVED_SHA_V1.to_string()),
+    };
+    let err = ensure_executor_scripts(
+        Some(&declared()),
+        None,
+        &COMMANDS.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+        Some(&bootstrap_dir),
+        &cloner,
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    )
+    .expect_err("mismatch must fail");
+    assert!(err.contains("pinned_commit_mismatch"), "named error required: {err}");
     let _ = std::fs::remove_dir_all(&root);
 }

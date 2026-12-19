@@ -513,6 +513,7 @@ async fn status_counts_new_queue_statuses_without_changing_existing() {
             "manual",
             &format!("manual:st-{i}"),
             None,
+            None,
         )
         .await
         .expect("create run");

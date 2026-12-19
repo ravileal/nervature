@@ -448,6 +448,19 @@ impl PipelineWorker {
         input: Value,
         secrets: BTreeMap<String, String>,
     ) -> Result<i64> {
+        self.request_with_commit(pipeline_slug, trigger, input, secrets, None)
+            .await
+    }
+
+    /// Same as `request_with_secrets`, plus an optional pinned commit (resolved at request time).
+    pub async fn request_with_commit(
+        &self,
+        pipeline_slug: &str,
+        trigger: &str,
+        input: Value,
+        secrets: BTreeMap<String, String>,
+        commit: Option<String>,
+    ) -> Result<i64> {
         let pipeline_id: Option<i64> =
             sqlx::query_scalar("SELECT id FROM pipelines WHERE slug = ? AND enabled = 1")
                 .bind(pipeline_slug)
@@ -469,6 +482,7 @@ impl PipelineWorker {
             trigger,
             &trigger_key,
             input_text.as_deref(),
+            commit.as_deref(),
         )
         .await?;
         // Only a run the loop will still execute receives the secrets. A replay of a run that
@@ -1106,6 +1120,65 @@ async fn execute_run(
                 BTreeMap::new()
             }
         };
+        // Commit pinning (spec 47, single owner): resolve once at claim/start before any stage.
+        // If the request did not resolve (no URL/ref resolvable), resolve here from the executor
+        // source; persist and reuse the same SHA for all phases. Never re-resolve a movable ref.
+        let declared_source = db::pipelines::executor_source_for_pipeline(pool, run.pipeline_id)
+            .await
+            .unwrap_or(None);
+        let persisted_source = db::nerv_sources::AgentNervSourcesStore::new(pool.clone())
+            .get(&run.pipeline_slug)
+            .await
+            .unwrap_or(None);
+        let mut pinned_commit = run.commit.clone().filter(|c| !c.trim().is_empty());
+        if failure.is_none() && pinned_commit.is_none() {
+            let (url, git_ref) = crate::pipeline_queue::commit_source_from_executor(
+                declared_source.as_ref(),
+                persisted_source.as_ref().map(|s| s.git_ref.as_str()),
+            );
+            if let (Some(url), Some(git_ref)) = (url, git_ref) {
+                let resolve = tokio::task::spawn_blocking(move || {
+                    crate::pipeline_queue::resolve_ref_commit(&url, &git_ref)
+                })
+                .await;
+                match resolve {
+                    Ok(Ok(sha)) => {
+                        let _ = db::pipelines::set_run_commit_once(pool, run.id, &sha).await;
+                        pinned_commit = Some(sha);
+                    }
+                    Ok(Err(err)) => {
+                        failure = Some(err);
+                    }
+                    Err(err) => {
+                        failure = Some(format!("commit resolution task failed: {err}"));
+                    }
+                }
+            }
+        }
+
+        // Explicit artifact/input rule (spec 47): if input carries an explicit artifact with a
+        // commit that diverges from the pinned commit, fail named (do not overwrite). If an
+        // explicit artifact is present, do not seed a source artifact over it (only seed when
+        // absent). EVENT_HUB_PINNED_COMMIT is still injected for all stages.
+        let explicit_artifact = input_value.get("artifact").and_then(|v| {
+            if v.is_null() { None } else { Some(v.clone()) }
+        });
+        if failure.is_none() {
+            if let (Some(pin), Some(art)) = (pinned_commit.as_deref(), explicit_artifact.as_ref()) {
+                let art_commit = art.get("commit").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                if let Some(ac) = art_commit {
+                    if !ac.eq_ignore_ascii_case(pin) {
+                        failure = Some(format!(
+                            "{}: input artifact commit {} != pinned {}",
+                            crate::pipeline_queue::ERR_PINNED_COMMIT_MISMATCH,
+                            ac,
+                            pin
+                        ));
+                    }
+                }
+            }
+        }
+
         // Executor bootstrap, once per run and before any stage: when the manifest
         // declares an executor source (or the persisted source derives one), clone it
         // and mount its scripts directory instead of the boot-configured one. A named
@@ -1114,13 +1187,8 @@ async fn execute_run(
         let mut writable_override: Option<String> = None;
         let mut seeded_artifact: Option<String> = None;
         let scripts_override: Option<String> = if failure.is_none() {
-            let declared = db::pipelines::executor_source_for_pipeline(pool, run.pipeline_id)
-                .await
-                .unwrap_or(None);
-            let persisted = db::nerv_sources::AgentNervSourcesStore::new(pool.clone())
-                .get(&run.pipeline_slug)
-                .await
-                .unwrap_or(None);
+            let declared = declared_source.clone();
+            let persisted = persisted_source.clone();
             let commands: Vec<String> = stages
                 .iter()
                 .filter_map(|stage| stage.command.clone())
@@ -1130,6 +1198,7 @@ async fn execute_run(
             let bootstrap_path = (!bootstrap_dir.trim().is_empty())
                 .then(|| std::path::PathBuf::from(&bootstrap_dir));
             let cloner = crate::executor_bootstrap::GitCloner::default();
+            let pinned_for_bootstrap = pinned_commit.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 crate::executor_bootstrap::ensure_executor_scripts(
                     declared.as_ref(),
@@ -1137,6 +1206,7 @@ async fn execute_run(
                     &commands,
                     bootstrap_path.as_deref(),
                     &cloner,
+                    pinned_for_bootstrap.as_deref(),
                 )
             })
             .await;
@@ -1148,23 +1218,35 @@ async fn execute_run(
                     git_ref,
                     commit,
                 })) => {
-                    // Spec 12 (G1): the hub seeds the source artifact from the clone it
-                    // just produced (`ref` carries the source URL — the sync contract
-                    // clones from it; `git_ref` rides along as provenance), and the
-                    // clone root becomes the run's writable root.
-                    seeded_artifact = Some(
-                        serde_json::json!({
-                            "kind": "source",
-                            "ref": url,
-                            "commit": commit,
-                            "git_ref": git_ref,
-                        })
-                        .to_string(),
-                    );
+                    // Spec 12 (G1) + spec 47: seed source artifact with the pinned commit (and
+                    // URL/ref) only when no explicit artifact was provided by input.
+                    if explicit_artifact.is_none() {
+                        seeded_artifact = Some(
+                            serde_json::json!({
+                                "kind": "source",
+                                "ref": url,
+                                "commit": pinned_commit.clone().unwrap_or_else(|| commit.clone()),
+                                "git_ref": git_ref,
+                            })
+                            .to_string(),
+                        );
+                    }
+                    // If the run had no commit but bootstrap resolved one (legacy/no-pin path),
+                    // persist it once so the run record/env/artifact stay consistent.
+                    if pinned_commit.is_none() && !commit.is_empty() {
+                        let _ = db::pipelines::set_run_commit_once(pool, run.id, &commit).await;
+                        pinned_commit = Some(commit);
+                    }
                     writable_override = Some(root.to_string_lossy().into_owned());
                     Some(scripts.to_string_lossy().into_owned())
                 }
-                Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Legacy)) => None,
+                Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Legacy)) => {
+                    // No bootstrap source: if input provided an explicit artifact, honor it.
+                    if let Some(art) = explicit_artifact.as_ref() {
+                        seeded_artifact = Some(art.to_string());
+                    }
+                    None
+                }
                 Ok(Err(err)) => {
                     failure = Some(err);
                     None
@@ -1175,6 +1257,9 @@ async fn execute_run(
                 }
             }
         } else {
+            if let Some(art) = explicit_artifact.as_ref() {
+                seeded_artifact = Some(art.to_string());
+            }
             None
         };
         // Real secret values only in memory: every persisted/published text goes through this.
@@ -1247,6 +1332,7 @@ async fn execute_run(
                     let redactions = redactions.clone();
                     let scripts_override = scripts_override.clone();
                     let writable_override = writable_override.clone();
+                    let pinned_for_stage = pinned_commit.clone();
                     let mut cancel_rx = cancel.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
@@ -1295,7 +1381,7 @@ async fn execute_run(
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref(), cancel_rx.clone()).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref(), pinned_for_stage.as_deref(), cancel_rx.clone()).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None, telemetry: None, progress: None })
                         };
                         (idx, step2, evidence)
@@ -1472,6 +1558,7 @@ async fn attempt_stage(
     redactions: &[String],
     scripts_override: Option<&str>,
     writable_override: Option<&str>,
+    pinned_commit: Option<&str>,
     cancel: watch::Receiver<bool>,
 ) -> Result<Evidence> {
     let max_attempts = stage
@@ -1502,7 +1589,7 @@ async fn attempt_stage(
                 progress: None,
             });
         }
-        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs, writable_override);
+        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs, writable_override, pinned_commit);
         let started = Instant::now();
         // Per-run effective config: the bootstrap may point `scripts` at the cloned
         // executor source; `scripts_mount` and the boot config stay untouched.
@@ -2278,6 +2365,7 @@ fn stage_env(
     artifact: Option<&str>,
     inputs: &BTreeMap<String, String>,
     writable_root: Option<&str>,
+    pinned_commit: Option<&str>,
 ) -> Vec<(String, String)> {
     let event = run
         .input
@@ -2298,6 +2386,14 @@ fn stage_env(
     ];
     if let Some(artifact) = artifact {
         env.push(("EVENT_HUB_ARTIFACT".to_string(), artifact.to_string()));
+    }
+    let effective_commit = pinned_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| run.commit.clone().filter(|s| !s.trim().is_empty()));
+    if let Some(commit) = effective_commit {
+        env.push(("EVENT_HUB_PINNED_COMMIT".to_string(), commit));
     }
     // Spec 12 interface with the media lane: docker stages get the writable clone root
     // (container path + same clone on the host); host stages never see these names.
@@ -2565,6 +2661,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             None,
+            None,
         );
 
         // The executor receives the vec as command env vars, where the last value for a
@@ -2600,6 +2697,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             None,
+            None,
         );
         assert_eq!(
             env_value(&env, "EVENT_HUB_EVENT"),
@@ -2628,6 +2726,7 @@ mod tests {
             None,
             &inputs,
             None,
+            None,
         );
         assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TARGET"), Some("anime2"));
         assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TOKEN"), Some("hunter2"));
@@ -2653,6 +2752,7 @@ mod tests {
             Some(r#"{"kind":"source","ref":"https://github.com/example/stack","commit":"abc"}"#),
             &BTreeMap::new(),
             Some("/srv/clone"),
+            None,
         );
         assert_eq!(
             env_value(&env, "EXECUTOR_WRITABLE_ROOT"),
@@ -2675,6 +2775,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             Some("/srv/clone"),
+            None,
         );
         assert_eq!(env_value(&plain, "EXECUTOR_WRITABLE_ROOT"), None);
         assert_eq!(env_value(&plain, "EXECUTOR_WRITABLE_ROOT_HOST"), None);
@@ -2875,6 +2976,7 @@ mod tests {
             None,
             None,
             &BTreeMap::from([("TARGET".to_string(), "anime2".to_string())]),
+            None,
             None,
         );
         assert_eq!(
@@ -3365,7 +3467,7 @@ stages:
             .into_iter()
             .next()
             .expect("one pipeline");
-        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-seam", None)
+        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-seam", None, None)
             .await
             .expect("create run");
         db::pipelines::claim_next_run(&pool)
@@ -3445,6 +3547,7 @@ stages:
             &redactions,
             None,
             Some(source_str.as_str()),
+            None,
             cancel_rx,
         )
         .await
@@ -3561,7 +3664,7 @@ stages:
             .next()
             .expect("one pipeline");
         let trigger_key = format!("manual:fb1-{tag}");
-        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", &trigger_key, None)
+        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", &trigger_key, None, None)
             .await
             .expect("create run");
         db::pipelines::claim_next_run(&pool)
@@ -3662,6 +3765,7 @@ stages:
             &redactions,
             None,
             Some(source.as_str()),
+            None,
             cancel_rx,
         )
         .await

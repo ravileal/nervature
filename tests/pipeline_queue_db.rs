@@ -59,7 +59,7 @@ async fn seed_run(pool: &SqlitePool, slug: &str, key: &str, status: &str) -> i64
         Some(id) => id,
         None => seed_pipeline(pool, slug).await,
     };
-    let run = db::pipelines::create_run(pool, pid, "manual", key, None)
+    let run = db::pipelines::create_run(pool, pid, "manual", key, None, None)
         .await
         .expect("create run");
     if status != "queued" {

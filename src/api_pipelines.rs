@@ -467,10 +467,48 @@ async fn run(
         );
     };
 
+    // Resolve pinned commit once at request time (spec 47). Invalid explicit commit => 400.
+    // URL+ref intended but resolution fails => 502 named. No resolvable URL/ref => NULL (worker
+    // resolves once at claim).
+    let executor_source = match db::pipelines::executor_source_for_pipeline(&state.pool, match db::pipelines::get_pipeline(&state.pool, &slug).await {
+        Ok(Some(p)) => p.id,
+        Ok(None) => return not_found("pipeline_not_found"),
+        Err(err) => return internal(&err),
+    }).await {
+        Ok(src) => src,
+        Err(err) => return internal(&err),
+    };
+    let pinned_commit = match crate::pipeline_queue::explicit_input_commit(&input) {
+        Ok(Some(commit)) => Some(commit),
+        Ok(None) => {
+            let (url, git_ref) = crate::pipeline_queue::commit_source_from_input(&input, executor_source.as_ref());
+            match (url, git_ref) {
+                (Some(url), Some(git_ref)) => {
+                    match tokio::task::spawn_blocking(move || {
+                        crate::pipeline_queue::resolve_ref_commit(&url, &git_ref)
+                    })
+                    .await
+                    {
+                        Ok(Ok(sha)) => Some(sha),
+                        Ok(Err(err)) => {
+                            return api::json_status(
+                                StatusCode::BAD_GATEWAY,
+                                &json!({"error": err}),
+                            );
+                        }
+                        Err(err) => return internal(&err),
+                    }
+                }
+                _ => None,
+            }
+        }
+        Err(err) => return bad_request(&err),
+    };
+
     if let Some(expanded) = expand_matrix(&input) {
         let mut run_ids = Vec::new();
         for item in expanded {
-            match worker.request(&slug, "manual", item).await {
+            match worker.request_with_commit(&slug, "manual", item, Default::default(), pinned_commit.clone()).await {
                 Ok(run_id) => run_ids.push(run_id),
                 Err(err) => return internal(&err),
             }
@@ -478,7 +516,7 @@ async fn run(
         return api::json_status(StatusCode::ACCEPTED, &json!({"run_ids": run_ids, "count": run_ids.len()}));
     }
 
-    match worker.request(&slug, "manual", input).await {
+    match worker.request_with_commit(&slug, "manual", input, Default::default(), pinned_commit).await {
         Ok(run_id) => api::json_status(StatusCode::ACCEPTED, &json!({ "run_id": run_id })),
         Err(err) => internal(&err),
     }

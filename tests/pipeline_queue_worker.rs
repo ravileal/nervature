@@ -1165,7 +1165,7 @@ async fn claimed_run_missing_is_closed_failed_and_lock_released() {
         .await
         .expect("lookup")
         .expect("pipeline");
-    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "missing-claimed:key", None)
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "missing-claimed:key", None, None)
         .await
         .expect("create");
     let run_id = run.id;

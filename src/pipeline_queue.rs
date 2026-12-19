@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::routes::{PipelineConfig, PipelineDependency};
+use crate::routes::{ExecutorSourceConfig, PipelineConfig, PipelineDependency};
 
 /// Queue-relevant slice of a `PipelineConfig`, persisted with the pipeline row so the scheduler
 /// and the run API read one canonical copy instead of re-parsing manifests.
@@ -196,6 +196,146 @@ pub fn validate_pipeline_dependencies(
     entries: &[(String, bool, PipelineConfig)],
 ) -> Result<(), QueueConfigError> {
     validate_dependency_graph(entries)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commit pinning (single owner). Request and worker/claim both use these helpers so ref/commit
+// resolution never diverges across code paths.
+// ---------------------------------------------------------------------------------------------
+
+/// Named error when an explicit commit is present but not a valid 40/64-hex SHA.
+pub const ERR_INVALID_COMMIT: &str = "invalid_commit";
+/// Named error when a URL+ref was intended but could not be resolved to a commit.
+pub const ERR_COMMIT_RESOLUTION_FAILED: &str = "commit_resolution_failed";
+/// Named error when a checked-out HEAD does not match the pinned commit.
+pub const ERR_PINNED_COMMIT_MISMATCH: &str = "pinned_commit_mismatch";
+
+/// True for a full commit SHA (40 or 64 hex chars).
+pub fn is_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Validates and normalizes an explicit commit (lowercase). Empty/absent is `Ok(None)`.
+pub fn normalize_commit_hex(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !is_commit_sha(trimmed) {
+        return Err(format!(
+            "{ERR_INVALID_COMMIT}: expected 40 or 64 hex chars, got {:?}",
+            raw
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Extracts the explicit `input.commit` (priority). Absent/null/empty => Ok(None).
+/// Present but invalid => Err(named).
+pub fn explicit_input_commit(input: &serde_json::Value) -> Result<Option<String>, String> {
+    let Some(raw) = input.get("commit") else {
+        return Ok(None);
+    };
+    match raw {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            normalize_commit_hex(trimmed).map(Some)
+        }
+        other => Err(format!(
+            "{ERR_INVALID_COMMIT}: expected string commit, got {other}"
+        )),
+    }
+}
+
+fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn input_str(input: &serde_json::Value, key: &str) -> Option<String> {
+    non_empty_str(input.get(key))
+}
+
+/// Decides (source_url, source_ref) for commit resolution from the run input and the
+/// pipeline executor source. Priority is defined by spec 47 (single owner).
+pub fn commit_source_from_input(
+    input: &serde_json::Value,
+    executor_source: Option<&ExecutorSourceConfig>,
+) -> (Option<String>, Option<String>) {
+    let url = input_str(input, "repo_url")
+        .or_else(|| input_str(input, "source_url"))
+        .or_else(|| input_str(input, "url"))
+        .or_else(|| {
+            executor_source
+                .map(|s| s.url.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let git_ref = input_str(input, "ref")
+        .or_else(|| input_str(input, "PIPELINE_RELEASE_REF"))
+        .or_else(|| input_str(input, "SOURCE_REF"))
+        .or_else(|| {
+            executor_source
+                .and_then(|s| s.git_ref.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    (url, git_ref)
+}
+
+/// Decides (source_url, source_ref) from the executor source / persisted source when the
+/// request carried no explicit resolvable info. Used by the worker claim fallback.
+pub fn commit_source_from_executor(
+    declared: Option<&ExecutorSourceConfig>,
+    persisted_ref: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let url = declared
+        .map(|s| s.url.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let git_ref = declared
+        .and_then(|s| s.git_ref.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            persisted_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    (url, git_ref)
+}
+
+/// Resolves a git ref (branch/tag/SHA) to a commit SHA using `git ls-remote`.
+/// Accepts branch/tag and peels annotated tags. Never invents an empty SHA.
+pub fn resolve_ref_commit(url: &str, git_ref: &str) -> Result<String, String> {
+    use crate::executor_bootstrap::RepoCloner;
+    let cloner = crate::executor_bootstrap::GitCloner::default();
+    cloner
+        .resolve_ref(url, git_ref)
+        .map_err(|err| format!("{ERR_COMMIT_RESOLUTION_FAILED}: {url}@{git_ref}: {err}"))
+}
+
+/// Resolves the commit for a run request. Priority: explicit input.commit, else resolve
+/// (url,ref) derived from input + executor source. If no URL/ref is resolvable, returns
+/// Ok(None) (worker will resolve at claim). If URL+ref intended but resolution fails,
+/// returns Err(named).
+pub fn resolve_commit_for_request(
+    input: &serde_json::Value,
+    executor_source: Option<&ExecutorSourceConfig>,
+) -> Result<Option<String>, String> {
+    if let Some(commit) = explicit_input_commit(input)? {
+        return Ok(Some(commit));
+    }
+    let (url, git_ref) = commit_source_from_input(input, executor_source);
+    match (url, git_ref) {
+        (Some(url), Some(git_ref)) => resolve_ref_commit(&url, &git_ref).map(Some),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]

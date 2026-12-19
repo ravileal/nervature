@@ -288,6 +288,7 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
             "manual",
             &format!("manual:run-{i}"),
             Some(&format!(r#"{{"i":{i}}}"#)),
+            None,
         )
         .await
         .expect("create run");
@@ -392,6 +393,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         "manual",
         "manual:detail",
         Some(r#"{"url":"episode-1"}"#),
+        None,
     )
     .await
     .expect("create run");
@@ -465,7 +467,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         .expect("finish run");
 
     // A queued run with no steps is the empty case for the same endpoint.
-    let empty = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:no-steps", None)
+    let empty = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:no-steps", None, None)
         .await
         .expect("create empty run");
     let router = app(pool.clone());
@@ -566,7 +568,7 @@ async fn run_detail_exposes_telemetry_as_parsed_json_and_legacy_null() {
         .into_iter()
         .next()
         .expect("one pipeline");
-    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-detail", None)
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-detail", None, None)
         .await
         .expect("create run");
     db::pipelines::claim_next_run(&pool)
@@ -679,7 +681,7 @@ async fn run_detail_exposes_progress_while_running_and_after_finish_with_legacy_
         .into_iter()
         .next()
         .expect("one pipeline");
-    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:fb1-detail", None)
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:fb1-detail", None, None)
         .await
         .expect("create run");
     db::pipelines::claim_next_run(&pool)

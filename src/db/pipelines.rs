@@ -470,20 +470,21 @@ pub async fn disable_pipeline(pool: &SqlitePool, id: i64) -> Result<bool> {
 // ---------------------------------------------------------------------------------------------
 
 /// Creates a run or returns the existing one for `trigger_key`. A replay never rewrites `input`,
-/// `created_at` or `status`: the activity slot and the manual UUID are the idempotency keys.
+/// `created_at`, `status` or `commit`: the activity slot and the manual UUID are the idempotency keys.
 pub async fn create_run(
     pool: &SqlitePool,
     pipeline_id: i64,
     trigger: &str,
     trigger_key: &str,
     input: Option<&str>,
+    commit: Option<&str>,
 ) -> Result<Run> {
     let now = crate::db::now();
     let environment = run_environment(pool, pipeline_id, input).await?;
     let inserted: Option<i64> = sqlx::query_scalar(
         "INSERT INTO pipeline_runs \
-         (pipeline_id, trigger, trigger_key, status, input, environment, created_at) \
-         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)
+         (pipeline_id, trigger, trigger_key, status, input, environment, \"commit\", created_at) \
+         VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7)
          ON CONFLICT(trigger_key) DO NOTHING
          RETURNING id",
     )
@@ -492,6 +493,7 @@ pub async fn create_run(
     .bind(trigger_key)
     .bind(input)
     .bind(environment.as_deref())
+    .bind(commit)
     .bind(&now)
     .fetch_optional(pool)
     .await
@@ -508,6 +510,19 @@ pub async fn create_run(
     load_run(pool, id)
         .await?
         .ok_or_else(|| anyhow!("pipeline_run_not_found: {id}"))
+}
+
+/// Persists the pinned commit once (only when the run has no commit yet).
+pub async fn set_run_commit_once(pool: &SqlitePool, run_id: i64, commit: &str) -> Result<bool> {
+    let result = sqlx::query(
+        "UPDATE pipeline_runs SET \"commit\" = ?1 WHERE id = ?2 AND (\"commit\" IS NULL OR \"commit\" = '')",
+    )
+    .bind(commit)
+    .bind(run_id)
+    .execute(pool)
+    .await
+    .with_context(|| format!("persistindo commit do run {run_id}"))?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Canonical environment rule for a run: explicit `input.environment` (non-blank string, the same
