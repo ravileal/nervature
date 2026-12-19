@@ -1711,3 +1711,18 @@ Spec: `spec/43-logs-centralizados.md`; contrato de produto `docs/LOGS.md`.
 - [done] `/logs` com filtros/cursor/order/total/modules; `/logs/stream` ready+log sem replay infinito; `/logs/export` `.log` sem efeito colateral.
 - [done] `GET /health` mantém campos e acrescenta `uptime_s`.
 - [done] Suíte relevante verde com números medidos (`logs_api` 10/0, `ready_api` 1/0, `--lib` 232/0) e `git diff --check` EXIT=0.
+
+# Frente CI/CD queue (branch `feat/cicd-queue`, worktree `~/projects/.worktrees/nervature-cicd-queue`)
+
+Plano: `docs/superpowers/plans/2026-12-19-cicd-queue.md`. Desenho: `docs/superpowers/specs/2026-12-19-cicd-queue-design.md`. Specs de domínio em paralelo: `~/projects/specs/media-stack/pipeline-queue.md` (`PQ-*`) e `pipeline-events.md` (`PE-*`). Sem push/merge/deploy sem ok explícito.
+
+- [pending] CQ-0: specs de domínio PQ/PE + índice (`specs-cicd-queue`), reviewer separado.
+- [pending] CQ-1: Task 1 — schema/migração + config de fila + DB (`spec/44-cicd-queue-db.md`), reviewer e gate do gestor.
+- [pending] CQ-2: Task 2 — scheduler do worker, locks/TTL, dependências/health (`spec/45-cicd-queue-worker.md`), reviewer e gate.
+- [pending] CQ-3: Task 3 — cancelamento ponta a ponta (`spec/46-cicd-queue-cancel.md`), reviewer e gate.
+- [pending] CQ-4: Task 4 — commit pinado ponta a ponta (`spec/47-cicd-queue-commit-pin.md`), reviewer e gate.
+- [pending] CQ-5: Task 5 — eventos/cursor/SSE/retenção (`spec/48-cicd-queue-events.md`), reviewer e gate.
+- [pending] CQ-6: Task 6 — inscrições chat/http (`spec/49-cicd-queue-subscriptions.md`), reviewer e gate.
+- [pending] CQ-7: Task 7 — CLI `nrv` + MCP (`spec/50-cicd-queue-cli-mcp.md`), reviewer e gate.
+- [pending] CQ-8: Task 8 — dashboard Fila CI/CD (`spec/51-cicd-queue-dashboard.md`), reviewer com prints e gate.
+- [pending] CQ-9: Task 9 — docs, roadmap, suíte completa e review final (`spec/52-cicd-queue-docs-close.md`).
