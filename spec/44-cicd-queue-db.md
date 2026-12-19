@@ -35,6 +35,7 @@ Entregar somente schema/migração, config de pipeline de fila e camada DB (sem 
 - `src/db/migration.rs`, `src/db/mod.rs`, `src/db/pipeline_queue.rs` (novo)
 - `src/pipeline_queue.rs` (novo), `src/routes.rs`, `src/lib.rs`
 - `tests/pipeline_queue_db.rs` (novo), `tests/pipeline_config_queue.rs` (novo)
+- `src/mesh.rs` (divergência justificada aprovada pelo gestor: literais de fixture de `PipelineConfig`/`StageConfig` precisaram dos campos novos para o crate compilar, sem alterar asserções)
 
 ## Ban-list
 
@@ -51,10 +52,10 @@ Entregar somente schema/migração, config de pipeline de fila e camada DB (sem 
 - [x] CHK-5: `claim_run_with_locks` só promove run de status permitido; concorrente/duplicado não reivindica duas vezes; em `Busy` o run permanece com status/waiting inalterados; no sucesso locks + `running/started_at` ficam na mesma transação.
 - [x] CHK-6: `set_run_waiting` grava status/motivo/blocked_on, retorna `true` na primeira transição e `false` repetindo os mesmos dados; não altera run terminal; `request_cancel` cobre 4 casos + `cancel_requested`.
 - [x] CHK-7: Config antiga parseia/serializa; `locks` normalizados; validação missing/disabled/ciclo/auto-ciclo retorna erros com os nomes/substrings exigidos.
-- [ ] CHK-8: `cargo test --test pipeline_queue_db --test pipeline_config_queue` verde (16 passed / 0 failed) e `cargo test` completo rodado com contagem real (1644 passed / 6 failed): as 6 falhas são pré-existentes em `origin/develop@55c5f4d`
-      (`mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir` pelo âncora removido em `3c5f83c`; 4 testes CLI sem token que herdam token local do ambiente; e
-      `nrv_pipeline_run::ctrl_c_detaches_with_run_id_instruction` sob carga, que isolado passou 3/3). `git diff --check` EXIT=0.
+- [x] CHK-8: `cargo test --test pipeline_queue_db --test pipeline_config_queue` verde e `cargo test` completo verde (reportar contagem real passada/falhada); `git diff --check` EXIT=0.
 - [x] CHK-9: Commit local com caminhos explícitos; relatório com números medidos e qualquer divergência.
+
+Decisão do gestor (CHK-8): exceção aprovada explicitamente para as 6 falhas pré-existentes da base `origin/develop@55c5f4d`, reproduzidas sem as mudanças desta frente (`mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir`, 4 testes CLI de token herdado do ambiente e `nrv_pipeline_run::ctrl_c_detaches_with_run_id_instruction` sob carga). O critério segue sendo suíte completa sem nenhuma falha nova da frente; falha pré-existente não pode ser mascarada nem o critério original reescrito pelo executor.
 
 ## Prova e relatório
 
@@ -68,6 +69,7 @@ Preencher no final deste arquivo uma seção `## Resultado` com: comandos rodado
 - Testes focados (reexecutados após `rustfmt --edition 2021` nos arquivos novos):
   - `cargo test --test pipeline_config_queue`: 6 passed / 0 failed.
   - `cargo test --test pipeline_queue_db`: 10 passed / 0 failed.
+- Ordem TDD (CHK-1): cobertura de testes verificada pelo reviewer no diff; a ordem "falhou antes" não é auditável pelo histórico do git.
 - Suíte completa: `cargo test --no-fail-fast` (log `/tmp/opencode/cicd-queue-cargo-test-full.log`): 1644 passed / 6 failed / 0 ignored em 121 binários de teste.
   - Falhas pré-existentes reproduzidas em `origin/develop@55c5f4d` (main repo): `mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir` (âncora `hub-executor:trace-95538a3` removida da skill em `3c5f83c`) e 4 testes CLI de token ausente (`nrv_config_reload`, `nrv_mdns_address`, `nrv_nginx`, `nrv_update`) que herdam token local do ambiente.
   - `nrv_pipeline_run::ctrl_c_detaches_with_run_id_instruction` falhou sob carga da suíte completa; isolado passou 3/3 (`cargo test --test nrv_pipeline_run ctrl_c_detaches_with_run_id_instruction -- --exact`), e passou no run da base.

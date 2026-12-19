@@ -43,7 +43,7 @@ Substituir o claim simples do worker por um scheduler de fila usando as primitiv
 - [ ] CHK-5 (lease/crash): com `NERVATURE_PIPELINE_LOCK_TTL_MS` curto, simular crash do holder (parar/abortar task sem finish ou inserir lock vencido + run running): lock vence, holder vira `failed` com `lock lease expired` e steps abertos `interrupted`, locks removidos, run em espera adquire e completa; heartbeat ativo não expira lock durante script mais longo que o TTL (prova positiva de renovação).
 - [ ] CHK-6: FIFO por pipeline e limite global `max_runs` preservados; shutdown limpo (join das tasks) nos testes; `pipeline_runs`/API expõem novos campos.
 - [ ] CHK-7: `/status` contém contagens dos novos status sem remover/alterar chaves atuais.
-- [ ] CHK-8: `cargo test --test pipeline_queue_worker --test pipeline_queue_api` verde, suíte completa `cargo test` verde (contagens reais), `git diff --check` EXIT=0; commit explícito.
+- [ ] CHK-8: `cargo test --test pipeline_queue_worker --test pipeline_queue_api` verde, suíte completa `cargo test` sem falha nova contra a base `origin/develop@55c5f4d` (6 falhas pré-existentes conhecidas e registradas no `spec/44-cicd-queue-db.md`, contagens reais), `git diff --check` EXIT=0; commit explícito.
 
 ## Prova e relatório
 

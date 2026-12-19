@@ -1716,8 +1716,8 @@ Spec: `spec/43-logs-centralizados.md`; contrato de produto `docs/LOGS.md`.
 
 Plano: `docs/superpowers/plans/2026-12-19-cicd-queue.md`. Desenho: `docs/superpowers/specs/2026-12-19-cicd-queue-design.md`. Specs de domínio em paralelo: `~/projects/specs/media-stack/pipeline-queue.md` (`PQ-*`) e `pipeline-events.md` (`PE-*`). Sem push/merge/deploy sem ok explícito.
 
-- [pending] CQ-0: specs de domínio PQ/PE + índice (`specs-cicd-queue`), reviewer separado.
-- [pending] CQ-1: Task 1 — schema/migração + config de fila + DB (`spec/44-cicd-queue-db.md`), reviewer e gate do gestor.
+- [done] CQ-0: specs de domínio PQ/PE + índice (`specs-cicd-queue`), reviewer separado. Prova: `media-stack/pipeline-queue.md` (PQ-01..12 + PQ-T01..T09), `media-stack/pipeline-events.md` (PE-01..13 + PE-T01), `media-stack/index.md` com as duas linhas `escrito`; reviewer final PASS nos 4 obrigatórios e regras estruturais; commits `8fa38dc` + `8e4c8cc`, `git diff --check` EXIT=0 (sem push/merge ainda).
+- [done] CQ-1: Task 1 — schema/migração + config de fila + DB (`spec/44-cicd-queue-db.md`), reviewer e gate do gestor. Prova: commits `ee5d63a` (código) + `e1fd803` (registro); testes focados 16 passed / 0 failed (10 DB + 6 config); suíte completa 1644 passed / 6 failed, todas as 6 pré-existentes em `origin/develop@55c5f4d` (exceção CHK-8 aprovada e registrada no spec); reviewer separado PASS em CHK-1..7 e CHK-9, FAIL inicial em CHK-8 sanado ao restaurar o critério original no spec; `git diff --check` EXIT=0; sem push/merge/deploy.
 - [pending] CQ-2: Task 2 — scheduler do worker, locks/TTL, dependências/health (`spec/45-cicd-queue-worker.md`), reviewer e gate.
 - [pending] CQ-3: Task 3 — cancelamento ponta a ponta (`spec/46-cicd-queue-cancel.md`), reviewer e gate.
 - [pending] CQ-4: Task 4 — commit pinado ponta a ponta (`spec/47-cicd-queue-commit-pin.md`), reviewer e gate.
