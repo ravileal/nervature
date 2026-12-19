@@ -44,3 +44,50 @@ Ler antes: `docs/superpowers/specs/2026-12-19-cicd-queue-design.md` (seção Can
 ## Prova e relatório
 
 Adicionar `## Resultado` com comandos, contagens reais, hash do commit, arquivos e limitações medidas (ex.: se docker real não rodou, dizer explicitamente o que foi simulado).
+
+## Resultado
+
+- Worktree/branch: `/home/ravi/projects/.worktrees/nervature-cicd-queue` (`feat/cicd-queue`), base pós-Task 2 (`7c69bb7` na branch no início desta task).
+
+### Comandos / contagens reais
+
+- `PATH=$HOME/.cargo/bin:$PATH cargo test --test pipeline_cancel --test pipeline_cancel_api` (verde) =>
+  - `pipeline_cancel`: **ok. 1 passed; 0 failed; 0 ignored** (0.40s)
+  - `pipeline_cancel_api`: **ok. 3 passed; 0 failed; 0 ignored** (2.09s)
+  - Total focado: **4 passed; 0 failed**.
+- `PATH=$HOME/.cargo/bin:$PATH cargo test --test pipeline_queue_db` (após ajuste de compatibilidade) => **ok. 10 passed; 0 failed; 0 ignored** (0.31s).
+- `PATH=$HOME/.cargo/bin:$PATH cargo test --no-fail-fast` (suíte completa, log `/tmp/opencode/nervature-full-suite.log`) => **1667 passed; 7 failed; 0 ignored**.
+  - Falhas (6 alvos, todas pré-existentes/flakes não causadas por esta task; confirmadas individualmente):
+    - `mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir` (pré-existente, spec 44/45; ancora `hub-executor:trace-95538a3` ausente no conteúdo).
+    - `nrv_config_reload` / `nrv_mdns_address` / `nrv_nginx` / `nrv_update` (pré-existentes da base, spec 44/45; falhas de token/exit sem chamada ao hub).
+    - `nrv` (bin): `tests::resolve_token_after_hub_ready_reresolves_when_initial_token_absent` (flaky timing; falhou só na suíte completa sob carga).
+    - `pipeline_queue_worker::expired_lease_fails_holder_interrupts_steps_and_next_run_acquires` (flaky timing na suíte completa; passou isolado: `1 passed; 0 failed`, 0.07s).
+  - Diferença vs spec 45 (1663 passed; 6 failed): +4 testes novos desta task = 1667 passed; `nrv_pipeline_run::ctrl_c_detaches_with_run_id_instruction` não falhou nesta rodada; `agent_chat_binary_flags` falhou em uma rodada anterior e passou isolado (5/5), não listado acima.
+- `git diff --check` => **EXIT=0**.
+
+### Aceite (mapa)
+
+- CHK-1 (TDD): testes escritos antes da rodada final (`tests/pipeline_cancel.rs`, `tests/pipeline_cancel_api.rs`); primeira execução revelou falha de compilação por `pool_test` sem `.await` nos novos testes (corrigido), depois passaram. Durante implementação houve falhas de compilação no código (tipo/assinatura) corrigidas antes do verde focado.
+- CHK-2 (fila): `cancel_waiting_lock_run_via_api_never_executes_script_and_is_idempotent` — ANTES: holder `running`, waiter `waiting_lock`, marker inexistente, lock do holder presente; DURANTE: `POST /pipeline-runs/{id}/cancel` => 202 `{run_id,status:"cancelled",cancel_requested:true}`; DEPOIS: run `cancelled`, `error=null`, `finished_at`/`cancelled_at` preenchidos, marker do script inexistente após espera extra (nunca executou), segundo cancel => 200 idempotente. `request_cancel` em fila remove locks defensivamente; não deixa lock.
+- CHK-3 (execução + filho): `cancel_running_script_kills_child_and_skips_next_stage_and_releases_locks` — ANTES: run `running`, child/parent vivos (`/proc/<pid>` existe), lock=1, marker `next` inexistente; DURANTE: cancel via API => 202 `cancel_requested=true`; DEPOIS: run `cancelled` rápido, pai e filho mortos em <5s (`/proc` ausente), step atual `cancelled`, apenas 1 step criado (`long`, cancelled), `next` nunca executado (marker negativo), lock=0 liberado.
+- CHK-4 (docker): caminho real local testado (CHK-3). Para docker: `docker_run` (executor Docker) agora seleciona cancelamento e, ao cancelar, mata o container (`SIGKILL`) e remove com `force=true` antes de retornar `cancelled` (`src/destinations/command.rs`); o mesmo padrão de timeout já existente foi preservado. Docker real não foi exercitado em teste de pipeline (não foi montado harness docker de pipeline neste worktree); limitação explícita: remoção/kill no caminho docker comprovada por inspeção de código + compilação/suíte, execução real comprovada no caminho local.
+- CHK-5 (aprovação manual): `cancel_waiting_approval_run_via_api_finishes_cancelled` — run em `waiting` (gate manual) cancelado => 202, run termina `cancelled`, `finished_at`/`cancelled_at` setados, stage seguinte não criado/executado (1 step total, nenhum `after`).
+- CHK-6 (bordas): `cancel_edge_cases_404_409_and_token_enforced` — 404 `pipeline_run_not_found`; 409 `run_not_cancellable` para terminal `succeeded` com `cancel_requested=false`; token ausente => 401; token inválido => 401 (sem executar cancelamento). Idempotência de `cancelled` coberta no CHK-2 (segundo cancel => 200).
+- CHK-7: focados verdes; suíte completa sem falha nova causada por esta task (ver contagem/limitações); `git diff --check` EXIT=0.
+
+### Arquivos
+
+- Código: `src/pipelines.rs`, `src/api_pipelines.rs`, `src/db/pipeline_queue.rs`, `src/db/pipelines.rs`, `src/command` (n/a, não existe) / `src/destinations/command.rs`, `src/docker_adapter.rs` (não exigiu mudança; remoção docker tratada em `src/destinations/command.rs`), `src/api.rs`/`src/main.rs`/`src/lib.rs` (sem mudança necessária).
+- Testes novos: `tests/pipeline_cancel.rs`, `tests/pipeline_cancel_api.rs`.
+- Registro: `spec/46-cicd-queue-cancel.md`.
+
+### Commit
+
+- `c8df0e2` `feat(queue): cancel pipeline runs cooperatively` (código + testes).
+
+### Limitações / notas
+
+- Sem push/merge/deploy; sem `git add -A`; `TODO.md` não tocado.
+- Docker real de pipeline não exercitado; caminho local com processo filho exercitado de ponta a ponta (real). O kill/remove do container docker está implementado no executor docker (`src/destinations/command.rs`).
+- Mantive contrato DB existente de `request_cancel` para `cancelled` terminal (retorna `Conflict("cancelled")`) para não quebrar `tests/pipeline_queue_db.rs`; a idempotência HTTP 200 para run já `cancelled` é tratada no handler da API.
+- `close_expired_holder`/recovery preservados; recovery agora marca run/steps `cancelled` quando `cancel_requested=1` (robustez de boot).
