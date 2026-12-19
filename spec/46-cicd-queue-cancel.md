@@ -52,9 +52,9 @@ Adicionar `## Resultado` com comandos, contagens reais, hash do commit, arquivos
 ### Comandos / contagens reais
 
 - `PATH=$HOME/.cargo/bin:$PATH cargo test --test pipeline_cancel --test pipeline_cancel_api` (verde) =>
-  - `pipeline_cancel`: **ok. 1 passed; 0 failed; 0 ignored** (0.40s)
-  - `pipeline_cancel_api`: **ok. 3 passed; 0 failed; 0 ignored** (2.09s)
-  - Total focado: **4 passed; 0 failed**.
+  - `pipeline_cancel`: **ok. 2 passed; 0 failed; 0 ignored** (0.40s) — inclui o stub docker de cancelamento.
+  - `pipeline_cancel_api`: **ok. 3 passed; 0 failed; 0 ignored** (2.12s)
+  - Total focado: **5 passed; 0 failed**.
 - `PATH=$HOME/.cargo/bin:$PATH cargo test --test pipeline_queue_db` (após ajuste de compatibilidade) => **ok. 10 passed; 0 failed; 0 ignored** (0.31s).
 - `PATH=$HOME/.cargo/bin:$PATH cargo test --no-fail-fast` (suíte completa, log `/tmp/opencode/nervature-full-suite.log`) => **1667 passed; 7 failed; 0 ignored**.
   - Falhas (6 alvos, todas pré-existentes/flakes não causadas por esta task; confirmadas individualmente):
@@ -67,27 +67,28 @@ Adicionar `## Resultado` com comandos, contagens reais, hash do commit, arquivos
 
 ### Aceite (mapa)
 
-- CHK-1 (TDD): testes escritos antes da rodada final (`tests/pipeline_cancel.rs`, `tests/pipeline_cancel_api.rs`); primeira execução revelou falha de compilação por `pool_test` sem `.await` nos novos testes (corrigido), depois passaram. Durante implementação houve falhas de compilação no código (tipo/assinatura) corrigidas antes do verde focado.
+- CHK-1 (TDD / gap de processo): os testes desta task foram escritos antes da rodada final (`tests/pipeline_cancel.rs`, `tests/pipeline_cancel_api.rs`), mas **não há evidência de RED comportamental separada** além de erro de compilação nos novos testes (`pool_test` sem `.await`, corrigido) e falhas de compilação no código durante a implementação (tipo/assinatura) antes do verde focado. **Gap de processo registrado**: faltou capturar/registrar uma falha comportamental (assertion) vermelha pré-fix como prova de RED.
 - CHK-2 (fila): `cancel_waiting_lock_run_via_api_never_executes_script_and_is_idempotent` — ANTES: holder `running`, waiter `waiting_lock`, marker inexistente, lock do holder presente; DURANTE: `POST /pipeline-runs/{id}/cancel` => 202 `{run_id,status:"cancelled",cancel_requested:true}`; DEPOIS: run `cancelled`, `error=null`, `finished_at`/`cancelled_at` preenchidos, marker do script inexistente após espera extra (nunca executou), segundo cancel => 200 idempotente. `request_cancel` em fila remove locks defensivamente; não deixa lock.
 - CHK-3 (execução + filho): `cancel_running_script_kills_child_and_skips_next_stage_and_releases_locks` — ANTES: run `running`, child/parent vivos (`/proc/<pid>` existe), lock=1, marker `next` inexistente; DURANTE: cancel via API => 202 `cancel_requested=true`; DEPOIS: run `cancelled` rápido, pai e filho mortos em <5s (`/proc` ausente), step atual `cancelled`, apenas 1 step criado (`long`, cancelled), `next` nunca executado (marker negativo), lock=0 liberado.
-- CHK-4 (docker): caminho real local testado (CHK-3). Para docker: `docker_run` (executor Docker) agora seleciona cancelamento e, ao cancelar, mata o container (`SIGKILL`) e remove com `force=true` antes de retornar `cancelled` (`src/destinations/command.rs`); o mesmo padrão de timeout já existente foi preservado. Docker real não foi exercitado em teste de pipeline (não foi montado harness docker de pipeline neste worktree); limitação explícita: remoção/kill no caminho docker comprovada por inspeção de código + compilação/suíte, execução real comprovada no caminho local.
+- CHK-4 (docker): caminho real local testado (CHK-3). Para docker, prova stub HTTP do Docker API (bollard `Docker::connect_with_http`, endpoint local tcp) no teste `cancel_docker_run_kills_and_removes_container_id_from_mock_api` (`tests/pipeline_cancel.rs`): o mock registra requests e a espera (`/wait`) fica bloqueada; dispara-se cancel via `watch` durante a espera e executa-se `nervature::destinations::command::execute_with_access_redacted_cancellable` com `Executor::Docker` contra o mock. Resultado real: **1 passed; 0 failed** (teste isolado) / incluso no total focado. Asserções positivas: houve `POST .../containers/mock-cid-123/kill?signal=SIGKILL` e `DELETE .../containers/mock-cid-123?force=1` para o container id criado (`mock-cid-123` retornado por `create`), e a ordem observada foi `create -> start/wait -> kill -> remove` (índices verificados). Asserção do resultado: `error=="cancelled"`, `detail=="cancelled"`, `timed_out==false`. Docker real de pipeline não foi exercitado (sem harness docker de pipeline neste worktree); limitação explícita: a prova de kill/rm por id correto é por stub HTTP; a execução real ponta a ponta continua comprovada no caminho local (CHK-3).
 - CHK-5 (aprovação manual): `cancel_waiting_approval_run_via_api_finishes_cancelled` — run em `waiting` (gate manual) cancelado => 202, run termina `cancelled`, `finished_at`/`cancelled_at` setados, stage seguinte não criado/executado (1 step total, nenhum `after`).
 - CHK-6 (bordas): `cancel_edge_cases_404_409_and_token_enforced` — 404 `pipeline_run_not_found`; 409 `run_not_cancellable` para terminal `succeeded` com `cancel_requested=false`; token ausente => 401; token inválido => 401 (sem executar cancelamento). Idempotência de `cancelled` coberta no CHK-2 (segundo cancel => 200).
-- CHK-7: focados verdes; suíte completa sem falha nova causada por esta task (ver contagem/limitações); `git diff --check` EXIT=0.
+- CHK-7: focados verdes (`pipeline_cancel` 2 passed + `pipeline_cancel_api` 3 passed = 5 passed; 0 failed); suíte completa sem falha nova causada por esta task (ver contagem/limitações); `git diff --check` EXIT=0.
 
 ### Arquivos
 
-- Código: `src/pipelines.rs`, `src/api_pipelines.rs`, `src/db/pipeline_queue.rs`, `src/db/pipelines.rs`, `src/command` (n/a, não existe) / `src/destinations/command.rs`, `src/docker_adapter.rs` (não exigiu mudança; remoção docker tratada em `src/destinations/command.rs`), `src/api.rs`/`src/main.rs`/`src/lib.rs` (sem mudança necessária).
-- Testes novos: `tests/pipeline_cancel.rs`, `tests/pipeline_cancel_api.rs`.
+- Código: `src/pipelines.rs`, `src/api_pipelines.rs`, `src/db/pipeline_queue.rs`, `src/db/pipelines.rs`, `src/destinations/command.rs`, `src/docker_adapter.rs` (não exigiu mudança; remoção docker tratada em `src/destinations/command.rs`), `src/api.rs`/`src/main.rs`/`src/lib.rs` (sem mudança necessária).
+- Testes novos/atualizados: `tests/pipeline_cancel.rs`, `tests/pipeline_cancel_api.rs`.
 - Registro: `spec/46-cicd-queue-cancel.md`.
 
 ### Commit
 
-- `c8df0e2` `feat(queue): cancel pipeline runs cooperatively` (código + testes).
+- `c8df0e2` `feat(queue): cancel pipeline runs cooperatively` (código + testes base da task 3).
+- (este commit) `test(queue): prove docker cancel kill/rm via mock api` (prova stub CHK-4 + registro honesto de CHK-1).
 
 ### Limitações / notas
 
 - Sem push/merge/deploy; sem `git add -A`; `TODO.md` não tocado.
-- Docker real de pipeline não exercitado; caminho local com processo filho exercitado de ponta a ponta (real). O kill/remove do container docker está implementado no executor docker (`src/destinations/command.rs`).
+- Docker real de pipeline não exercitado; caminho local com processo filho exercitado de ponta a ponta (real). O kill/remove do container docker no cancelamento está implementado em `src/destinations/command.rs` e agora comprovado por stub HTTP que registra kill/rm para o container id correto (`mock-cid-123`).
 - Mantive contrato DB existente de `request_cancel` para `cancelled` terminal (retorna `Conflict("cancelled")`) para não quebrar `tests/pipeline_queue_db.rs`; a idempotência HTTP 200 para run já `cancelled` é tratada no handler da API.
 - `close_expired_holder`/recovery preservados; recovery agora marca run/steps `cancelled` quando `cancel_requested=1` (robustez de boot).

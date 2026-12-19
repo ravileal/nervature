@@ -271,3 +271,185 @@ async fn cancel_running_script_kills_child_and_skips_next_stage_and_releases_loc
 
     worker.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancel_docker_run_kills_and_removes_container_id_from_mock_api() {
+    use axum::extract::State as AxState;
+    use axum::response::IntoResponse;
+    use axum::routing::any;
+    use nervature::destinations::{command, Executor, ExecutorConfig};
+    use bollard::Docker;
+    use std::sync::Mutex as StdMutex;
+
+    // Mock Docker API: record (method, uri) and return canned responses.
+    let recorded: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+    let app = Router::new().fallback(any(
+        |AxState(rec): AxState<Arc<StdMutex<Vec<(String, String)>>>>,
+         req: Request<Body>| async move {
+            let method = req.method().to_string();
+            let uri = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| req.uri().path().to_string());
+            rec.lock().unwrap().push((method.clone(), uri.clone()));
+
+            // create container
+            if method == "POST" && uri.contains("/containers/create") {
+                return (
+                    StatusCode::CREATED,
+                    [("content-type", "application/json")],
+                    r#"{"Id":"mock-cid-123","Warnings":[]}"#.to_string(),
+                )
+                    .into_response();
+            }
+            // start container
+            if method == "POST" && uri.ends_with("/start") {
+                return (StatusCode::NO_CONTENT, String::new()).into_response();
+            }
+            // wait container: block until client drops/cancel happens
+            if method == "POST" && uri.contains("/wait") {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                return (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"StatusCode":0}"#.to_string(),
+                )
+                    .into_response();
+            }
+            // logs (follow or read)
+            if method == "GET" && uri.contains("/logs") {
+                return (StatusCode::OK, String::new()).into_response();
+            }
+            // kill container
+            if method == "POST" && uri.contains("/kill") {
+                return (StatusCode::NO_CONTENT, String::new()).into_response();
+            }
+            // remove container
+            if method == "DELETE" && uri.contains("/containers/mock-cid-123") {
+                return (StatusCode::NO_CONTENT, String::new()).into_response();
+            }
+            // ping / version / other
+            if uri.contains("/_ping") {
+                return (StatusCode::OK, "OK".to_string()).into_response();
+            }
+            if uri.contains("/version") {
+                return (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    r#"{"ApiVersion":"1.47","Version":"mock"}"#.to_string(),
+                )
+                    .into_response();
+            }
+            (StatusCode::OK, String::new()).into_response()
+        },
+    ))
+    .with_state(recorded.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let docker = Docker::connect_with_http(
+        &format!("http://{addr}"),
+        4,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .expect("docker http client");
+
+    let config = ExecutorConfig {
+        socket: String::new(),
+        image: "mock-image:latest".to_string(),
+        network: String::new(),
+        timeout_ms: 30_000,
+        env: Vec::new(),
+        peer_routes: String::new(),
+        scripts: String::new(),
+        bootstrap_dir: String::new(),
+        stack_dir: String::new(),
+        writable_root: String::new(),
+        run_timeout_max_ms: 30_000,
+        limits: Arc::new(std::sync::RwLock::new(
+            nervature::destinations::ExecutorLimits::default(),
+        )),
+    };
+
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let cancel_rx = rx.clone();
+
+    let docker_for_exec = docker.clone();
+    let handle = tokio::spawn(async move {
+        command::execute_with_access_redacted_cancellable(
+            &Executor::Docker(docker_for_exec),
+            &config,
+            "echo hi",
+            &[],
+            Duration::from_secs(30),
+            command::Capture::default(),
+            false,
+            None,
+            &[],
+            None,
+            Some(cancel_rx),
+        )
+        .await
+    });
+
+    // Wait until the mock saw the wait call (container started and is being waited on).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen_wait = recorded.lock().unwrap().iter().any(|(m, u)| m == "POST" && u.contains("/wait"));
+        if seen_wait {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mock never saw container wait call");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // DURING: trigger cancel while docker wait is in-flight.
+    tx.send(true).expect("send cancel");
+
+    let run = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("executor should return after cancel")
+        .expect("join");
+
+    // AFTER: run reports cancelled, and mock recorded kill+remove for the created container id.
+    assert!(run.timed_out == false, "cancel is not timeout: {run:?}");
+    assert_eq!(run.error.as_deref(), Some("cancelled"), "run: {run:?}");
+    assert_eq!(run.detail, "cancelled", "run: {run:?}");
+
+    let rec = recorded.lock().unwrap().clone();
+    let kill_calls: Vec<_> = rec
+        .iter()
+        .filter(|(m, u)| m == "POST" && u.contains("/containers/mock-cid-123/kill"))
+        .collect();
+    let remove_calls: Vec<_> = rec
+        .iter()
+        .filter(|(m, u)| m == "DELETE" && u.contains("/containers/mock-cid-123"))
+        .collect();
+
+    assert!(
+        !kill_calls.is_empty(),
+        "expected kill call for mock-cid-123, recorded: {rec:?}"
+    );
+    assert!(
+        kill_calls.iter().any(|(_, u)| u.contains("signal=SIGKILL")),
+        "kill must use SIGKILL, recorded kill calls: {kill_calls:?}"
+    );
+    assert!(
+        !remove_calls.is_empty(),
+        "expected remove call for mock-cid-123, recorded: {rec:?}"
+    );
+    assert!(
+        remove_calls.iter().any(|(_, u)| u.contains("force=1") || u.contains("force=true")),
+        "remove must be forced, recorded remove calls: {remove_calls:?}"
+    );
+
+    // Sanity: create/start happened before kill/remove for same id.
+    let create_idx = rec.iter().position(|(m, u)| m == "POST" && u.contains("/containers/create"));
+    let kill_idx = rec.iter().position(|(m, u)| m == "POST" && u.contains("/containers/mock-cid-123/kill"));
+    let remove_idx = rec.iter().position(|(m, u)| m == "DELETE" && u.contains("/containers/mock-cid-123"));
+    assert!(create_idx < kill_idx, "create must happen before kill: {rec:?}");
+    assert!(kill_idx < remove_idx, "kill must happen before remove: {rec:?}");
+
+    server.abort();
+}
