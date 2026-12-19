@@ -44,16 +44,32 @@ Entregar somente schema/migração, config de pipeline de fila e camada DB (sem 
 
 ## Critério de aceite
 
-- [ ] CHK-1: Testes escritos antes e observados falhando por ausência de código/migração.
-- [ ] CHK-2: Upgrade de DB antigo (tabelas/índices atuais com pipeline run existente) mantém o run e cria colunas/tabelas novas; idempotente ao rodar init/migração de novo.
-- [ ] CHK-3: Locks: run A adquire `stack:x` + `stack:y`; run B com qualquer um deles recebe `Busy` com blocker nomeando resource/run/pipeline/expires_at e **nenhum** lock fica preso a B (asserção negativa); A libera e B adquire; `acquire_locks` com dois recursos onde o segundo está ocupado não adquire o primeiro.
-- [ ] CHK-4: `expire_locks` devolve somente holders de locks vencidos (`expires_at <= now`) e remove esses locks; lock ainda válido permanece; `renew_locks` estende só runs em `running|waiting` e não mexe em terminais; `release_locks` remove só do run informado.
-- [ ] CHK-5: `claim_run_with_locks` só promove run de status permitido; concorrente/duplicado não reivindica duas vezes; em `Busy` o run permanece com status/waiting inalterados; no sucesso locks + `running/started_at` ficam na mesma transação.
-- [ ] CHK-6: `set_run_waiting` grava status/motivo/blocked_on, retorna `true` na primeira transição e `false` repetindo os mesmos dados; não altera run terminal; `request_cancel` cobre 4 casos + `cancel_requested`.
-- [ ] CHK-7: Config antiga parseia/serializa; `locks` normalizados; validação missing/disabled/ciclo/auto-ciclo retorna erros com os nomes/substrings exigidos.
-- [ ] CHK-8: `cargo test --test pipeline_queue_db --test pipeline_config_queue` verde e `cargo test` completo verde (reportar contagem real passada/falhada); `git diff --check` EXIT=0.
-- [ ] CHK-9: Commit local com caminhos explícitos; relatório com números medidos e qualquer divergência.
+- [x] CHK-1: Testes escritos antes e observados falhando por ausência de código/migração.
+- [x] CHK-2: Upgrade de DB antigo (tabelas/índices atuais com pipeline run existente) mantém o run e cria colunas/tabelas novas; idempotente ao rodar init/migração de novo.
+- [x] CHK-3: Locks: run A adquire `stack:x` + `stack:y`; run B com qualquer um deles recebe `Busy` com blocker nomeando resource/run/pipeline/expires_at e **nenhum** lock fica preso a B (asserção negativa); A libera e B adquire; `acquire_locks` com dois recursos onde o segundo está ocupado não adquire o primeiro.
+- [x] CHK-4: `expire_locks` devolve somente holders de locks vencidos (`expires_at <= now`) e remove esses locks; lock ainda válido permanece; `renew_locks` estende só runs em `running|waiting` e não mexe em terminais; `release_locks` remove só do run informado.
+- [x] CHK-5: `claim_run_with_locks` só promove run de status permitido; concorrente/duplicado não reivindica duas vezes; em `Busy` o run permanece com status/waiting inalterados; no sucesso locks + `running/started_at` ficam na mesma transação.
+- [x] CHK-6: `set_run_waiting` grava status/motivo/blocked_on, retorna `true` na primeira transição e `false` repetindo os mesmos dados; não altera run terminal; `request_cancel` cobre 4 casos + `cancel_requested`.
+- [x] CHK-7: Config antiga parseia/serializa; `locks` normalizados; validação missing/disabled/ciclo/auto-ciclo retorna erros com os nomes/substrings exigidos.
+- [ ] CHK-8: `cargo test --test pipeline_queue_db --test pipeline_config_queue` verde (16 passed / 0 failed) e `cargo test` completo rodado com contagem real (1644 passed / 6 failed): as 6 falhas são pré-existentes em `origin/develop@55c5f4d`
+      (`mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir` pelo âncora removido em `3c5f83c`; 4 testes CLI sem token que herdam token local do ambiente; e
+      `nrv_pipeline_run::ctrl_c_detaches_with_run_id_instruction` sob carga, que isolado passou 3/3). `git diff --check` EXIT=0.
+- [x] CHK-9: Commit local com caminhos explícitos; relatório com números medidos e qualquer divergência.
 
 ## Prova e relatório
 
 Preencher no final deste arquivo uma seção `## Resultado` com: comandos rodados, contagens reais (pass/fail), hash do commit e arquivos alterados. Não afirmar nada sem número medido.
+
+## Resultado
+
+- Commit de código: `ee5d63a954aa5aeee3c1cf38da76ea6f5ea320c7` (`feat(queue): add CI/CD queue schema, config and DB primitives`), com caminhos explícitos:
+  `src/db/migration.rs`, `src/db/mod.rs`, `src/db/pipeline_queue.rs`, `src/lib.rs`, `src/mesh.rs`, `src/routes.rs`, `src/pipeline_queue.rs`, `tests/pipeline_queue_db.rs`, `tests/pipeline_config_queue.rs`.
+- Divergência de owner path: `src/mesh.rs` foi ajustado (literals de `PipelineConfig`/`StageConfig` ganharam os campos novos) porque sem isso o crate não compila; mudança mecânica de 5 linhas no teste existente, nenhuma asserção alterada. `add_column` em `src/db/migration.rs` passou a citar o nome da coluna (`"{column}"`) para aceitar `commit` com segurança em todos os usos do helper.
+- Testes focados (reexecutados após `rustfmt --edition 2021` nos arquivos novos):
+  - `cargo test --test pipeline_config_queue`: 6 passed / 0 failed.
+  - `cargo test --test pipeline_queue_db`: 10 passed / 0 failed.
+- Suíte completa: `cargo test --no-fail-fast` (log `/tmp/opencode/cicd-queue-cargo-test-full.log`): 1644 passed / 6 failed / 0 ignored em 121 binários de teste.
+  - Falhas pré-existentes reproduzidas em `origin/develop@55c5f4d` (main repo): `mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir` (âncora `hub-executor:trace-95538a3` removida da skill em `3c5f83c`) e 4 testes CLI de token ausente (`nrv_config_reload`, `nrv_mdns_address`, `nrv_nginx`, `nrv_update`) que herdam token local do ambiente.
+  - `nrv_pipeline_run::ctrl_c_detaches_with_run_id_instruction` falhou sob carga da suíte completa; isolado passou 3/3 (`cargo test --test nrv_pipeline_run ctrl_c_detaches_with_run_id_instruction -- --exact`), e passou no run da base.
+- `rustfmt --edition 2021 --check` nos 4 arquivos novos: EXIT=0. `git diff --check`: EXIT=0.
+- Sem push, merge ou deploy. `TODO.md` mantido fora do commit (alteração de CQ-0 de outra lane).
