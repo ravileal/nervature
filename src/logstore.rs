@@ -321,9 +321,23 @@ pub fn redact_attrs(attrs: &Value) -> Value {
 
 /// Credenciais de serviço (`x-log-token`): serviço -> token, carregadas de
 /// `NERVATURE_LOG_TOKENS`. Nunca loga nem serializa os tokens.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LogsAuth {
     entries: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for LogsAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked: Vec<(&str, &str)> = self
+            .entries
+            .iter()
+            .map(|(service, _)| (service.as_str(), REDACTED))
+            .collect();
+        formatter
+            .debug_struct("LogsAuth")
+            .field("entries", &masked)
+            .finish()
+    }
 }
 
 impl LogsAuth {
@@ -860,6 +874,24 @@ mod tests {
             Value::String(REDACTED.to_string())
         );
         assert_eq!(redacted["safe"], Value::String("value".to_string()));
+    }
+
+    #[test]
+    fn logs_auth_debug_masks_tokens_and_keeps_authenticating() {
+        let auth =
+            LogsAuth::from_json(r#"{"anideck":"tok-a","player":"tok-p"}"#).expect("json válido");
+        let debug = format!("{:?}", auth);
+        assert!(!debug.contains("tok-a"), "token vazou no Debug: {debug}");
+        assert!(!debug.contains("tok-p"), "token vazou no Debug: {debug}");
+        assert!(
+            debug.contains(REDACTED),
+            "Debug deve mostrar redaction: {debug}"
+        );
+        assert!(debug.contains("anideck"));
+        assert!(debug.contains("player"));
+        assert_eq!(auth.authenticate("tok-a"), Some("anideck".to_string()));
+        assert_eq!(auth.authenticate("tok-p"), Some("player".to_string()));
+        assert_eq!(auth.authenticate("wrong"), None);
     }
 
     #[test]
