@@ -1136,22 +1136,21 @@ async fn execute_run(
                 declared_source.as_ref(),
                 persisted_source.as_ref().map(|s| s.git_ref.as_str()),
             );
-            if let (Some(url), Some(git_ref)) = (url, git_ref) {
-                let resolve = tokio::task::spawn_blocking(move || {
-                    crate::pipeline_queue::resolve_ref_commit(&url, &git_ref)
-                })
-                .await;
-                match resolve {
-                    Ok(Ok(sha)) => {
-                        let _ = db::pipelines::set_run_commit_once(pool, run.id, &sha).await;
-                        pinned_commit = Some(sha);
-                    }
-                    Ok(Err(err)) => {
-                        failure = Some(err);
-                    }
-                    Err(err) => {
-                        failure = Some(format!("commit resolution task failed: {err}"));
-                    }
+            let resolve = tokio::task::spawn_blocking(move || {
+                crate::pipeline_queue::resolve_commit_for_source(url, git_ref)
+            })
+            .await;
+            match resolve {
+                Ok(Ok(Some(sha))) => {
+                    let _ = db::pipelines::set_run_commit_once(pool, run.id, &sha).await;
+                    pinned_commit = Some(sha);
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    failure = Some(err);
+                }
+                Err(err) => {
+                    failure = Some(format!("commit resolution task failed: {err}"));
                 }
             }
         }

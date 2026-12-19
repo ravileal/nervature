@@ -320,6 +320,19 @@ pub fn resolve_ref_commit(url: &str, git_ref: &str) -> Result<String, String> {
         .map_err(|err| format!("{ERR_COMMIT_RESOLUTION_FAILED}: {url}@{git_ref}: {err}"))
 }
 
+/// Resolves a commit when a (url, ref) source is intended. If both are present, resolves the
+/// ref to a pinned SHA; if either is missing, returns `Ok(None)` (caller may resolve later).
+/// Resolution failure is a named `ERR_COMMIT_RESOLUTION_FAILED` error.
+pub fn resolve_commit_for_source(
+    url: Option<String>,
+    git_ref: Option<String>,
+) -> Result<Option<String>, String> {
+    match (url, git_ref) {
+        (Some(url), Some(git_ref)) => resolve_ref_commit(&url, &git_ref).map(Some),
+        _ => Ok(None),
+    }
+}
+
 /// Resolves the commit for a run request. Priority: explicit input.commit, else resolve
 /// (url,ref) derived from input + executor source. If no URL/ref is resolvable, returns
 /// Ok(None) (worker will resolve at claim). If URL+ref intended but resolution fails,
@@ -332,10 +345,7 @@ pub fn resolve_commit_for_request(
         return Ok(Some(commit));
     }
     let (url, git_ref) = commit_source_from_input(input, executor_source);
-    match (url, git_ref) {
-        (Some(url), Some(git_ref)) => resolve_ref_commit(&url, &git_ref).map(Some),
-        _ => Ok(None),
-    }
+    resolve_commit_for_source(url, git_ref)
 }
 
 #[cfg(test)]

@@ -467,42 +467,41 @@ async fn run(
         );
     };
 
-    // Resolve pinned commit once at request time (spec 47). Invalid explicit commit => 400.
-    // URL+ref intended but resolution fails => 502 named. No resolvable URL/ref => NULL (worker
-    // resolves once at claim).
-    let executor_source = match db::pipelines::executor_source_for_pipeline(&state.pool, match db::pipelines::get_pipeline(&state.pool, &slug).await {
-        Ok(Some(p)) => p.id,
-        Ok(None) => return not_found("pipeline_not_found"),
-        Err(err) => return internal(&err),
-    }).await {
+    // Resolve pinned commit once at request time (spec 47). Single owner: pipeline_queue.
+    // Invalid explicit commit => 400 named. URL+ref intended but resolution fails => 502 named.
+    // No resolvable URL/ref => NULL (worker resolves once at claim).
+    let executor_source = match db::pipelines::executor_source_for_pipeline(
+        &state.pool,
+        match db::pipelines::get_pipeline(&state.pool, &slug).await {
+            Ok(Some(p)) => p.id,
+            Ok(None) => return not_found("pipeline_not_found"),
+            Err(err) => return internal(&err),
+        },
+    )
+    .await
+    {
         Ok(src) => src,
         Err(err) => return internal(&err),
     };
-    let pinned_commit = match crate::pipeline_queue::explicit_input_commit(&input) {
-        Ok(Some(commit)) => Some(commit),
-        Ok(None) => {
-            let (url, git_ref) = crate::pipeline_queue::commit_source_from_input(&input, executor_source.as_ref());
-            match (url, git_ref) {
-                (Some(url), Some(git_ref)) => {
-                    match tokio::task::spawn_blocking(move || {
-                        crate::pipeline_queue::resolve_ref_commit(&url, &git_ref)
-                    })
-                    .await
-                    {
-                        Ok(Ok(sha)) => Some(sha),
-                        Ok(Err(err)) => {
-                            return api::json_status(
-                                StatusCode::BAD_GATEWAY,
-                                &json!({"error": err}),
-                            );
-                        }
-                        Err(err) => return internal(&err),
-                    }
-                }
-                _ => None,
-            }
+    let input_for_resolve = input.clone();
+    let source_for_resolve = executor_source.clone();
+    let pinned_commit = match tokio::task::spawn_blocking(move || {
+        crate::pipeline_queue::resolve_commit_for_request(
+            &input_for_resolve,
+            source_for_resolve.as_ref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(commit)) => commit,
+        Ok(Err(err)) if err.starts_with(crate::pipeline_queue::ERR_INVALID_COMMIT) => {
+            return bad_request(&err);
         }
-        Err(err) => return bad_request(&err),
+        Ok(Err(err)) if err.starts_with(crate::pipeline_queue::ERR_COMMIT_RESOLUTION_FAILED) => {
+            return api::json_status(StatusCode::BAD_GATEWAY, &json!({"error": err}));
+        }
+        Ok(Err(err)) => return internal(&err),
+        Err(err) => return internal(&err),
     };
 
     if let Some(expanded) = expand_matrix(&input) {

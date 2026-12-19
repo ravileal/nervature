@@ -494,3 +494,52 @@ async fn explicit_artifact_divergent_commit_fails_and_same_commit_preserved() {
     worker.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn intended_url_ref_resolution_failure_returns_502_named() {
+    let pool = pool_test("resolve-fail").await;
+    let cfg: EventsConfig = serde_json::from_value(json!({
+        "pipelines": [{
+            "slug": "pin-resolve-fail",
+            "name": "Pin resolve fail",
+            "stages": [{"name": "one", "command": "echo ok"}]
+        }]
+    }))
+    .unwrap();
+    provision::aplicar(&pool, &cfg, false, false).await.unwrap();
+    let worker = Arc::new(PipelineWorker::spawn_with_options(
+        pool.clone(),
+        ctx_local(),
+        FilaAviso::nova(),
+        1,
+        QueueOptions::from_env(),
+    ));
+    let app = app(pool.clone(), Some(worker.clone()));
+
+    // URL+ref are intended but the ref cannot be resolved => explicit named 502.
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        "/pipelines/pin-resolve-fail/run",
+        Some(json!({
+            "ref": "develop",
+            "repo_url": "/no/such/repo/for-commit-pin-test"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body={body}");
+    let err = body["error"].as_str().unwrap_or("");
+    assert!(
+        err.contains("commit_resolution_failed"),
+        "expected commit_resolution_failed, got {body}"
+    );
+
+    // Resolution failed at request time: no run must be enqueued.
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_runs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "resolution failure must not enqueue a run");
+
+    worker.shutdown().await;
+}
