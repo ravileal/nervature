@@ -1684,6 +1684,16 @@ SEN-3. [done] Rodar o script de verdade (positivos + negativos), registrar placa
 
 - [done] E2E-HUBPIN — ajuste do E2E sandbox ao pin imutavel do hub (digest) e override mutavel explicito: default compose `@sha256:` + `pull_policy: missing`; override `:local` + `HUB_PULL_POLICY=always` cobre cache velho; duas execucoes reais completas `CHECKS=52 FAILS=0` (positivos+negativos), tag local restaurada e protegidos intactos.
 
+# Frente package-signing (branch `feat/package-signing-keys`, worktree `~/projects/.worktrees/nervature-gpg`)
+
+Spec: `~/projects/.worktrees/media-stack-gpg/spec/45-package-signing.md` (Task 6 do plano `docs/superpowers/plans/2026-12-18-gpg-package-signing.md`). Sem push/merge/deploy; só arquivos do nervature da task.
+
+GPG-PKG-1. [done] `packaging/nfpm.yaml` ganhou blocos de assinatura `deb` (`key_file: ${NFPM_SIGN_KEY_FILE}`, `type: origin`, `method: debsign`), `rpm` (`key_file: ${NFPM_SIGN_KEY_FILE}`) e `apk` (`key_file: ${NFPM_APK_KEY_FILE}`, `key_name` literal `nervature-apk-e9744779da154175.rsa.pub`); chaves públicas reais copiadas de `~/.config/nervature-release-secrets/` para `packaging/keys/` (`nervature-5779c88e23e83a59.asc`, `nervature-apk-e9744779da154175.rsa.pub`, 0644), sem nenhuma privada/passphrase.
+   - Prova: `grep -q 'signature:' packaging/nfpm.yaml` rc=0; parse YAML confere os três blocos e o `key_name` literal; `gpg --with-colons --import-options show-only --import packaging/keys/nervature-5779c88e23e83a59.asc` mostra 1 chave pública RSA-4096 sign-only com fpr `C15736F4DDC4BA2B38D8E3265779C88E23E83A59`; `openssl pkey -pubin -in packaging/keys/nervature-apk-e9744779da154175.rsa.pub -noout` rc=0, SHA256 do arquivo `7fee7d6b15ff0a5084a6e6bb70e1be0c15d02dea4fbb07203b6619a2521b2a7d`, ID SPKI DER `e9744779da154175`; `packaging/keys/` tem 2 arquivos regulares públicos e nenhum cabeçalho de chave privada.
+
+GPG-PKG-2. [done] `packaging/README.md` e `README.md` atualizados para instalação assinada nos 4 formatos (APT `signed-by`, RPM `gpgcheck=1`/`repo_gpgcheck=1`/`gpgkey`, APK em `/etc/apk/keys/` sem flag insegura e URL `/apk`, pacman `pacman-key --add`/`--lsign-key` + `SigLevel = Required DatabaseOptional`), URLs das chaves em `https://ravileal.github.io/nervature/keys/`, fingerprint GPG `C15736F4DDC4BA2B38D8E3265779C88E23E83A59`, SHA256/16hex da pública APK e runbook de rotação (sobreposição append-only, `key_name` literal, retirada só sem artefatos antigos); seção histórica de validação marcada como anterior à assinatura.
+   - Prova: `grep -RniE 'trusted=yes|gpgcheck=0|--allow-untrusted|SigLevel = Never|currently unsigned' packaging/README.md README.md` sem ocorrências (rc=1); ambos os docs contêm fingerprint, SHA256 e seção/runbook de rotação; `git diff --check` EXIT=0; commit local com caminhos explícitos na branch `feat/package-signing-keys`; reviewer separado PASS em todos os itens da Task 6/GPG-6 (commit local `4c643cd`) e gate do gestor pendente.
+
 # Frente logs centralizados no hub (branch `feat/logs-centralizados`)
 
 Spec: `spec/43-logs-centralizados.md`; contrato de produto `docs/LOGS.md`.
