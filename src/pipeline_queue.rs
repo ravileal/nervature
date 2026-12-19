@@ -1,0 +1,158 @@
+//! Declarative queue config helpers: lock normalization and dependency graph validation.
+//!
+//! This module owns the canonical decisions for queue configuration. The DB layer and the
+//! future scheduler/API consume these helpers instead of reimplementing them.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use crate::routes::PipelineConfig;
+
+/// Canonical lock names: trimmed, empty entries dropped, duplicates removed while preserving the
+/// first occurrence order (deterministic for a given input).
+pub fn normalize_locks(locks: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in locks {
+        let name = raw.trim();
+        if name.is_empty() || normalized.iter().any(|seen| seen == name) {
+            continue;
+        }
+        normalized.push(name.to_string());
+    }
+    normalized
+}
+
+/// Named configuration errors. `Display` is part of the contract:
+/// - missing/disabled prerequisite: `dependency_missing: <slug>`
+/// - dependency cycle: `dependency_cycle: a -> b -> a` (full path)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueConfigError {
+    Missing {
+        pipeline: String,
+        required_by: String,
+    },
+    Cycle(String),
+}
+
+impl fmt::Display for QueueConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueueConfigError::Missing {
+                pipeline,
+                required_by,
+            } => write!(
+                f,
+                "dependency_missing: {pipeline} (required by pipeline '{required_by}')"
+            ),
+            QueueConfigError::Cycle(path) => write!(f, "dependency_cycle: {path}"),
+        }
+    }
+}
+
+impl std::error::Error for QueueConfigError {}
+
+/// Validates the enabled pipeline dependency graph.
+///
+/// `entries` carries `(slug, enabled, config)`. Disabled pipelines are not part of the active
+/// graph: their own dependencies are ignored, and depending on a disabled (or absent) pipeline is
+/// reported as `dependency_missing: <slug>`. Cycles are reported with the complete path, including
+/// self-dependencies (`a -> a`).
+pub fn validate_dependency_graph(
+    entries: &[(String, bool, PipelineConfig)],
+) -> Result<(), QueueConfigError> {
+    let active: HashMap<String, &PipelineConfig> = entries
+        .iter()
+        .filter(|(_, enabled, _)| *enabled)
+        .map(|(slug, _, cfg)| (slug.clone(), cfg))
+        .collect();
+
+    // Missing/disabled prerequisites first, deterministic in declaration order.
+    for (slug, enabled, cfg) in entries {
+        if !*enabled {
+            continue;
+        }
+        for dep in &cfg.depends_on {
+            if !active.contains_key(&dep.pipeline) {
+                return Err(QueueConfigError::Missing {
+                    pipeline: dep.pipeline.clone(),
+                    required_by: slug.clone(),
+                });
+            }
+        }
+    }
+
+    // DFS cycle detection with the current path on the stack; deterministic entry/dependency order.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Visiting,
+        Visited,
+    }
+    fn visit(
+        node: &str,
+        active: &HashMap<String, &PipelineConfig>,
+        state: &mut HashMap<String, State>,
+        path: &mut Vec<String>,
+    ) -> Result<(), QueueConfigError> {
+        if state.get(node) == Some(&State::Visited) {
+            return Ok(());
+        }
+        state.insert(node.to_string(), State::Visiting);
+        path.push(node.to_string());
+        if let Some(cfg) = active.get(node) {
+            for dep in &cfg.depends_on {
+                let next = dep.pipeline.as_str();
+                match state.get(next) {
+                    Some(State::Visiting) => {
+                        let start = path.iter().position(|p| p == next).unwrap_or(0);
+                        let mut chain: Vec<String> = path[start..].to_vec();
+                        chain.push(next.to_string());
+                        return Err(QueueConfigError::Cycle(chain.join(" -> ")));
+                    }
+                    Some(State::Visited) => {}
+                    None => visit(next, active, state, path)?,
+                }
+            }
+        }
+        path.pop();
+        state.insert(node.to_string(), State::Visited);
+        Ok(())
+    }
+
+    let mut state: HashMap<String, State> = HashMap::new();
+    let mut path: Vec<String> = Vec::new();
+    for (slug, enabled, _) in entries {
+        if !*enabled {
+            continue;
+        }
+        if !state.contains_key(slug) {
+            visit(slug, &active, &mut state, &mut path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Convenience wrapper over `validate_dependency_graph`.
+pub fn validate_pipeline_dependencies(
+    entries: &[(String, bool, PipelineConfig)],
+) -> Result<(), QueueConfigError> {
+    validate_dependency_graph(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_locks_keeps_first_occurrence_order() {
+        let input = vec![
+            " b ".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            "".to_string(),
+        ];
+        assert_eq!(
+            normalize_locks(&input),
+            vec!["b".to_string(), "a".to_string()]
+        );
+    }
+}

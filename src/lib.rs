@@ -40,6 +40,7 @@ pub mod nerv_api;
 pub mod nrv_chat;
 pub mod otel;
 pub mod outputs;
+pub mod pipeline_queue;
 pub mod pipelines;
 pub mod platform;
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
