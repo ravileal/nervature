@@ -498,31 +498,90 @@ A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
 Pacotes de distro (`.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`) são publicados
 pela pipeline de release do hub no
 [site de pacotes](https://ravileal.github.io/nervature/), junto dos
-repositórios apt/rpm/apk/pacman correspondentes (pacotes unsigned por
-enquanto; `SHA256SUMS` é obrigatório e a assinatura GPG é decisão separada).
-Release estável promove os índices estáveis só depois do smoke; pré-release
-publica apenas arquivos da versão exata, sem mover canal mutável; a poda
-remove versões antigas depois do verde. O pacote instala `nervature`, `nrv` e
+repositórios assinados apt/rpm/apk/pacman. Release estável promove os índices
+assinados só depois do smoke; pré-release publica apenas arquivos da versão
+exata, sem mover canal mutável; a poda remove versões antigas depois do verde
+e preserva as chaves públicas. O pacote instala `nervature`, `nrv` e
 `nerv_mcp` em `/usr/bin` e um serviço systemd de usuário
 (`nervature.service`, porta 8097, estado em `~/.local/state/nervature`).
 
-```bash
-# Arch/CachyOS (uma vez)
-sudo tee -a /etc/pacman.conf <<'EOF'
+Chaves públicas publicadas em `https://ravileal.github.io/nervature/keys/`:
+
+- GPG (APT/RPM/pacman):
+  `https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc`
+  — fingerprint `C15736F4DDC4BA2B38D8E3265779C88E23E83A59` (key ID
+  `5779c88e23e83a59`).
+- RSA do APK:
+  `https://ravileal.github.io/nervature/keys/nervature-apk-e9744779da154175.rsa.pub`
+  — ID `e9744779da154175` (primeiros 16 hex do SHA256 do SPKI DER
+  `e9744779da15417570e07779c7dc4836a5ad87f1950317f9c22556cbb867fd67`);
+  SHA256 do arquivo público
+  `7fee7d6b15ff0a5084a6e6bb70e1be0c15d02dea4fbb07203b6619a2521b2a7d`.
+
+Conferência fora-de-banda:
+
+```sh
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc \
+  | gpg --show-keys --with-fingerprint
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-apk-e9744779da154175.rsa.pub \
+  | sha256sum
+```
+
+Instalação assinada nos quatro formatos (sem opções que desligam a
+verificação):
+
+```sh
+# Arch/CachyOS (pacman): importa e assina localmente a chave GPG
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc -o /tmp/nervature.asc
+sudo pacman-key --add /tmp/nervature.asc
+sudo pacman-key --lsign-key C15736F4DDC4BA2B38D8E3265779C88E23E83A59
+rm /tmp/nervature.asc
+sudo tee -a /etc/pacman.conf >/dev/null <<'EOF'
 [nervature]
-SigLevel = Never
+SigLevel = Required DatabaseOptional
 Server = https://ravileal.github.io/nervature/pacman
 EOF
 sudo pacman -Sy nervature
 
-# Debian/Ubuntu (uma vez)
-echo "deb [trusted=yes] https://ravileal.github.io/nervature/apt stable main" \
+# Debian/Ubuntu (APT): chave em /etc/apt/keyrings e signed-by
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc \
+  | sudo tee /etc/apt/keyrings/nervature.asc >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/nervature.asc] https://ravileal.github.io/nervature/apt stable main" \
   | sudo tee /etc/apt/sources.list.d/nervature.list
 sudo apt-get update && sudo apt-get install nervature
+
+# Fedora/RHEL/openSUSE (RPM): /etc/yum.repos.d/nervature.repo
+sudo tee /etc/yum.repos.d/nervature.repo >/dev/null <<'EOF'
+[nervature]
+name=Nervature
+baseurl=https://ravileal.github.io/nervature/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc
+EOF
+sudo dnf install nervature
+
+# Alpine (APK): chave RSA em /etc/apk/keys; cliente anexa /x86_64 à URL
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-apk-e9744779da154175.rsa.pub \
+  | sudo tee /etc/apk/keys/nervature-apk-e9744779da154175.rsa.pub >/dev/null
+echo "https://ravileal.github.io/nervature/apk" | sudo tee -a /etc/apk/repositories
+sudo apk update && sudo apk add nervature
 
 systemctl --user enable --now nervature   # sobe o hub local
 nrv --help                                # CLI no PATH
 ```
+
+**Rotação de chaves:** as chaves não expiram e a rotação é manual com
+sobreposição: gere as chaves novas na custódia do operador, copie as públicas
+novas para `packaging/keys/` mantendo as antigas, atualize o `key_name`
+literal da chave APK em `packaging/nfpm.yaml` e os fingerprints/SHA256 nos
+docs, publique um release estável (as chaves novas vão para `keys/` ao lado
+das antigas) e atualize os clientes para a chave nova antes de retirar a
+antiga; a pública antiga só sai quando não houver mais pacote ou índice
+publicado assinado por ela. Runbook completo em
+[`packaging/README.md`](packaging/README.md).
 
 Sem gerenciador de pacotes, baixe o tarball
 `nerv-linux-x86_64-<commit>.tar.gz` do release mais recente em
