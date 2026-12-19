@@ -1146,3 +1146,86 @@ async fn shutdown_joins_heartbeat_and_in_flight_run_releases_locks() {
         .expect("steps");
     assert_eq!(steps, 0);
 }
+
+#[tokio::test]
+async fn claimed_run_missing_is_closed_failed_and_lock_released() {
+    // BEFORE: a queued head exists; claiming will make the post-claim reload return Ok(None) by
+    // deleting the run row mid-claim (trigger). The run must not be left orphaned as running.
+    let pool = pool_test("missing-claimed").await;
+    let cfg = json!({
+        "pipelines": [{
+            "slug": "missing-claimed",
+            "name": "Missing claimed",
+            "stages": [{ "name": "run", "script": "echo ok" }],
+            "locks": ["stack:anime2"]
+        }]
+    });
+    seed(&pool, cfg).await;
+    let pipeline = db::pipelines::get_pipeline(&pool, "missing-claimed")
+        .await
+        .expect("lookup")
+        .expect("pipeline");
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "missing-claimed:key", None)
+        .await
+        .expect("create");
+    let run_id = run.id;
+
+    // Controlled injection: when the worker claims the run (UPDATE -> running), remove the row so
+    // get_run returns Ok(None). Delete locks/steps first to satisfy FK constraints.
+    let trigger_sql = format!(
+        "CREATE TRIGGER zap_run_after_claim \
+         AFTER UPDATE OF status ON pipeline_runs \
+         WHEN NEW.status = 'running' AND NEW.id = {run_id} \
+         BEGIN \
+           DELETE FROM pipeline_run_locks WHERE run_id = NEW.id; \
+           DELETE FROM pipeline_steps WHERE run_id = NEW.id; \
+           DELETE FROM pipeline_runs WHERE id = NEW.id; \
+         END"
+    );
+    sqlx::query(&trigger_sql).execute(&pool).await.expect("trigger");
+
+    let worker = PipelineWorker::spawn_with_options(
+        pool.clone(),
+        ctx(),
+        FilaAviso::nova(),
+        1,
+        QueueOptions {
+            tick: Duration::from_millis(20),
+            lock_ttl: Duration::from_secs(30),
+            health_timeout: Duration::from_millis(200),
+        },
+    );
+
+    // AFTER: no orphan running row and no leaked lock (worker handled the missing claimed run).
+    wait_for!("missing claimed run handled", {
+        let running: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_runs WHERE status = 'running'")
+                .fetch_one(&pool)
+                .await
+                .expect("running");
+        let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_run_locks")
+            .fetch_one(&pool)
+            .await
+            .expect("locks");
+        let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM pipeline_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("exists");
+        running == 0 && locks == 0 && exists.is_none()
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let running: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_runs WHERE status = 'running'")
+            .fetch_one(&pool)
+            .await
+            .expect("running2");
+    let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_run_locks")
+        .fetch_one(&pool)
+        .await
+        .expect("locks2");
+    assert_eq!(running, 0, "claimed-missing run must not remain running");
+    assert_eq!(locks, 0, "lock must be released after missing claimed run");
+
+    worker.shutdown().await;
+}

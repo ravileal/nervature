@@ -247,44 +247,94 @@ pub async fn claim_run_with_locks(
     }
 }
 
-/// Deletes leases with `expires_at <= now` and returns the distinct holder run ids (sorted).
-/// Runs themselves are not closed here; the scheduler owns that transition.
-pub async fn expire_locks(pool: &SqlitePool, now: &str) -> Result<Vec<i64>> {
+/// Lists distinct holder run ids that own at least one expired lease (`expires_at <= now`).
+pub async fn expired_lock_holders(pool: &SqlitePool, now: &str) -> Result<Vec<i64>> {
+    let (now, _) = parse_now(now)?;
+    sqlx::query_scalar(
+        "SELECT DISTINCT run_id FROM pipeline_run_locks \
+         WHERE expires_at <= ? ORDER BY run_id",
+    )
+    .bind(&now)
+    .fetch_all(pool)
+    .await
+    .context("listando holders expirados")
+}
+
+/// Atomically closes an expired-lease holder and removes its expired locks.
+///
+/// If the run is still `running|waiting`, its open running steps are interrupted and the run is
+/// marked `failed` with `lock lease expired`. Expired locks for the holder are removed. Idempotent:
+/// a terminal holder only loses its expired locks; a renewed/non-expired holder is left untouched.
+pub async fn close_expired_holder(pool: &SqlitePool, run_id: i64, now: &str) -> Result<()> {
     let (now, _) = parse_now(now)?;
     let mut conn = pool
         .acquire()
         .await
-        .context("adquirindo conexao para expire")?;
+        .context("adquirindo conexao para expirar holder")?;
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *conn)
         .await
-        .context("iniciando transacao de expire")?;
+        .context("iniciando transacao de expirar holder")?;
 
-    let result: Result<Vec<i64>> = async {
-        let holders: Vec<i64> = sqlx::query_scalar(
-            "SELECT DISTINCT run_id FROM pipeline_run_locks \
-             WHERE expires_at <= ? ORDER BY run_id",
+    let result: Result<()> = async {
+        let has_expired: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pipeline_run_locks WHERE run_id = ? AND expires_at <= ?)",
         )
+        .bind(run_id)
         .bind(&now)
-        .fetch_all(&mut *conn)
+        .fetch_one(&mut *conn)
         .await
-        .context("listando holders expirados")?;
-        sqlx::query("DELETE FROM pipeline_run_locks WHERE expires_at <= ?")
+        .with_context(|| format!("checando locks expirados do holder {run_id}"))?;
+        if !has_expired {
+            return Ok(());
+        }
+
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .with_context(|| format!("lendo status do holder {run_id}"))?;
+        if matches!(status.as_deref(), Some("running") | Some("waiting")) {
+            sqlx::query(
+                "UPDATE pipeline_steps SET status = 'interrupted', error = ?, finished_at = ? \
+                 WHERE run_id = ? AND status = 'running'",
+            )
+            .bind("lock lease expired")
+            .bind(&now)
+            .bind(run_id)
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("interrompendo steps do holder {run_id}"))?;
+            sqlx::query(
+                "UPDATE pipeline_runs SET status = 'failed', error = ?, finished_at = ? \
+                 WHERE id = ? AND status IN ('running','waiting')",
+            )
+            .bind("lock lease expired")
+            .bind(&now)
+            .bind(run_id)
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("fechando holder {run_id}"))?;
+        }
+        // Terminal-or-just-closed holder: remove its expired locks.
+        sqlx::query("DELETE FROM pipeline_run_locks WHERE run_id = ? AND expires_at <= ?")
+            .bind(run_id)
             .bind(&now)
             .execute(&mut *conn)
             .await
-            .context("apagando locks expirados")?;
-        Ok(holders)
+            .with_context(|| format!("removendo locks expirados do holder {run_id}"))?;
+        Ok(())
     }
     .await;
 
     match result {
-        Ok(holders) => {
+        Ok(()) => {
             sqlx::query("COMMIT")
                 .execute(&mut *conn)
                 .await
-                .context("confirmando expire")?;
-            Ok(holders)
+                .context("confirmando expirar holder")?;
+            Ok(())
         }
         Err(err) => {
             let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;

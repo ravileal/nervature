@@ -665,7 +665,7 @@ async fn evaluate_dependencies(
 
 async fn expire_and_fail_holders(pool: &SqlitePool) {
     let now = db::now();
-    let holders = match db::pipeline_queue::expire_locks(pool, &now).await {
+    let holders = match db::pipeline_queue::expired_lock_holders(pool, &now).await {
         Ok(h) => h,
         Err(err) => {
             warn!(error = %err, "pipeline worker: lock expiry failed");
@@ -673,43 +673,10 @@ async fn expire_and_fail_holders(pool: &SqlitePool) {
         }
     };
     for run_id in holders {
-        let status = match db::pipelines::get_run(pool, run_id).await {
-            Ok(Some(run)) => Some(run.status),
-            Ok(None) => None,
-            Err(err) => {
-                warn!(run_id, error = %err, "pipeline worker: failed to load expired lock holder");
-                None
-            }
-        };
-        if matches!(status.as_deref(), Some("running") | Some("waiting")) {
-            let now = db::now();
-            if let Err(err) = sqlx::query(
-                "UPDATE pipeline_steps SET status = 'interrupted', error = ?, finished_at = ? \
-                 WHERE run_id = ? AND status = 'running'",
-            )
-            .bind("lock lease expired")
-            .bind(&now)
-            .bind(run_id)
-            .execute(pool)
-            .await
-            {
-                warn!(run_id, error = %err, "pipeline worker: failed to interrupt steps of expired holder");
-            }
-            if let Err(err) = sqlx::query(
-                "UPDATE pipeline_runs SET status = 'failed', error = ?, finished_at = ? \
-                 WHERE id = ? AND status IN ('running','waiting')",
-            )
-            .bind("lock lease expired")
-            .bind(&now)
-            .bind(run_id)
-            .execute(pool)
-            .await
-            {
-                warn!(run_id, error = %err, "pipeline worker: failed to close expired holder");
-            }
+        let now = db::now();
+        if let Err(err) = db::pipeline_queue::close_expired_holder(pool, run_id, &now).await {
+            warn!(run_id, error = %err, "pipeline worker: failed to close expired holder");
         }
-        // Holder is terminal (or just closed): ensure no lease remains.
-        let _ = db::pipeline_queue::release_locks(pool, run_id).await;
     }
 }
 
@@ -802,16 +769,29 @@ async fn run_loop(
                     let run = match db::pipelines::get_run(&pool, head.run.id).await {
                         Ok(Some(r)) => r,
                         Ok(None) => {
+                            error!(
+                                run_id = head.run.id,
+                                "pipeline worker: claimed run missing"
+                            );
+                            close_failed_run(
+                                &pool,
+                                head.run.id,
+                                "pipeline worker: claimed run missing",
+                            )
+                            .await;
+                            let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
                             drop(work_guard);
                             drop(permit);
-                            let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
                             continue;
                         }
                         Err(err) => {
+                            let reason =
+                                format!("pipeline worker: claimed run reload failed: {err}");
                             error!(run_id = head.run.id, error = %err, "pipeline worker: failed to reload claimed run");
+                            close_failed_run(&pool, head.run.id, &reason).await;
+                            let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
                             drop(work_guard);
                             drop(permit);
-                            let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
                             continue;
                         }
                     };
