@@ -123,6 +123,37 @@ pub async fn execute_with_access_redacted(
     redactions: &[String],
     live: Option<LiveSink>,
 ) -> ExecRun {
+    execute_with_access_redacted_cancellable(
+        executor,
+        config,
+        command,
+        env,
+        timeout,
+        capture,
+        docker_access,
+        data_dir,
+        redactions,
+        live,
+        None,
+    )
+    .await
+}
+
+/// Like [`execute_with_access_redacted`] but aborts when `cancel` becomes `true`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_access_redacted_cancellable(
+    executor: &Executor,
+    config: &ExecutorConfig,
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    capture: Capture,
+    docker_access: bool,
+    data_dir: Option<&str>,
+    redactions: &[String],
+    live: Option<LiveSink>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> ExecRun {
     // Provision-engine dispatch guard: a builtin-looking but unknown action
     // name fails here, before anything is spawned. Known builtin names are
     // executed by the pipelines seam (which owns run/workspace context);
@@ -154,6 +185,7 @@ pub async fn execute_with_access_redacted(
                 data_dir,
                 redactions,
                 live,
+                cancel,
             )
             .await
         }
@@ -169,6 +201,7 @@ pub async fn execute_with_access_redacted(
                 capture,
                 redactions,
                 live,
+                cancel,
             )
             .await
         }
@@ -434,6 +467,7 @@ async fn docker_run(
     data_dir: Option<&str>,
     redactions: &[String],
     live: Option<LiveSink>,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -515,17 +549,77 @@ async fn docker_run(
         Ok(None)
     };
 
-    let (code, estourou, error) = match tokio::time::timeout(timeout, wait).await {
-        Ok(Ok(Some(code))) => (Some(code), false, None),
-        Ok(Ok(None)) => (None, false, None),
-        Ok(Err(e)) => (None, false, Some(e.to_string())),
-        Err(_) => {
+    enum DockerWait {
+        Done(Result<Option<i64>, anyhow::Error>),
+        Timeout,
+        Cancelled,
+    }
+    let wait_out = if let Some(mut rx) = cancel.take() {
+        if *rx.borrow() {
+            DockerWait::Cancelled
+        } else {
+            let timeout_fut = tokio::time::sleep(timeout);
+            tokio::pin!(timeout_fut);
+            let mut wait_fut = Box::pin(wait);
+            loop {
+                tokio::select! {
+                    res = &mut wait_fut => break DockerWait::Done(res),
+                    _ = &mut timeout_fut => break DockerWait::Timeout,
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break DockerWait::Cancelled;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        match tokio::time::timeout(timeout, wait).await {
+            Ok(res) => DockerWait::Done(res),
+            Err(_) => DockerWait::Timeout,
+        }
+    };
+
+    let (code, estourou, cancelado, error) = match wait_out {
+        DockerWait::Done(Ok(Some(code))) => (Some(code), false, false, None),
+        DockerWait::Done(Ok(None)) => (None, false, false, None),
+        DockerWait::Done(Err(e)) => (None, false, false, Some(e.to_string())),
+        DockerWait::Timeout => {
             let _ = docker
                 .kill_container(&id, Some(KillContainerOptions { signal: "SIGKILL" }))
                 .await;
-            (None, true, None)
+            (None, true, false, None)
+        }
+        DockerWait::Cancelled => {
+            let _ = docker
+                .kill_container(&id, Some(KillContainerOptions { signal: "SIGKILL" }))
+                .await;
+            (None, false, true, None)
         }
     };
+
+    if cancelado {
+        if let Some(handle) = live_handle {
+            handle.abort();
+        }
+        let _ = docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        return ExecRun {
+            code: None,
+            detail: "cancelled".to_string(),
+            ms: start.elapsed().as_millis() as u64,
+            timed_out: false,
+            error: Some("cancelled".to_string()),
+            ..Default::default()
+        };
+    }
 
     // Tudo é lido ANTES de remover. `combined` é o texto histórico de `attempts.output`;
     // `stdout`/`stderr` puros só são lidos quando quem chamou os pediu (um run síncrono).
@@ -620,6 +714,20 @@ async fn docker_logs(docker: &Docker, id: &str, stdout: bool, stderr: bool) -> S
     buffer
 }
 
+fn kill_local_process_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // Targeted kill of this run's process group only (pgid == pid because process_group(0)).
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.start_kill();
+}
+
 async fn local_run(
     command: &str,
     env: &[(String, String)],
@@ -627,6 +735,7 @@ async fn local_run(
     capture: Capture,
     redactions: &[String],
     live: Option<LiveSink>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -638,8 +747,13 @@ async fn local_run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
-    let filho = match cmd.spawn() {
+    let mut filho = match cmd.spawn() {
         Ok(filho) => filho,
         Err(e) => {
             let detail = format!("executando command local: {e}");
@@ -652,15 +766,97 @@ async fn local_run(
         }
     };
 
-    if let Some(sink) = live {
-        return local_run_live(filho, timeout, capture, redactions, sink, start).await;
+    // Live/manual path: drain pipes while watching timeout/cancel.
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    if let Some(mut pipe) = filho.stdout.take() {
+        let buf = Arc::clone(&stdout_buf);
+        let sink = live.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut live_on = sink.is_some();
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push_str(&text);
+                        }
+                        if live_on {
+                            if let Some(s) = &sink {
+                                if s.send(text).await.is_err() {
+                                    live_on = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
     }
+    if let Some(mut pipe) = filho.stderr.take() {
+        let buf = Arc::clone(&stderr_buf);
+        let sink = live.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut live_on = sink.is_some();
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push_str(&text);
+                        }
+                        if live_on {
+                            if let Some(s) = &sink {
+                                if s.send(text).await.is_err() {
+                                    live_on = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    drop(live);
 
-    match tokio::time::timeout(timeout, filho.wait_with_output()).await {
-        Ok(Ok(output)) => {
+    let mut cancel_rx = cancel;
+    let wait_status = async {
+        let status_fut = filho.wait();
+        tokio::pin!(status_fut);
+        loop {
+            if let Some(rx) = cancel_rx.as_mut() {
+                if *rx.borrow() {
+                    return Err("cancelled".to_string());
+                }
+                tokio::select! {
+                    res = &mut status_fut => {
+                        return res.map_err(|e| format!("executando command local: {e}"));
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            return Err("cancelled".to_string());
+                        }
+                    }
+                }
+            } else {
+                return status_fut.await.map_err(|e| format!("executando command local: {e}"));
+            }
+        }
+    };
+
+    match tokio::time::timeout(timeout, wait_status).await {
+        Ok(Ok(status)) => {
+            for reader in readers {
+                let _ = tokio::time::timeout(Duration::from_secs(5), reader).await;
+            }
             let ms = start.elapsed().as_millis() as u64;
-            let stdout_full = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr_full = String::from_utf8_lossy(&output.stderr).to_string();
+            let stdout_full = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let stderr_full = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
             let mut text = stdout_full.clone();
             if !stderr_full.is_empty() {
                 if !text.is_empty() {
@@ -668,8 +864,7 @@ async fn local_run(
                 }
                 text.push_str(&stderr_full);
             }
-
-            let code = output.status.code();
+            let code = status.code();
             let text = redact_secrets(&text, redactions);
             let mut detail = truncate(&text);
             if code != Some(0) && detail.trim().is_empty() {
@@ -678,19 +873,10 @@ async fn local_run(
                     None => "encerrado by sinal".to_string(),
                 };
             }
-
             ExecRun {
                 code,
-                stdout: if capture.stdout {
-                    stdout_full
-                } else {
-                    String::new()
-                },
-                stderr: if capture.stderr {
-                    stderr_full
-                } else {
-                    String::new()
-                },
+                stdout: if capture.stdout { stdout_full } else { String::new() },
+                stderr: if capture.stderr { stderr_full } else { String::new() },
                 detail,
                 ms,
                 timed_out: false,
@@ -698,22 +884,39 @@ async fn local_run(
                 telemetry_json: None,
             }
         }
-        Ok(Err(e)) => {
-            let detail = format!("executando command local: {e}");
+        Ok(Err(msg)) if msg == "cancelled" => {
+            kill_local_process_group(&mut filho);
+            for reader in readers { reader.abort(); }
             ExecRun {
-                detail: detail.clone(),
+                code: None,
+                detail: "cancelled".to_string(),
                 ms: start.elapsed().as_millis() as u64,
-                error: Some(detail),
+                timed_out: false,
+                error: Some("cancelled".to_string()),
                 ..Default::default()
             }
         }
-        Err(_) => ExecRun {
-            code: None,
-            detail: format!("timeout of {}ms", timeout.as_millis()),
-            ms: start.elapsed().as_millis() as u64,
-            timed_out: true,
-            ..Default::default()
-        },
+        Ok(Err(msg)) => {
+            kill_local_process_group(&mut filho);
+            for reader in readers { reader.abort(); }
+            ExecRun {
+                detail: msg.clone(),
+                ms: start.elapsed().as_millis() as u64,
+                error: Some(msg),
+                ..Default::default()
+            }
+        }
+        Err(_) => {
+            kill_local_process_group(&mut filho);
+            for reader in readers { reader.abort(); }
+            ExecRun {
+                code: None,
+                detail: format!("timeout of {}ms", timeout.as_millis()),
+                ms: start.elapsed().as_millis() as u64,
+                timed_out: true,
+                ..Default::default()
+            }
+        }
     }
 }
 
@@ -1208,6 +1411,7 @@ mod tests {
                 },
                 &redactions,
                 Some(tx),
+                None,
             )
             .await
         });

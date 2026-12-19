@@ -46,6 +46,8 @@ pub enum LockAcquire {
 pub enum CancelOutcome {
     NotFound,
     Conflict(String),
+    /// Run was already cancelled (idempotent).
+    AlreadyCancelled,
     CancelledImmediate,
     Requested,
 }
@@ -245,6 +247,43 @@ pub async fn claim_run_with_locks(
             Err(err)
         }
     }
+}
+
+/// Removes expired leases and returns distinct holder run ids that had an expired lease.
+/// Does not mutate run/step status; the scheduler decides how to handle holders.
+pub async fn expire_locks(pool: &SqlitePool, now: &str) -> Result<Vec<i64>> {
+    let (now, _) = parse_now(now)?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("adquirindo conexao para expirar locks")?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .context("iniciando transacao de expirar locks")?;
+
+    let holders: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT run_id FROM pipeline_run_locks \
+         WHERE expires_at <= ? ORDER BY run_id",
+    )
+    .bind(&now)
+    .fetch_all(&mut *conn)
+    .await
+    .context("listando locks expirados")?;
+
+    if !holders.is_empty() {
+        sqlx::query("DELETE FROM pipeline_run_locks WHERE expires_at <= ?")
+            .bind(&now)
+            .execute(&mut *conn)
+            .await
+            .context("removendo locks expirados")?;
+    }
+
+    sqlx::query("COMMIT")
+        .execute(&mut *conn)
+        .await
+        .context("confirmando expirar locks")?;
+    Ok(holders)
 }
 
 /// Lists distinct holder run ids that own at least one expired lease (`expires_at <= now`).
@@ -459,6 +498,12 @@ pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutc
             .execute(&mut *conn)
             .await
             .with_context(|| format!("cancelando run {run_id} na fila"))?;
+            // Queued/waiting runs should not hold locks, but be defensive.
+            sqlx::query("DELETE FROM pipeline_run_locks WHERE run_id = ?")
+                .bind(run_id)
+                .execute(&mut *conn)
+                .await
+                .with_context(|| format!("liberando locks do run {run_id} cancelado na fila"))?;
             return Ok(CancelOutcome::CancelledImmediate);
         }
         if ACTIVE_STATUSES.contains(&status.as_str()) {
@@ -500,4 +545,86 @@ pub async fn cancel_requested(pool: &SqlitePool, run_id: i64) -> Result<bool> {
             .await
             .with_context(|| format!("lendo cancel_requested do run {run_id}"))?;
     Ok(flag.unwrap_or(0) != 0)
+}
+
+/// Closes a run as `cancelled`: marks running/waiting steps as `cancelled`, sets run status
+/// to `cancelled` with `finished_at`/`cancelled_at`, and releases locks. Idempotent for an
+/// already-cancelled run (no-op on status/steps).
+pub async fn finish_cancelled_run(pool: &SqlitePool, run_id: i64, reason: &str) -> Result<()> {
+    let now = crate::db::now();
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("adquirindo conexao para cancelar run")?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .context("iniciando transacao de cancelamento")?;
+
+    let result: Result<()> = async {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
+                .bind(run_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .with_context(|| format!("lendo status do run {run_id} para cancelamento"))?;
+        let Some(status) = status else {
+            return Ok(());
+        };
+        if matches!(status.as_str(), "succeeded" | "failed" | "interrupted" | "cancelled") {
+            // Terminal: do not overwrite; but ensure no stale lock remains.
+            sqlx::query("DELETE FROM pipeline_run_locks WHERE run_id = ?")
+                .bind(run_id)
+                .execute(&mut *conn)
+                .await
+                .with_context(|| format!("liberando locks de run terminal {run_id}"))?;
+            return Ok(());
+        }
+
+        sqlx::query(
+            "UPDATE pipeline_steps \
+             SET status = 'cancelled', error = COALESCE(error, ?1), finished_at = COALESCE(finished_at, ?2) \
+             WHERE run_id = ?3 AND status IN ('running', 'waiting')",
+        )
+        .bind(reason)
+        .bind(&now)
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await
+        .with_context(|| format!("cancelando steps do run {run_id}"))?;
+
+        sqlx::query(
+            "UPDATE pipeline_runs \
+             SET status = 'cancelled', error = NULL, finished_at = ?1, cancelled_at = COALESCE(cancelled_at, ?1), \
+                 cancel_requested = 1 \
+             WHERE id = ?2 AND status NOT IN ('succeeded','failed','interrupted','cancelled')",
+        )
+        .bind(&now)
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await
+        .with_context(|| format!("fechando run {run_id} como cancelled"))?;
+
+        sqlx::query("DELETE FROM pipeline_run_locks WHERE run_id = ?")
+            .bind(run_id)
+            .execute(&mut *conn)
+            .await
+            .with_context(|| format!("liberando locks do run cancelado {run_id}"))?;
+        Ok(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .context("confirmando cancelamento de run")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(err)
+        }
+    }
 }

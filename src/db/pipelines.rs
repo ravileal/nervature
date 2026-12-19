@@ -958,8 +958,14 @@ async fn try_recover_running(pool: &SqlitePool) -> Result<i64> {
     let mut tx = pool.begin().await.context("abrindo transacao de recovery")?;
     let now = crate::db::now();
     sqlx::query(
-        "UPDATE pipeline_steps SET status = 'interrupted', finished_at = ? \
-         WHERE status = 'running'",
+        "UPDATE pipeline_steps SET status = CASE \
+             WHEN run_id IN (SELECT id FROM pipeline_runs WHERE status = 'running' AND cancel_requested = 1) \
+             THEN 'cancelled' ELSE 'interrupted' END, \
+         error = COALESCE(error, CASE \
+             WHEN run_id IN (SELECT id FROM pipeline_runs WHERE status = 'running' AND cancel_requested = 1) \
+             THEN 'cancelled' ELSE 'interrupted on recovery' END), \
+         finished_at = ? \
+         WHERE status IN ('running', 'waiting')",
     )
     .bind(&now)
     .execute(&mut *tx)
@@ -969,15 +975,20 @@ async fn try_recover_running(pool: &SqlitePool) -> Result<i64> {
     // with it in the same transaction.
     sqlx::query(
         "DELETE FROM pipeline_run_locks \
-         WHERE run_id IN (SELECT id FROM pipeline_runs WHERE status = 'running')",
+         WHERE run_id IN (SELECT id FROM pipeline_runs WHERE status IN ('running','waiting'))",
     )
     .execute(&mut *tx)
     .await
     .context("liberando locks dos runs interrompidos")?;
     let runs = sqlx::query(
-        "UPDATE pipeline_runs SET status = 'interrupted', finished_at = ? \
-         WHERE status = 'running'",
+        "UPDATE pipeline_runs SET \
+            status = CASE WHEN cancel_requested = 1 THEN 'cancelled' ELSE 'interrupted' END, \
+            error = CASE WHEN cancel_requested = 1 THEN NULL ELSE COALESCE(error, 'interrupted on recovery') END, \
+            finished_at = ?, \
+            cancelled_at = CASE WHEN cancel_requested = 1 THEN COALESCE(cancelled_at, ?) ELSE cancelled_at END \
+         WHERE status IN ('running','waiting')",
     )
+    .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
     .await

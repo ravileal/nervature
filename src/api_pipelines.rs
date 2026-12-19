@@ -38,7 +38,9 @@ pub fn router() -> Router<AppState> {
 /// Write trigger isolated in its own router: `POST /pipelines/{slug}/run` requires the configured
 /// `x-mesh-token` (fail closed). Keeping it apart avoids an auth layer over the read routes.
 pub fn run_router() -> Router<AppState> {
-    Router::new().route("/pipelines/{slug}/run", post(run))
+    Router::new()
+        .route("/pipelines/{slug}/run", post(run))
+        .route("/pipeline-runs/{id}/cancel", post(cancel_run))
 }
 
 async fn approve(
@@ -81,6 +83,79 @@ async fn reject(
             (StatusCode::OK, Json(json!({"ok": true, "run_id": id, "action": "rejected"})))
         }
         Ok(false) => not_found("no_waiting_step"),
+        Err(err) => internal(&err),
+    }
+}
+
+async fn cancel_run(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> (StatusCode, Json<Value>) {
+    let path_q = uri
+        .path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| format!("/pipeline-runs/{id}/cancel"));
+    if let Some(resp) = crate::api::ensure_local_or_proxy_to_leader(
+        &state,
+        &headers,
+        Method::POST,
+        &path_q,
+        &axum::body::Bytes::new(),
+    )
+    .await
+    {
+        return resp;
+    }
+
+    match db::pipeline_queue::request_cancel(&state.pool, id).await {
+        Ok(db::pipeline_queue::CancelOutcome::NotFound) => {
+            not_found("pipeline_run_not_found")
+        }
+        Ok(db::pipeline_queue::CancelOutcome::AlreadyCancelled) => api::json_status(
+            StatusCode::OK,
+            &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
+        ),
+        Ok(db::pipeline_queue::CancelOutcome::CancelledImmediate) => {
+            if let Some(worker) = &state.pipeline_worker {
+                worker.signal_cancel(id);
+            }
+            api::json_status(
+                StatusCode::ACCEPTED,
+                &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
+            )
+        }
+        Ok(db::pipeline_queue::CancelOutcome::Requested) => {
+            if let Some(worker) = &state.pipeline_worker {
+                worker.signal_cancel(id);
+            }
+            let status = db::pipelines::get_run(&state.pool, id)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.status)
+                .unwrap_or_else(|| "running".to_string());
+            api::json_status(
+                StatusCode::ACCEPTED,
+                &json!({"run_id": id, "status": status, "cancel_requested": true}),
+            )
+        }
+        Ok(db::pipeline_queue::CancelOutcome::Conflict(status)) if status == "cancelled" => {
+            api::json_status(
+                StatusCode::OK,
+                &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
+            )
+        }
+        Ok(db::pipeline_queue::CancelOutcome::Conflict(status)) => api::json_status(
+            StatusCode::CONFLICT,
+            &json!({
+                "error": "run_not_cancellable",
+                "run_id": id,
+                "status": status,
+                "cancel_requested": false
+            }),
+        ),
         Err(err) => internal(&err),
     }
 }

@@ -190,6 +190,8 @@ pub struct PipelineWorker {
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     /// Heartbeat task (renews lock leases). Joined on shutdown.
     heartbeat: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Cooperative cancel signal per in-flight (or just-claimed) run. `true` means cancel requested.
+    cancel_senders: Arc<Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>>,
 }
 
 impl PipelineWorker {
@@ -283,6 +285,8 @@ impl PipelineWorker {
         let cache = Arc::new(SubscriberCache::new());
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let secrets = Arc::new(SecretStore::new());
+        let cancel_senders: Arc<Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
 
         // Heartbeat: renew active leases every TTL/3 (min 50ms) so a healthy long run
         // never loses its lock; stops cleanly on shutdown.
@@ -316,6 +320,7 @@ impl PipelineWorker {
             shutdown_rx,
             tasks.clone(),
             options,
+            cancel_senders.clone(),
         ));
         info!(max_runs, "pipeline worker: awaiting queued runs");
 
@@ -329,12 +334,27 @@ impl PipelineWorker {
             task: Arc::new(Mutex::new(Some(task))),
             tasks,
             heartbeat: Arc::new(Mutex::new(Some(heartbeat))),
+            cancel_senders,
         }
     }
 
     /// Wakes the loop immediately after a run enters the queue. Safe to call many times.
     pub fn notify(&self) {
         self.fila.acordar();
+    }
+
+    /// Signals a cooperative cancellation to an in-flight run, if one is tracked.
+    /// The DB `cancel_requested` flag is the durable source of truth; this only wakes the run.
+    pub fn signal_cancel(&self, run_id: i64) {
+        if let Some(tx) = self
+            .cancel_senders
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&run_id)
+        {
+            let _ = tx.send(true);
+        }
+        self.notify();
     }
 
     /// Number of runs this worker is allowed to have in flight. Exposed for diagnostics.
@@ -692,6 +712,7 @@ async fn run_loop(
     mut shutdown: watch::Receiver<bool>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     options: QueueOptions,
+    cancel_senders: Arc<Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>>,
 ) {
     let semaphore = Arc::new(Semaphore::new(max_runs));
     let http = reqwest::Client::builder()
@@ -796,12 +817,24 @@ async fn run_loop(
                         }
                     };
                     let run_id = run.id;
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    // If the run was already requested to cancel (durable flag), honor it now.
+                    if run.cancel_requested {
+                        let _ = cancel_tx.send(true);
+                    }
+                    cancel_senders
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .insert(run_id, cancel_tx);
+
                     let run_pool = pool.clone();
                     let run_ctx = ctx.clone();
                     let run_fila = fila.clone();
                     let run_cache = cache.clone();
                     let run_secrets = secrets.clone();
                     let run_tasks = tasks.clone();
+                    let run_cancel_senders = cancel_senders.clone();
+                    let run_cancel_rx = cancel_rx;
                     let handle = tokio::spawn(async move {
                         let _work = work_guard;
                         if let Some(gate) = &run_ctx.group {
@@ -817,11 +850,16 @@ async fn run_loop(
                                 &run_cache,
                                 &run_secrets,
                                 run,
+                                run_cancel_rx,
                             ),
                         )
                         .await;
                         // Success, failure and panic all leave the run terminal here.
                         run_secrets.remove(run_id);
+                        run_cancel_senders
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .remove(&run_id);
                         let _ = db::pipeline_queue::release_locks(&run_pool, run_id).await;
                         drop(permit);
                     });
@@ -1011,6 +1049,7 @@ async fn execute_run(
     cache: &Arc<SubscriberCache>,
     secrets: &SecretStore,
     run: db::pipelines::Run,
+    cancel: watch::Receiver<bool>,
 ) -> Result<()> {
     let requested_input = run
         .input
@@ -1046,6 +1085,7 @@ async fn execute_run(
         .cloned()
         .unwrap_or_default();
     let mut failure: Option<String> = None;
+    let mut cancelled = false;
     if stages.is_empty() {
         failure = Some("pipeline has no stages".to_string());
     } else if let Err(err) = validate_deps(&stages) {
@@ -1149,6 +1189,10 @@ async fn execute_run(
         let mut blocked = failure.is_some();
 
         loop {
+            if !cancelled && (*cancel.borrow() || db::pipeline_queue::cancel_requested(pool, run.id).await.unwrap_or(false)) {
+                cancelled = true;
+                blocked = true;
+            }
             // schedule ready stages
             if !blocked {
                 // Input condition: stages whose `when` does not match this run's input are
@@ -1203,6 +1247,7 @@ async fn execute_run(
                     let redactions = redactions.clone();
                     let scripts_override = scripts_override.clone();
                     let writable_override = writable_override.clone();
+                    let mut cancel_rx = cancel.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -1211,7 +1256,27 @@ async fn execute_run(
                                 "UPDATE pipeline_steps SET status = 'waiting', output = 'awaiting approval' WHERE id = ?"
                             ).bind(step2.id).execute(&pool).await;
                             loop {
-                                tokio::time::sleep(Duration::from_millis(1000)).await;
+                                if *cancel_rx.borrow() {
+                                    break Evidence {
+                                        code: None,
+                                        output: String::new(),
+                                        error: Some("cancelled".to_string()),
+                                        artifact: None,
+                                        telemetry: None,
+                                        progress: None,
+                                    };
+                                }
+                                // Also observe durable cancel flag (robustness on restart/signal miss).
+                                if db::pipeline_queue::cancel_requested(&pool, run.id).await.unwrap_or(false) {
+                                    break Evidence {
+                                        code: None,
+                                        output: String::new(),
+                                        error: Some("cancelled".to_string()),
+                                        artifact: None,
+                                        telemetry: None,
+                                        progress: None,
+                                    };
+                                }
                                 let row: Option<(String, Option<String>)> = sqlx::query_as(
                                     "SELECT status, error FROM pipeline_steps WHERE id = ?"
                                 ).bind(step2.id).fetch_optional(&pool).await.unwrap_or(None);
@@ -1221,12 +1286,16 @@ async fn execute_run(
                                         let err = row.and_then(|(_, e)| e).unwrap_or_else(|| "rejected".to_string());
                                         break Evidence { code: None, output: String::new(), error: Some(err), artifact: None, telemetry: None, progress: None };
                                     }
-                                    Some("waiting") => continue,
+                                    Some("waiting") => {}
                                     _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()), artifact: None, telemetry: None, progress: None },
+                                }
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                    _ = cancel_rx.changed() => {}
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref()).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref(), cancel_rx.clone()).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None, telemetry: None, progress: None })
                         };
                         (idx, step2, evidence)
@@ -1266,6 +1335,22 @@ async fn execute_run(
                             .await?;
                             state[idx] = SState::Succeeded;
                         }
+                        Some(reason) if reason == "cancelled" => {
+                            db::pipelines::finish_step(
+                                pool,
+                                step.id,
+                                "cancelled",
+                                evidence.code,
+                                Some(&evidence.output),
+                                Some("cancelled"),
+                                evidence.telemetry.as_deref(),
+                                evidence.progress.as_deref(),
+                            )
+                            .await?;
+                            state[idx] = SState::Failed; // terminal for scheduling purposes
+                            cancelled = true;
+                            blocked = true;
+                        }
                         Some(reason) => {
                             db::pipelines::finish_step(
                                 pool,
@@ -1304,6 +1389,25 @@ async fn execute_run(
                 failure = Some(format!("stages not executed (unmet dependencies): {}", stuck.join(", ")));
             }
         }
+    }
+
+    if cancelled {
+        db::pipeline_queue::finish_cancelled_run(pool, run.id, "cancelled").await?;
+        emit_run_event(
+            pool,
+            cache,
+            "pipeline.run.finished",
+            &format!("pipeline:{}:finished", run.id),
+            json!({
+                "run_id": run.id,
+                "pipeline": run.pipeline_slug,
+                "status": "cancelled",
+                "error": null,
+                "code": "cancelled",
+            }),
+        )
+        .await;
+        return Ok(());
     }
 
     let status = if failure.is_some() {
@@ -1368,6 +1472,7 @@ async fn attempt_stage(
     redactions: &[String],
     scripts_override: Option<&str>,
     writable_override: Option<&str>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -1387,6 +1492,16 @@ async fn attempt_stage(
     let mut evidence = Evidence::default();
 
     for attempt in 1..=max_attempts {
+        if *cancel.borrow() || db::pipeline_queue::cancel_requested(pool, run.id).await.unwrap_or(false) {
+            return Ok(Evidence {
+                code: None,
+                output: String::new(),
+                error: Some("cancelled".to_string()),
+                artifact: None,
+                telemetry: None,
+                progress: None,
+            });
+        }
         let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs, writable_override);
         let started = Instant::now();
         // Per-run effective config: the bootstrap may point `scripts` at the cloned
@@ -1710,7 +1825,7 @@ async fn attempt_stage(
                 exec_run
             }
             Ok(None) => {
-                command::execute_with_access_redacted(
+                command::execute_with_access_redacted_cancellable(
                     &ctx.executor,
                     &effective_config,
                     stage.command.as_deref().unwrap_or(""),
@@ -1725,6 +1840,7 @@ async fn attempt_stage(
                             .take()
                             .expect("live sender is taken exactly once, by the branch that runs"),
                     ),
+                    Some(cancel.clone()),
                 )
                 .await
             }
@@ -1806,8 +1922,29 @@ async fn attempt_stage(
             }
             return Ok(evidence);
         }
+        if error.as_deref() == Some("cancelled") {
+            return Ok(evidence);
+        }
         if attempt < max_attempts && !backoff.is_zero() {
-            tokio::time::sleep(backoff).await;
+            let mut cancel_rx = cancel.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = async {
+                    loop {
+                        if *cancel_rx.borrow() { break; }
+                        if cancel_rx.changed().await.is_err() { break; }
+                    }
+                } => {
+                    return Ok(Evidence {
+                        code: None,
+                        output: evidence.output,
+                        error: Some("cancelled".to_string()),
+                        artifact: None,
+                        telemetry: evidence.telemetry,
+                        progress: evidence.progress,
+                    });
+                }
+            }
         }
     }
     Ok(evidence)
@@ -3291,6 +3428,7 @@ stages:
         let redactions = vec!["10.99.0.2".to_string()];
 
         let source_str = source.to_string_lossy().into_owned();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let evidence = attempt_stage(
             &pool,
             &ctx,
@@ -3307,6 +3445,7 @@ stages:
             &redactions,
             None,
             Some(source_str.as_str()),
+            cancel_rx,
         )
         .await
         .expect("attempt_stage returns evidence");
@@ -3506,6 +3645,7 @@ stages:
         let cache = crate::cache::SubscriberCache::new();
         let mut inputs = std::collections::BTreeMap::new();
         inputs.insert("MEDIA_DIR".to_string(), media_dir);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         attempt_stage(
             &pool,
             &ctx,
@@ -3522,6 +3662,7 @@ stages:
             &redactions,
             None,
             Some(source.as_str()),
+            cancel_rx,
         )
         .await
         .expect("attempt_stage evidence")
