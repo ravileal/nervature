@@ -22,6 +22,7 @@ pub mod fila;
 pub mod gateway;
 pub mod hub_trace;
 pub mod ingest;
+pub mod logstore;
 pub mod mcp_gated;
 pub mod mcp_hub;
 pub mod mcp_hub_skill;

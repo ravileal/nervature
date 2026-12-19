@@ -31,6 +31,7 @@ use nervature::models::NewSubscriberRequest;
 fn app_state(pool: SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

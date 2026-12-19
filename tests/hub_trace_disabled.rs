@@ -31,6 +31,7 @@ const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-
 fn state(pool: SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

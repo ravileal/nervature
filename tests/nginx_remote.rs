@@ -139,6 +139,7 @@ fn host_docker_status() -> Value {
 fn state_with_peer(pool: SqlitePool, peer_name: &str, base_url: &str) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

@@ -52,6 +52,7 @@ async fn make_state(
     ));
     gate.set_self(name.to_string(), public_url);
     let st = AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga: watch::channel(0u64).0,

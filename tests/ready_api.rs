@@ -20,6 +20,7 @@ use nervature::db;
 fn app_state(pool: SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,
@@ -89,6 +90,12 @@ async fn ready_gate_tracks_boot_state_and_pool_health() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["ok"], Value::Bool(true));
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        body["uptime_s"]
+            .as_i64()
+            .is_some_and(|seconds| seconds >= 0),
+        "uptime_s presente e nao negativo: {body}"
+    );
 
     // Pool fechado com a flag alta: 503 com reason de banco, nunca 200.
     pool.close().await;

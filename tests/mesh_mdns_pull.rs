@@ -22,6 +22,7 @@ use nervature::routes::{MdnsConfig, MDNS_REFRESH_SECS_DEFAULT};
 fn base_state(pool: SqlitePool, mesh_cfg: mesh::MeshConfig) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

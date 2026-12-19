@@ -38,6 +38,7 @@ async fn pool_temporario() -> (SqlitePool, tempfile::TempDir) {
 fn estado(pool: SqlitePool, stream: StreamHub) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

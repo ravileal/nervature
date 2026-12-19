@@ -1683,3 +1683,21 @@ SEN-3. [done] Rodar o script de verdade (positivos + negativos), registrar placa
    - Prova: duas execuções reais consecutivas do default `CHECKS=51 FAILS=0` (RC=0), flag opcional `E2E_SKIP_NEGATIVES=1` `CHECKS=31 FAILS=0`; tag global restaurada a `sha256:aea280f9fbf0...`; `nerv-sandbox` running, `media-stack-dcf2a958-hub` running/healthy, sem `/home/ravi/nerv-install-e2e-*` nem containers/volumes/redes de teste após o cleanup; saída anexada em `spec/39-sandbox-install-e2e.md`; `bash -n` e `git diff --check` EXIT=0; commit local com caminhos explícitos na branch `feat/sandbox-e2e-negatives`, sem push/merge/deploy.
 
 - [done] E2E-HUBPIN — ajuste do E2E sandbox ao pin imutavel do hub (digest) e override mutavel explicito: default compose `@sha256:` + `pull_policy: missing`; override `:local` + `HUB_PULL_POLICY=always` cobre cache velho; duas execucoes reais completas `CHECKS=52 FAILS=0` (positivos+negativos), tag local restaurada e protegidos intactos.
+
+# Frente logs centralizados no hub (branch `feat/logs-centralizados`)
+
+Spec: `spec/43-logs-centralizados.md`; contrato de produto `docs/LOGS.md`.
+
+- [done] LG-1 — store SQLite/redaction/auth `LogStore` + `NERVATURE_LOG_TOKENS` no `AppState`/`main.rs`; testes de unidade/DB (antes/durante/depois, segredo redigido, escopo negado)
+  - Prova: `src/logstore.rs` (tabela `logs` + 5 índices, `insert_batch`/`delete_before`/`query_page`/`query_rows`/`fetch_after`/`max_id`, redaction texto+attrs recursiva, `LogsAuth::from_json`/`authenticate` com `constant_time_eq`); `src/main.rs` carrega `NERVATURE_LOG_TOKENS` para `AppState.logs`; literais `AppState` ajustados em 39 arquivos de teste. `cargo test --lib` → 232 passed / 0 failed (6 testes novos em `logstore::tests`).
+- [done] LG-2 — rotas `POST/GET /logs`, `/logs/stream` (SSE), `/logs/export`, `/health` com `uptime_s` + retention; testes de API com auth/escopo/filtros/cursor/ordem/stream/export
+  - Prova: `tests/logs_api.rs` 10 passed / 0 failed (auth fail-closed 401, escopo AniDeck 403 sem vazamento, redaction sem segredo no DB/GET/export, lote atômico/validações/413/500, cursor/ordem/total/modules/filtros, export headers+linhas sem apagar, SSE ready+log sem replay e after/Last-Event-ID, event error com pool fechado, retenção `delete_before`); `tests/ready_api.rs` 1 passed / 0 failed (assertiva de `uptime_s`); `retention::run` chama `LogStore::delete_before` com o mesmo corte e loga a contagem.
+- [done] LG-3 — docs/contratos vivos, `git diff --check`, fmt/testes medidos e commit local explícito (sem push/merge/deploy)
+  - Prova: `README.md` com rotas/contrato de `/logs*`, `NERVATURE_LOG_TOKENS`, redaction/retenção e `/health` com `uptime_s`; `cargo test --no-run` EXIT=0; `rustfmt --edition 2021 --check src/logstore.rs tests/logs_api.rs` EXIT=0; `git diff --check` EXIT=0; `cargo fmt --check` EXIT=1 por diffs preexistentes do repo (686 ocorrências, incluindo `src/bin/nervature-cli.rs` e o router legado de `src/api.rs`; nossos blocos novos sem diff). Commit local com caminhos explícitos na branch `feat/logs-centralizados`, sem push/merge/deploy.
+
+## Critérios de aceite
+- [done] `x-log-token` de `anideck` só lê/grava `service=anideck`; outro serviço nega 403 e nunca vaza linha/token.
+- [done] Redaction é o ponto único antes de persistir/devolver; segredo não aparece no DB nem em respostas.
+- [done] `/logs` com filtros/cursor/order/total/modules; `/logs/stream` ready+log sem replay infinito; `/logs/export` `.log` sem efeito colateral.
+- [done] `GET /health` mantém campos e acrescenta `uptime_s`.
+- [done] Suíte relevante verde com números medidos (`logs_api` 10/0, `ready_api` 1/0, `--lib` 232/0) e `git diff --check` EXIT=0.

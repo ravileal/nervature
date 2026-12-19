@@ -128,14 +128,27 @@ pub async fn run(pool: SqlitePool, retention_days: i64) {
         intervalo.tick().await;
 
         let corte = db::formatar(Utc::now() - Duration::days(retention_days));
+        let removed_logs = match crate::logstore::LogStore::new(pool.clone())
+            .delete_before(&corte)
+            .await
+        {
+            Ok(removed) => removed,
+            Err(e) => {
+                error!("failure in log retention: {}", e);
+                0
+            }
+        };
         match db::limpar_retention(&pool, &corte).await {
             Ok((deliveries, attempts, events)) => {
                 info!(
-                    "retention: {} deliveries, {} attempts and {} events removed",
-                    deliveries, attempts, events
+                    "retention: {} deliveries, {} attempts, {} events and {} logs removed",
+                    deliveries, attempts, events, removed_logs
                 );
             }
-            Err(e) => error!("failure in retention: {}", e),
+            Err(e) => {
+                error!("failure in retention: {}", e);
+                info!("retention: {} logs removed", removed_logs);
+            }
         }
     }
 }

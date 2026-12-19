@@ -70,7 +70,11 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" nervature
 - `POST /topics/{topic}/subscribers` — creates subscriber
 - `GET  /deliveries?status=&topic=&limite=` — lista deliveries
 - `POST /deliveries/{id}/retry` — reagenda uma delivery
-- `GET  /health` — health check
+- `GET  /health` — health check (`{"ok":true,"version":"...","uptime_s":N}`)
+- `POST /logs` — ingestão de logs estruturados (objeto, array ou NDJSON; até 500/lote e 1 MiB de corpo)
+- `GET  /logs` — consulta filtrada (`service/module/level/since/until/q/trace_id/container`) com `cursor`, `order`, `total` e `modules`
+- `GET  /logs/stream` — tail SSE dos logs (filtros da consulta; `after` ou `Last-Event-ID`, sem replay sem cursor)
+- `GET  /logs/export` — export `.log` em texto puro (`[ts] [MODULE] LEVEL message`), sem efeito colateral
 - `GET  /metrics` — contadores
 - `GET  /` — dashboard (página única; mede na hora se cada destino está de pé)
 - `GET  /status` — JSON que alimenta o dashboard
@@ -79,6 +83,27 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" nervature
 - `POST /stream/{topic}` — publica no canal ao vivo (sem banco, sem retry); corpo = um objeto ou um lote
 - `GET  /stream?topic=a,b` — assina o canal ao vivo (SSE)
 - `GET  /stream/stats` — presença: conexões abertas, publicadas e descartadas
+
+### Logs centralizados
+
+O hub é o dono único dos logs: tabela `logs` no SQLite (id de sequência do hub como cursor,
+`ts` RFC3339 normalizado UTC, `received_at` do hub, `attrs_json`), redaction no ponto único
+de ingestão e de leitura (segredos em `message`/`attrs` viram `[REDACTED]`), retenção pelo
+mesmo `--retention-days` do hub e streaming/export sem apagar dados.
+
+- `POST /logs` aceita `x-mesh-token` (admin, `service` obrigatório) ou `x-log-token` (serviço
+  do token; `service` ausente é forçado, divergente responde 403). Nível canônico
+  `debug|info|warn|error`, com aliases maiúsculos e `SUCCESS`/`success` gravados como `info`.
+- Leitura (`GET /logs`, `/logs/stream`, `/logs/export`): token admin lê todos os serviços
+  (ou filtra por `service`); `x-log-token` só lê o próprio serviço e nega outro com 403.
+  Sem token válido a resposta é 401 fail-closed.
+- Tokens de serviço vêm de `NERVATURE_LOG_TOKENS` (JSON `{"anideck":"<token>"}`), lidos no
+  boot; o valor nunca é logado. Token de serviço é comparado em tempo constante.
+- `GET /logs` devolve `logs`, `next_cursor`, `total`, `order` e `modules`; `limit` padrão 100
+  (clamp 1..500). `/logs/export` usa os mesmos filtros, `limit` padrão 1000 (clamp
+  1..10000), `text/plain; charset=utf-8` e `Content-Disposition: attachment; filename="logs.log"`.
+- `GET /logs/stream` emite `event: ready` com `{"cursor":N}`, depois `event: log` para novos
+  registros filtrados; erro de banco vira `event: error` sem derrubar o hub.
 
 ### Dashboard
 

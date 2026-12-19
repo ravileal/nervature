@@ -1119,6 +1119,26 @@ async fn main() -> Result<()> {
     let mdns_slot = Arc::new(RwLock::new(managed_mdns.then(|| mdns.clone())));
     let legacy_mdns = Arc::new(RwLock::new(None));
 
+    let logs_auth = match std::env::var("NERVATURE_LOG_TOKENS") {
+        Ok(raw) if !raw.trim().is_empty() => match nervature::logstore::LogsAuth::from_json(&raw) {
+            Ok(auth) => {
+                info!(
+                    services = auth.len(),
+                    "logs: service tokens loaded (NERVATURE_LOG_TOKENS)"
+                );
+                auth
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "logs: invalid NERVATURE_LOG_TOKENS; service log tokens disabled"
+                );
+                nervature::logstore::LogsAuth::default()
+            }
+        },
+        _ => nervature::logstore::LogsAuth::default(),
+    };
+
     let estado = AppState {
         pool: pool.clone(),
         cache,
@@ -1141,6 +1161,7 @@ async fn main() -> Result<()> {
         mdns_config: Arc::new(RwLock::new(mdns_config.clone())),
         legacy_mdns: legacy_mdns.clone(),
         nginx: Some(nginx_runtime),
+        logs: logs_auth,
     };
 
     let app = api::router(estado);

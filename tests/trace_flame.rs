@@ -22,6 +22,7 @@ const OLD_TRACE: &str = "22222222222222222222222222222222";
 fn state(pool: SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

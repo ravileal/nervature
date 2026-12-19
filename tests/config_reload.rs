@@ -28,6 +28,7 @@ fn base_state(
     recarga: watch::Sender<u64>,
 ) -> AppState {
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

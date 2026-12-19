@@ -44,6 +44,7 @@ async fn pool_test(name: &str) -> SqlitePool {
 fn app(pool: SqlitePool) -> Router {
     let (recarga, _rx) = watch::channel(0u64);
     let state = AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

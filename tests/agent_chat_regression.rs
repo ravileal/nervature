@@ -20,6 +20,7 @@ use nervature::stream::StreamHub;
 fn app(pool: SqlitePool) -> Router {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     api::router(AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

@@ -22,6 +22,7 @@ const TOKEN: &str = "secret";
 fn base_state(pool: sqlx::SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

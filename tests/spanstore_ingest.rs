@@ -22,6 +22,7 @@ const SPAN_B: &str = "b7ad6b7169203331";
 fn state(pool: SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

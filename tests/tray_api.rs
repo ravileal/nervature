@@ -35,6 +35,7 @@ fn base_state(
 ) -> AppState {
     let (recarga, _rx) = watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

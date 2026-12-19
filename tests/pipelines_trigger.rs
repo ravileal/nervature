@@ -198,6 +198,7 @@ macro_rules! wait_for {
 fn app_state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,

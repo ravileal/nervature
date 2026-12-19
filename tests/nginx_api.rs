@@ -220,6 +220,7 @@ fn host_config(conf_path: &Path, health_url: &str) -> NginxConfig {
 fn state_with(pool: SqlitePool, token: Option<&str>, nginx: Option<Arc<NginxRuntime>>) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,
