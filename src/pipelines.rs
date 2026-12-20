@@ -747,6 +747,7 @@ async fn evaluate_dependencies(
 async fn expire_and_fail_holders(
     pool: &SqlitePool,
     event_hub: &crate::pipeline_events::PipelineEventHub,
+    cancel_senders: &Arc<Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>>,
 ) {
     let now = db::now();
     let holders = match db::pipeline_queue::expired_lock_holders(pool, &now).await {
@@ -759,7 +760,16 @@ async fn expire_and_fail_holders(
     for run_id in holders {
         let now = db::now();
         match db::pipeline_queue::close_expired_holder(pool, run_id, &now).await {
-            Ok(Some(ev)) => event_hub.publish(ev),
+            Ok(Some(ev)) => {
+                if let Some(tx) = cancel_senders
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get(&run_id)
+                {
+                    let _ = tx.send(true);
+                }
+                event_hub.publish(ev);
+            }
             Ok(None) => {}
             Err(err) => {
                 warn!(run_id, error = %err, "pipeline worker: failed to close expired holder");
@@ -805,7 +815,7 @@ async fn run_loop(
             .unwrap_or_else(|err| err.into_inner())
             .retain(|task| !task.is_finished());
 
-        expire_and_fail_holders(&pool, &event_hub).await;
+        expire_and_fail_holders(&pool, &event_hub, &cancel_senders).await;
 
         let vista = fila.geracao();
         let mut claimed_any = false;
@@ -870,14 +880,21 @@ async fn run_loop(
                     let run = match db::pipelines::get_run(&pool, head.run.id).await {
                         Ok(Some(r)) => r,
                         Ok(None) => {
-                            error!(
-                                run_id = head.run.id,
-                                "pipeline worker: claimed run missing"
-                            );
-                            close_failed_run(
+                            let reason = "pipeline worker: claimed run missing";
+                            error!(run_id = head.run.id, "{reason}");
+                            close_failed_run(&pool, head.run.id, reason).await;
+                            record_pipeline_event_explicit(
                                 &pool,
+                                &event_hub,
                                 head.run.id,
-                                "pipeline worker: claimed run missing",
+                                &head.run.pipeline_slug,
+                                head.queue.service.as_deref(),
+                                head.queue.stack.as_deref(),
+                                head.run.environment.as_deref(),
+                                head.run.commit.as_deref(),
+                                "failed",
+                                Some(reason),
+                                Some("claimed_run_missing"),
                             )
                             .await;
                             let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
@@ -890,6 +907,20 @@ async fn run_loop(
                                 format!("pipeline worker: claimed run reload failed: {err}");
                             error!(run_id = head.run.id, error = %err, "pipeline worker: failed to reload claimed run");
                             close_failed_run(&pool, head.run.id, &reason).await;
+                            record_pipeline_event_explicit(
+                                &pool,
+                                &event_hub,
+                                head.run.id,
+                                &head.run.pipeline_slug,
+                                head.queue.service.as_deref(),
+                                head.queue.stack.as_deref(),
+                                head.run.environment.as_deref(),
+                                head.run.commit.as_deref(),
+                                "failed",
+                                Some(&reason),
+                                Some("claim_reload_failed"),
+                            )
+                            .await;
                             let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
                             drop(work_guard);
                             drop(permit);
@@ -1156,6 +1187,66 @@ async fn record_pipeline_event(
     match db::pipeline_events::record_run_event_pool(pool, &db::now(), run_id, typ, stage, status, error, code, blocked_on).await {
         Ok(ev) => hub.publish(ev),
         Err(err) => warn!(run_id, typ, error = %err, "pipeline event: failed to record"),
+    }
+}
+
+/// Records a terminal event without loading run context from DB.
+///
+/// Used when the run row is missing or unreadable after a claim: the normal
+/// record path would fail to load context, leaving a started run with no finished event.
+async fn record_pipeline_event_explicit(
+    pool: &SqlitePool,
+    hub: &crate::pipeline_events::PipelineEventHub,
+    run_id: i64,
+    pipeline: &str,
+    service: Option<&str>,
+    stack: Option<&str>,
+    environment: Option<&str>,
+    commit: Option<&str>,
+    status: &str,
+    error: Option<&str>,
+    code: Option<&str>,
+) {
+    let now = crate::db::now();
+    let ctx = crate::db::pipeline_events::RunCtx {
+        run_id,
+        pipeline: pipeline.to_string(),
+        service: service.map(str::to_string),
+        stack: stack.map(str::to_string),
+        environment: environment.map(str::to_string),
+        commit: commit.map(str::to_string),
+        status: status.to_string(),
+        error: error.map(str::to_string),
+        blocked_on: None,
+    };
+    let payload = crate::db::pipeline_events::build_payload(
+        "pipeline.finished",
+        &now,
+        &ctx,
+        None,
+        Some(status),
+        error,
+        code,
+        None,
+    );
+    let ev = crate::pipeline_events::NewPipelineEvent {
+        r#type: "pipeline.finished",
+        run_id: Some(run_id),
+        pipeline: Some(pipeline),
+        service,
+        stack,
+        environment,
+        commit,
+        stage: None,
+        status: Some(status),
+        error,
+        code,
+        blocked_on: None,
+        payload: &payload,
+    };
+    match crate::db::pipeline_events::record_event(pool, &now, &ev).await {
+        Ok(ev) => hub.publish(ev),
+        Err(err) => warn!(run_id, error = %err, "pipeline event: failed to record explicit finished"),
     }
 }
 
@@ -1604,22 +1695,24 @@ async fn execute_run(
     }
 
     if cancelled {
-        db::pipeline_queue::finish_cancelled_run(pool, run.id, "cancelled").await?;
-        record_pipeline_event(pool, &event_hub, run.id, "pipeline.finished", None, Some("cancelled"), None, Some("cancelled"), None).await;
-        emit_run_event(
-            pool,
-            cache,
-            "pipeline.run.finished",
-            &format!("pipeline:{}:finished", run.id),
-            json!({
-                "run_id": run.id,
-                "pipeline": run.pipeline_slug,
-                "status": "cancelled",
-                "error": null,
-                "code": "cancelled",
-            }),
-        )
-        .await;
+        let transitioned = db::pipeline_queue::finish_cancelled_run(pool, run.id, "cancelled").await?;
+        if transitioned {
+            record_pipeline_event(pool, &event_hub, run.id, "pipeline.finished", None, Some("cancelled"), None, Some("cancelled"), None).await;
+            emit_run_event(
+                pool,
+                cache,
+                "pipeline.run.finished",
+                &format!("pipeline:{}:finished", run.id),
+                json!({
+                    "run_id": run.id,
+                    "pipeline": run.pipeline_slug,
+                    "status": "cancelled",
+                    "error": null,
+                    "code": "cancelled",
+                }),
+            )
+            .await;
+        }
         return Ok(());
     }
 

@@ -63,7 +63,11 @@ describe('fetchPipelineQueue', () => {
     const waiting = queue.runs.find((run) => run.status === 'waiting_lock');
     expect(waiting?.pipeline).toBe('anime-tracker');
     expect(waiting?.waiting_reason).toContain('deploy-anime2');
-    expect(waiting?.blocked_on).toEqual({ resources: ['deploy-anime2'] });
+    expect(waiting?.blocked_on).toEqual({
+      resources: [
+        { resource: 'deploy-anime2', run_id: 40, pipeline: 'anime-tracker', expires_at: '2026-12-19T20:58:00Z' },
+      ],
+    });
     const lock = queue.locks[0];
     expect(lock.resource).toBe('deploy-anime2');
     expect(lock.run_id).toBe(40);
@@ -100,7 +104,11 @@ describe('fetchPipelineEvents', () => {
     expect(page.events[0].type).toBe('pipeline.trigger');
     // `blocked_on` is absent on most events and present on the blocked one.
     expect('blocked_on' in page.events[0]).toBe(false);
-    expect(page.events[2].blocked_on).toEqual({ resources: ['deploy-anime2'] });
+    expect(page.events[2].blocked_on).toEqual({
+      resources: [
+        { resource: 'deploy-anime2', run_id: 40, pipeline: 'anime-tracker', expires_at: '2026-12-19T20:58:00Z' },
+      ],
+    });
   });
 
   it('throws on non-ok response', async () => {

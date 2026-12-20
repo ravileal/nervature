@@ -946,6 +946,101 @@ async fn expired_lease_fails_holder_interrupts_steps_and_next_run_acquires() {
 }
 
 #[tokio::test]
+async fn expired_lease_signals_cancel_and_kills_live_execution() {
+    let pool = pool_test("lease-expired-live").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started = dir.path().join("started.txt");
+    let done = dir.path().join("done.txt");
+    let cmd = script(
+        dir.path(),
+        "long_live.sh",
+        &format!(
+            "echo started > '{s}'\nsleep 30\necho done > '{d}'\n",
+            s = started.display(),
+            d = done.display(),
+        ),
+    );
+    seed(
+        &pool,
+        json!({
+            "topics": {},
+            "pipelines": [{
+                "slug": "live-expire", "name": "Live expire", "locks": ["stack:live"],
+                "stages": [{"name": "work", "command": cmd}]
+            }]
+        }),
+    )
+    .await;
+
+    let worker = PipelineWorker::spawn_with_options(
+        pool.clone(),
+        ctx(),
+        FilaAviso::nova(),
+        1,
+        QueueOptions::new(20, 30_000), // long TTL; heartbeat would keep renewing
+    );
+    let run = worker
+        .request("live-expire", "manual", json!({"trigger_key": "manual:live-expire"}))
+        .await
+        .expect("run");
+
+    wait_for!("run started script", started.exists());
+    wait_for!("run running", status_of(&pool, run).await == "running");
+
+    // Force-expire the lease in DB. renew_locks ignores expired leases, so heartbeat won't revive it.
+    let past = db::formatar(chrono::Utc::now() - chrono::Duration::seconds(5));
+    sqlx::query("UPDATE pipeline_run_locks SET expires_at = ?, renewed_at = ? WHERE run_id = ?")
+        .bind(&past)
+        .bind(&past)
+        .bind(run)
+        .execute(&pool)
+        .await
+        .expect("expire lock");
+
+    wait_for!("run failed by expiry", status_of(&pool, run).await == "failed");
+    let row = run_row(&pool, run).await;
+    assert_eq!(row.0, "failed");
+    assert_eq!(row.1.as_deref(), Some("lock lease expired"));
+    assert!(row.5.is_some(), "expired run has finished_at");
+
+    // The live process must be killed cooperatively (not left running for 30s).
+    wait_for!("worker drained after expiry", worker.active_runs() == 0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !done.exists(),
+        "expired live run must not complete naturally after lease expiry"
+    );
+
+    let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_run_locks WHERE run_id = ?")
+        .bind(run)
+        .fetch_one(&pool)
+        .await
+        .expect("locks");
+    assert_eq!(locks, 0, "expired holder locks must be released");
+
+    let finished_lock_expired: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_run_events \
+         WHERE run_id = ? AND type = 'pipeline.finished' AND status = 'failed' AND code = 'lock_expired'",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await
+    .expect("lock_expired events");
+    let finished_cancelled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_run_events \
+         WHERE run_id = ? AND type = 'pipeline.finished' AND status = 'cancelled'",
+    )
+    .bind(run)
+    .fetch_one(&pool)
+    .await
+    .expect("cancelled events");
+    assert_eq!(finished_lock_expired, 1, "lock expiry must emit exactly one lock_expired finished event");
+    assert_eq!(finished_cancelled, 0, "lock expiry must not emit a cancelled finished event");
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
 async fn heartbeat_renews_lease_during_script_longer_than_ttl() {
     let pool = pool_test("lease-heartbeat").await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1170,16 +1265,16 @@ async fn claimed_run_missing_is_closed_failed_and_lock_released() {
         .expect("create");
     let run_id = run.id;
 
-    // Controlled injection: when the worker claims the run (UPDATE -> running), remove the row so
-    // get_run returns Ok(None). Delete locks/steps first to satisfy FK constraints.
+    // Controlled injection: let the claim record pipeline.started, then remove the run row so the
+    // post-claim reload (get_run) returns Ok(None). This is the "Acquired but missing run" case.
     let trigger_sql = format!(
-        "CREATE TRIGGER zap_run_after_claim \
-         AFTER UPDATE OF status ON pipeline_runs \
-         WHEN NEW.status = 'running' AND NEW.id = {run_id} \
+        "CREATE TRIGGER zap_run_after_started \
+         AFTER INSERT ON pipeline_run_events \
+         WHEN NEW.type = 'pipeline.started' AND NEW.run_id = {run_id} \
          BEGIN \
-           DELETE FROM pipeline_run_locks WHERE run_id = NEW.id; \
-           DELETE FROM pipeline_steps WHERE run_id = NEW.id; \
-           DELETE FROM pipeline_runs WHERE id = NEW.id; \
+           DELETE FROM pipeline_run_locks WHERE run_id = NEW.run_id; \
+           DELETE FROM pipeline_steps WHERE run_id = NEW.run_id; \
+           DELETE FROM pipeline_runs WHERE id = NEW.run_id; \
          END"
     );
     sqlx::query(&trigger_sql).execute(&pool).await.expect("trigger");
@@ -1212,7 +1307,15 @@ async fn claimed_run_missing_is_closed_failed_and_lock_released() {
             .fetch_optional(&pool)
             .await
             .expect("exists");
-        running == 0 && locks == 0 && exists.is_none()
+        let finished: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pipeline_run_events \
+             WHERE run_id = ? AND type = 'pipeline.finished' AND status = 'failed' AND code = 'claimed_run_missing'",
+        )
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("finished events");
+        running == 0 && locks == 0 && exists.is_none() && finished == 1
     });
     tokio::time::sleep(Duration::from_millis(80)).await;
     let running: i64 =
@@ -1226,6 +1329,38 @@ async fn claimed_run_missing_is_closed_failed_and_lock_released() {
         .expect("locks2");
     assert_eq!(running, 0, "claimed-missing run must not remain running");
     assert_eq!(locks, 0, "lock must be released after missing claimed run");
+
+    let started: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_run_events WHERE run_id = ? AND type = 'pipeline.started'",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .expect("started events");
+    let finished: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pipeline_run_events \
+         WHERE run_id = ? AND type = 'pipeline.finished' AND status = 'failed' AND code = 'claimed_run_missing'",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .expect("finished events");
+    let finished_err: Option<String> = sqlx::query_scalar(
+        "SELECT error FROM pipeline_run_events \
+         WHERE run_id = ? AND type = 'pipeline.finished' AND code = 'claimed_run_missing' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .expect("finished error");
+    assert_eq!(started, 1, "claim must have emitted exactly one started event");
+    assert_eq!(finished, 1, "missing claimed run must emit exactly one finished event");
+    assert_eq!(
+        finished_err.as_deref(),
+        Some("pipeline worker: claimed run missing"),
+        "finished event must carry a clear error"
+    );
 
     worker.shutdown().await;
 }

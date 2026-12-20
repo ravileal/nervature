@@ -34,7 +34,7 @@ import type { PipelineEventsPage, PipelineQueue } from '../api';
 import { hhmmss } from '../format';
 import queueFixture from '../__fixtures__/pipeline-queue.json';
 import eventsFixture from '../__fixtures__/pipeline-events.json';
-import QueueView from './QueueView';
+import QueueView, { blockedOnText } from './QueueView';
 
 const queue = queueFixture as unknown as PipelineQueue;
 const events = eventsFixture as unknown as PipelineEventsPage;
@@ -154,8 +154,11 @@ describe('QueueView renders from props', () => {
     const html = container.innerHTML;
     expect(html).toContain('waiting for lock deploy-anime2 (held by run #40)');
     expect(html).toContain('bloqueado por: deploy-anime2');
+    expect(html).toContain('run #40');
     expect(html).toContain('dependency_missing: anime-tracker');
     expect(html).toContain('depende de: anime-tracker');
+    expect(html).toContain('pipeline anime-tracker has no finished run yet');
+    expect(html).not.toContain('[object Object]');
   });
 
   it('renders one lock row with resource, holder, expiry and renewal', async () => {
@@ -478,6 +481,45 @@ describe('QueueView observable style', () => {
       row.textContent?.includes('running'),
     );
     expect(running?.classList.contains('hub-queue-run--blocked')).toBe(false);
+  });
+});
+
+describe('blockedOnText', () => {
+  it('renders a rich lock blocker object legibly (real backend shape)', () => {
+    expect(
+      blockedOnText({
+        resources: [
+          { resource: 'deploy-anime2', run_id: 40, pipeline: 'anime-tracker', expires_at: '2026-12-19T20:58:00Z' },
+        ],
+      }),
+    ).toBe('bloqueado por: deploy-anime2 (run #40, anime-tracker)');
+  });
+
+  it('renders a rich dependency blocker object legibly (real backend shape)', () => {
+    expect(
+      blockedOnText({
+        dependencies: [
+          {
+            pipeline: 'anime-tracker',
+            service: 'anime-tracker',
+            reason: 'pipeline anime-tracker has no finished run yet',
+            run_id: 7,
+            health_url: 'http://localhost:8090/health',
+          },
+        ],
+      }),
+    ).toBe(
+      'depende de: anime-tracker: pipeline anime-tracker has no finished run yet (run #7)',
+    );
+  });
+
+  it('is defensive for null, strings, arrays and unknown objects', () => {
+    expect(blockedOnText(null)).toBeNull();
+    expect(blockedOnText('')).toBeNull();
+    expect(blockedOnText('  raw reason  ')).toBe('raw reason');
+    expect(blockedOnText({ resources: ['deploy-anime2'] })).toBe('bloqueado por: deploy-anime2');
+    expect(blockedOnText({ dependencies: ['anime-tracker'] })).toBe('depende de: anime-tracker');
+    expect(blockedOnText({})).toBeNull();
   });
 });
 

@@ -694,8 +694,11 @@ pub async fn cancel_requested(pool: &SqlitePool, run_id: i64) -> Result<bool> {
 
 /// Closes a run as `cancelled`: marks running/waiting steps as `cancelled`, sets run status
 /// to `cancelled` with `finished_at`/`cancelled_at`, and releases locks. Idempotent for an
-/// already-cancelled run (no-op on status/steps).
-pub async fn finish_cancelled_run(pool: &SqlitePool, run_id: i64, reason: &str) -> Result<()> {
+/// already-terminal run (no-op on status/steps; releases any stale lock).
+///
+/// Returns `true` when this call transitioned the run to `cancelled`, `false` when the run was
+/// already terminal or missing.
+pub async fn finish_cancelled_run(pool: &SqlitePool, run_id: i64, reason: &str) -> Result<bool> {
     let now = crate::db::now();
     let mut conn = pool
         .acquire()
@@ -706,7 +709,7 @@ pub async fn finish_cancelled_run(pool: &SqlitePool, run_id: i64, reason: &str) 
         .await
         .context("iniciando transacao de cancelamento")?;
 
-    let result: Result<()> = async {
+    let result: Result<bool> = async {
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
                 .bind(run_id)
@@ -714,7 +717,7 @@ pub async fn finish_cancelled_run(pool: &SqlitePool, run_id: i64, reason: &str) 
                 .await
                 .with_context(|| format!("lendo status do run {run_id} para cancelamento"))?;
         let Some(status) = status else {
-            return Ok(());
+            return Ok(false);
         };
         if matches!(status.as_str(), "succeeded" | "failed" | "interrupted" | "cancelled") {
             // Terminal: do not overwrite; but ensure no stale lock remains.
@@ -723,7 +726,7 @@ pub async fn finish_cancelled_run(pool: &SqlitePool, run_id: i64, reason: &str) 
                 .execute(&mut *conn)
                 .await
                 .with_context(|| format!("liberando locks de run terminal {run_id}"))?;
-            return Ok(());
+            return Ok(false);
         }
 
         sqlx::query(
@@ -738,7 +741,7 @@ pub async fn finish_cancelled_run(pool: &SqlitePool, run_id: i64, reason: &str) 
         .await
         .with_context(|| format!("cancelando steps do run {run_id}"))?;
 
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE pipeline_runs \
              SET status = 'cancelled', error = NULL, finished_at = ?1, cancelled_at = COALESCE(cancelled_at, ?1), \
                  cancel_requested = 1 \
@@ -755,17 +758,17 @@ pub async fn finish_cancelled_run(pool: &SqlitePool, run_id: i64, reason: &str) 
             .execute(&mut *conn)
             .await
             .with_context(|| format!("liberando locks do run cancelado {run_id}"))?;
-        Ok(())
+        Ok(updated.rows_affected() > 0)
     }
     .await;
 
     match result {
-        Ok(()) => {
+        Ok(changed) => {
             sqlx::query("COMMIT")
                 .execute(&mut *conn)
                 .await
                 .context("confirmando cancelamento de run")?;
-            Ok(())
+            Ok(changed)
         }
         Err(err) => {
             let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;

@@ -46,6 +46,41 @@ function queueTone(status: string): Tone {
   return 'neutral';
 }
 
+function describeBlocker(item: unknown): string {
+  if (typeof item === 'string') return item;
+  if (item && typeof item === 'object') {
+    const o = item as Record<string, unknown>;
+    if (typeof o.resource === 'string') {
+      const parts = [o.resource];
+      const details: string[] = [];
+      if (o.run_id != null) details.push(`run #${String(o.run_id)}`);
+      if (typeof o.pipeline === 'string' && o.pipeline) details.push(o.pipeline);
+      if (details.length > 0) parts.push(`(${details.join(', ')})`);
+      return parts.join(' ');
+    }
+    if (typeof o.pipeline === 'string' || typeof o.reason === 'string') {
+      const head = typeof o.pipeline === 'string' ? o.pipeline : '';
+      const reason = typeof o.reason === 'string' ? o.reason : '';
+      const details: string[] = [];
+      if (typeof o.service === 'string' && o.service && o.service !== head) details.push(o.service);
+      if (o.run_id != null) details.push(`run #${String(o.run_id)}`);
+      const tail = details.length > 0 ? ` (${details.join(', ')})` : '';
+      return [head, reason].filter((v) => v !== '').join(': ') + tail;
+    }
+    try {
+      return JSON.stringify(o);
+    } catch {
+      return '[blocked]';
+    }
+  }
+  if (item == null) return '';
+  return String(item);
+}
+
+function describeBlockers(items: unknown[]): string {
+  return items.map(describeBlocker).filter((v) => v.trim() !== '').join(', ');
+}
+
 /**
  * Reads `blocked_on` with the run-detail convention: parsed JSON
  * (`{resources:[...]}` / `{dependencies:[...]}`), a raw string fallback, or
@@ -53,14 +88,36 @@ function queueTone(status: string): Tone {
  */
 export function blockedOnText(blockedOn: unknown): string | null {
   if (blockedOn == null) return null;
-  if (typeof blockedOn === 'string') return blockedOn.trim() !== '' ? blockedOn : null;
+  if (typeof blockedOn === 'string') {
+    const trimmed = blockedOn.trim();
+    if (trimmed === '') return null;
+    // Defensive: accept a JSON-encoded string payload.
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return blockedOnText(JSON.parse(trimmed));
+      } catch {
+        return trimmed;
+      }
+    }
+    return trimmed;
+  }
+  if (Array.isArray(blockedOn)) {
+    const text = describeBlockers(blockedOn);
+    return text !== '' ? `bloqueado por: ${text}` : null;
+  }
   if (typeof blockedOn === 'object') {
-    const obj = blockedOn as { resources?: unknown; dependencies?: unknown };
+    const obj = blockedOn as Record<string, unknown>;
     if (Array.isArray(obj.resources) && obj.resources.length > 0) {
-      return `bloqueado por: ${obj.resources.join(', ')}`;
+      return `bloqueado por: ${describeBlockers(obj.resources)}`;
     }
     if (Array.isArray(obj.dependencies) && obj.dependencies.length > 0) {
-      return `depende de: ${obj.dependencies.join(', ')}`;
+      return `depende de: ${describeBlockers(obj.dependencies)}`;
+    }
+    // Defensive: a single rich blocker object (no wrapping array).
+    const single = describeBlocker(obj);
+    if (single && single !== '{}' && single !== '[blocked]') {
+      const label = typeof obj.resource === 'string' ? 'bloqueado por' : 'depende de';
+      return `${label}: ${single}`;
     }
   }
   return null;

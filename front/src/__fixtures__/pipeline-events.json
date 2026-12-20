@@ -14,7 +14,9 @@
       "status": null,
       "error": null,
       "code": null,
-      "payload": { "trigger": "manual" }
+      "payload": {
+        "trigger": "manual"
+      }
     },
     {
       "id": 902,
@@ -46,7 +48,16 @@
       "status": "waiting_lock",
       "error": null,
       "code": null,
-      "blocked_on": { "resources": ["deploy-anime2"] },
+      "blocked_on": {
+        "resources": [
+          {
+            "resource": "deploy-anime2",
+            "run_id": 40,
+            "pipeline": "anime-tracker",
+            "expires_at": "2026-12-19T20:58:00Z"
+          }
+        ]
+      },
       "payload": {}
     },
     {
