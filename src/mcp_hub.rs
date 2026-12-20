@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use crate::mcp_gated::{
     execute as gated_execute, GateError, GatePolicy, GatedAction, GatedCall, GatedOutcome,
-    HttpGateTransport, WRITE_ACTIONS_ENV,
+    HttpGateTransport, Secret, WRITE_ACTIONS_ENV,
 };
 use crate::mcp_hub_skill::{
     list_hub_skills, serve_hub_skill, HUB_CONTEXT_SKILL_NAME, PIPELINE_DEPLOY_SKILL_NAME,
@@ -600,6 +600,33 @@ fn tools_list_with_write_actions(write_actions_enabled: bool) -> Value {
                     "slug": {"type": "string"}, "input": {"type": "object"}
                 })), &["slug"])
             }),
+            json!({
+                "name": "pipeline.cancel",
+                "description": gated_desc("cancel a queued, blocked or running pipeline run via POST /pipeline-runs/{run_id}/cancel"),
+                "inputSchema": schema(gated_props(json!({
+                    "run_id": {"type": "integer", "minimum": 1}
+                })), &["run_id"])
+            }),
+            json!({
+                "name": "pipeline_events.subscribe",
+                "description": gated_desc("create a pipeline events subscription via POST /pipeline-events/subscriptions; the webhook secret is accepted only via secret or secret_file and is never echoed back (dry_run plans redact it)"),
+                "inputSchema": schema(gated_props(json!({
+                    "channel_kind": {"type": "string", "enum": ["chat", "http"]},
+                    "channel": {"type": "string"},
+                    "filters": {"type": "object"},
+                    "secret": {"type": "string"},
+                    "secret_file": {"type": "string"},
+                    "name": {"type": "string"},
+                    "idempotency_key": {"type": "string"}
+                })), &["channel_kind", "channel"])
+            }),
+            json!({
+                "name": "pipeline_events.unsubscribe",
+                "description": gated_desc("remove a pipeline events subscription and its pending deliveries via DELETE /pipeline-events/subscriptions/{id}"),
+                "inputSchema": schema(gated_props(json!({
+                    "id": {"type": "integer", "minimum": 1}
+                })), &["id"])
+            }),
         ]);
     }
     Value::Array(tools)
@@ -635,9 +662,17 @@ async fn gated_call(
     )
     .await
     {
-        Ok(GatedOutcome::DryRun(p)) => Ok(json!({
-            "dry_run": true, "action": p.action, "method": p.method, "path": p.path, "body": p.body
-        })),
+        Ok(GatedOutcome::DryRun(p)) => {
+            // Ponto único de redação da saída MCP: um plano devolvido nunca ecoa
+            // segredo (hoje só `pipeline_events.subscribe` carrega um no corpo).
+            let mut body = p.body;
+            if body.get("secret").is_some() {
+                body["secret"] = json!("[redacted]");
+            }
+            Ok(json!({
+                "dry_run": true, "action": p.action, "method": p.method, "path": p.path, "body": body
+            }))
+        }
         Ok(GatedOutcome::Executed { body, .. }) => Ok(body),
         Err(e) => Err(ToolError {
             code: e.code().to_string(),
@@ -665,6 +700,28 @@ fn req_epoch(arguments: &Value) -> Result<u64, ToolError> {
         .get("epoch")
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid("epoch is required and must be an unsigned integer"))
+}
+
+/// Segredo da inscrição: só do argumento `secret` ou lido de `secret_file`; os dois
+/// juntos são ambíguos (inválido). O valor nunca vai para log/mensagem de erro — apenas
+/// para o corpo da requisição — e `Secret` mascara o próprio `Debug`.
+fn subscribe_secret(arguments: &Value) -> Result<Option<Secret>, ToolError> {
+    let direct = opt_str(arguments, "secret")?;
+    let file = opt_str(arguments, "secret_file")?;
+    match (direct, file) {
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(invalid("secret and secret_file are mutually exclusive")),
+        (None, Some(path)) => {
+            let content = std::fs::read_to_string(&path)
+                .map_err(|_| invalid(format!("cannot read secret_file: {path}")))?;
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                return Err(invalid(format!("secret_file {path} is empty")));
+            }
+            Ok(Some(Secret::new(trimmed)))
+        }
+        (Some(secret), None) => Ok(Some(Secret::new(secret))),
+    }
 }
 
 /// Executa uma tool. Sucesso devolve o payload (corpo do hub / objeto montado);
@@ -1029,6 +1086,41 @@ pub async fn call_tool(
                 GatedAction::GroupPipelineTrigger {
                     slug: req_str(arguments, "slug")?,
                     input: arguments.get("input").cloned().unwrap_or(Value::Null),
+                },
+                arguments,
+            )
+            .await
+        }
+        "pipeline.cancel" => {
+            gated_call(
+                cfg,
+                GatedAction::PipelineCancel {
+                    run_id: req_run_id(arguments)?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "pipeline_events.subscribe" => {
+            gated_call(
+                cfg,
+                GatedAction::PipelineEventSubscribe {
+                    channel_kind: req_str(arguments, "channel_kind")?,
+                    channel: req_str(arguments, "channel")?,
+                    filters: arguments.get("filters").filter(|v| !v.is_null()).cloned(),
+                    secret: subscribe_secret(arguments)?,
+                    name: opt_str(arguments, "name")?,
+                    idempotency_key: opt_str(arguments, "idempotency_key")?,
+                },
+                arguments,
+            )
+            .await
+        }
+        "pipeline_events.unsubscribe" => {
+            gated_call(
+                cfg,
+                GatedAction::PipelineEventUnsubscribe {
+                    id: req_pos_i64(arguments, "id")?,
                 },
                 arguments,
             )

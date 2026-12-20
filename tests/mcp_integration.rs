@@ -317,7 +317,8 @@ async fn tools_list_gated_only_when_env_enabled() {
     let cfg = hub.config(tmp.path().to_path_buf());
     let http = reqwest::Client::new();
 
-    // Read-only = 8 do P1 + 19 do lote leitura (spec/nerv-mcp-read-tools.md).
+    // Read-only = 8 do P1 + 19 do lote leitura (spec/nerv-mcp-read-tools.md)
+    // + 3 da fila CI/CD (spec/50).
     let read_only: BTreeSet<String> = [
         "skills.list",
         "skills.get",
@@ -346,6 +347,9 @@ async fn tools_list_gated_only_when_env_enabled() {
         "stream.stats",
         "proxied.list",
         "mdns.address",
+        "pipelines.queue",
+        "pipeline_events.list",
+        "pipeline_events.subscriptions",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -378,6 +382,10 @@ async fn tools_list_gated_only_when_env_enabled() {
         "mesh.release",
         "group.events.publish",
         "group.pipeline.trigger",
+        // Fila CI/CD (spec/50): +3 gated = 29 no total.
+        "pipeline.cancel",
+        "pipeline_events.subscribe",
+        "pipeline_events.unsubscribe",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -402,23 +410,23 @@ async fn tools_list_gated_only_when_env_enabled() {
         (names, tools)
     }
 
-    // ANTES (sem env): exatamente as 27 read-only (8 P1 + 19 lote leitura);
-    // nenhuma gated exposta.
+    // ANTES (sem env): exatamente as 30 read-only (8 P1 + 19 lote leitura + 3
+    // fila CI/CD); nenhuma gated exposta.
     let _guard_off = EnvGuard::set(None);
     let (names, _tools) = list_names(&cfg, &http).await;
     assert_eq!(names, read_only, "sem env so as read-only: {names:?}");
     assert!(names.is_disjoint(&gated), "gated vazou sem env: {names:?}");
     drop(_guard_off);
 
-    // DURANTE/DEPOIS (env=1): 53 tools, gated com descricao de env+confirm.
+    // DURANTE/DEPOIS (env=1): 59 tools, gated com descricao de env+confirm.
     let _guard_on = EnvGuard::set(Some("1"));
     let (names, tools) = list_names(&cfg, &http).await;
     let mut expected = read_only.clone();
     expected.extend(gated.iter().cloned());
-    // Integrado (lote leitura + lote escrita): 27 leitura + 26 gated = 53.
+    // Integrado (lote leitura + lote escrita + fila): 30 leitura + 29 gated = 59.
     assert_eq!(
         names, expected,
-        "com env 53 tools (27 leitura + 26 gated): {names:?}"
+        "com env 59 tools (30 leitura + 29 gated): {names:?}"
     );
     for t in &tools {
         let name = t["name"].as_str().expect("name");

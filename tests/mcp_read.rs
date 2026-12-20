@@ -304,9 +304,10 @@ fn family_three_rejections_and_documented_discards() {
 }
 
 #[test]
-fn catalog_now_has_nineteen_new_tools() {
+fn catalog_now_has_twenty_two_read_tools() {
     let names = names();
-    assert_eq!(names.len(), 19, "definitions: {names:?}");
+    // 19 do lote leitura original + 3 da fila CI/CD (spec/50).
+    assert_eq!(names.len(), 22, "definitions: {names:?}");
     for expected in [
         "config.status",
         "config.sync_runs",
@@ -316,6 +317,9 @@ fn catalog_now_has_nineteen_new_tools() {
         "stream.stats",
         "proxied.list",
         "mdns.address",
+        "pipelines.queue",
+        "pipeline_events.list",
+        "pipeline_events.subscriptions",
     ] {
         assert!(names.contains(&expected.to_string()), "missing {expected}");
     }
@@ -420,7 +424,7 @@ fn tool_text(resp: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn tools_list_gate_off_27_gate_on_53_with_new_reads() {
+async fn tools_list_gate_off_30_gate_on_59_with_new_reads() {
     let hub = spawn_fake_hub();
     let cfg = McpConfig::new(hub.url.clone(), None, std::env::temp_dir());
     let http = reqwest::Client::new();
@@ -436,8 +440,9 @@ async fn tools_list_gate_off_27_gate_on_53_with_new_reads() {
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
-    // BEFORE/AFTER: 8 read-only P1 + 19 new reads = 27; no gated tool leaks
-    assert_eq!(names.len(), 27, "gate off list: {names:?}");
+    // BEFORE/AFTER: 8 read-only P1 + 19 new reads + 3 fila CI/CD (spec/50) = 30;
+    // no gated tool leaks
+    assert_eq!(names.len(), 30, "gate off list: {names:?}");
     assert!(names.contains("activities.list"));
     assert!(names.contains("metrics.prometheus"));
     assert!(names.contains("stream.stats"));
@@ -462,8 +467,8 @@ async fn tools_list_gate_off_27_gate_on_53_with_new_reads() {
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
         .collect();
-    // Integrado (leitura + escrita): 27 leitura + 26 gated = 53.
-    assert_eq!(names.len(), 53, "gate on list: {names:?}");
+    // Integrado (leitura + escrita): 30 leitura + 29 gated = 59.
+    assert_eq!(names.len(), 59, "gate on list: {names:?}");
     assert!(names.contains("pipeline.trigger"));
     assert!(names.contains("activities.list"));
 }
