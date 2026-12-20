@@ -625,7 +625,8 @@ async fn claim_run_with_locks_is_atomic_and_preserves_state_when_busy() {
         Some(blocked_on),
     )
     .await
-    .expect("seed waiting"));
+    .expect("seed waiting")
+    .is_some());
     let before_b = run_state(&pool, run_b).await;
 
     let claimed_a = pipeline_queue::claim_run_with_locks(
@@ -853,7 +854,7 @@ async fn set_run_waiting_writes_once_and_ignores_terminal_or_running_runs() {
     )
     .await
     .expect("first waiting");
-    assert!(first);
+    assert!(first.is_some());
     let state = run_state(&pool, run).await;
     assert_eq!(state.status, "waiting_dependencies");
     assert_eq!(state.waiting_reason.as_deref(), Some("waiting for base"));
@@ -869,7 +870,7 @@ async fn set_run_waiting_writes_once_and_ignores_terminal_or_running_runs() {
     )
     .await
     .expect("repeat waiting");
-    assert!(!repeat);
+    assert!(repeat.is_none());
 
     // Change of reason is a new transition/state worth reporting.
     let reason_changed = pipeline_queue::set_run_waiting(
@@ -881,7 +882,7 @@ async fn set_run_waiting_writes_once_and_ignores_terminal_or_running_runs() {
     )
     .await
     .expect("reason changed");
-    assert!(reason_changed);
+    assert!(reason_changed.is_some());
     assert_eq!(
         run_state(&pool, run).await.waiting_reason.as_deref(),
         Some("waiting for base and db")
@@ -898,7 +899,7 @@ async fn set_run_waiting_writes_once_and_ignores_terminal_or_running_runs() {
     )
     .await
     .expect("blocked changed");
-    assert!(blocked_changed);
+    assert!(blocked_changed.is_some());
     assert_eq!(
         run_state(&pool, run).await.blocked_on.as_deref(),
         Some(blocked2)
@@ -914,7 +915,7 @@ async fn set_run_waiting_writes_once_and_ignores_terminal_or_running_runs() {
     )
     .await
     .expect("to waiting_lock");
-    assert!(to_lock);
+    assert!(to_lock.is_some());
     let state = run_state(&pool, run).await;
     assert_eq!(state.status, "waiting_lock");
     assert_eq!(
@@ -930,18 +931,20 @@ async fn set_run_waiting_writes_once_and_ignores_terminal_or_running_runs() {
     // Source running / terminal runs are immutable here.
     let running = seed_run(&pool, "pipe-run", "running", "running").await;
     assert!(
-        !pipeline_queue::set_run_waiting(&pool, running, "waiting_lock", "x", None)
+        pipeline_queue::set_run_waiting(&pool, running, "waiting_lock", "x", None)
             .await
             .expect("running source")
+            .is_none()
     );
     assert_eq!(run_state(&pool, running).await.status, "running");
     assert_eq!(run_state(&pool, running).await.waiting_reason, None);
 
     let done = seed_run(&pool, "pipe-done", "done", "succeeded").await;
     assert!(
-        !pipeline_queue::set_run_waiting(&pool, done, "waiting_lock", "x", None)
+        pipeline_queue::set_run_waiting(&pool, done, "waiting_lock", "x", None)
             .await
             .expect("terminal source")
+            .is_none()
     );
     let done_state = run_state(&pool, done).await;
     assert_eq!(done_state.status, "succeeded");
@@ -949,9 +952,10 @@ async fn set_run_waiting_writes_once_and_ignores_terminal_or_running_runs() {
 
     // Missing run is false.
     assert!(
-        !pipeline_queue::set_run_waiting(&pool, 9_999, "waiting_lock", "x", None)
+        pipeline_queue::set_run_waiting(&pool, 9_999, "waiting_lock", "x", None)
             .await
             .expect("missing")
+            .is_none()
     );
 }
 

@@ -479,8 +479,23 @@ pub async fn create_run(
     input: Option<&str>,
     commit: Option<&str>,
 ) -> Result<Run> {
+    let (run, _ev) = create_run_with_queued_event(pool, pipeline_id, trigger, trigger_key, input, commit).await?;
+    Ok(run)
+}
+
+/// Like `create_run`, but also records `pipeline.queued` in the same transaction when the run is
+/// newly inserted. Returns the run and the queued event (None when this was an idempotent replay).
+pub async fn create_run_with_queued_event(
+    pool: &SqlitePool,
+    pipeline_id: i64,
+    trigger: &str,
+    trigger_key: &str,
+    input: Option<&str>,
+    commit: Option<&str>,
+) -> Result<(Run, Option<crate::pipeline_events::PipelineEvent>)> {
     let now = crate::db::now();
     let environment = run_environment(pool, pipeline_id, input).await?;
+    let mut tx = pool.begin().await.context("begin create_run tx")?;
     let inserted: Option<i64> = sqlx::query_scalar(
         "INSERT INTO pipeline_runs \
          (pipeline_id, trigger, trigger_key, status, input, environment, \"commit\", created_at) \
@@ -495,21 +510,43 @@ pub async fn create_run(
     .bind(environment.as_deref())
     .bind(commit)
     .bind(&now)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .with_context(|| format!("criando o run {trigger_key}"))?;
 
-    let id = match inserted {
-        Some(id) => id,
-        None => sqlx::query_scalar("SELECT id FROM pipeline_runs WHERE trigger_key = ?")
-            .bind(trigger_key)
-            .fetch_one(pool)
-            .await
-            .with_context(|| format!("lendo o run existente {trigger_key}"))?,
+    let (id, is_new) = match inserted {
+        Some(id) => (id, true),
+        None => {
+            let id: i64 = sqlx::query_scalar("SELECT id FROM pipeline_runs WHERE trigger_key = ?")
+                .bind(trigger_key)
+                .fetch_one(&mut *tx)
+                .await
+                .with_context(|| format!("lendo o run existente {trigger_key}"))?;
+            (id, false)
+        }
     };
-    load_run(pool, id)
+
+    let event = if is_new {
+        Some(crate::db::pipeline_events::record_run_event_tx(
+            &mut tx,
+            &now,
+            id,
+            "pipeline.queued",
+            None,
+            Some("queued"),
+            None,
+            None,
+            Some(None),
+        ).await?)
+    } else {
+        None
+    };
+    tx.commit().await.context("commit create_run tx")?;
+
+    let run = load_run(pool, id)
         .await?
-        .ok_or_else(|| anyhow!("pipeline_run_not_found: {id}"))
+        .ok_or_else(|| anyhow!("pipeline_run_not_found: {id}"))?;
+    Ok((run, event))
 }
 
 /// Persists the pinned commit once (only when the run has no commit yet).

@@ -117,6 +117,9 @@ pub struct AppState {
     /// Shared coordinator used by the activity scheduler and the manual `/pipelines/.../run` API.
     /// `None` in tests that do not trigger pipelines; the binary always fills it.
     pub pipeline_worker: Option<Arc<crate::pipelines::PipelineWorker>>,
+
+    /// Durable pipeline event log + live fan-out (SSE). Always present.
+    pub pipeline_events: Arc<crate::pipeline_events::PipelineEventHub>,
     /// Host-group runtime gate (opt-in via `--mesh-host-group`). `None` when
     /// group mode is off or in tests that do not exercise it; the binary
     /// fills it whenever the group is enabled.
@@ -261,6 +264,7 @@ pub fn router(state: AppState) -> Router {
             axum::middleware::from_fn_with_state(state.clone(), hub_span_layer),
         ))
         .merge(crate::api_pipelines::router())
+        .merge(crate::api_pipeline_events::router())
         // Write trigger isolado: auth fail-closed (`x-mesh-token` configurado) so nesta rota.
         // O layer roda antes dos extractors, entao corpo vazio/invalido sem token = 401, nunca
         // 400/415. As rotas de leitura (`GET /pipelines/...`) seguem sem auth.

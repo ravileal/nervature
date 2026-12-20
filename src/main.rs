@@ -992,12 +992,20 @@ async fn main() -> Result<()> {
 
     // O coordenador de pipelines usa o MESMO pool, executor/contexto e StreamHub — nenhum segundo
     // cliente Docker, nenhum segundo pool. Task 4 expõe `request` ao scheduler e à API.
-    let pipeline_worker = Arc::new(pipelines::PipelineWorker::spawn_with_shutdown(
+    let pipeline_events = Arc::new(nervature::pipeline_events::PipelineEventHub::default());
+    {
+        let retention = nervature::pipeline_events::retention_days_from_env();
+        if let Err(err) = nervature::db::pipeline_events::purge_expired(&pool, &nervature::db::now(), retention).await {
+            tracing::warn!(error = %err, "pipeline events: boot purge failed");
+        }
+    }
+    let pipeline_worker = Arc::new(pipelines::PipelineWorker::spawn_with_shutdown_and_hub(
         pool.clone(),
         ctx_run.clone(),
         fila.clone(),
         pipelines::MAX_RUNS_PADRAO,
         encerrar_rx_pipelines,
+        pipeline_events.clone(),
     ));
     pipeline_worker.notify();
     // One shared instance for the scheduler (activity triggers) and one for the HTTP API (manual
@@ -1155,6 +1163,7 @@ async fn main() -> Result<()> {
         executor: Some(ctx_run),
         mesh: mesh_config.clone(),
         pipeline_worker: Some(pipeline_worker_api),
+        pipeline_events: pipeline_events.clone(),
         group_gate: group_gate.clone(),
         ephemeral: ephemeral_mgr,
         mdns: mdns_slot.clone(),

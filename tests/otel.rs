@@ -254,6 +254,7 @@ fn state(pool: SqlitePool) -> AppState {
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
         legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         nginx: None,
         config_path: std::path::PathBuf::new(),
         executor_scripts: std::path::PathBuf::new(),

@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 
 use crate::db::formatar;
 use crate::pipeline_queue::normalize_locks;
@@ -184,6 +184,17 @@ pub async fn claim_run_with_locks(
     ttl_ms: u64,
     now: &str,
 ) -> Result<LockAcquire> {
+    let (outcome, _ev) = claim_run_with_locks_with_event(pool, run_id, resources, ttl_ms, now).await?;
+    Ok(outcome)
+}
+
+pub async fn claim_run_with_locks_with_event(
+    pool: &SqlitePool,
+    run_id: i64,
+    resources: &[String],
+    ttl_ms: u64,
+    now: &str,
+) -> Result<(LockAcquire, Option<crate::pipeline_events::PipelineEvent>)> {
     let (now, dt) = parse_now(now)?;
     let expires = expires_at(dt, ttl_ms);
     let mut conn = pool
@@ -195,7 +206,7 @@ pub async fn claim_run_with_locks(
         .await
         .context("iniciando transacao de claim")?;
 
-    let result: Result<LockAcquire> = async {
+    let result: Result<(LockAcquire, Option<crate::pipeline_events::PipelineEvent>)> = async {
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
                 .bind(run_id)
@@ -203,15 +214,15 @@ pub async fn claim_run_with_locks(
                 .await
                 .with_context(|| format!("lendo status do run {run_id}"))?;
         let Some(status) = status else {
-            return Ok(LockAcquire::Busy(Vec::new()));
+            return Ok((LockAcquire::Busy(Vec::new()), None));
         };
         if !CLAIMABLE_STATUSES.contains(&status.as_str()) {
-            return Ok(LockAcquire::Busy(Vec::new()));
+            return Ok((LockAcquire::Busy(Vec::new()), None));
         }
 
         let outcome = acquire_locks_on(&mut conn, run_id, resources, &now, &expires).await?;
         if !matches!(outcome, LockAcquire::Acquired) {
-            return Ok(outcome);
+            return Ok((outcome, None));
         }
 
         let updated = sqlx::query(
@@ -225,22 +236,121 @@ pub async fn claim_run_with_locks(
         .await
         .with_context(|| format!("promovendo run {run_id} para running"))?;
         if updated.rows_affected() != 1 {
-            // Should be unreachable under BEGIN IMMEDIATE, but keep all-or-none explicit.
             return Err(anyhow::anyhow!(
                 "run {run_id} changed status during claim; expected exactly one row"
             ));
         }
-        Ok(LockAcquire::Acquired)
+
+        // Record pipeline.started in the same transaction as the claim.
+        // If the run row disappeared mid-claim (e.g. a test trigger), skip the event but keep
+        // the claim commit so the worker can handle the missing run gracefully.
+        let maybe_row = sqlx::query(
+            "SELECT r.id as run_id, p.slug as pipeline, p.queue as queue, \
+                    r.environment, r.\"commit\" as commit_sha, r.status, r.error, r.blocked_on \
+             FROM pipeline_runs r JOIN pipelines p ON p.id = r.pipeline_id WHERE r.id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .with_context(|| format!("loading run ctx for started event {run_id}"))?;
+        let started_event = if let Some(row) = maybe_row {
+            let queue_raw: Option<String> = row.try_get("queue").ok();
+            let qv = queue_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let service = qv.get("service").and_then(|v| v.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let stack = qv.get("stack").and_then(|v| v.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let ctx = crate::db::pipeline_events::RunCtx {
+                run_id,
+                pipeline: row.try_get("pipeline")?,
+                service,
+                stack,
+                environment: row.try_get("environment")?,
+                commit: row.try_get("commit_sha")?,
+                status: row.try_get("status")?,
+                error: row.try_get("error")?,
+                blocked_on: row.try_get("blocked_on")?,
+            };
+            let payload = crate::db::pipeline_events::build_payload("pipeline.started", &now, &ctx, None, Some("running"), None, None, None);
+            let ev = crate::pipeline_events::NewPipelineEvent {
+                r#type: "pipeline.started",
+                run_id: Some(run_id),
+                pipeline: Some(&ctx.pipeline),
+                service: ctx.service.as_deref(),
+                stack: ctx.stack.as_deref(),
+                environment: ctx.environment.as_deref(),
+                commit: ctx.commit.as_deref(),
+                stage: None,
+                status: Some("running"),
+                error: None,
+                code: None,
+                blocked_on: None,
+                payload: &payload,
+            };
+            let ev_id: i64 = sqlx::query_scalar(
+                "INSERT INTO pipeline_run_events \
+                 (ts, type, run_id, pipeline, service, stack, environment, \"commit\", stage, status, error, code, payload) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) RETURNING id",
+            )
+            .bind(&now)
+            .bind(ev.r#type)
+            .bind(ev.run_id)
+            .bind(ev.pipeline)
+            .bind(ev.service)
+            .bind(ev.stack)
+            .bind(ev.environment)
+            .bind(ev.commit)
+            .bind(ev.stage)
+            .bind(ev.status)
+            .bind(ev.error)
+            .bind(ev.code)
+            .bind(ev.payload)
+            .fetch_one(&mut *conn)
+            .await
+            .context("inserting pipeline.started event")?;
+            let row2 = sqlx::query(
+                "SELECT id, ts, type, run_id, pipeline, service, stack, environment, \"commit\", stage, status, error, code, payload \
+                 FROM pipeline_run_events WHERE id = ?",
+            )
+            .bind(ev_id)
+            .fetch_one(&mut *conn)
+            .await
+            .context("reading pipeline.started event")?;
+            let payload_text: String = row2.try_get("payload")?;
+            let payload_val: serde_json::Value = serde_json::from_str(&payload_text).unwrap_or(serde_json::Value::Null);
+            Some(crate::pipeline_events::PipelineEvent {
+                id: row2.try_get("id")?,
+                r#type: row2.try_get("type")?,
+                timestamp: row2.try_get("ts")?,
+                run_id: row2.try_get("run_id")?,
+                pipeline: row2.try_get("pipeline")?,
+                service: row2.try_get("service")?,
+                stack: row2.try_get("stack")?,
+                environment: row2.try_get("environment")?,
+                commit: row2.try_get("commit")?,
+                stage: row2.try_get("stage")?,
+                status: row2.try_get("status")?,
+                error: row2.try_get("error")?,
+                code: row2.try_get("code")?,
+                blocked_on: payload_val.get("blocked_on").cloned().filter(|v| !v.is_null()),
+                payload: payload_val,
+            })
+        } else {
+            None
+        };
+
+        Ok((LockAcquire::Acquired, started_event))
     }
     .await;
 
     match result {
-        Ok(outcome) => {
+        Ok((outcome, ev)) => {
             sqlx::query("COMMIT")
                 .execute(&mut *conn)
                 .await
                 .context("confirmando claim")?;
-            Ok(outcome)
+            Ok((outcome, ev))
         }
         Err(err) => {
             let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
@@ -428,20 +538,22 @@ pub async fn list_locks(pool: &SqlitePool) -> Result<Vec<LockRow>> {
 }
 
 /// Records a waiting state (`waiting_dependencies` or `waiting_lock`) only from a non-terminal
-/// queue state (`queued|waiting_dependencies|waiting_lock`). Returns `true` only when status,
-/// reason or blocked_on actually changed, so callers emit one event per entry.
+/// queue state (`queued|waiting_dependencies|waiting_lock`). Returns the emitted `pipeline.blocked`
+/// event only when status/reason/blocked_on actually changed (once per entry).
 pub async fn set_run_waiting(
     pool: &SqlitePool,
     run_id: i64,
     status: &str,
     reason: &str,
     blocked_on_json: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<crate::pipeline_events::PipelineEvent>> {
     if !WAITING_STATUSES.contains(&status) {
         bail!(
             "invalid waiting status '{status}' for run {run_id}: expected waiting_dependencies|waiting_lock"
         );
     }
+    let now = crate::db::now();
+    let mut tx = pool.begin().await.context("begin set_run_waiting tx")?;
     let result = sqlx::query(
         "UPDATE pipeline_runs \
          SET status = ?1, waiting_reason = ?2, blocked_on = ?3 \
@@ -453,10 +565,31 @@ pub async fn set_run_waiting(
     .bind(reason)
     .bind(blocked_on_json)
     .bind(run_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .with_context(|| format!("registrando waiting do run {run_id}"))?;
-    Ok(result.rows_affected() > 0)
+    let ev = if result.rows_affected() > 0 {
+        let code = match status {
+            "waiting_dependencies" => Some("dependency_unmet"),
+            "waiting_lock" => Some("lock_busy"),
+            _ => None,
+        };
+        Some(crate::db::pipeline_events::record_run_event_tx(
+            &mut tx,
+            &now,
+            run_id,
+            "pipeline.blocked",
+            None,
+            Some(status),
+            None,
+            code,
+            Some(blocked_on_json),
+        ).await?)
+    } else {
+        None
+    };
+    tx.commit().await.context("commit set_run_waiting tx")?;
+    Ok(ev)
 }
 
 /// Cancels a run or records a cooperative cancel request.
@@ -489,9 +622,7 @@ pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutc
         };
         if CLAIMABLE_STATUSES.contains(&status.as_str()) {
             sqlx::query(
-                "UPDATE pipeline_runs \
-                 SET status = 'cancelled', finished_at = ?1, cancelled_at = ?1 \
-                 WHERE id = ?2 AND status IN ('queued','waiting_dependencies','waiting_lock')",
+                "UPDATE pipeline_runs                  SET status = 'cancelled', finished_at = ?1, cancelled_at = ?1                  WHERE id = ?2 AND status IN ('queued','waiting_dependencies','waiting_lock')",
             )
             .bind(&now)
             .bind(run_id)
@@ -504,6 +635,50 @@ pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutc
                 .execute(&mut *conn)
                 .await
                 .with_context(|| format!("liberando locks do run {run_id} cancelado na fila"))?;
+
+            // Durable terminal event in same tx.
+            let row = sqlx::query(
+                "SELECT r.id as run_id, p.slug as pipeline, p.queue as queue,                         r.environment, r.\"commit\" as commit_sha, r.status, r.error, r.blocked_on                  FROM pipeline_runs r JOIN pipelines p ON p.id = r.pipeline_id WHERE r.id = ?",
+            )
+            .bind(run_id)
+            .fetch_one(&mut *conn)
+            .await
+            .with_context(|| format!("loading run ctx for cancel event {run_id}"))?;
+            let queue_raw: Option<String> = row.try_get("queue").ok();
+            let qv = queue_raw.as_deref().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).unwrap_or(serde_json::Value::Null);
+            let service = qv.get("service").and_then(|v| v.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let stack = qv.get("stack").and_then(|v| v.as_str()).map(|s| s.to_string()).filter(|s| !s.is_empty());
+            let ctx = crate::db::pipeline_events::RunCtx {
+                run_id,
+                pipeline: row.try_get("pipeline")?,
+                service,
+                stack,
+                environment: row.try_get("environment")?,
+                commit: row.try_get("commit_sha")?,
+                status: "cancelled".to_string(),
+                error: None,
+                blocked_on: row.try_get("blocked_on")?,
+            };
+            let payload = crate::db::pipeline_events::build_payload("pipeline.finished", &now, &ctx, None, Some("cancelled"), None, Some("cancelled"), ctx.blocked_on.as_deref());
+            sqlx::query(
+                "INSERT INTO pipeline_run_events (ts,type,run_id,pipeline,service,stack,environment,\"commit\",stage,status,error,code,payload)                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            )
+            .bind(&now)
+            .bind("pipeline.finished")
+            .bind(Some(run_id))
+            .bind(Some(ctx.pipeline.as_str()))
+            .bind(ctx.service.as_deref())
+            .bind(ctx.stack.as_deref())
+            .bind(ctx.environment.as_deref())
+            .bind(ctx.commit.as_deref())
+            .bind(Option::<&str>::None)
+            .bind(Some("cancelled"))
+            .bind(Option::<&str>::None)
+            .bind(Some("cancelled"))
+            .bind(&payload)
+            .execute(&mut *conn)
+            .await
+            .context("inserting pipeline.finished event for immediate cancel")?;
             return Ok(CancelOutcome::CancelledImmediate);
         }
         if ACTIVE_STATUSES.contains(&status.as_str()) {

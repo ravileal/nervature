@@ -151,6 +151,7 @@ fn state_with_peer(pool: SqlitePool, peer_name: &str, base_url: &str) -> AppStat
         stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         mesh: mesh::MeshConfig {
             name: Some("node-a".into()),
             token: Some("secret".into()),

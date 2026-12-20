@@ -65,6 +65,7 @@ async fn make_state(
         executor: None,
         mesh: cfg,
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         group_gate: Some(gate.clone()),
         ephemeral: None,
         mdns: Arc::new(std::sync::RwLock::new(None)),

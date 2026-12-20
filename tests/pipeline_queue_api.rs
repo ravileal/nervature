@@ -97,6 +97,7 @@ fn state(pool: SqlitePool, worker: Option<Arc<PipelineWorker>>) -> AppState {
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
         legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: worker,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         nginx: None,
         config_path: std::path::PathBuf::new(),
         executor_scripts: std::path::PathBuf::new(),
@@ -445,7 +446,8 @@ async fn run_detail_exposes_queue_fields_and_preserves_existing() {
         Some(&blocked_on.to_string()),
     )
     .await
-    .expect("set waiting"));
+    .expect("set waiting")
+    .is_some());
     sqlx::query("UPDATE pipeline_runs SET \"commit\" = 'abc123', cancel_requested = 1 WHERE id = ?")
         .bind(run2)
         .execute(&pool)

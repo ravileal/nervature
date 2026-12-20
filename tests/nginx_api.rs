@@ -232,6 +232,7 @@ fn state_with(pool: SqlitePool, token: Option<&str>, nginx: Option<Arc<NginxRunt
         stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         mesh: mesh::MeshConfig {
             name: Some("node-a".into()),
             token: token.map(str::to_string),
