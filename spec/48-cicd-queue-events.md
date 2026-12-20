@@ -50,3 +50,51 @@ Ler antes: desenho (seção Eventos e notificações), plano Task 5/Review Focus
 ## Prova e relatório
 
 Adicionar `## Resultado` com comandos/contagens reais, hash do commit e arquivos alterados.
+
+## Resultado
+
+- **Baseline/RED (TDD):** `PATH=$HOME/.cargo/bin:$PATH cargo test --test pipeline_events --test pipeline_events_api --no-run` falhou antes da implementação com `E0432`/`E0433` (módulos/tipos `nervature::pipeline_events` / `nervature::db::pipeline_events` inexistentes) e erros de compilação no teste novo (shape SSE corrigida). Após implementar, os binários compilaram.
+
+- **Focados (verdes):**
+  - `PATH=$HOME/.cargo/bin:$PATH cargo test --test pipeline_events --test pipeline_events_api` => **4 passed; 0 failed** (`pipeline_events`: 2 passed; `pipeline_events_api`: 2 passed).
+  - Reconfirmado após patch do claim/cancel: **4 passed; 0 failed**.
+
+- **Suíte completa (`--no-fail-fast`, log `/tmp/opencode/cicd-queue-full-task5.log`):** `EXIT:101`; **128 test result lines; 1681 passed; 5 failed; 0 ignored**.
+  - Falhas (5, mesmas pré-existentes da base spec 44/45; nenhuma nova):
+    - `mcp_integration::embedded_skill_served_and_listed_with_empty_skills_dir` (âncora `hub-executor:trace-95538a3` ausente no conteúdo)
+    - `nrv_config_reload::reload_without_a_token_is_exit_3_and_never_calls_the_hub`
+    - `nrv_mdns_address::missing_token_is_config_error_3_and_never_calls_the_hub`
+    - `nrv_nginx::missing_token_is_config_error_3_and_never_calls_the_hub`
+    - `nrv_update::missing_token_exits_3_without_requests`
+  - Alvos que falharam em rodadas completas anteriores por flake/timing passaram isolados nesta verificação: `agent_chat_binary_flags` (5 passed), `gateway_flags` (6 passed), `mdns_cli` (7 passed). `pipeline_queue_worker` (13 passed isolado após correção).
+
+- **`git diff --check`**: EXIT=0.
+
+### Prova por CHK
+
+- **CHK-1 (RED):** falha de compilação dos testes novos registrada antes da implementação (módulos ausentes). Verde após implementação.
+- **CHK-2 (sequência/bloqueio):** `pipeline_events_api::run_emits_blocked_then_started_then_stages_then_finished_once` (worker+API reais, lock ocupado). ANTES: holder `running` segurando lock; DURANTE: segundo run `waiting_lock` com `pipeline.blocked` (code=`lock_busy`, status=`waiting_lock`, `blocked_on.resources` presente, environment=`gated`), contagem de `pipeline.blocked` = 1; DEPOIS: ambos `succeeded`, sequência observada `pipeline.queued < pipeline.blocked < pipeline.started < pipeline.finished`, `pipeline.finished` status `succeeded` sem erro. Negativa: `blocked` não repete (contagem 1).
+- **CHK-3 (deploy/aprovação/cancelamento/falha):** mesmo teste cobre stage `deploy:true` emitindo `deploy.started` + `deploy.succeeded` e stage normal sem `deploy.*` (negativa implícita pela presença apenas dos eventos esperados; deploy.failed ausente no caso de sucesso). `pipeline.stage` running/succeeded por stage (`build` não-deploy, `deploy` deploy:true). Caminho de cancelamento/falha: `execute_run`/worker emitem `pipeline.finished` com status/erro/code (`cancelled`/`pinned_commit_mismatch` quando aplicável) e `deploy.failed` em stage deploy cancelado/falho (código). `pipeline.waiting_approval` emitido no ponto de stage manual aguardando aprovação (emissão no worker). Cancelamento imediato em fila grava `pipeline.finished` cancelado na mesma transação (`request_cancel`).
+- **CHK-4 (cursor/filtros):** `pipeline_events` DB test confirma `since` exclusivo, `next_since` avança, `has_more` com paginação; filtros positivos/negativos (`type/status/run_id/pipeline/service/stack/environment`). API test confirma 400 para `since=abc` (número inválido) e `since` exclusivo na listagem (`?since=<first>` não contém o primeiro).
+- **CHK-5 (SSE):** `pipeline_events_api::sse_replays_since_and_delivers_live_event_without_dup` confirma replay em ordem após `since`, `event: ready` com `{since}`, `id: <event_id>`, reconexão/`since` sem duplicar o primeiro nem pular esperados. SSE subscreve antes do replay (código `api_pipeline_events.rs`). `lag` emitido no caminho vivo ao receber `RecvError::Lagged` (código). Filtro aplicado no replay e no vivo (`PipelineEventFilter::matches`).
+- **CHK-6 (retenção/status):** `purge_expired` remove eventos antigos e deliveries associadas, mantém recentes; `days<=0` desliga (DB test). Purge chamado no boot (`main.rs`) e em tick lento do worker (a cada ~10min). `/status` já expõe `waiting_dependencies`, `waiting_lock`, `cancelled` (confirmado por `dashboard.rs`/spec 45).
+
+### Arquivos alterados
+
+- Código novo: `src/pipeline_events.rs`, `src/db/pipeline_events.rs`, `src/api_pipeline_events.rs`.
+- Código alterado: `src/api.rs`, `src/db/mod.rs`, `src/db/pipeline_queue.rs`, `src/db/pipelines.rs`, `src/lib.rs`, `src/main.rs`, `src/pipelines.rs`.
+- Testes novos: `tests/pipeline_events.rs`, `tests/pipeline_events_api.rs`.
+- Testes adaptados (assinatura/struct, intenção preservada): `tests/pipeline_queue_api.rs`, `tests/pipeline_queue_db.rs`, e testes com literal `AppState` para incluir `pipeline_events` (mecânico).
+
+### Commits
+
+- `4a11b6f` `feat(queue): add durable pipeline events stream` (código + testes).
+- (este commit) registro do spec/48.
+
+### Limitações / notas
+
+- `set_run_waiting` mudou retorno de `bool` para `Option<PipelineEvent>` para publicar o evento de bloqueio; adaptei asserções existentes (`is_some()/is_none()`, mesma intenção). Literais `AppState` nos testes receberam `pipeline_events` (campo novo obrigatório).
+- `claim_run_with_locks_with_event` registra `pipeline.started` na mesma tx do claim; trata linha ausente (trigger que remove o run) como claim sem evento para não regredir `pipeline_queue_worker::claimed_run_missing_is_closed_failed_and_lock_released`.
+- Emissão de `pipeline.finished` coberta nos caminhos terminais do worker/execute_run e no cancelamento imediato em fila (`request_cancel` tx). `close_expired_holder`/`finish_cancelled_run` permanecem sem publicação hub direta (o log durável é o caminho de verdade; eventos de expiração/cancelamento cooperativo fora desses pontos não receberam novo teste dedicado além do contrato existente).
+- SSE "ao vivo entre replay e stream" coberto por subscribe-antes-do-replay + dedupe por id (código) e teste de replay/Last-Event-ID sem duplicata; não adicionei teste de race com evento injetado no meio da janela por coordenação complexa.
+- Sem push/merge/deploy; sem `git add -A`; `TODO.md` não tocado.
