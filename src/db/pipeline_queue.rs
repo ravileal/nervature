@@ -288,54 +288,7 @@ pub async fn claim_run_with_locks_with_event(
                 blocked_on: None,
                 payload: &payload,
             };
-            let ev_id: i64 = sqlx::query_scalar(
-                "INSERT INTO pipeline_run_events \
-                 (ts, type, run_id, pipeline, service, stack, environment, \"commit\", stage, status, error, code, payload) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) RETURNING id",
-            )
-            .bind(&now)
-            .bind(ev.r#type)
-            .bind(ev.run_id)
-            .bind(ev.pipeline)
-            .bind(ev.service)
-            .bind(ev.stack)
-            .bind(ev.environment)
-            .bind(ev.commit)
-            .bind(ev.stage)
-            .bind(ev.status)
-            .bind(ev.error)
-            .bind(ev.code)
-            .bind(ev.payload)
-            .fetch_one(&mut *conn)
-            .await
-            .context("inserting pipeline.started event")?;
-            let row2 = sqlx::query(
-                "SELECT id, ts, type, run_id, pipeline, service, stack, environment, \"commit\", stage, status, error, code, payload \
-                 FROM pipeline_run_events WHERE id = ?",
-            )
-            .bind(ev_id)
-            .fetch_one(&mut *conn)
-            .await
-            .context("reading pipeline.started event")?;
-            let payload_text: String = row2.try_get("payload")?;
-            let payload_val: serde_json::Value = serde_json::from_str(&payload_text).unwrap_or(serde_json::Value::Null);
-            Some(crate::pipeline_events::PipelineEvent {
-                id: row2.try_get("id")?,
-                r#type: row2.try_get("type")?,
-                timestamp: row2.try_get("ts")?,
-                run_id: row2.try_get("run_id")?,
-                pipeline: row2.try_get("pipeline")?,
-                service: row2.try_get("service")?,
-                stack: row2.try_get("stack")?,
-                environment: row2.try_get("environment")?,
-                commit: row2.try_get("commit")?,
-                stage: row2.try_get("stage")?,
-                status: row2.try_get("status")?,
-                error: row2.try_get("error")?,
-                code: row2.try_get("code")?,
-                blocked_on: payload_val.get("blocked_on").cloned().filter(|v| !v.is_null()),
-                payload: payload_val,
-            })
+            Some(crate::db::pipeline_events::record_event_conn(&mut *conn, &now, &ev).await?)
         } else {
             None
         };
@@ -681,52 +634,23 @@ pub async fn request_cancel(
                 blocked_on: row.try_get("blocked_on")?,
             };
             let payload = crate::db::pipeline_events::build_payload("pipeline.finished", &now, &ctx, None, Some("cancelled"), None, Some("cancelled"), ctx.blocked_on.as_deref());
-            let ev_id: i64 = sqlx::query_scalar(
-                "INSERT INTO pipeline_run_events (ts,type,run_id,pipeline,service,stack,environment,\"commit\",stage,status,error,code,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) RETURNING id",
-            )
-            .bind(&now)
-            .bind("pipeline.finished")
-            .bind(Some(run_id))
-            .bind(Some(ctx.pipeline.as_str()))
-            .bind(ctx.service.as_deref())
-            .bind(ctx.stack.as_deref())
-            .bind(ctx.environment.as_deref())
-            .bind(ctx.commit.as_deref())
-            .bind(Option::<&str>::None)
-            .bind(Some("cancelled"))
-            .bind(Option::<&str>::None)
-            .bind(Some("cancelled"))
-            .bind(&payload)
-            .fetch_one(&mut *conn)
-            .await
-            .context("inserting pipeline.finished event for immediate cancel")?;
-            let row2 = sqlx::query(
-                "SELECT id, ts, type, run_id, pipeline, service, stack, environment, \"commit\", stage, status, error, code, payload FROM pipeline_run_events WHERE id = ?",
-            )
-            .bind(ev_id)
-            .fetch_one(&mut *conn)
-            .await
-            .context("reading immediate cancel event")?;
-            let payload_text: String = row2.try_get("payload")?;
-            let payload_val: serde_json::Value = serde_json::from_str(&payload_text).unwrap_or(serde_json::Value::Null);
-            let ev = crate::pipeline_events::PipelineEvent {
-                id: row2.try_get("id")?,
-                r#type: row2.try_get("type")?,
-                timestamp: row2.try_get("ts")?,
-                run_id: row2.try_get("run_id")?,
-                pipeline: row2.try_get("pipeline")?,
-                service: row2.try_get("service")?,
-                stack: row2.try_get("stack")?,
-                environment: row2.try_get("environment")?,
-                commit: row2.try_get("commit")?,
-                stage: row2.try_get("stage")?,
-                status: row2.try_get("status")?,
-                error: row2.try_get("error")?,
-                code: row2.try_get("code")?,
-                blocked_on: payload_val.get("blocked_on").cloned().filter(|v| !v.is_null()),
-                payload: payload_val,
+            let ev = crate::pipeline_events::NewPipelineEvent {
+                r#type: "pipeline.finished",
+                run_id: Some(run_id),
+                pipeline: Some(&ctx.pipeline),
+                service: ctx.service.as_deref(),
+                stack: ctx.stack.as_deref(),
+                environment: ctx.environment.as_deref(),
+                commit: ctx.commit.as_deref(),
+                stage: None,
+                status: Some("cancelled"),
+                error: None,
+                code: Some("cancelled"),
+                blocked_on: ctx.blocked_on.as_deref(),
+                payload: &payload,
             };
-            return Ok((CancelOutcome::CancelledImmediate, Some(ev)));
+            let event = crate::db::pipeline_events::record_event_conn(&mut *conn, &now, &ev).await?;
+            return Ok((CancelOutcome::CancelledImmediate, Some(event)));
         }
         if ACTIVE_STATUSES.contains(&status.as_str()) {
             sqlx::query(

@@ -999,6 +999,15 @@ async fn main() -> Result<()> {
             tracing::warn!(error = %err, "pipeline events: boot purge failed");
         }
     }
+    let encerrar_rx_delivery = encerrar_tx.subscribe();
+    let pipeline_delivery = nervature::pipeline_delivery::PipelineDeliveryWorker::spawn_with_options(
+        pool.clone(),
+        pipeline_events.clone(),
+        nervature::api_agent_chat::hub_for_state_pool(&pool),
+        reqwest::Client::new(),
+        Some(encerrar_rx_delivery),
+        nervature::pipeline_delivery::delivery_tick_from_env(),
+    );
     let pipeline_worker = Arc::new(pipelines::PipelineWorker::spawn_with_shutdown_and_hub(
         pool.clone(),
         ctx_run.clone(),
@@ -1416,6 +1425,10 @@ async fn main() -> Result<()> {
     match tokio::time::timeout(Duration::from_secs(5), pipeline_worker.shutdown()).await {
         Ok(_) => info!("pipeline worker encerrado"),
         Err(_) => warn!("timeout aguardando pipeline worker"),
+    }
+    match tokio::time::timeout(Duration::from_secs(5), pipeline_delivery.shutdown()).await {
+        Ok(_) => info!("pipeline delivery worker encerrado"),
+        Err(_) => warn!("timeout aguardando pipeline delivery worker"),
     }
 
     match tokio::time::timeout(Duration::from_secs(15), &mut dispatcher_task).await {

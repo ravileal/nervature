@@ -265,10 +265,14 @@ pub fn router(state: AppState) -> Router {
         ))
         .merge(crate::api_pipelines::router())
         .merge(crate::api_pipeline_events::router())
+        .merge(crate::api_pipeline_subscriptions::router())
         // Write trigger isolado: auth fail-closed (`x-mesh-token` configurado) so nesta rota.
         // O layer roda antes dos extractors, entao corpo vazio/invalido sem token = 401, nunca
         // 400/415. As rotas de leitura (`GET /pipelines/...`) seguem sem auth.
         .merge(crate::api_pipelines::run_router().route_layer(
+            axum::middleware::from_fn_with_state(state.clone(), require_configured_token_layer),
+        ))
+        .merge(crate::api_pipeline_subscriptions::write_router().route_layer(
             axum::middleware::from_fn_with_state(state.clone(), require_configured_token_layer),
         ))
         .merge(crate::api_agent_chat::router())
