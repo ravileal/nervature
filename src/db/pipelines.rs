@@ -639,6 +639,23 @@ pub async fn queue_heads(pool: &SqlitePool) -> Result<Vec<QueueHead>> {
         .collect())
 }
 
+/// All non-terminal runs ordered by `id`: the claimable statuses plus `running`/`waiting`, the
+/// same set the `queue_heads` subquery uses. Pure read for the queue view (`GET /pipeline-queue`);
+/// `queue_heads` stays the scheduler's head-per-pipeline view and is not reused here because it
+/// excludes `running`/`waiting`.
+pub async fn list_active_runs(pool: &SqlitePool) -> Result<Vec<Run>> {
+    let sql = format!(
+        "{RUN_SELECT} \
+         WHERE r.status IN ('queued','waiting_dependencies','waiting_lock','running','waiting') \
+         ORDER BY r.id"
+    );
+    let rows = sqlx::query_as::<_, RunRow>(&sql)
+        .fetch_all(pool)
+        .await
+        .context("lendo runs nao-terminais da fila")?;
+    Ok(rows.into_iter().map(run_from).collect())
+}
+
 /// All stored pipelines as validation entries `(slug, enabled, config)` for
 /// `pipeline_queue::validate_dependency_graph`.
 pub async fn queue_entries(pool: &SqlitePool) -> Result<Vec<(String, bool, PipelineConfig)>> {

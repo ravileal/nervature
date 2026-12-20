@@ -31,6 +31,7 @@ pub fn router() -> Router<AppState> {
         .route("/pipelines/{slug}", get(show))
         .route("/pipelines/{slug}/runs", get(list_runs))
         .route("/pipeline-runs/{id}", get(run_detail))
+        .route("/pipeline-queue", get(pipeline_queue))
         .route("/pipeline-runs/{id}/approve", post(approve))
         .route("/pipeline-runs/{id}/reject", post(reject))
 }
@@ -352,6 +353,76 @@ async fn run_detail(State(state): State<AppState>, Path(id): Path<String>) -> im
         Ok(None) => not_found("pipeline_run_not_found"),
         Err(err) => read_internal("pipeline_db_error", &err),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /pipeline-queue (spec 53): thin read-only aggregation for the queue view.
+// ---------------------------------------------------------------------------------------------
+
+/// One declared pipeline with its persisted queue config: `service`/`stack`/`locks`/`depends_on`
+/// come from `Pipeline.queue`, the canonical copy written by boot reconcile. Locks pass through
+/// `pipeline_queue::normalize_locks` (the single normalization owner) so even a manually edited
+/// row reports the same normalized names the scheduler uses.
+fn queue_pipeline_json(pipeline: &db::pipelines::Pipeline) -> Value {
+    json!({
+        "slug": pipeline.slug,
+        "service": pipeline.queue.service,
+        "stack": pipeline.queue.stack,
+        "locks": crate::pipeline_queue::normalize_locks(&pipeline.queue.locks),
+        "depends_on": pipeline.queue.depends_on,
+    })
+}
+
+/// Queue-view run summary: the contract keys `nrv pipeline queue` / MCP `pipelines.queue` read.
+/// `blocked_on` keeps the run-detail convention (parsed JSON, raw-string fallback, null when
+/// absent) and the persisted `input` never leaks into the view.
+fn queue_run_json(run: &db::pipelines::Run) -> Value {
+    json!({
+        "id": run.id,
+        "pipeline": run.pipeline_slug,
+        "status": run.status,
+        "commit": run.commit,
+        "environment": run.environment,
+        "waiting_reason": run.waiting_reason,
+        "blocked_on": stored_json(run.blocked_on.as_deref()),
+    })
+}
+
+fn queue_lock_json(lock: &db::pipeline_queue::LockRow) -> Value {
+    json!({
+        "resource": lock.resource,
+        "run_id": lock.run_id,
+        "pipeline": lock.pipeline,
+        "expires_at": lock.expires_at,
+        "renewed_at": lock.renewed_at,
+    })
+}
+
+/// `GET /pipeline-queue` → `{pipelines, runs, locks}`: every declared pipeline (id order) with
+/// its queue config, every non-terminal run (`queued|waiting_dependencies|waiting_lock|running|
+/// waiting`, id order) and the current locks (resource order). Read-only: no token (writes are
+/// the fail-closed routes), no state change, no secret in the payload.
+async fn pipeline_queue(State(state): State<AppState>) -> impl IntoResponse {
+    let pipelines = match db::pipelines::list_pipelines(&state.pool).await {
+        Ok(pipelines) => pipelines,
+        Err(err) => return read_internal("pipeline_db_error", &err),
+    };
+    let runs = match db::pipelines::list_active_runs(&state.pool).await {
+        Ok(runs) => runs,
+        Err(err) => return read_internal("pipeline_db_error", &err),
+    };
+    let locks = match db::pipeline_queue::list_locks(&state.pool).await {
+        Ok(locks) => locks,
+        Err(err) => return read_internal("pipeline_db_error", &err),
+    };
+    api::json_status(
+        StatusCode::OK,
+        &json!({
+            "pipelines": pipelines.iter().map(queue_pipeline_json).collect::<Vec<_>>(),
+            "runs": runs.iter().map(queue_run_json).collect::<Vec<_>>(),
+            "locks": locks.iter().map(queue_lock_json).collect::<Vec<_>>(),
+        }),
+    )
 }
 
 /// Empty body means no input (`NULL` in `pipeline_runs.input`); any JSON other than an object is a
