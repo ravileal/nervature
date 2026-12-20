@@ -58,6 +58,7 @@ fn estado(pool: SqlitePool) -> AppState {
         executor_scripts: std::path::PathBuf::new(),
         reload_lock: Arc::new(tokio::sync::Mutex::new(())),
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         nginx: None,
     }
 }

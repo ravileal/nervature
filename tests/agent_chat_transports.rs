@@ -35,6 +35,7 @@ fn base_state(pool: SqlitePool) -> AppState {
         stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         mesh: mesh::MeshConfig {
             name: Some("node-a".into()),
             token: Some(TOKEN.into()),

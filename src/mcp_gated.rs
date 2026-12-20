@@ -13,7 +13,8 @@
 //! action is an error in every mode and also sends nothing.
 //!
 //! The hub surface mapped here was discovered in the hub code itself:
-//! pipeline trigger/approve/reject (`src/api_pipelines.rs`), config
+//! pipeline trigger/approve/reject/cancel (`src/api_pipelines.rs`), pipeline
+//! events subscriptions (`spec/49`), config
 //! apply/plan/rollback/sync (`src/api.rs`), the executor `POST /run`
 //! (`src/api.rs`, `src/destinations/command.rs`) and the nginx plugin apply
 //! (`src/nginx_plugin.rs`, whose recreate goes through
@@ -30,6 +31,29 @@ use std::pin::Pin;
 use serde_json::{json, Value};
 
 use crate::routes::{comando_valido, slug_valido};
+
+/// Segredo de uma inscrição de eventos (`pipeline_events.subscribe`). Viaja apenas
+/// dentro do corpo da requisição; `Debug` é mascarado de propósito para que nenhuma
+/// derivação/log acidental imprima o valor. O ponto único de redação da saída MCP
+/// é o `gated_call` de `crate::mcp_hub` (plano `dry_run`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
 
 /// Environment variable that enables write actions. Only the exact value
 /// `"1"` enables them.
@@ -136,6 +160,23 @@ pub enum GatedAction {
     /// mesh group (body forwarded raw to `/pipelines/{slug}/run`, so the
     /// same input rule as `PipelineTrigger` applies).
     GroupPipelineTrigger { slug: String, input: Value },
+    /// `POST /pipeline-runs/{id}/cancel` — cooperative cancel of a queued,
+    /// blocked or running pipeline run (spec/46 + spec/50).
+    PipelineCancel { run_id: i64 },
+    /// `POST /pipeline-events/subscriptions` — create a chat/http events
+    /// subscription (spec/49 contract; the secret, when present, travels only
+    /// in the body and is redacted from the dry-run plan).
+    PipelineEventSubscribe {
+        channel_kind: String,
+        channel: String,
+        filters: Option<Value>,
+        secret: Option<Secret>,
+        name: Option<String>,
+        idempotency_key: Option<String>,
+    },
+    /// `DELETE /pipeline-events/subscriptions/{id}` — remove one subscription
+    /// and its pending deliveries (spec/49).
+    PipelineEventUnsubscribe { id: i64 },
 }
 
 impl GatedAction {
@@ -168,6 +209,9 @@ impl GatedAction {
             Self::MeshNamespacesResolve { .. } => "mesh.namespaces_resolve",
             Self::MeshRelease { .. } => "mesh.release",
             Self::GroupPipelineTrigger { .. } => "group.pipeline.trigger",
+            Self::PipelineCancel { .. } => "pipeline.cancel",
+            Self::PipelineEventSubscribe { .. } => "pipeline_events.subscribe",
+            Self::PipelineEventUnsubscribe { .. } => "pipeline_events.unsubscribe",
         }
     }
 }
@@ -744,6 +788,77 @@ pub fn plan(action: &GatedAction) -> Result<PlannedRequest, GateError> {
                 "POST",
                 format!("/group/pipelines/{slug}/run"),
                 pipeline_body(input)?,
+            ))
+        }
+        GatedAction::PipelineCancel { run_id } => {
+            if *run_id <= 0 {
+                return Err(invalid("run_id must be positive"));
+            }
+            Ok(planned(
+                "POST",
+                format!("/pipeline-runs/{run_id}/cancel"),
+                json!({}),
+            ))
+        }
+        GatedAction::PipelineEventSubscribe {
+            channel_kind,
+            channel,
+            filters,
+            secret,
+            name,
+            idempotency_key,
+        } => {
+            // O hub é o dono das regras de canal (URL http/https, tipos conhecidos);
+            // aqui só o contrato de forma do argumento (spec/49).
+            if !matches!(channel_kind.as_str(), "chat" | "http") {
+                return Err(invalid(format!(
+                    "channel_kind must be one of chat, http (got {channel_kind:?})"
+                )));
+            }
+            require_non_empty("channel", channel)?;
+            if let Some(filters) = filters {
+                if !filters.is_object() {
+                    return Err(invalid("filters must be a JSON object"));
+                }
+            }
+            if let Some(secret) = secret {
+                if secret.expose().trim().is_empty() {
+                    return Err(invalid("secret must be a non-empty string"));
+                }
+            }
+            if let Some(name) = name {
+                require_non_empty("name", name)?;
+            }
+            if let Some(key) = idempotency_key {
+                require_non_empty("idempotency_key", key)?;
+            }
+            let mut body = json!({ "channel_kind": channel_kind, "channel": channel });
+            if let Some(filters) = filters {
+                body["filters"] = filters.clone();
+            }
+            if let Some(secret) = secret {
+                body["secret"] = json!(secret.expose().trim());
+            }
+            if let Some(name) = name {
+                body["name"] = json!(name);
+            }
+            if let Some(key) = idempotency_key {
+                body["idempotency_key"] = json!(key);
+            }
+            Ok(planned(
+                "POST",
+                "/pipeline-events/subscriptions".to_string(),
+                body,
+            ))
+        }
+        GatedAction::PipelineEventUnsubscribe { id } => {
+            if *id <= 0 {
+                return Err(invalid("id must be positive"));
+            }
+            Ok(planned(
+                "DELETE",
+                format!("/pipeline-events/subscriptions/{id}"),
+                json!({}),
             ))
         }
     }

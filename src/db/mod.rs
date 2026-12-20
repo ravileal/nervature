@@ -12,6 +12,8 @@ pub mod flow;
 pub mod mesh;
 pub mod migration;
 pub mod nerv_sources;
+pub mod pipeline_events;
+pub mod pipeline_queue;
 pub mod pipelines;
 pub mod proxied;
 pub mod subscribers;

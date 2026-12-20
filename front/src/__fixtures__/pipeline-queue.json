@@ -1,0 +1,77 @@
+{
+  "pipelines": [
+    {
+      "slug": "anime-tracker",
+      "service": "anime-tracker",
+      "stack": "anime2",
+      "locks": [
+        "deploy-anime2"
+      ],
+      "depends_on": []
+    },
+    {
+      "slug": "media-stack-deploy",
+      "service": "media-stack",
+      "stack": "media-stack",
+      "locks": [],
+      "depends_on": [
+        "anime-tracker"
+      ]
+    }
+  ],
+  "runs": [
+    {
+      "id": 40,
+      "pipeline": "anime-tracker",
+      "status": "running",
+      "commit": "9fa5ffa1c2d4b7e8f0a1b2c3d4e5f60718293a4b",
+      "environment": "production",
+      "waiting_reason": null,
+      "blocked_on": null
+    },
+    {
+      "id": 41,
+      "pipeline": "anime-tracker",
+      "status": "waiting_lock",
+      "commit": "9fa5ffa1c2d4b7e8f0a1b2c3d4e5f60718293a4b",
+      "environment": "production",
+      "waiting_reason": "waiting for lock deploy-anime2 (held by run #40)",
+      "blocked_on": {
+        "resources": [
+          {
+            "resource": "deploy-anime2",
+            "run_id": 40,
+            "pipeline": "anime-tracker",
+            "expires_at": "2026-12-19T20:58:00Z"
+          }
+        ]
+      }
+    },
+    {
+      "id": 42,
+      "pipeline": "media-stack-deploy",
+      "status": "waiting_dependencies",
+      "commit": null,
+      "environment": null,
+      "waiting_reason": "dependency_missing: anime-tracker",
+      "blocked_on": {
+        "dependencies": [
+          {
+            "pipeline": "anime-tracker",
+            "service": "anime-tracker",
+            "reason": "pipeline anime-tracker has no finished run yet"
+          }
+        ]
+      }
+    }
+  ],
+  "locks": [
+    {
+      "resource": "deploy-anime2",
+      "run_id": 40,
+      "pipeline": "anime-tracker",
+      "expires_at": "2026-12-19T20:58:00Z",
+      "renewed_at": "2026-12-19T20:50:12Z"
+    }
+  ]
+}

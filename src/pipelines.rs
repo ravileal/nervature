@@ -26,12 +26,60 @@ use crate::destinations::command::{self, Capture};
 use crate::destinations::DeliveryContext;
 use crate::fila::FilaAviso;
 use crate::outputs::{self, OutputSink};
-use crate::routes::StageConfig;
+use crate::pipeline_queue::{normalize_locks, PipelineQueueConfig};
+use crate::routes::{PipelineDependency, StageConfig};
 use crate::service;
 use crate::stream;
 
 /// Fallback polling interval: the normal path is the in-memory notification.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(2_000);
+
+/// Default scheduler cadence (`NERVATURE_PIPELINE_QUEUE_TICK_MS`).
+pub const QUEUE_TICK_DEFAULT_MS: u64 = 500;
+/// Default lock lease TTL (`NERVATURE_PIPELINE_LOCK_TTL_MS`).
+pub const LOCK_TTL_DEFAULT_MS: u64 = 60_000;
+/// Default health probe timeout for a dependency without `health_timeout_ms`.
+pub const HEALTH_TIMEOUT_DEFAULT_MS: u64 = 2_000;
+
+/// Queue scheduler knobs. `from_env` reads the documented env vars; tests pass explicit values.
+#[derive(Debug, Clone, Copy)]
+pub struct QueueOptions {
+    pub tick: Duration,
+    pub lock_ttl: Duration,
+    pub health_timeout: Duration,
+}
+
+fn env_ms(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+impl QueueOptions {
+    pub fn from_env() -> Self {
+        Self {
+            tick: Duration::from_millis(env_ms(
+                "NERVATURE_PIPELINE_QUEUE_TICK_MS",
+                QUEUE_TICK_DEFAULT_MS,
+            )),
+            lock_ttl: Duration::from_millis(env_ms(
+                "NERVATURE_PIPELINE_LOCK_TTL_MS",
+                LOCK_TTL_DEFAULT_MS,
+            )),
+            health_timeout: Duration::from_millis(HEALTH_TIMEOUT_DEFAULT_MS),
+        }
+    }
+
+    pub fn new(tick_ms: u64, lock_ttl_ms: u64) -> Self {
+        Self {
+            tick: Duration::from_millis(tick_ms.max(1)),
+            lock_ttl: Duration::from_millis(lock_ttl_ms.max(1)),
+            health_timeout: Duration::from_millis(HEALTH_TIMEOUT_DEFAULT_MS),
+        }
+    }
+}
 
 /// Conservative default: each in-flight run can hold a SQLite connection and a container.
 pub const MAX_RUNS_PADRAO: usize = 2;
@@ -140,6 +188,12 @@ pub struct PipelineWorker {
     task: Arc<Mutex<Option<JoinHandle<()>>>>,
     /// Detached run tasks. Tracked so `shutdown()` can drain runs that are still in flight.
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// Heartbeat task (renews lock leases). Joined on shutdown.
+    heartbeat: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Cooperative cancel signal per in-flight (or just-claimed) run. `true` means cancel requested.
+    cancel_senders: Arc<Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>>,
+    /// Durable event log + live SSE fan-out.
+    event_hub: Arc<crate::pipeline_events::PipelineEventHub>,
 }
 
 impl PipelineWorker {
@@ -151,7 +205,14 @@ impl PipelineWorker {
         fila: FilaAviso,
         max_runs: usize,
     ) -> Self {
-        Self::new(pool, ctx, fila, max_runs, None)
+        Self::new(
+            pool,
+            ctx,
+            fila,
+            max_runs,
+            None,
+            QueueOptions::from_env(),
+        )
     }
 
     /// Same as `spawn`, but the external `watch` also stops the loop (the binary's shutdown).
@@ -162,7 +223,61 @@ impl PipelineWorker {
         max_runs: usize,
         encerrar: watch::Receiver<bool>,
     ) -> Self {
-        Self::new(pool, ctx, fila, max_runs, Some(encerrar))
+        Self::new(
+            pool,
+            ctx,
+            fila,
+            max_runs,
+            Some(encerrar),
+            QueueOptions::from_env(),
+        )
+    }
+
+    /// Starts the worker with an explicit queue config (tests use short ticks/TTLs).
+    pub fn spawn_with_options(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        options: QueueOptions,
+    ) -> Self {
+        Self::new(pool, ctx, fila, max_runs, None, options)
+    }
+
+    /// Same as `spawn_with_shutdown`, but with an explicit event hub.
+    pub fn spawn_with_shutdown_and_hub(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        encerrar: watch::Receiver<bool>,
+        event_hub: Arc<crate::pipeline_events::PipelineEventHub>,
+    ) -> Self {
+        Self::new_inner(pool, ctx, fila, max_runs, Some(encerrar), QueueOptions::from_env(), event_hub)
+    }
+
+    /// Same as `spawn_with_options`, tied to an external process-wide shutdown signal.
+    pub fn spawn_with_shutdown_and_options(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        encerrar: watch::Receiver<bool>,
+        options: QueueOptions,
+    ) -> Self {
+        Self::new(pool, ctx, fila, max_runs, Some(encerrar), options)
+    }
+
+    /// Same as `spawn_with_options`, but with an explicit event hub.
+    pub fn spawn_with_options_and_hub(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        options: QueueOptions,
+        event_hub: Arc<crate::pipeline_events::PipelineEventHub>,
+    ) -> Self {
+        Self::new_inner(pool, ctx, fila, max_runs, None, options, event_hub)
     }
 
     fn new(
@@ -171,6 +286,19 @@ impl PipelineWorker {
         fila: FilaAviso,
         max_runs: usize,
         encerrar: Option<watch::Receiver<bool>>,
+        options: QueueOptions,
+    ) -> Self {
+        Self::new_inner(pool, ctx, fila, max_runs, encerrar, options, Arc::new(crate::pipeline_events::PipelineEventHub::default()))
+    }
+
+    fn new_inner(
+        pool: SqlitePool,
+        ctx: Arc<DeliveryContext>,
+        fila: FilaAviso,
+        max_runs: usize,
+        encerrar: Option<watch::Receiver<bool>>,
+        options: QueueOptions,
+        event_hub: Arc<crate::pipeline_events::PipelineEventHub>,
     ) -> Self {
         let max_runs = max_runs.max(1);
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -195,6 +323,31 @@ impl PipelineWorker {
         let cache = Arc::new(SubscriberCache::new());
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
         let secrets = Arc::new(SecretStore::new());
+        let cancel_senders: Arc<Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+        // Heartbeat: renew active leases every TTL/3 (min 50ms) so a healthy long run
+        // never loses its lock; stops cleanly on shutdown.
+        let hb_pool = pool.clone();
+        let mut hb_shutdown = shutdown_rx.clone();
+        let hb_ttl_ms = options.lock_ttl.as_millis() as u64;
+        let hb_every = Duration::from_millis((hb_ttl_ms / 3).max(50));
+        let heartbeat = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(hb_every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let now = db::now();
+                        if let Err(err) = db::pipeline_queue::renew_locks(&hb_pool, &now, hb_ttl_ms).await {
+                            warn!(error = %err, "pipeline worker: lock heartbeat failed");
+                        }
+                    }
+                    _ = hb_shutdown.changed() => break,
+                }
+            }
+        });
+
         let task = tokio::spawn(run_loop(
             loop_pool,
             loop_ctx,
@@ -204,6 +357,9 @@ impl PipelineWorker {
             max_runs,
             shutdown_rx,
             tasks.clone(),
+            options,
+            cancel_senders.clone(),
+            event_hub.clone(),
         ));
         info!(max_runs, "pipeline worker: awaiting queued runs");
 
@@ -216,12 +372,29 @@ impl PipelineWorker {
             shutdown,
             task: Arc::new(Mutex::new(Some(task))),
             tasks,
+            heartbeat: Arc::new(Mutex::new(Some(heartbeat))),
+            cancel_senders,
+            event_hub,
         }
     }
 
     /// Wakes the loop immediately after a run enters the queue. Safe to call many times.
     pub fn notify(&self) {
         self.fila.acordar();
+    }
+
+    /// Signals a cooperative cancellation to an in-flight run, if one is tracked.
+    /// The DB `cancel_requested` flag is the durable source of truth; this only wakes the run.
+    pub fn signal_cancel(&self, run_id: i64) {
+        if let Some(tx) = self
+            .cancel_senders
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&run_id)
+        {
+            let _ = tx.send(true);
+        }
+        self.notify();
     }
 
     /// Number of runs this worker is allowed to have in flight. Exposed for diagnostics.
@@ -252,6 +425,10 @@ impl PipelineWorker {
         self.secrets.clone()
     }
 
+    pub fn event_hub(&self) -> Arc<crate::pipeline_events::PipelineEventHub> {
+        self.event_hub.clone()
+    }
+
     /// Stops the loop, then drains every in-flight run. The shared pool/executor are untouched.
     pub async fn shutdown(&self) {
         let _ = self.shutdown.send(true);
@@ -276,6 +453,14 @@ impl PipelineWorker {
                 }
                 None => break,
             }
+        }
+        let heartbeat = self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+        if let Some(task) = heartbeat {
+            let _ = task.await;
         }
     }
 
@@ -307,6 +492,19 @@ impl PipelineWorker {
         input: Value,
         secrets: BTreeMap<String, String>,
     ) -> Result<i64> {
+        self.request_with_commit(pipeline_slug, trigger, input, secrets, None)
+            .await
+    }
+
+    /// Same as `request_with_secrets`, plus an optional pinned commit (resolved at request time).
+    pub async fn request_with_commit(
+        &self,
+        pipeline_slug: &str,
+        trigger: &str,
+        input: Value,
+        secrets: BTreeMap<String, String>,
+        commit: Option<String>,
+    ) -> Result<i64> {
         let pipeline_id: Option<i64> =
             sqlx::query_scalar("SELECT id FROM pipelines WHERE slug = ? AND enabled = 1")
                 .bind(pipeline_slug)
@@ -322,14 +520,18 @@ impl PipelineWorker {
         } else {
             Some(input.to_string())
         };
-        let run = db::pipelines::create_run(
+        let (run, queued_event) = db::pipelines::create_run_with_queued_event(
             &self.pool,
             pipeline_id,
             trigger,
             &trigger_key,
             input_text.as_deref(),
+            commit.as_deref(),
         )
         .await?;
+        if let Some(ev) = queued_event {
+            self.event_hub.publish(ev);
+        }
         // Only a run the loop will still execute receives the secrets. A replay of a run that
         // already finished must not leave a value behind with no one to drop it.
         if run.status == "queued" {
@@ -417,8 +619,167 @@ pub fn trigger_key_for(pipeline_slug: &str, trigger: &str, input: &Value) -> Str
     }
 }
 
-/// Single coordinator loop. The permit is acquired BEFORE the claim: claiming a run and then
-/// waiting for a slot would leave it `running` while doing nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DepBlock {
+    pipeline: String,
+    service: String,
+    reason: String,
+    run_id: Option<i64>,
+    health_url: Option<String>,
+}
+
+fn dep_blocked_on(blocks: &[DepBlock]) -> String {
+    let deps: Vec<serde_json::Value> = blocks
+        .iter()
+        .map(|b| {
+            let mut m = serde_json::Map::new();
+            m.insert("pipeline".into(), serde_json::Value::String(b.pipeline.clone()));
+            m.insert("service".into(), serde_json::Value::String(b.service.clone()));
+            m.insert("reason".into(), serde_json::Value::String(b.reason.clone()));
+            if let Some(id) = b.run_id {
+                m.insert("run_id".into(), serde_json::Value::Number(id.into()));
+            }
+            if let Some(url) = &b.health_url {
+                m.insert("health_url".into(), serde_json::Value::String(url.clone()));
+            }
+            serde_json::Value::Object(m)
+        })
+        .collect();
+    serde_json::json!({ "dependencies": deps }).to_string()
+}
+
+fn lock_blocked_on(blockers: &[db::pipeline_queue::LockBlocker]) -> String {
+    let resources: Vec<serde_json::Value> = blockers
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "resource": b.resource,
+                "run_id": b.run_id,
+                "pipeline": b.pipeline,
+                "expires_at": b.expires_at,
+            })
+        })
+        .collect();
+    serde_json::json!({ "resources": resources }).to_string()
+}
+
+async fn health_ok(client: &reqwest::Client, dep: &PipelineDependency, default_timeout: Duration) -> Result<(), String> {
+    let Some(url) = dep.health_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(());
+    };
+    let timeout = dep
+        .health_timeout_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| Duration::from_millis(ms as u64))
+        .unwrap_or(default_timeout);
+    match client.get(url).timeout(timeout).send().await {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) => Err(format!("health_url {} returned HTTP {}", url, resp.status().as_u16())),
+        Err(err) => {
+            if err.is_timeout() {
+                Err(format!("health_url {} timed out", url))
+            } else {
+                Err(format!("health_url {} unreachable: {}", url, err))
+            }
+        }
+    }
+}
+
+async fn evaluate_dependencies(
+    pool: &SqlitePool,
+    client: &reqwest::Client,
+    default_timeout: Duration,
+    queue: &PipelineQueueConfig,
+) -> Result<Option<(String, String)>> {
+    let mut blocks: Vec<DepBlock> = Vec::new();
+    for dep in &queue.depends_on {
+        let slug = dep.pipeline.trim();
+        if slug.is_empty() {
+            continue;
+        }
+        let service = dep
+            .service
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug)
+            .to_string();
+        let latest = db::pipelines::latest_finished_run(pool, slug).await?;
+        match latest {
+            Some((run_id, status)) if status == "succeeded" => {
+                if let Err(reason) = health_ok(client, dep, default_timeout).await {
+                    blocks.push(DepBlock {
+                        pipeline: slug.to_string(),
+                        service,
+                        reason: format!("dependency {slug}: {reason}"),
+                        run_id: Some(run_id),
+                        health_url: dep.health_url.clone(),
+                    });
+                }
+            }
+            Some((run_id, status)) => {
+                blocks.push(DepBlock {
+                    pipeline: slug.to_string(),
+                    service,
+                    reason: format!("latest finished run #{} of {} is '{}' (needs succeeded)", run_id, slug, status),
+                    run_id: Some(run_id),
+                    health_url: dep.health_url.clone(),
+                });
+            }
+            None => {
+                blocks.push(DepBlock {
+                    pipeline: slug.to_string(),
+                    service,
+                    reason: format!("pipeline {} has no finished run yet", slug),
+                    run_id: None,
+                    health_url: dep.health_url.clone(),
+                });
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    let reason = blocks.iter().map(|b| b.reason.clone()).collect::<Vec<_>>().join("; ");
+    Ok(Some((reason, dep_blocked_on(&blocks))))
+}
+
+async fn expire_and_fail_holders(
+    pool: &SqlitePool,
+    event_hub: &crate::pipeline_events::PipelineEventHub,
+    cancel_senders: &Arc<Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>>,
+) {
+    let now = db::now();
+    let holders = match db::pipeline_queue::expired_lock_holders(pool, &now).await {
+        Ok(h) => h,
+        Err(err) => {
+            warn!(error = %err, "pipeline worker: lock expiry failed");
+            return;
+        }
+    };
+    for run_id in holders {
+        let now = db::now();
+        match db::pipeline_queue::close_expired_holder(pool, run_id, &now).await {
+            Ok(Some(ev)) => {
+                if let Some(tx) = cancel_senders
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get(&run_id)
+                {
+                    let _ = tx.send(true);
+                }
+                event_hub.publish(ev);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(run_id, error = %err, "pipeline worker: failed to close expired holder");
+            }
+        }
+    }
+}
+
+/// Single coordinator loop (queue scheduler). Evaluates heads in FIFO order, checks
+/// dependencies then locks, and claims a run only when a permit is available immediately.
 async fn run_loop(
     pool: SqlitePool,
     ctx: Arc<DeliveryContext>,
@@ -428,9 +789,24 @@ async fn run_loop(
     max_runs: usize,
     mut shutdown: watch::Receiver<bool>,
     tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    options: QueueOptions,
+    cancel_senders: Arc<Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>>,
+    event_hub: Arc<crate::pipeline_events::PipelineEventHub>,
 ) {
     let semaphore = Arc::new(Semaphore::new(max_runs));
+    let http = reqwest::Client::builder()
+        .timeout(options.health_timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let ttl_ms = options.lock_ttl.as_millis() as u64;
+    let mut last_purge = Instant::now() - Duration::from_secs(600);
     loop {
+        // Slow retention purge (not on every 100ms tick).
+        if last_purge.elapsed() >= Duration::from_secs(600) {
+            let retention = crate::pipeline_events::retention_days_from_env();
+            let _ = db::pipeline_events::purge_expired(&pool, &db::now(), retention).await;
+            last_purge = Instant::now();
+        }
         if *shutdown.borrow() {
             break;
         }
@@ -438,92 +814,215 @@ async fn run_loop(
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .retain(|task| !task.is_finished());
-        // Read the generation BEFORE claiming: a notify that arrives mid-work must not be lost.
-        let vista = fila.geracao();
 
-        // Host-group gate: atomically admit this claim window so an idle
-        // transition cannot slip between the check and the DB claim. The
-        // guard is held across the whole run (moved into the task on success).
-        let work_guard = match ctx.group_begin_work() {
-            p if p.is_blocked() => {
-                tokio::select! {
-                    _ = fila.esperar(vista, POLL_INTERVAL) => {}
-                    _ = shutdown.changed() => break,
-                }
-                continue;
+        expire_and_fail_holders(&pool, &event_hub, &cancel_senders).await;
+
+        let vista = fila.geracao();
+        let mut claimed_any = false;
+        let heads = match db::pipelines::queue_heads(&pool).await {
+            Ok(h) => h,
+            Err(err) => {
+                error!(error = %err, "pipeline worker: failed to list queue heads");
+                Vec::new()
             }
-            p => p.into_guard(),
         };
 
-        let permit = tokio::select! {
-            permit = semaphore.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => {
-                    drop(work_guard);
-                    break;
-                }
-            },
-            _ = shutdown.changed() => {
-                drop(work_guard);
+        for head in heads {
+            if *shutdown.borrow() {
                 break;
             }
-        };
-
-        match db::pipelines::claim_next_run(&pool).await {
-            Ok(Some(run)) => {
-                let run_id = run.id;
-                let run_pool = pool.clone();
-                let run_ctx = ctx.clone();
-                let run_fila = fila.clone();
-                let run_cache = cache.clone();
-                let run_secrets = secrets.clone();
-                let run_tasks = tasks.clone();
-                let handle = tokio::spawn(async move {
-                    // Claimed work counts against the group gate's idle
-                    // deadline and blocks sleep until the run drains.
-                    let _work = work_guard;
-                    if let Some(gate) = &run_ctx.group {
-                        gate.note_work();
-                    }
-                    // `supervise_run` catches both Err and panic. Without it a panic would skip
-                    // cleanup and wedge the pipeline behind its still-`running` run.
-                    supervise_run(
-                        &run_pool,
-                        run_id,
-                        execute_run(
-                            &run_pool,
-                            &run_ctx,
-                            &run_fila,
-                            &run_cache,
-                            &run_secrets,
-                            run,
-                        ),
+            // 1) Dependencies first (no permit, no lock).
+            match evaluate_dependencies(&pool, &http, options.health_timeout, &head.queue).await {
+                Ok(Some((reason, blocked))) => {
+                    if let Ok(Some(ev)) = db::pipeline_queue::set_run_waiting(
+                        &pool,
+                        head.run.id,
+                        "waiting_dependencies",
+                        &reason,
+                        Some(&blocked),
                     )
-                    .await;
-                    // Success, failure and panic all leave the run terminal here: the volatile
-                    // secret has no reason to outlive it.
-                    run_secrets.remove(run_id);
-                    drop(permit); // frees the slot for the next queued run
-                });
-                run_tasks
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .push(handle);
-                continue; // there may be more claimable runs
+                    .await
+                    {
+                        event_hub.publish(ev);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(run_id = head.run.id, error = %err, "pipeline worker: dependency evaluation failed");
+                    continue;
+                }
             }
-            Ok(None) => {
-                drop(work_guard);
-                drop(permit);
-            }
-            Err(err) => {
-                error!(error = %err, "pipeline worker: claim failed");
-                drop(work_guard);
-                drop(permit);
+
+            // 2) Host-group gate (only when deps are satisfied).
+            let work_guard = match ctx.group_begin_work() {
+                p if p.is_blocked() => {
+                    drop(p);
+                    break;
+                }
+                p => p.into_guard(),
+            };
+
+            // 3) Global max_runs: take permit only for an immediately-claimable run.
+            let permit = match semaphore.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    drop(work_guard);
+                    break; // saturated
+                }
+            };
+
+            let now = db::now();
+            let resources = normalize_locks(&head.queue.locks);
+            match db::pipeline_queue::claim_run_with_locks_with_event(&pool, head.run.id, &resources, ttl_ms, &now).await {
+                Ok((db::pipeline_queue::LockAcquire::Acquired, started_event)) => {
+                    if let Some(ev) = started_event { event_hub.publish(ev); }
+                    let run = match db::pipelines::get_run(&pool, head.run.id).await {
+                        Ok(Some(r)) => r,
+                        Ok(None) => {
+                            let reason = "pipeline worker: claimed run missing";
+                            error!(run_id = head.run.id, "{reason}");
+                            close_failed_run(&pool, head.run.id, reason).await;
+                            record_pipeline_event_explicit(
+                                &pool,
+                                &event_hub,
+                                head.run.id,
+                                &head.run.pipeline_slug,
+                                head.queue.service.as_deref(),
+                                head.queue.stack.as_deref(),
+                                head.run.environment.as_deref(),
+                                head.run.commit.as_deref(),
+                                "failed",
+                                Some(reason),
+                                Some("claimed_run_missing"),
+                            )
+                            .await;
+                            let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
+                            drop(work_guard);
+                            drop(permit);
+                            continue;
+                        }
+                        Err(err) => {
+                            let reason =
+                                format!("pipeline worker: claimed run reload failed: {err}");
+                            error!(run_id = head.run.id, error = %err, "pipeline worker: failed to reload claimed run");
+                            close_failed_run(&pool, head.run.id, &reason).await;
+                            record_pipeline_event_explicit(
+                                &pool,
+                                &event_hub,
+                                head.run.id,
+                                &head.run.pipeline_slug,
+                                head.queue.service.as_deref(),
+                                head.queue.stack.as_deref(),
+                                head.run.environment.as_deref(),
+                                head.run.commit.as_deref(),
+                                "failed",
+                                Some(&reason),
+                                Some("claim_reload_failed"),
+                            )
+                            .await;
+                            let _ = db::pipeline_queue::release_locks(&pool, head.run.id).await;
+                            drop(work_guard);
+                            drop(permit);
+                            continue;
+                        }
+                    };
+                    let run_id = run.id;
+                    let (cancel_tx, cancel_rx) = watch::channel(false);
+                    // If the run was already requested to cancel (durable flag), honor it now.
+                    if run.cancel_requested {
+                        let _ = cancel_tx.send(true);
+                    }
+                    cancel_senders
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .insert(run_id, cancel_tx);
+
+                    let run_pool = pool.clone();
+                    let run_ctx = ctx.clone();
+                    let run_fila = fila.clone();
+                    let run_cache = cache.clone();
+                    let run_secrets = secrets.clone();
+                    let run_tasks = tasks.clone();
+                    let run_cancel_senders = cancel_senders.clone();
+                    let run_cancel_rx = cancel_rx;
+                    let run_event_hub = event_hub.clone();
+                    let handle = tokio::spawn(async move {
+                        let _work = work_guard;
+                        if let Some(gate) = &run_ctx.group {
+                            gate.note_work();
+                        }
+                        supervise_run_with_hub(
+                            &run_pool,
+                            run_id,
+                            execute_run(
+                                &run_pool,
+                                &run_ctx,
+                                &run_fila,
+                                &run_cache,
+                                &run_secrets,
+                                run,
+                                run_cancel_rx,
+                                run_event_hub.clone(),
+                            ),
+                            Some(run_event_hub),
+                        )
+                        .await;
+                        // Success, failure and panic all leave the run terminal here.
+                        run_secrets.remove(run_id);
+                        run_cancel_senders
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .remove(&run_id);
+                        let _ = db::pipeline_queue::release_locks(&run_pool, run_id).await;
+                        drop(permit);
+                    });
+                    run_tasks
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .push(handle);
+                    claimed_any = true;
+                    continue;
+                }
+                Ok((db::pipeline_queue::LockAcquire::Busy(blockers), _ev)) => {
+                    drop(work_guard);
+                    drop(permit);
+                    if !blockers.is_empty() {
+                        let reason = blockers
+                            .iter()
+                            .map(|b| format!("resource {} held by run {} ({})", b.resource, b.run_id, b.pipeline))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let blocked = lock_blocked_on(&blockers);
+                        if let Ok(Some(ev)) = db::pipeline_queue::set_run_waiting(
+                            &pool,
+                            head.run.id,
+                            "waiting_lock",
+                            &reason,
+                            Some(&blocked),
+                        )
+                        .await
+                        {
+                            event_hub.publish(ev);
+                        }
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    error!(run_id = head.run.id, error = %err, "pipeline worker: claim failed");
+                    drop(work_guard);
+                    drop(permit);
+                    continue;
+                }
             }
         }
 
+        if claimed_any {
+            continue;
+        }
+
         tokio::select! {
-            _ = fila.esperar(vista, POLL_INTERVAL) => {}
+            _ = fila.esperar(vista, options.tick) => {}
             _ = shutdown.changed() => break,
         }
     }
@@ -535,6 +1034,18 @@ async fn run_loop(
 /// restart. `catch_unwind` is applied to the future as a whole, so a panic anywhere in the stage
 /// loop is caught before the task ends.
 pub async fn supervise_run<F>(pool: &SqlitePool, run_id: i64, future: F)
+where
+    F: Future<Output = Result<()>>,
+{
+    supervise_run_with_hub(pool, run_id, future, None).await;
+}
+
+pub async fn supervise_run_with_hub<F>(
+    pool: &SqlitePool,
+    run_id: i64,
+    future: F,
+    event_hub: Option<Arc<crate::pipeline_events::PipelineEventHub>>,
+)
 where
     F: Future<Output = Result<()>>,
 {
@@ -553,6 +1064,10 @@ where
     };
     if let Some(reason) = reason {
         close_failed_run(pool, run_id, &reason).await;
+        if let Some(hub) = event_hub {
+            let code = if reason.contains("pinned_commit_mismatch") { Some("pinned_commit_mismatch") } else { None };
+            record_pipeline_event(pool, &hub, run_id, "pipeline.finished", None, Some("failed"), Some(&reason), code, None).await;
+        }
     }
 }
 
@@ -594,6 +1109,8 @@ async fn close_failed_run(pool: &SqlitePool, run_id: i64, reason: &str) {
     {
         warn!(run_id, error = %err, "failed to close the run after worker failure");
     }
+    // Terminal run never keeps a lease (spec 45: release on every terminal path).
+    let _ = db::pipeline_queue::release_locks(pool, run_id).await;
 }
 
 /// Evidence of the last execution of a stage. `error` is `None` only when the stage succeeded.
@@ -655,6 +1172,84 @@ fn validate_deps(stages: &[StageConfig]) -> Result<()> {
     Ok(())
 }
 
+
+async fn record_pipeline_event(
+    pool: &SqlitePool,
+    hub: &crate::pipeline_events::PipelineEventHub,
+    run_id: i64,
+    typ: &str,
+    stage: Option<&str>,
+    status: Option<&str>,
+    error: Option<&str>,
+    code: Option<&str>,
+    blocked_on: Option<Option<&str>>,
+) {
+    match db::pipeline_events::record_run_event_pool(pool, &db::now(), run_id, typ, stage, status, error, code, blocked_on).await {
+        Ok(ev) => hub.publish(ev),
+        Err(err) => warn!(run_id, typ, error = %err, "pipeline event: failed to record"),
+    }
+}
+
+/// Records a terminal event without loading run context from DB.
+///
+/// Used when the run row is missing or unreadable after a claim: the normal
+/// record path would fail to load context, leaving a started run with no finished event.
+async fn record_pipeline_event_explicit(
+    pool: &SqlitePool,
+    hub: &crate::pipeline_events::PipelineEventHub,
+    run_id: i64,
+    pipeline: &str,
+    service: Option<&str>,
+    stack: Option<&str>,
+    environment: Option<&str>,
+    commit: Option<&str>,
+    status: &str,
+    error: Option<&str>,
+    code: Option<&str>,
+) {
+    let now = crate::db::now();
+    let ctx = crate::db::pipeline_events::RunCtx {
+        run_id,
+        pipeline: pipeline.to_string(),
+        service: service.map(str::to_string),
+        stack: stack.map(str::to_string),
+        environment: environment.map(str::to_string),
+        commit: commit.map(str::to_string),
+        status: status.to_string(),
+        error: error.map(str::to_string),
+        blocked_on: None,
+    };
+    let payload = crate::db::pipeline_events::build_payload(
+        "pipeline.finished",
+        &now,
+        &ctx,
+        None,
+        Some(status),
+        error,
+        code,
+        None,
+    );
+    let ev = crate::pipeline_events::NewPipelineEvent {
+        r#type: "pipeline.finished",
+        run_id: Some(run_id),
+        pipeline: Some(pipeline),
+        service,
+        stack,
+        environment,
+        commit,
+        stage: None,
+        status: Some(status),
+        error,
+        code,
+        blocked_on: None,
+        payload: &payload,
+    };
+    match crate::db::pipeline_events::record_event(pool, &now, &ev).await {
+        Ok(ev) => hub.publish(ev),
+        Err(err) => warn!(run_id, error = %err, "pipeline event: failed to record explicit finished"),
+    }
+}
+
 /// Runs one claimable run to completion. Stages run when their dependencies have succeeded;
 /// independent ready stages run in parallel. A stage failure stops scheduling new stages and
 /// fails the run (in-flight stages are awaited to completion).
@@ -665,6 +1260,8 @@ async fn execute_run(
     cache: &Arc<SubscriberCache>,
     secrets: &SecretStore,
     run: db::pipelines::Run,
+    cancel: watch::Receiver<bool>,
+    event_hub: Arc<crate::pipeline_events::PipelineEventHub>,
 ) -> Result<()> {
     let requested_input = run
         .input
@@ -700,6 +1297,7 @@ async fn execute_run(
         .cloned()
         .unwrap_or_default();
     let mut failure: Option<String> = None;
+    let mut cancelled = false;
     if stages.is_empty() {
         failure = Some("pipeline has no stages".to_string());
     } else if let Err(err) = validate_deps(&stages) {
@@ -720,6 +1318,64 @@ async fn execute_run(
                 BTreeMap::new()
             }
         };
+        // Commit pinning (spec 47, single owner): resolve once at claim/start before any stage.
+        // If the request did not resolve (no URL/ref resolvable), resolve here from the executor
+        // source; persist and reuse the same SHA for all phases. Never re-resolve a movable ref.
+        let declared_source = db::pipelines::executor_source_for_pipeline(pool, run.pipeline_id)
+            .await
+            .unwrap_or(None);
+        let persisted_source = db::nerv_sources::AgentNervSourcesStore::new(pool.clone())
+            .get(&run.pipeline_slug)
+            .await
+            .unwrap_or(None);
+        let mut pinned_commit = run.commit.clone().filter(|c| !c.trim().is_empty());
+        if failure.is_none() && pinned_commit.is_none() {
+            let (url, git_ref) = crate::pipeline_queue::commit_source_from_executor(
+                declared_source.as_ref(),
+                persisted_source.as_ref().map(|s| s.git_ref.as_str()),
+            );
+            let resolve = tokio::task::spawn_blocking(move || {
+                crate::pipeline_queue::resolve_commit_for_source(url, git_ref)
+            })
+            .await;
+            match resolve {
+                Ok(Ok(Some(sha))) => {
+                    let _ = db::pipelines::set_run_commit_once(pool, run.id, &sha).await;
+                    pinned_commit = Some(sha);
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    failure = Some(err);
+                }
+                Err(err) => {
+                    failure = Some(format!("commit resolution task failed: {err}"));
+                }
+            }
+        }
+
+        // Explicit artifact/input rule (spec 47): if input carries an explicit artifact with a
+        // commit that diverges from the pinned commit, fail named (do not overwrite). If an
+        // explicit artifact is present, do not seed a source artifact over it (only seed when
+        // absent). EVENT_HUB_PINNED_COMMIT is still injected for all stages.
+        let explicit_artifact = input_value.get("artifact").and_then(|v| {
+            if v.is_null() { None } else { Some(v.clone()) }
+        });
+        if failure.is_none() {
+            if let (Some(pin), Some(art)) = (pinned_commit.as_deref(), explicit_artifact.as_ref()) {
+                let art_commit = art.get("commit").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                if let Some(ac) = art_commit {
+                    if !ac.eq_ignore_ascii_case(pin) {
+                        failure = Some(format!(
+                            "{}: input artifact commit {} != pinned {}",
+                            crate::pipeline_queue::ERR_PINNED_COMMIT_MISMATCH,
+                            ac,
+                            pin
+                        ));
+                    }
+                }
+            }
+        }
+
         // Executor bootstrap, once per run and before any stage: when the manifest
         // declares an executor source (or the persisted source derives one), clone it
         // and mount its scripts directory instead of the boot-configured one. A named
@@ -728,13 +1384,8 @@ async fn execute_run(
         let mut writable_override: Option<String> = None;
         let mut seeded_artifact: Option<String> = None;
         let scripts_override: Option<String> = if failure.is_none() {
-            let declared = db::pipelines::executor_source_for_pipeline(pool, run.pipeline_id)
-                .await
-                .unwrap_or(None);
-            let persisted = db::nerv_sources::AgentNervSourcesStore::new(pool.clone())
-                .get(&run.pipeline_slug)
-                .await
-                .unwrap_or(None);
+            let declared = declared_source.clone();
+            let persisted = persisted_source.clone();
             let commands: Vec<String> = stages
                 .iter()
                 .filter_map(|stage| stage.command.clone())
@@ -744,6 +1395,7 @@ async fn execute_run(
             let bootstrap_path = (!bootstrap_dir.trim().is_empty())
                 .then(|| std::path::PathBuf::from(&bootstrap_dir));
             let cloner = crate::executor_bootstrap::GitCloner::default();
+            let pinned_for_bootstrap = pinned_commit.clone();
             let outcome = tokio::task::spawn_blocking(move || {
                 crate::executor_bootstrap::ensure_executor_scripts(
                     declared.as_ref(),
@@ -751,6 +1403,7 @@ async fn execute_run(
                     &commands,
                     bootstrap_path.as_deref(),
                     &cloner,
+                    pinned_for_bootstrap.as_deref(),
                 )
             })
             .await;
@@ -762,23 +1415,35 @@ async fn execute_run(
                     git_ref,
                     commit,
                 })) => {
-                    // Spec 12 (G1): the hub seeds the source artifact from the clone it
-                    // just produced (`ref` carries the source URL — the sync contract
-                    // clones from it; `git_ref` rides along as provenance), and the
-                    // clone root becomes the run's writable root.
-                    seeded_artifact = Some(
-                        serde_json::json!({
-                            "kind": "source",
-                            "ref": url,
-                            "commit": commit,
-                            "git_ref": git_ref,
-                        })
-                        .to_string(),
-                    );
+                    // Spec 12 (G1) + spec 47: seed source artifact with the pinned commit (and
+                    // URL/ref) only when no explicit artifact was provided by input.
+                    if explicit_artifact.is_none() {
+                        seeded_artifact = Some(
+                            serde_json::json!({
+                                "kind": "source",
+                                "ref": url,
+                                "commit": pinned_commit.clone().unwrap_or_else(|| commit.clone()),
+                                "git_ref": git_ref,
+                            })
+                            .to_string(),
+                        );
+                    }
+                    // If the run had no commit but bootstrap resolved one (legacy/no-pin path),
+                    // persist it once so the run record/env/artifact stay consistent.
+                    if pinned_commit.is_none() && !commit.is_empty() {
+                        let _ = db::pipelines::set_run_commit_once(pool, run.id, &commit).await;
+                        pinned_commit = Some(commit);
+                    }
                     writable_override = Some(root.to_string_lossy().into_owned());
                     Some(scripts.to_string_lossy().into_owned())
                 }
-                Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Legacy)) => None,
+                Ok(Ok(crate::executor_bootstrap::BootstrapOutcome::Legacy)) => {
+                    // No bootstrap source: if input provided an explicit artifact, honor it.
+                    if let Some(art) = explicit_artifact.as_ref() {
+                        seeded_artifact = Some(art.to_string());
+                    }
+                    None
+                }
                 Ok(Err(err)) => {
                     failure = Some(err);
                     None
@@ -789,6 +1454,9 @@ async fn execute_run(
                 }
             }
         } else {
+            if let Some(art) = explicit_artifact.as_ref() {
+                seeded_artifact = Some(art.to_string());
+            }
             None
         };
         // Real secret values only in memory: every persisted/published text goes through this.
@@ -803,6 +1471,10 @@ async fn execute_run(
         let mut blocked = failure.is_some();
 
         loop {
+            if !cancelled && (*cancel.borrow() || db::pipeline_queue::cancel_requested(pool, run.id).await.unwrap_or(false)) {
+                cancelled = true;
+                blocked = true;
+            }
             // schedule ready stages
             if !blocked {
                 // Input condition: stages whose `when` does not match this run's input are
@@ -843,6 +1515,13 @@ async fn execute_run(
                 for idx in ready {
                     let step = db::pipelines::start_step(pool, run.id, idx).await?;
                     state[idx] = SState::Running;
+                    record_pipeline_event(pool, &event_hub, run.id, "pipeline.stage", Some(&stages[idx].name), Some("running"), None, None, None).await;
+                    if stages[idx].deploy {
+                        record_pipeline_event(pool, &event_hub, run.id, "deploy.started", Some(&stages[idx].name), Some("running"), None, None, None).await;
+                    }
+                    if stages[idx].manual {
+                        record_pipeline_event(pool, &event_hub, run.id, "pipeline.waiting_approval", Some(&stages[idx].name), Some("waiting"), None, None, None).await;
+                    }
                     let pool = pool.clone();
                     let ctx = ctx.clone();
                     let fila = fila.clone();
@@ -857,6 +1536,8 @@ async fn execute_run(
                     let redactions = redactions.clone();
                     let scripts_override = scripts_override.clone();
                     let writable_override = writable_override.clone();
+                    let pinned_for_stage = pinned_commit.clone();
+                    let mut cancel_rx = cancel.clone();
                     join.spawn(async move {
                         let evidence = if stage.manual {
                             // Manual gate: park until approved or rejected.
@@ -865,7 +1546,27 @@ async fn execute_run(
                                 "UPDATE pipeline_steps SET status = 'waiting', output = 'awaiting approval' WHERE id = ?"
                             ).bind(step2.id).execute(&pool).await;
                             loop {
-                                tokio::time::sleep(Duration::from_millis(1000)).await;
+                                if *cancel_rx.borrow() {
+                                    break Evidence {
+                                        code: None,
+                                        output: String::new(),
+                                        error: Some("cancelled".to_string()),
+                                        artifact: None,
+                                        telemetry: None,
+                                        progress: None,
+                                    };
+                                }
+                                // Also observe durable cancel flag (robustness on restart/signal miss).
+                                if db::pipeline_queue::cancel_requested(&pool, run.id).await.unwrap_or(false) {
+                                    break Evidence {
+                                        code: None,
+                                        output: String::new(),
+                                        error: Some("cancelled".to_string()),
+                                        artifact: None,
+                                        telemetry: None,
+                                        progress: None,
+                                    };
+                                }
                                 let row: Option<(String, Option<String>)> = sqlx::query_as(
                                     "SELECT status, error FROM pipeline_steps WHERE id = ?"
                                 ).bind(step2.id).fetch_optional(&pool).await.unwrap_or(None);
@@ -875,12 +1576,16 @@ async fn execute_run(
                                         let err = row.and_then(|(_, e)| e).unwrap_or_else(|| "rejected".to_string());
                                         break Evidence { code: None, output: String::new(), error: Some(err), artifact: None, telemetry: None, progress: None };
                                     }
-                                    Some("waiting") => continue,
+                                    Some("waiting") => {}
                                     _ => break Evidence { code: None, output: String::new(), error: Some("manual step lost".to_string()), artifact: None, telemetry: None, progress: None },
+                                }
+                                tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                    _ = cancel_rx.changed() => {}
                                 }
                             }
                         } else {
-                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref()).await
+                            attempt_stage(&pool, &ctx, &fila, &cache, &run, &step2, &stage, idx, &env_overrides, selected_env_name.as_deref(), artifact, &stage_inputs, &redactions, scripts_override.as_deref(), writable_override.as_deref(), pinned_for_stage.as_deref(), cancel_rx.clone()).await
                                 .unwrap_or_else(|err| Evidence { code: None, output: String::new(), error: Some(err.to_string()), artifact: None, telemetry: None, progress: None })
                         };
                         (idx, step2, evidence)
@@ -918,7 +1623,31 @@ async fn execute_run(
                                 evidence.progress.as_deref(),
                             )
                             .await?;
+                            record_pipeline_event(pool, &event_hub, run.id, "pipeline.stage", Some(&stage.name), Some("succeeded"), None, None, None).await;
+                            if stage.deploy {
+                                record_pipeline_event(pool, &event_hub, run.id, "deploy.succeeded", Some(&stage.name), Some("succeeded"), None, None, None).await;
+                            }
                             state[idx] = SState::Succeeded;
+                        }
+                        Some(reason) if reason == "cancelled" => {
+                            db::pipelines::finish_step(
+                                pool,
+                                step.id,
+                                "cancelled",
+                                evidence.code,
+                                Some(&evidence.output),
+                                Some("cancelled"),
+                                evidence.telemetry.as_deref(),
+                                evidence.progress.as_deref(),
+                            )
+                            .await?;
+                            record_pipeline_event(pool, &event_hub, run.id, "pipeline.stage", Some(&stage.name), Some("cancelled"), Some("cancelled"), Some("cancelled"), None).await;
+                            if stage.deploy {
+                                record_pipeline_event(pool, &event_hub, run.id, "deploy.failed", Some(&stage.name), Some("cancelled"), Some("cancelled"), Some("cancelled"), None).await;
+                            }
+                            state[idx] = SState::Failed; // terminal for scheduling purposes
+                            cancelled = true;
+                            blocked = true;
                         }
                         Some(reason) => {
                             db::pipelines::finish_step(
@@ -932,6 +1661,11 @@ async fn execute_run(
                                 evidence.progress.as_deref(),
                             )
                             .await?;
+                            let code = if reason.contains("pinned_commit_mismatch") { Some("pinned_commit_mismatch") } else { None };
+                            record_pipeline_event(pool, &event_hub, run.id, "pipeline.stage", Some(&stage.name), Some("failed"), Some(reason), code, None).await;
+                            if stage.deploy {
+                                record_pipeline_event(pool, &event_hub, run.id, "deploy.failed", Some(&stage.name), Some("failed"), Some(reason), code, None).await;
+                            }
                             state[idx] = SState::Failed;
                             if failure.is_none() {
                                 failure = Some(format!("stage '{}': {}", stage.name, reason));
@@ -960,12 +1694,36 @@ async fn execute_run(
         }
     }
 
+    if cancelled {
+        let transitioned = db::pipeline_queue::finish_cancelled_run(pool, run.id, "cancelled").await?;
+        if transitioned {
+            record_pipeline_event(pool, &event_hub, run.id, "pipeline.finished", None, Some("cancelled"), None, Some("cancelled"), None).await;
+            emit_run_event(
+                pool,
+                cache,
+                "pipeline.run.finished",
+                &format!("pipeline:{}:finished", run.id),
+                json!({
+                    "run_id": run.id,
+                    "pipeline": run.pipeline_slug,
+                    "status": "cancelled",
+                    "error": null,
+                    "code": "cancelled",
+                }),
+            )
+            .await;
+        }
+        return Ok(());
+    }
+
     let status = if failure.is_some() {
         "failed"
     } else {
         "succeeded"
     };
     db::pipelines::finish_run(pool, run.id, status, failure.as_deref()).await?;
+    let code = if failure.as_deref().is_some_and(|e| e.contains("pinned_commit_mismatch")) { Some("pinned_commit_mismatch") } else { None };
+    record_pipeline_event(pool, &event_hub, run.id, "pipeline.finished", None, Some(status), failure.as_deref(), code, None).await;
     emit_run_event(
         pool,
         cache,
@@ -1022,6 +1780,8 @@ async fn attempt_stage(
     redactions: &[String],
     scripts_override: Option<&str>,
     writable_override: Option<&str>,
+    pinned_commit: Option<&str>,
+    cancel: watch::Receiver<bool>,
 ) -> Result<Evidence> {
     let max_attempts = stage
         .max_attempts
@@ -1041,7 +1801,17 @@ async fn attempt_stage(
     let mut evidence = Evidence::default();
 
     for attempt in 1..=max_attempts {
-        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs, writable_override);
+        if *cancel.borrow() || db::pipeline_queue::cancel_requested(pool, run.id).await.unwrap_or(false) {
+            return Ok(Evidence {
+                code: None,
+                output: String::new(),
+                error: Some("cancelled".to_string()),
+                artifact: None,
+                telemetry: None,
+                progress: None,
+            });
+        }
+        let env = stage_env(run, stage, idx, attempt, env_overrides, environment_name, artifact.as_deref(), inputs, writable_override, pinned_commit);
         let started = Instant::now();
         // Per-run effective config: the bootstrap may point `scripts` at the cloned
         // executor source; `scripts_mount` and the boot config stay untouched.
@@ -1364,7 +2134,7 @@ async fn attempt_stage(
                 exec_run
             }
             Ok(None) => {
-                command::execute_with_access_redacted(
+                command::execute_with_access_redacted_cancellable(
                     &ctx.executor,
                     &effective_config,
                     stage.command.as_deref().unwrap_or(""),
@@ -1379,6 +2149,7 @@ async fn attempt_stage(
                             .take()
                             .expect("live sender is taken exactly once, by the branch that runs"),
                     ),
+                    Some(cancel.clone()),
                 )
                 .await
             }
@@ -1460,8 +2231,29 @@ async fn attempt_stage(
             }
             return Ok(evidence);
         }
+        if error.as_deref() == Some("cancelled") {
+            return Ok(evidence);
+        }
         if attempt < max_attempts && !backoff.is_zero() {
-            tokio::time::sleep(backoff).await;
+            let mut cancel_rx = cancel.clone();
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = async {
+                    loop {
+                        if *cancel_rx.borrow() { break; }
+                        if cancel_rx.changed().await.is_err() { break; }
+                    }
+                } => {
+                    return Ok(Evidence {
+                        code: None,
+                        output: evidence.output,
+                        error: Some("cancelled".to_string()),
+                        artifact: None,
+                        telemetry: evidence.telemetry,
+                        progress: evidence.progress,
+                    });
+                }
+            }
         }
     }
     Ok(evidence)
@@ -1795,6 +2587,7 @@ fn stage_env(
     artifact: Option<&str>,
     inputs: &BTreeMap<String, String>,
     writable_root: Option<&str>,
+    pinned_commit: Option<&str>,
 ) -> Vec<(String, String)> {
     let event = run
         .input
@@ -1815,6 +2608,14 @@ fn stage_env(
     ];
     if let Some(artifact) = artifact {
         env.push(("EVENT_HUB_ARTIFACT".to_string(), artifact.to_string()));
+    }
+    let effective_commit = pinned_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| run.commit.clone().filter(|s| !s.trim().is_empty()));
+    if let Some(commit) = effective_commit {
+        env.push(("EVENT_HUB_PINNED_COMMIT".to_string(), commit));
     }
     // Spec 12 interface with the media lane: docker stages get the writable clone root
     // (container path + same clone on the host); host stages never see these names.
@@ -1983,6 +2784,11 @@ mod tests {
             created_at: "2026-12-11T00:00:00Z".to_string(),
             started_at: None,
             finished_at: None,
+            commit: None,
+            environment: None,
+            waiting_reason: None,
+            blocked_on: None,
+            cancel_requested: false,
         }
     }
 
@@ -2077,6 +2883,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             None,
+            None,
         );
 
         // The executor receives the vec as command env vars, where the last value for a
@@ -2112,6 +2919,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             None,
+            None,
         );
         assert_eq!(
             env_value(&env, "EVENT_HUB_EVENT"),
@@ -2140,6 +2948,7 @@ mod tests {
             None,
             &inputs,
             None,
+            None,
         );
         assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TARGET"), Some("anime2"));
         assert_eq!(env_value(&env, "EVENT_HUB_INPUT_TOKEN"), Some("hunter2"));
@@ -2165,6 +2974,7 @@ mod tests {
             Some(r#"{"kind":"source","ref":"https://github.com/example/stack","commit":"abc"}"#),
             &BTreeMap::new(),
             Some("/srv/clone"),
+            None,
         );
         assert_eq!(
             env_value(&env, "EXECUTOR_WRITABLE_ROOT"),
@@ -2187,6 +2997,7 @@ mod tests {
             None,
             &BTreeMap::new(),
             Some("/srv/clone"),
+            None,
         );
         assert_eq!(env_value(&plain, "EXECUTOR_WRITABLE_ROOT"), None);
         assert_eq!(env_value(&plain, "EXECUTOR_WRITABLE_ROOT_HOST"), None);
@@ -2387,6 +3198,7 @@ mod tests {
             None,
             None,
             &BTreeMap::from([("TARGET".to_string(), "anime2".to_string())]),
+            None,
             None,
         );
         assert_eq!(
@@ -2877,7 +3689,7 @@ stages:
             .into_iter()
             .next()
             .expect("one pipeline");
-        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-seam", None)
+        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-seam", None, None)
             .await
             .expect("create run");
         db::pipelines::claim_next_run(&pool)
@@ -2940,6 +3752,7 @@ stages:
         let redactions = vec!["10.99.0.2".to_string()];
 
         let source_str = source.to_string_lossy().into_owned();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         let evidence = attempt_stage(
             &pool,
             &ctx,
@@ -2956,6 +3769,8 @@ stages:
             &redactions,
             None,
             Some(source_str.as_str()),
+            None,
+            cancel_rx,
         )
         .await
         .expect("attempt_stage returns evidence");
@@ -3071,7 +3886,7 @@ stages:
             .next()
             .expect("one pipeline");
         let trigger_key = format!("manual:fb1-{tag}");
-        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", &trigger_key, None)
+        let run = db::pipelines::create_run(&pool, pipeline.id, "manual", &trigger_key, None, None)
             .await
             .expect("create run");
         db::pipelines::claim_next_run(&pool)
@@ -3155,6 +3970,7 @@ stages:
         let cache = crate::cache::SubscriberCache::new();
         let mut inputs = std::collections::BTreeMap::new();
         inputs.insert("MEDIA_DIR".to_string(), media_dir);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
         attempt_stage(
             &pool,
             &ctx,
@@ -3171,6 +3987,8 @@ stages:
             &redactions,
             None,
             Some(source.as_str()),
+            None,
+            cancel_rx,
         )
         .await
         .expect("attempt_stage evidence")

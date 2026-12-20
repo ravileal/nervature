@@ -43,6 +43,7 @@ fn base_state(
         stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         mesh: mesh_cfg,
         group_gate: None,
         ephemeral: None,

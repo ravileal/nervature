@@ -4,6 +4,8 @@ pub mod api;
 pub mod api_activities;
 pub mod api_agent_chat;
 pub mod api_mesh;
+pub mod api_pipeline_events;
+pub mod api_pipeline_subscriptions;
 pub mod api_pipelines;
 pub mod backup;
 pub mod cache;
@@ -40,6 +42,9 @@ pub mod nerv_api;
 pub mod nrv_chat;
 pub mod otel;
 pub mod outputs;
+pub mod pipeline_delivery;
+pub mod pipeline_events;
+pub mod pipeline_queue;
 pub mod pipelines;
 pub mod platform;
 #[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]

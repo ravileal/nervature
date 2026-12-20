@@ -328,17 +328,17 @@ fn clone_head_commit(dest: &Path) -> String {
 /// hub/host cache directory. Returns the HOST scripts path, `Legacy` when there is
 /// nothing to bootstrap, or a named error that aborts the run before any stage.
 ///
-/// The ref is resolved to its current commit SHA on every call and the cache
-/// destination is keyed by that SHA, never by the ref name: a mutable branch
-/// that advanced since the clone was cached resolves to a new destination
-/// (the old one stays intact for any run still using it), while a full-SHA
-/// ref resolves to itself and reuses its immutable destination.
+/// When `pinned_commit` is `Some`, the run is pinned: the ref is NOT re-resolved and the
+/// clone/checkout must be exactly that commit; HEAD divergence fails with
+/// `pinned_commit_mismatch`. When `None`, the ref is resolved to its current commit SHA on
+/// every call and the cache destination is keyed by that SHA (never by the ref name).
 pub fn ensure_executor_scripts(
     declared: Option<&ExecutorSourceConfig>,
     persisted: Option<&NervSource>,
     stage_commands: &[String],
     bootstrap_dir: Option<&Path>,
     cloner: &dyn RepoCloner,
+    pinned_commit: Option<&str>,
 ) -> Result<BootstrapOutcome, String> {
     let resolved = match resolve_source(declared, persisted)? {
         Some(resolved) => resolved,
@@ -365,16 +365,51 @@ pub fn ensure_executor_scripts(
             bootstrap_dir.display()
         )
     })?;
-    let resolved_sha = cloner
-        .resolve_ref(&url, &git_ref)
-        .map_err(|err| format!("executor bootstrap: clone failed for {url}@{git_ref}: {err}"))?;
+    let pinned = pinned_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let resolved_sha = match pinned.as_deref() {
+        Some(commit) => {
+            if !is_full_sha(commit) {
+                return Err(format!(
+                    "{}: invalid pinned commit {:?}",
+                    crate::pipeline_queue::ERR_INVALID_COMMIT,
+                    commit
+                ));
+            }
+            commit.to_string()
+        }
+        None => cloner
+            .resolve_ref(&url, &git_ref)
+            .map_err(|err| format!("executor bootstrap: clone failed for {url}@{git_ref}: {err}"))?,
+    };
     let key = cache_key(&url, &resolved_sha);
     let dest = bootstrap_dir.join(&key);
 
     if dest.is_dir() {
+        let head = clone_head_commit(&dest);
+        if let Some(expected) = pinned.as_deref() {
+            if !head.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "{}: cached clone HEAD {} != pinned {} for {}@{}",
+                    crate::pipeline_queue::ERR_PINNED_COMMIT_MISMATCH,
+                    head,
+                    expected,
+                    url,
+                    git_ref
+                ));
+            }
+        }
         let scripts_dir = scripts_dir_in(&dest, &scripts_path, &url, &git_ref)?;
         check_commands(&scripts_dir, stage_commands, &url, &git_ref)?;
-        return Ok(scripts_outcome(scripts_dir, dest, url, git_ref));
+        return Ok(BootstrapOutcome::Scripts {
+            commit: if head.is_empty() { resolved_sha.clone() } else { head },
+            scripts: scripts_dir,
+            root: dest,
+            url,
+            git_ref,
+        });
     }
 
     // Unique per clone attempt: pid distinguishes processes, the process-wide
@@ -387,9 +422,27 @@ pub fn ensure_executor_scripts(
     let clone_result = cloner.clone_repo(&url, &git_ref, &resolved_sha, &staging);
     if let Err(err) = clone_result {
         let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!(
+        let msg = format!(
             "executor bootstrap: clone failed for {url}@{git_ref}: {err}"
-        ));
+        );
+        if pinned.is_some() && err.to_ascii_lowercase().contains("instead of resolved") {
+            return Err(format!("{}: {msg}", crate::pipeline_queue::ERR_PINNED_COMMIT_MISMATCH));
+        }
+        return Err(msg);
+    }
+    let head = clone_head_commit(&staging);
+    if let Some(expected) = pinned.as_deref() {
+        if !head.eq_ignore_ascii_case(expected) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!(
+                "{}: clone HEAD {} != pinned {} for {}@{}",
+                crate::pipeline_queue::ERR_PINNED_COMMIT_MISMATCH,
+                head,
+                expected,
+                url,
+                git_ref
+            ));
+        }
     }
     if let Err(err) = scripts_dir_in(&staging, &scripts_path, &url, &git_ref)
         .and_then(|dir| check_commands(&dir, stage_commands, &url, &git_ref))
@@ -399,18 +452,35 @@ pub fn ensure_executor_scripts(
     }
     // Atomic publish: a concurrent run that won the rename keeps its clone. The
     // returned path is always under the cache destination, never the staging dir.
+    let publish = |dest: PathBuf| -> Result<BootstrapOutcome, String> {
+        let scripts_dir = scripts_dir_in(&dest, &scripts_path, &url, &git_ref)?;
+        check_commands(&scripts_dir, stage_commands, &url, &git_ref)?;
+        let head = clone_head_commit(&dest);
+        if let Some(expected) = pinned.as_deref() {
+            if !head.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "{}: clone HEAD {} != pinned {} for {}@{}",
+                    crate::pipeline_queue::ERR_PINNED_COMMIT_MISMATCH,
+                    head,
+                    expected,
+                    url,
+                    git_ref
+                ));
+            }
+        }
+        Ok(BootstrapOutcome::Scripts {
+            commit: if head.is_empty() { resolved_sha.clone() } else { head },
+            scripts: scripts_dir,
+            root: dest,
+            url: url.clone(),
+            git_ref: git_ref.clone(),
+        })
+    };
     match std::fs::rename(&staging, &dest) {
-        Ok(()) => Ok(scripts_outcome(
-            dest.join(&scripts_path),
-            dest,
-            url,
-            git_ref,
-        )),
+        Ok(()) => publish(dest),
         Err(_) if dest.is_dir() => {
             let _ = std::fs::remove_dir_all(&staging);
-            let scripts_dir = scripts_dir_in(&dest, &scripts_path, &url, &git_ref)?;
-            check_commands(&scripts_dir, stage_commands, &url, &git_ref)?;
-            Ok(scripts_outcome(scripts_dir, dest, url, git_ref))
+            publish(dest)
         }
         Err(err) => {
             let _ = std::fs::remove_dir_all(&staging);
@@ -524,11 +594,10 @@ fn check_commands(
     ))
 }
 
-/// True iff `value` is a full 40-hex commit SHA — the only ref shape that is
-/// immutable by construction (a branch/tag name, however tag-like, can move
-/// and must be re-resolved per run).
+/// True iff `value` is a full commit SHA (40 or 64 hex) — immutable by construction
+/// (a branch/tag name, however tag-like, can move and must be re-resolved per run).
 pub fn is_full_sha(value: &str) -> bool {
-    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
+    matches!(value.len(), 40 | 64) && value.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn cache_key(url: &str, git_ref: &str) -> String {

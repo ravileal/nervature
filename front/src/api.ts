@@ -462,6 +462,111 @@ export function triggeredRunId(response: TriggerPipelineResponse | null | undefi
 }
 
 // ---------------------------------------------------------------------------------------------
+// Pipeline queue (spec 51/53). Shapes mirror `queue_pipeline_json`, `queue_run_json` and
+// `queue_lock_json` in `src/api_pipelines.rs` (backed by `src/pipeline_queue.rs`); the events
+// page mirrors `PipelineEvent` in `src/pipeline_events.rs`. Read-only, no token, same-origin.
+// ---------------------------------------------------------------------------------------------
+
+/** One declared pipeline with its persisted queue config (`Pipeline.queue`). */
+export interface QueuePipelineConfig {
+  slug: string;
+  /** Declared service label, or null when the pipeline does not declare one. */
+  service: string | null;
+  stack: string | null;
+  /** Canonical lock resource names this pipeline contends for (`normalize_locks`). */
+  locks: string[];
+  /** Pipeline slugs that must finish first (`depends_on`). */
+  depends_on: string[];
+}
+
+/**
+ * Non-terminal run summary. `blocked_on` keeps the run-detail convention: parsed JSON
+ * (`{resources:[...]}` / `{dependencies:[...]}`), a raw string fallback, or null.
+ */
+export interface QueueRun {
+  id: number;
+  pipeline: string;
+  status: string;
+  commit: string | null;
+  environment: string | null;
+  waiting_reason: string | null;
+  blocked_on: unknown;
+}
+
+/** One currently held lock. */
+export interface QueueLock {
+  resource: string;
+  run_id: number;
+  pipeline: string;
+  expires_at: string;
+  renewed_at: string;
+}
+
+/** `GET /pipeline-queue` → `{pipelines, runs, locks}`. */
+export interface PipelineQueue {
+  pipelines: QueuePipelineConfig[];
+  runs: QueueRun[];
+  locks: QueueLock[];
+}
+
+/** One durable pipeline event (`PipelineEvent`; `blocked_on` is skipped when absent). */
+export interface PipelineEventRow {
+  id: number;
+  /** Event type, e.g. `pipeline.trigger` / `pipeline.started` / `pipeline.blocked`. */
+  type: string;
+  timestamp: string;
+  run_id: number | null;
+  pipeline: string | null;
+  service: string | null;
+  stack: string | null;
+  environment: string | null;
+  commit: string | null;
+  stage: string | null;
+  status: string | null;
+  error: string | null;
+  code: string | null;
+  blocked_on?: unknown;
+  payload: unknown;
+}
+
+/** `GET /pipeline-events` → `{events, next_since, has_more}`. */
+export interface PipelineEventsPage {
+  events: PipelineEventRow[];
+  next_since: number;
+  has_more: boolean;
+}
+
+export interface PipelineEventsQuery {
+  limit?: number;
+  since?: number;
+  pipeline?: string;
+  status?: string;
+}
+
+export function pipelineQueueUrl(): string {
+  return 'pipeline-queue';
+}
+
+export function fetchPipelineQueue(): Promise<PipelineQueue> {
+  return getJson<PipelineQueue>(pipelineQueueUrl());
+}
+
+export function pipelineEventsUrl(query: PipelineEventsQuery = {}): string {
+  // Built by hand (not URLSearchParams) so a space in a filter encodes as `%20`,
+  // the form the rest of the page uses for query values.
+  const parts: string[] = [];
+  if (query.limit != null) parts.push(`limit=${query.limit}`);
+  if (query.since != null) parts.push(`since=${query.since}`);
+  if (query.pipeline) parts.push(`pipeline=${encodeURIComponent(query.pipeline)}`);
+  if (query.status) parts.push(`status=${encodeURIComponent(query.status)}`);
+  return parts.length ? `pipeline-events?${parts.join('&')}` : 'pipeline-events';
+}
+
+export function fetchPipelineEvents(query: PipelineEventsQuery = {}): Promise<PipelineEventsPage> {
+  return getJson<PipelineEventsPage>(pipelineEventsUrl(query));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Mesh. Shapes mirror `src/api_mesh.rs` (+ `src/db/mesh.rs` rows and `src/mesh_sync.rs`
 // summaries) field by field; nothing is guessed. Mutating calls (`POST`/`PATCH`/`PUT`)
 // send `X-Mesh-Token` from localStorage `hub.meshToken` when set, like the vanilla panel.

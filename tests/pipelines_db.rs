@@ -118,6 +118,7 @@ async fn create_run_is_idempotent_on_trigger_key() {
         "manual",
         "manual:slot-1",
         Some(r#"{"url":"https://example.test"}"#),
+        None,
     )
     .await
     .expect("create");
@@ -140,6 +141,7 @@ async fn create_run_is_idempotent_on_trigger_key() {
         "manual",
         "manual:slot-1",
         Some(r#"{"url":"different"}"#),
+        None,
     )
     .await
     .expect("replay");
@@ -169,10 +171,10 @@ async fn activity_slot_replay_uses_the_same_key_shape() {
     let anime = id(&pool, "anime-tracker").await;
     let key = "activity:anime-tracker:2030-01-01T00:00:00.000000Z";
 
-    let first = db::pipelines::create_run(&pool, anime, "activity", key, None)
+    let first = db::pipelines::create_run(&pool, anime, "activity", key, None, None)
         .await
         .expect("create");
-    let second = db::pipelines::create_run(&pool, anime, "activity", key, None)
+    let second = db::pipelines::create_run(&pool, anime, "activity", key, None, None)
         .await
         .expect("replay");
     assert_eq!(first.id, second.id);
@@ -191,13 +193,13 @@ async fn claim_takes_one_run_per_pipeline_and_leaves_the_semaphore_to_the_worker
     let anime = id(&pool, "anime-tracker").await;
     let nightly = id(&pool, "nightly").await;
 
-    let a1 = db::pipelines::create_run(&pool, anime, "manual", "manual:a1", None)
+    let a1 = db::pipelines::create_run(&pool, anime, "manual", "manual:a1", None, None)
         .await
         .expect("a1");
-    let a2 = db::pipelines::create_run(&pool, anime, "manual", "manual:a2", None)
+    let a2 = db::pipelines::create_run(&pool, anime, "manual", "manual:a2", None, None)
         .await
         .expect("a2");
-    let b1 = db::pipelines::create_run(&pool, nightly, "manual", "manual:b1", None)
+    let b1 = db::pipelines::create_run(&pool, nightly, "manual", "manual:b1", None, None)
         .await
         .expect("b1");
 
@@ -260,7 +262,7 @@ async fn claim_skips_runs_that_left_the_queue() {
     seeded(&pool).await;
     let anime = id(&pool, "anime-tracker").await;
 
-    let done = db::pipelines::create_run(&pool, anime, "manual", "manual:done", None)
+    let done = db::pipelines::create_run(&pool, anime, "manual", "manual:done", None, None)
         .await
         .expect("done");
     db::pipelines::finish_run(&pool, done.id, "succeeded", None)
@@ -290,7 +292,7 @@ async fn transitions_stamp_timestamps_and_clear_the_error() {
     let pool = pool_test("transicoes").await;
     seeded(&pool).await;
     let anime = id(&pool, "anime-tracker").await;
-    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:t", None)
+    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:t", None, None)
         .await
         .expect("create");
 
@@ -371,7 +373,7 @@ async fn transitions_stamp_timestamps_and_clear_the_error() {
     let _ = parsed(&detail.steps[0].attempts_rows[0].created_at);
 
     // Success clears a stale error and leaves no running row behind.
-    let ok = db::pipelines::create_run(&pool, anime, "manual", "manual:ok", None)
+    let ok = db::pipelines::create_run(&pool, anime, "manual", "manual:ok", None, None)
         .await
         .expect("ok");
     let ok_run = db::pipelines::claim_next_run(&pool)
@@ -420,7 +422,7 @@ async fn start_step_uses_the_persisted_stage_config() {
     let pool = pool_test("stage-config").await;
     seeded(&pool).await;
     let anime = id(&pool, "anime-tracker").await;
-    let run = db::pipelines::create_run(&pool, anime, "activity", "activity:cfg:slot", None)
+    let run = db::pipelines::create_run(&pool, anime, "activity", "activity:cfg:slot", None, None)
         .await
         .expect("create");
     db::pipelines::claim_next_run(&pool).await.expect("claim").expect("run");
@@ -469,7 +471,7 @@ async fn attempts_are_ordered_by_step_and_attempt_even_when_written_out_of_order
     let pool = pool_test("attempts").await;
     seeded(&pool).await;
     let anime = id(&pool, "anime-tracker").await;
-    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:ord", None)
+    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:ord", None, None)
         .await
         .expect("create");
     db::pipelines::claim_next_run(&pool).await.expect("claim").expect("run");
@@ -545,16 +547,16 @@ async fn recover_running_interrupts_only_running_runs_and_steps() {
     let anime = id(&pool, "anime-tracker").await;
     let nightly = id(&pool, "nightly").await;
 
-    let a = db::pipelines::create_run(&pool, anime, "manual", "manual:rec-a", None)
+    let a = db::pipelines::create_run(&pool, anime, "manual", "manual:rec-a", None, None)
         .await
         .expect("a");
-    let b = db::pipelines::create_run(&pool, nightly, "manual", "manual:rec-b", None)
+    let b = db::pipelines::create_run(&pool, nightly, "manual", "manual:rec-b", None, None)
         .await
         .expect("b");
-    let queued = db::pipelines::create_run(&pool, anime, "manual", "manual:rec-queued", None)
+    let queued = db::pipelines::create_run(&pool, anime, "manual", "manual:rec-queued", None, None)
         .await
         .expect("queued");
-    let done = db::pipelines::create_run(&pool, nightly, "manual", "manual:rec-done", None)
+    let done = db::pipelines::create_run(&pool, nightly, "manual", "manual:rec-done", None, None)
         .await
         .expect("done");
     db::pipelines::finish_run(&pool, done.id, "succeeded", None)
@@ -633,13 +635,13 @@ async fn list_runs_filters_by_slug_newest_first_and_limits() {
     let mut ids = Vec::new();
     for n in 0..3 {
         ids.push(
-            db::pipelines::create_run(&pool, anime, "manual", &format!("manual:a{n}"), None)
+            db::pipelines::create_run(&pool, anime, "manual", &format!("manual:a{n}"), None, None)
                 .await
                 .expect("anime run")
                 .id,
         );
     }
-    let other = db::pipelines::create_run(&pool, nightly, "manual", "manual:n", None)
+    let other = db::pipelines::create_run(&pool, nightly, "manual", "manual:n", None, None)
         .await
         .expect("nightly run")
         .id;
@@ -719,7 +721,7 @@ async fn padded_config_is_normalized_before_persistence() {
     assert_eq!(r.pipelines_updated, 0);
 
     // And the worker sees the normalized stage, not the raw file text.
-    let run = db::pipelines::create_run(&pool, stored.id, "manual", "manual:norm", None)
+    let run = db::pipelines::create_run(&pool, stored.id, "manual", "manual:norm", None, None)
         .await
         .expect("create");
     db::pipelines::claim_next_run(&pool).await.expect("claim").expect("run");
@@ -737,7 +739,7 @@ async fn update_step_live_output_only_while_running() {
     let pool = pool_test("live-output").await;
     seeded(&pool).await;
     let anime = id(&pool, "anime-tracker").await;
-    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:live", None)
+    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:live", None, None)
         .await
         .expect("create");
     db::pipelines::claim_next_run(&pool)
@@ -803,7 +805,7 @@ async fn step_telemetry_roundtrips_attempt_and_step_with_legacy_null() {
     let pool = pool_test("telemetry").await;
     seeded(&pool).await;
     let anime = id(&pool, "anime-tracker").await;
-    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:tel1", None)
+    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:tel1", None, None)
         .await
         .expect("create");
     db::pipelines::claim_next_run(&pool).await.expect("claim").expect("run");
@@ -871,7 +873,7 @@ async fn update_step_progress_only_while_running_and_finish_freezes_snapshot() {
     let pool = pool_test("progress").await;
     seeded(&pool).await;
     let anime = id(&pool, "anime-tracker").await;
-    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:progress", None)
+    let run = db::pipelines::create_run(&pool, anime, "manual", "manual:progress", None, None)
         .await
         .expect("create");
     db::pipelines::claim_next_run(&pool)

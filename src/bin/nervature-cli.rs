@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use axum::http::HeaderValue;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use futures_util::{SinkExt, Stream, StreamExt};
 use nervature::nrv_chat::{
     ack_frame, channel_endpoint, first_object, message_frame, parse_ack_line,
@@ -885,6 +885,634 @@ async fn pipeline_run(
         .map(|(_, value)| value.clone())
         .collect();
     follow_run(base, secret, &value, &redactions, compact).await
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fila CI/CD (spec/50): `pipeline queue|cancel|events|subscriptions|subscribe|unsubscribe`.
+//
+// Superfície consome a API HTTP do hub (fonte única); nada de lógica de fila/locks/eventos
+// aqui. Token só no header `x-mesh-token`; segredo de inscrição só do `--secret-file` e só
+// no corpo POST — nunca em argv, URL, log ou saída.
+// ---------------------------------------------------------------------------------------------
+
+/// Campo de texto não vazio de um objeto JSON; ausente/nulo/vazio vira `None`.
+fn json_str<'a>(obj: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// `nrv pipeline queue`: consulta `GET /pipeline-queue` e imprime pipelines/runs/locks.
+async fn pipeline_queue(
+    base: &str,
+    token: Option<&str>,
+    compact: bool,
+) -> Result<(), CliError> {
+    let value = request_json(base, "/pipeline-queue", None, token).await?;
+    if compact {
+        print_json(&value, true);
+        return Ok(());
+    }
+    println!("{}", queue_report(&value)?);
+    Ok(())
+}
+
+/// Relatório legível da fila: pipelines com service/stack/locks/depends_on, runs não
+/// terminais com status/bloqueador/commit e locks com holder/expiração. Fila limpa vira
+/// apenas as três linhas de contagem zero (negativa: nenhum detalhe de bloqueio).
+fn queue_report(value: &serde_json::Value) -> Result<String, CliError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| protocol_error("protocolo inválido: /pipeline-queue sem objeto"))?;
+    let pipelines = obj
+        .get("pipelines")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| protocol_error("protocolo inválido: /pipeline-queue sem pipelines"))?;
+    let runs = obj
+        .get("runs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| protocol_error("protocolo inválido: /pipeline-queue sem runs"))?;
+    let locks = obj
+        .get("locks")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| protocol_error("protocolo inválido: /pipeline-queue sem locks"))?;
+
+    let mut lines = vec![format!("pipelines: {}", pipelines.len())];
+    for pipeline in pipelines {
+        let pipeline = pipeline.as_object().ok_or_else(|| {
+            protocol_error("protocolo inválido: pipeline não é objeto")
+        })?;
+        let slug = json_str(pipeline, "slug").unwrap_or("-");
+        let service = json_str(pipeline, "service").unwrap_or("-");
+        let stack = json_str(pipeline, "stack").unwrap_or("-");
+        let locks = pipeline
+            .get("locks")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|joined| !joined.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        let depends_on = pipeline
+            .get("depends_on")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("pipeline")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|joined| !joined.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(format!(
+            "- {slug} service={service} stack={stack} locks={locks} depends_on={depends_on}"
+        ));
+    }
+
+    lines.push(format!("runs: {}", runs.len()));
+    for run in runs {
+        let run =
+            run.as_object()
+                .ok_or_else(|| protocol_error("protocolo inválido: run não é objeto"))?;
+        let id = run
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "#?".to_string());
+        let pipeline = json_str(run, "pipeline").unwrap_or("-");
+        let status = json_str(run, "status").unwrap_or("-");
+        let commit = json_str(run, "commit").unwrap_or("-");
+        let environment = json_str(run, "environment").unwrap_or("-");
+        let blocked = json_str(run, "waiting_reason").unwrap_or("-");
+        lines.push(format!(
+            "- {id} {pipeline} {status} commit={commit} environment={environment} blocked={blocked}"
+        ));
+    }
+
+    lines.push(format!("locks: {}", locks.len()));
+    for lock in locks {
+        let lock =
+            lock.as_object()
+                .ok_or_else(|| protocol_error("protocolo inválido: lock não é objeto"))?;
+        let resource = json_str(lock, "resource").unwrap_or("-");
+        let pipeline = json_str(lock, "pipeline").unwrap_or("-");
+        let expires_at = json_str(lock, "expires_at").unwrap_or("-");
+        let renewed_at = json_str(lock, "renewed_at").unwrap_or("-");
+        match lock.get("run_id").and_then(serde_json::Value::as_i64) {
+            Some(run_id) => lines.push(format!(
+                "- {resource} holder=run {run_id} ({pipeline}) expires_at={expires_at} renewed_at={renewed_at}"
+            )),
+            None => lines.push(format!("- {resource} expires_at={expires_at}")),
+        }
+    }
+
+    Ok(lines.join("\n"))
+}
+
+/// `nrv pipeline cancel <run_id>`: `POST /pipeline-runs/{id}/cancel`. 404/409 seguem o
+/// padrão de erro HTTP do CLI (código 4, mensagem com status + código do hub, sem segredo).
+async fn pipeline_cancel(
+    base: &str,
+    token: Option<&str>,
+    run_id: u64,
+    compact: bool,
+) -> Result<(), CliError> {
+    let secret = require_token(token)?;
+    if run_id == 0 {
+        return Err(config_error("run_id must be >= 1".to_string()));
+    }
+    let path = format!("/pipeline-runs/{run_id}/cancel");
+    let (status, text) = request_raw(base, &path, Some(serde_json::json!({})), Some(secret)).await?;
+    if !status.is_success() {
+        return Err(CliError {
+            code: 4,
+            message: http_error_message(status, &text, Some(secret)),
+        });
+    }
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| CliError {
+        code: 1,
+        message: format!("invalid JSON response: {err}"),
+    })?;
+    if compact {
+        print_json(&value, true);
+    } else {
+        println!("{}", cancel_report(&value)?);
+    }
+    Ok(())
+}
+
+fn cancel_report(value: &serde_json::Value) -> Result<String, CliError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| protocol_error("protocolo inválido: resposta sem objeto"))?;
+    let run_id = obj
+        .get("run_id")
+        .and_then(serde_json::Value::as_i64)
+        .map(|run_id| run_id.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let status = json_str(obj, "status").unwrap_or("-");
+    let cancel_requested = obj
+        .get("cancel_requested")
+        .and_then(serde_json::Value::as_bool)
+        .map(|flag| flag.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    Ok(format!(
+        "run {run_id} status={status} cancel_requested={cancel_requested}"
+    ))
+}
+
+/// Argumentos de `nrv pipeline events` (um struct para manter a assinatura curta).
+struct PipelineEventsArgs {
+    since: Option<i64>,
+    limit: Option<i64>,
+    pipeline: Option<String>,
+    service: Option<String>,
+    stack: Option<String>,
+    environment: Option<String>,
+    run_id: Option<i64>,
+    status: Option<String>,
+    r#type: Option<String>,
+    stage: Option<String>,
+}
+
+/// `nrv pipeline events`: consulta `GET /pipeline-events` com `--since`/filtros e imprime
+/// um evento por linha + a paginação (`next_since`/`has_more`).
+async fn pipeline_events(
+    base: &str,
+    token: Option<&str>,
+    args: &PipelineEventsArgs,
+    compact: bool,
+) -> Result<(), CliError> {
+    let path = pipeline_events_path(args)?;
+    let value = request_json(base, &path, None, token).await?;
+    if compact {
+        print_json(&value, true);
+        return Ok(());
+    }
+    println!("{}", events_report(&value)?);
+    Ok(())
+}
+
+/// Caminho com query de `GET /pipeline-events`: ordem fixa dos parâmetros (determinística),
+/// apenas flags presentes; valores percent-encoded. Ranges inválidos falham localmente
+/// (código 3) sem tocar o hub.
+fn pipeline_events_path(args: &PipelineEventsArgs) -> Result<String, CliError> {
+    if let Some(since) = args.since {
+        if since < 0 {
+            return Err(config_error(format!("--since must be >= 0 (got {since})")));
+        }
+    }
+    if let Some(limit) = args.limit {
+        if limit < 1 {
+            return Err(config_error(format!("--limit must be >= 1 (got {limit})")));
+        }
+    }
+    if let Some(run_id) = args.run_id {
+        if run_id < 1 {
+            return Err(config_error(format!("--run-id must be >= 1 (got {run_id})")));
+        }
+    }
+    let mut params: Vec<String> = Vec::new();
+    if let Some(since) = args.since {
+        params.push(format!("since={since}"));
+    }
+    if let Some(limit) = args.limit {
+        params.push(format!("limit={limit}"));
+    }
+    for (name, value) in [
+        ("pipeline", args.pipeline.as_deref()),
+        ("service", args.service.as_deref()),
+        ("stack", args.stack.as_deref()),
+        ("environment", args.environment.as_deref()),
+    ] {
+        if let Some(value) = value {
+            params.push(format!("{name}={}", url_encode(value)));
+        }
+    }
+    if let Some(run_id) = args.run_id {
+        params.push(format!("run_id={run_id}"));
+    }
+    for (name, value) in [
+        ("status", args.status.as_deref()),
+        ("type", args.r#type.as_deref()),
+        ("stage", args.stage.as_deref()),
+    ] {
+        if let Some(value) = value {
+            params.push(format!("{name}={}", url_encode(value)));
+        }
+    }
+    if params.is_empty() {
+        Ok("/pipeline-events".to_string())
+    } else {
+        Ok(format!("/pipeline-events?{}", params.join("&")))
+    }
+}
+
+/// Relatório legível: uma linha por evento (campos presentes como `chave=valor`) e a
+/// paginação visível na última linha.
+fn events_report(value: &serde_json::Value) -> Result<String, CliError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| protocol_error("protocolo inválido: /pipeline-events sem objeto"))?;
+    let events = obj
+        .get("events")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| protocol_error("protocolo inválido: /pipeline-events sem events"))?;
+    let next_since = obj
+        .get("next_since")
+        .and_then(serde_json::Value::as_i64)
+        .ok_or_else(|| {
+            protocol_error("protocolo inválido: /pipeline-events sem next_since")
+        })?;
+    let has_more = obj
+        .get("has_more")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| protocol_error("protocolo inválido: /pipeline-events sem has_more"))?;
+
+    let mut lines = vec![format!("events: {}", events.len())];
+    for event in events {
+        let event = event
+            .as_object()
+            .ok_or_else(|| protocol_error("protocolo inválido: evento não é objeto"))?;
+        let id = event
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let event_type = json_str(event, "type").unwrap_or("-");
+        let mut line = format!("#{id} {event_type}");
+        if let Some(run_id) = event.get("run_id").and_then(serde_json::Value::as_i64) {
+            line.push_str(&format!(" run={run_id}"));
+        }
+        for field in [
+            "pipeline",
+            "service",
+            "stack",
+            "environment",
+            "stage",
+            "status",
+            "code",
+            "error",
+        ] {
+            if let Some(value) = json_str(event, field) {
+                line.push_str(&format!(" {field}={value}"));
+            }
+        }
+        lines.push(line);
+    }
+    lines.push(format!("next_since={next_since} has_more={has_more}"));
+    Ok(lines.join("\n"))
+}
+
+/// `nrv pipeline subscriptions`: lista inscrições sem segredo.
+async fn pipeline_subscriptions(
+    base: &str,
+    token: Option<&str>,
+    compact: bool,
+) -> Result<(), CliError> {
+    let value = request_json(base, "/pipeline-events/subscriptions", None, token).await?;
+    if compact {
+        print_json(&value, true);
+        return Ok(());
+    }
+    println!("{}", subscriptions_report(&value)?);
+    Ok(())
+}
+
+/// Lista de inscrições: aceita array puro ou `{"subscriptions": [...]}`; o resto é
+/// erro de protocolo (código 1).
+fn subscription_list(
+    value: &serde_json::Value,
+) -> Result<&Vec<serde_json::Value>, CliError> {
+    if let Some(array) = value.as_array() {
+        return Ok(array);
+    }
+    if let Some(array) = value.get("subscriptions").and_then(serde_json::Value::as_array) {
+        return Ok(array);
+    }
+    Err(protocol_error(
+        "protocolo inválido: /pipeline-events/subscriptions sem lista",
+    ))
+}
+
+/// Relatório legível de inscrições: campos conhecidos, nunca o segredo (o servidor
+/// nem deve devolvê-lo; a redação de `--json` é a segunda camada).
+fn subscriptions_report(value: &serde_json::Value) -> Result<String, CliError> {
+    let subscriptions = subscription_list(value)?;
+    let mut lines = vec![format!("subscriptions: {}", subscriptions.len())];
+    for subscription in subscriptions {
+        let subscription = subscription.as_object().ok_or_else(|| {
+            protocol_error("protocolo inválido: inscrição não é objeto")
+        })?;
+        let id = subscription
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let kind = json_str(subscription, "channel_kind").unwrap_or("-");
+        let channel = json_str(subscription, "channel").unwrap_or("-");
+        let enabled = subscription
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .map(|flag| flag.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        let name = json_str(subscription, "name").unwrap_or("-");
+        let filters = subscription_filters(subscription.get("filters"));
+        lines.push(format!(
+            "- id={id} kind={kind} channel={channel} enabled={enabled} name={name} filters={filters}"
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+/// Filtros da inscrição em `chave=valor` estável; vazio vira `-`.
+fn subscription_filters(filters: Option<&serde_json::Value>) -> String {
+    let Some(filters) = filters.and_then(serde_json::Value::as_object) else {
+        return "-".to_string();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["pipeline", "service", "stack", "environment", "run_id", "status"] {
+        if let Some(value) = filters.get(key) {
+            if value.is_null() {
+                continue;
+            }
+            let text = match value {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            parts.push(format!("{key}={text}"));
+        }
+    }
+    if let Some(types) = filters.get("types").and_then(serde_json::Value::as_array) {
+        let joined: Vec<&str> = types.iter().filter_map(serde_json::Value::as_str).collect();
+        if !joined.is_empty() {
+            parts.push(format!("types={}", joined.join(",")));
+        }
+    }
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+/// Argumentos de `nrv pipeline subscribe`.
+struct PipelineSubscribeArgs {
+    channel_kind: ChannelKind,
+    channel: String,
+    pipeline: Option<String>,
+    service: Option<String>,
+    stack: Option<String>,
+    environment: Option<String>,
+    run_id: Option<i64>,
+    status: Option<String>,
+    types: Option<String>,
+    secret_file: Option<String>,
+    name: Option<String>,
+    idempotency_key: Option<String>,
+}
+
+/// `nrv pipeline subscribe`: monta o corpo do POST (segredo só lido do arquivo) e chama
+/// `POST /pipeline-events/subscriptions`. A resposta nunca traz o segredo; erros HTTP
+/// passam por redação de token e do próprio segredo.
+async fn pipeline_subscribe(
+    base: &str,
+    token: Option<&str>,
+    args: &PipelineSubscribeArgs,
+    compact: bool,
+) -> Result<(), CliError> {
+    let secret = require_token(token)?;
+    let (body, secret_value) = subscribe_body(args)?;
+    let value = match request_json(
+        base,
+        "/pipeline-events/subscriptions",
+        Some(body),
+        Some(secret),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            // Defesa em profundidade: se o hub devolver o segredo em algum lugar do erro
+            // (contra contrato), ele nunca chega à saída.
+            let message = match &secret_value {
+                Some(secret) => err.message.replace(secret.as_str(), REDACTED),
+                None => err.message,
+            };
+            return Err(CliError {
+                code: err.code,
+                message,
+            });
+        }
+    };
+    if compact {
+        print_json(&value, true);
+        return Ok(());
+    }
+    println!("{}", subscribe_report(&value)?);
+    Ok(())
+}
+
+/// Corpo do POST de inscrição. O segredo é lido somente do `--secret-file` (trim; vazio/
+/// ausente são erro de config) e devolvido ao chamador apenas para redação defensiva.
+fn subscribe_body(
+    args: &PipelineSubscribeArgs,
+) -> Result<(serde_json::Value, Option<String>), CliError> {
+    if args.channel.trim().is_empty() {
+        return Err(config_error("--channel is required".to_string()));
+    }
+    let secret = match args.secret_file.as_deref() {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path).map_err(|err| CliError {
+                code: 3,
+                message: format!("cannot read --secret-file {path}: {err}"),
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError {
+                    code: 3,
+                    message: format!("--secret-file {path} is empty"),
+                });
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let mut filters = serde_json::Map::new();
+    for (key, value) in [
+        ("pipeline", args.pipeline.as_deref()),
+        ("service", args.service.as_deref()),
+        ("stack", args.stack.as_deref()),
+        ("environment", args.environment.as_deref()),
+        ("status", args.status.as_deref()),
+    ] {
+        if let Some(value) = value {
+            filters.insert(key.to_string(), serde_json::json!(value));
+        }
+    }
+    if let Some(run_id) = args.run_id {
+        if run_id < 1 {
+            return Err(config_error(format!("--run-id must be >= 1 (got {run_id})")));
+        }
+        filters.insert("run_id".to_string(), serde_json::json!(run_id));
+    }
+    if let Some(types) = args.types.as_deref() {
+        let types: Vec<&str> = types
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        if types.is_empty() {
+            return Err(config_error(
+                "--types needs at least one type (got an empty list)".to_string(),
+            ));
+        }
+        filters.insert("types".to_string(), serde_json::json!(types));
+    }
+
+    let mut body = serde_json::json!({
+        "channel_kind": args.channel_kind.as_str(),
+        "channel": args.channel,
+    });
+    if !filters.is_empty() {
+        body["filters"] = serde_json::Value::Object(filters);
+    }
+    if let Some(secret) = &secret {
+        body["secret"] = serde_json::json!(secret);
+    }
+    if let Some(name) = args.name.as_deref() {
+        body["name"] = serde_json::json!(name);
+    }
+    if let Some(key) = args.idempotency_key.as_deref() {
+        body["idempotency_key"] = serde_json::json!(key);
+    }
+    Ok((body, secret))
+}
+
+/// Confirmação legível da inscrição criada: id/tipo/canal (sem segredo).
+fn subscribe_report(value: &serde_json::Value) -> Result<String, CliError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| protocol_error("protocolo inválido: resposta sem objeto"))?;
+    let id = obj
+        .get("id")
+        .and_then(serde_json::Value::as_i64)
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let kind = json_str(obj, "channel_kind").unwrap_or("-");
+    let channel = json_str(obj, "channel").unwrap_or("-");
+    let mut line = format!("id={id} kind={kind} channel={channel}");
+    if let Some(name) = json_str(obj, "name") {
+        line.push_str(&format!(" name={name}"));
+    }
+    Ok(line)
+}
+
+/// `nrv pipeline unsubscribe <id>`: `DELETE /pipeline-events/subscriptions/{id}`. 204 vira
+/// confirmação; 404/erro seguem o padrão HTTP do CLI (código 4).
+async fn pipeline_unsubscribe(
+    base: &str,
+    token: Option<&str>,
+    id: u64,
+    compact: bool,
+) -> Result<(), CliError> {
+    let secret = require_token(token)?;
+    if id == 0 {
+        return Err(config_error("id must be >= 1".to_string()));
+    }
+    let path = format!("/pipeline-events/subscriptions/{id}");
+    let (status, text) = request_delete(base, &path, Some(secret)).await?;
+    if !status.is_success() {
+        return Err(CliError {
+            code: 4,
+            message: http_error_message(status, &text, Some(secret)),
+        });
+    }
+    if compact {
+        print_json(&serde_json::json!({"deleted": true, "id": id}), true);
+    } else {
+        println!("inscrição {id} removida");
+    }
+    Ok(())
+}
+
+/// DELETE sem corpo; espelha `request_raw` (token só no header, nunca na URL).
+async fn request_delete(
+    base_url: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<(reqwest::StatusCode, String), CliError> {
+    let url = format!("{}{path}", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|err| CliError {
+            code: 4,
+            message: format!("network error: {err}"),
+        })?;
+    let mut request = client.delete(&url);
+    if let Some(secret) = token {
+        request = request.header("x-mesh-token", secret);
+    }
+    let response = request.send().await.map_err(|err| CliError {
+        code: 4,
+        message: format!("network error: {err}"),
+    })?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    Ok((status, text))
 }
 
 /// Redação única de texto de stage: token e valores de input primeiro, depois
@@ -2522,7 +3150,7 @@ enum Command {
         #[command(subcommand)]
         command: NginxCommand,
     },
-    /// Pipelines declaradas em um manifesto externo (`nerv.json`)
+    /// Pipelines: manifesto externo (`nerv.json`), fila, cancelamento, eventos e inscrições
     Pipeline {
         #[command(subcommand)]
         command: PipelineCommand,
@@ -2562,6 +3190,110 @@ enum PipelineCommand {
         #[arg(long, alias = "no-wait")]
         detach: bool,
     },
+    /// GET /pipeline-queue — fila, bloqueios e locks do hub
+    Queue,
+    /// POST /pipeline-runs/{run_id}/cancel — cancela run enfileirado, bloqueado ou em execução
+    Cancel {
+        /// Id da run a cancelar
+        run_id: u64,
+    },
+    /// GET /pipeline-events — log durável de eventos da pipeline (cursor + filtros)
+    Events {
+        /// Cursor: traz apenas eventos com id maior que este
+        #[arg(long)]
+        since: Option<i64>,
+        /// Máximo de eventos por página
+        #[arg(long)]
+        limit: Option<i64>,
+        /// Filtra por pipeline
+        #[arg(long)]
+        pipeline: Option<String>,
+        /// Filtra por service
+        #[arg(long)]
+        service: Option<String>,
+        /// Filtra por stack
+        #[arg(long)]
+        stack: Option<String>,
+        /// Filtra por environment
+        #[arg(long)]
+        environment: Option<String>,
+        /// Filtra por id de run
+        #[arg(long = "run-id")]
+        run_id: Option<i64>,
+        /// Filtra por status do run no evento
+        #[arg(long)]
+        status: Option<String>,
+        /// Filtra por tipo de evento (ex.: pipeline.blocked)
+        #[arg(long = "type")]
+        r#type: Option<String>,
+        /// Filtra por stage
+        #[arg(long)]
+        stage: Option<String>,
+    },
+    /// GET /pipeline-events/subscriptions — inscrições ativas (nunca com segredo)
+    Subscriptions,
+    /// POST /pipeline-events/subscriptions — cria inscrição chat/http de eventos
+    Subscribe {
+        /// Tipo de canal: chat (agent chat) ou http (webhook)
+        #[arg(long = "channel-kind", value_enum)]
+        channel_kind: ChannelKind,
+        /// Valor do canal: nome do canal de chat ou URL http/https
+        #[arg(long)]
+        channel: String,
+        /// Filtro por pipeline
+        #[arg(long)]
+        pipeline: Option<String>,
+        /// Filtro por service
+        #[arg(long)]
+        service: Option<String>,
+        /// Filtro por stack
+        #[arg(long)]
+        stack: Option<String>,
+        /// Filtro por environment
+        #[arg(long)]
+        environment: Option<String>,
+        /// Filtro por id de run
+        #[arg(long = "run-id")]
+        run_id: Option<i64>,
+        /// Filtro por status
+        #[arg(long)]
+        status: Option<String>,
+        /// Tipos separados por vírgula (ex.: pipeline.queued,pipeline.finished)
+        #[arg(long)]
+        types: Option<String>,
+        /// Arquivo com o segredo do webhook; lido só do arquivo, nunca de argv
+        #[arg(long = "secret-file", value_name = "FILE")]
+        secret_file: Option<String>,
+        /// Nome opcional da inscrição
+        #[arg(long)]
+        name: Option<String>,
+        /// Chave de idempotência: repetição devolve a inscrição existente
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
+    /// DELETE /pipeline-events/subscriptions/{id} — remove uma inscrição
+    Unsubscribe {
+        /// Id da inscrição
+        id: u64,
+    },
+}
+
+/// Tipo de canal de inscrição (contrato do `POST /pipeline-events/subscriptions`, spec/49).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ChannelKind {
+    /// Canal de agent chat existente
+    Chat,
+    /// Webhook http/https
+    Http,
+}
+
+impl ChannelKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Http => "http",
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -3373,6 +4105,82 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     compact,
                 )
                 .await
+            }
+            PipelineCommand::Queue => pipeline_queue(&base, token.as_deref(), compact).await,
+            PipelineCommand::Cancel { run_id } => {
+                pipeline_cancel(&base, token.as_deref(), run_id, compact).await
+            }
+            PipelineCommand::Events {
+                since,
+                limit,
+                pipeline,
+                service,
+                stack,
+                environment,
+                run_id,
+                status,
+                r#type,
+                stage,
+            } => {
+                pipeline_events(
+                    &base,
+                    token.as_deref(),
+                    &PipelineEventsArgs {
+                        since,
+                        limit,
+                        pipeline,
+                        service,
+                        stack,
+                        environment,
+                        run_id,
+                        status,
+                        r#type,
+                        stage,
+                    },
+                    compact,
+                )
+                .await
+            }
+            PipelineCommand::Subscriptions => {
+                pipeline_subscriptions(&base, token.as_deref(), compact).await
+            }
+            PipelineCommand::Subscribe {
+                channel_kind,
+                channel,
+                pipeline,
+                service,
+                stack,
+                environment,
+                run_id,
+                status,
+                types,
+                secret_file,
+                name,
+                idempotency_key,
+            } => {
+                pipeline_subscribe(
+                    &base,
+                    token.as_deref(),
+                    &PipelineSubscribeArgs {
+                        channel_kind,
+                        channel,
+                        pipeline,
+                        service,
+                        stack,
+                        environment,
+                        run_id,
+                        status,
+                        types,
+                        secret_file,
+                        name,
+                        idempotency_key,
+                    },
+                    compact,
+                )
+                .await
+            }
+            PipelineCommand::Unsubscribe { id } => {
+                pipeline_unsubscribe(&base, token.as_deref(), id, compact).await
             }
         },
         Command::Update { name, force } => {

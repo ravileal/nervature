@@ -655,10 +655,15 @@ mod tests {
                 manual: false,
                 data_dir: None,
                 when: std::collections::BTreeMap::new(),
+                deploy: false,
             }],
             environments: std::collections::BTreeMap::new(),
             inputs: Vec::new(),
             executor_source: None,
+            service: None,
+            stack: None,
+            locks: Vec::new(),
+            depends_on: Vec::new(),
         });
         m.activities.push(crate::routes::ActivityConfig {
             slug: "tick".into(),

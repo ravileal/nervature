@@ -51,9 +51,9 @@ pub fn set_catch_up_batch_delay_for_tests(milliseconds: u64) {
 /// Um hub por banco, compartilhado entre os sockets do mesmo canal.
 static HUBS: OnceLock<Mutex<HashMap<String, AgentChatHub>>> = OnceLock::new();
 
-fn hub(state: &AppState) -> AgentChatHub {
-    let key = state
-        .pool
+/// Shared hub for a pool (used by pipeline delivery and tests).
+pub fn hub_for_state_pool(pool: &sqlx::SqlitePool) -> AgentChatHub {
+    let key = pool
         .connect_options()
         .get_filename()
         .to_string_lossy()
@@ -63,11 +63,15 @@ fn hub(state: &AppState) -> AgentChatHub {
     hubs.entry(key)
         .or_insert_with(|| {
             AgentChatHub::new_with_config(
-                AgentChatStore::new(state.pool.clone()),
+                AgentChatStore::new(pool.clone()),
                 *AgentChatConfig::current(),
             )
         })
         .clone()
+}
+
+fn hub(state: &AppState) -> AgentChatHub {
+    hub_for_state_pool(&state.pool)
 }
 
 fn percent_decode(input: &str) -> String {

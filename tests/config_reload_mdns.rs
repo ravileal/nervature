@@ -184,6 +184,7 @@ fn estado(pool: SqlitePool, config_path: PathBuf) -> AppState {
         stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,

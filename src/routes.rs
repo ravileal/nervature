@@ -1009,6 +1009,31 @@ pub struct PipelineConfig {
     /// present in `environments`; validated at parse time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_environment: Option<String>,
+    /// Service label used by queue blockers/events. Defaults to the pipeline slug in queue logic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// Stack label used by queue blockers/events. Absent means no stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+    /// Named exclusive resources acquired by a run before it starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locks: Vec<String>,
+    /// Pipeline dependencies that must be satisfied before a run is promoted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<PipelineDependency>,
+}
+
+/// One pipeline prerequisite. `service` labels the blocker; `health_url` (when present) adds an
+/// HTTP 2xx probe within `health_timeout_ms` (default handled by queue logic).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PipelineDependency {
+    pub pipeline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_timeout_ms: Option<u64>,
 }
 
 /// Where the generic executor bootstrap clones the stage commands from. Declared by the
@@ -1367,6 +1392,9 @@ pub struct StageConfig {
     /// `EVENT_HUB_DATA_DIR=/data` in its environment. Absent = no mount (historical behaviour).
     #[serde(default)]
     pub data_dir: Option<String>,
+    /// Marks a deployment stage: queue event logic emits `deploy.*` events for it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deploy: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2078,10 +2106,15 @@ mod tests {
                 manual: false,
                 when: BTreeMap::new(),
                 data_dir: Some("relative/path".to_string()),
+                deploy: false,
             }],
             environments: BTreeMap::new(),
             inputs: Vec::new(),
             executor_source: None,
+            service: None,
+            stack: None,
+            locks: Vec::new(),
+            depends_on: Vec::new(),
         });
         let error = c.validate().expect_err("deveria recusar");
         assert!(error.contains("data_dir"), "mensagem: {error}");
@@ -2108,10 +2141,15 @@ mod tests {
                 manual: false,
                 when: BTreeMap::new(),
                 data_dir: None,
+                deploy: false,
             }],
             environments: BTreeMap::new(),
             inputs: Vec::new(),
             executor_source: None,
+            service: None,
+            stack: None,
+            locks: Vec::new(),
+            depends_on: Vec::new(),
         });
         c
     }

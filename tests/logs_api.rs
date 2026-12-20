@@ -52,6 +52,7 @@ fn app_state(pool: SqlitePool, admin: Option<&str>, logs: LogsAuth) -> AppState 
             ..Default::default()
         },
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         group_gate: None,
         ephemeral: None,
         mdns: Arc::new(std::sync::RwLock::new(None)),

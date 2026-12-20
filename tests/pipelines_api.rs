@@ -62,6 +62,7 @@ fn app(pool: SqlitePool) -> Router {
         mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
         legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         nginx: None,
         config_path: std::path::PathBuf::new(),
         executor_scripts: std::path::PathBuf::new(),
@@ -288,6 +289,7 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
             "manual",
             &format!("manual:run-{i}"),
             Some(&format!(r#"{{"i":{i}}}"#)),
+            None,
         )
         .await
         .expect("create run");
@@ -306,10 +308,15 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
     assert_eq!(runs.len(), 50, "default limit");
     assert_eq!(runs[0]["id"], json!(52));
     assert_eq!(runs[49]["id"], json!(3));
+    // Spec 45 extends run shape with queue fields; summary still has no steps/pipeline_id.
     assert_eq!(
         sorted_keys(&runs[0]),
         [
+            "blocked_on",
+            "cancel_requested",
+            "commit",
             "created_at",
+            "environment",
             "error",
             "finished_at",
             "id",
@@ -318,7 +325,8 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
             "started_at",
             "status",
             "trigger",
-            "trigger_key"
+            "trigger_key",
+            "waiting_reason"
         ],
         "run summary has no steps and no internal pipeline_id"
     );
@@ -386,6 +394,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         "manual",
         "manual:detail",
         Some(r#"{"url":"episode-1"}"#),
+        None,
     )
     .await
     .expect("create run");
@@ -459,7 +468,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         .expect("finish run");
 
     // A queued run with no steps is the empty case for the same endpoint.
-    let empty = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:no-steps", None)
+    let empty = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:no-steps", None, None)
         .await
         .expect("create empty run");
     let router = app(pool.clone());
@@ -560,7 +569,7 @@ async fn run_detail_exposes_telemetry_as_parsed_json_and_legacy_null() {
         .into_iter()
         .next()
         .expect("one pipeline");
-    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-detail", None)
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-detail", None, None)
         .await
         .expect("create run");
     db::pipelines::claim_next_run(&pool)
@@ -673,7 +682,7 @@ async fn run_detail_exposes_progress_while_running_and_after_finish_with_legacy_
         .into_iter()
         .next()
         .expect("one pipeline");
-    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:fb1-detail", None)
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:fb1-detail", None, None)
         .await
         .expect("create run");
     db::pipelines::claim_next_run(&pool)
