@@ -296,6 +296,45 @@ pub fn plan_get(name: &str, arguments: &Value) -> Result<PlannedGet, ReadError> 
                 format!("/mdns/address{}", query_string(vec![("name", name)])),
             ))
         }
+        // --- pipeline queue / events (spec/50) --------------------------------
+        "pipelines.queue" => Ok(planned(
+            "pipelines.queue",
+            "/pipeline-queue".to_string(),
+        )),
+        "pipeline_events.list" => {
+            let mut params: Vec<(&'static str, String)> = Vec::new();
+            if let Some(since) = opt_int(arguments, "since", 0)? {
+                params.push(("since", since.to_string()));
+            }
+            if let Some(limit) = opt_int(arguments, "limit", 1)? {
+                params.push(("limit", limit.to_string()));
+            }
+            for field in ["pipeline", "service", "stack", "environment"] {
+                if let Some(value) = opt_string(arguments, field)? {
+                    params.push((field, value));
+                }
+            }
+            if let Some(run_id) = opt_int(arguments, "run_id", 1)? {
+                params.push(("run_id", run_id.to_string()));
+            }
+            if let Some(status) = opt_string(arguments, "status")? {
+                params.push(("status", status));
+            }
+            if let Some(r#type) = opt_string(arguments, "type")? {
+                params.push(("type", r#type));
+            }
+            if let Some(stage) = opt_string(arguments, "stage")? {
+                params.push(("stage", stage));
+            }
+            Ok(planned(
+                "pipeline_events.list",
+                format!("/pipeline-events{}", query_string(params)),
+            ))
+        }
+        "pipeline_events.subscriptions" => Ok(planned(
+            "pipeline_events.subscriptions",
+            "/pipeline-events/subscriptions".to_string(),
+        )),
         other => Err(ReadError::UnknownTool(other.to_string())),
     }
 }
@@ -429,6 +468,32 @@ pub fn tool_definitions() -> Vec<Value> {
             "name": "mdns.address",
             "description": "mDNS address of one named block via GET /mdns/address?name=. Read-only.",
             "inputSchema": schema(json!({"name": {"type": "string"}}), &["name"])
+        }),
+        json!({
+            "name": "pipelines.queue",
+            "description": "Pipeline queue view via GET /pipeline-queue: configured pipelines (service/stack/locks/depends_on), non-terminal runs with status/blocker/commit and current locks with holder/expiry. Read-only.",
+            "inputSchema": schema(json!({}), &[])
+        }),
+        json!({
+            "name": "pipeline_events.list",
+            "description": "Durable pipeline events via GET /pipeline-events (optional since cursor, limit, pipeline, service, stack, environment, run_id, status, type, stage); returns events plus next_since/has_more. Read-only.",
+            "inputSchema": schema(json!({
+                "since": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1},
+                "pipeline": {"type": "string"},
+                "service": {"type": "string"},
+                "stack": {"type": "string"},
+                "environment": {"type": "string"},
+                "run_id": {"type": "integer", "minimum": 1},
+                "status": {"type": "string"},
+                "type": {"type": "string"},
+                "stage": {"type": "string"}
+            }), &[])
+        }),
+        json!({
+            "name": "pipeline_events.subscriptions",
+            "description": "List pipeline events subscriptions via GET /pipeline-events/subscriptions (never includes secrets). Read-only.",
+            "inputSchema": schema(json!({}), &[])
         }),
     ]
 }

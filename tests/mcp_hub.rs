@@ -197,7 +197,7 @@ async fn protocol_initialize_ping_tools_list_unknown_method() {
         .map(|t| t["name"].as_str().expect("name").to_string())
         .collect();
     // Gate desligado: 8 read-only do P1 + 19 do lote leitura
-    // (spec/nerv-mcp-read-tools.md), nenhuma gated.
+    // (spec/nerv-mcp-read-tools.md) + 3 da fila CI/CD (spec/50), nenhuma gated.
     let expected: BTreeSet<String> = [
         "skills.list",
         "skills.get",
@@ -226,6 +226,9 @@ async fn protocol_initialize_ping_tools_list_unknown_method() {
         "stream.stats",
         "proxied.list",
         "mdns.address",
+        "pipelines.queue",
+        "pipeline_events.list",
+        "pipeline_events.subscriptions",
     ]
     .iter()
     .map(|s| s.to_string())
