@@ -971,7 +971,8 @@ async fn request_cancel_covers_queue_running_terminal_and_missing() {
     assert_eq!(
         pipeline_queue::request_cancel(&pool, 9_999)
             .await
-            .expect("cancel missing"),
+            .expect("cancel missing")
+            .0,
         CancelOutcome::NotFound
     );
     assert!(!pipeline_queue::cancel_requested(&pool, 9_999)
@@ -985,10 +986,11 @@ async fn request_cancel_covers_queue_running_terminal_and_missing() {
     {
         let run = seed_run(&pool, "pipe-queue", &format!("q-{idx}"), status).await;
         assert!(!pipeline_queue::cancel_requested(&pool, run).await.unwrap());
-        let outcome = pipeline_queue::request_cancel(&pool, run)
+        let (outcome, ev) = pipeline_queue::request_cancel(&pool, run)
             .await
             .expect("cancel queued");
         assert_eq!(outcome, CancelOutcome::CancelledImmediate, "from {status}");
+        assert!(ev.is_some(), "immediate cancel must emit pipeline.finished");
         let state = run_state(&pool, run).await;
         assert_eq!(state.status, "cancelled");
         assert!(state.finished_at.is_some());
@@ -1001,9 +1003,10 @@ async fn request_cancel_covers_queue_running_terminal_and_missing() {
     for (idx, status) in ["running", "waiting"].iter().enumerate() {
         let run = seed_run(&pool, "pipe-active", &format!("a-{idx}"), status).await;
         assert!(!pipeline_queue::cancel_requested(&pool, run).await.unwrap());
-        let outcome = pipeline_queue::request_cancel(&pool, run)
+        let (outcome, ev) = pipeline_queue::request_cancel(&pool, run)
             .await
             .expect("cancel active");
+        assert!(ev.is_none(), "cooperative cancel request must not emit finished yet");
         assert_eq!(outcome, CancelOutcome::Requested, "from {status}");
         assert!(pipeline_queue::cancel_requested(&pool, run).await.unwrap());
         let state = run_state(&pool, run).await;
@@ -1016,7 +1019,8 @@ async fn request_cancel_covers_queue_running_terminal_and_missing() {
         assert_eq!(
             pipeline_queue::request_cancel(&pool, run)
                 .await
-                .expect("cancel active again"),
+                .expect("cancel active again")
+                .0,
             CancelOutcome::Requested
         );
     }
@@ -1030,7 +1034,8 @@ async fn request_cancel_covers_queue_running_terminal_and_missing() {
         assert_eq!(
             pipeline_queue::request_cancel(&pool, run)
                 .await
-                .expect("cancel terminal"),
+                .expect("cancel terminal")
+                .0,
             CancelOutcome::Conflict((*status).to_string())
         );
         assert_eq!(run_state(&pool, run).await.status, *status);

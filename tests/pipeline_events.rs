@@ -174,3 +174,67 @@ async fn purge_expired_removes_old_events_and_deliveries_but_keeps_recent() {
         .expect("purge0");
     assert_eq!(deleted2, 0);
 }
+
+#[tokio::test]
+async fn close_expired_holder_emits_pipeline_finished_lock_expired_once() {
+    let pool = pool_test("lock-expired").await;
+    let t = now();
+    // seed pipeline + run
+    let pid: i64 = sqlx::query_scalar(
+        "INSERT INTO pipelines (slug,name,stages,enabled,created_at,updated_at,queue) VALUES ('p-lock','p-lock','[]',1,?1,?1,'{}') RETURNING id",
+    )
+    .bind(&t)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let run_id: i64 = sqlx::query_scalar(
+        "INSERT INTO pipeline_runs (pipeline_id,trigger,trigger_key,status,created_at,started_at,environment,\"commit\") VALUES (?1,'manual','k1','running',?2,?2,'gated','abc123') RETURNING id",
+    )
+    .bind(pid)
+    .bind(&t)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // expired lock
+    sqlx::query(
+        "INSERT INTO pipeline_run_locks (resource,run_id,acquired_at,renewed_at,expires_at) VALUES ('stack:anime2',?1,?2,?2,'2000-01-01T00:00:00.000000Z')",
+    )
+    .bind(run_id)
+    .bind(&t)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ev = db::pipeline_queue::close_expired_holder(&pool, run_id, &t)
+        .await
+        .expect("close")
+        .expect("should emit");
+    assert_eq!(ev.r#type, "pipeline.finished");
+    assert_eq!(ev.status.as_deref(), Some("failed"));
+    assert_eq!(ev.error.as_deref(), Some("lock lease expired"));
+    assert_eq!(ev.code.as_deref(), Some("lock_expired"));
+    assert_eq!(ev.run_id, Some(run_id));
+    assert_eq!(ev.pipeline.as_deref(), Some("p-lock"));
+    assert_eq!(ev.environment.as_deref(), Some("gated"));
+    assert_eq!(ev.commit.as_deref(), Some("abc123"));
+
+    // run is failed
+    let status: String = sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id=?").bind(run_id).fetch_one(&pool).await.unwrap();
+    let err: Option<String> = sqlx::query_scalar("SELECT error FROM pipeline_runs WHERE id=?").bind(run_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(err.as_deref(), Some("lock lease expired"));
+    let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_run_locks WHERE run_id=?").bind(run_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(locks, 0);
+
+    // idempotent: second call emits nothing and does not duplicate event
+    let ev2 = db::pipeline_queue::close_expired_holder(&pool, run_id, &t)
+        .await
+        .expect("close2");
+    assert!(ev2.is_none(), "idempotent close must not emit again");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pipeline_run_events WHERE run_id=? AND type='pipeline.finished'")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "lock_expired finished event must not duplicate");
+}

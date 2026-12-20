@@ -744,7 +744,10 @@ async fn evaluate_dependencies(
     Ok(Some((reason, dep_blocked_on(&blocks))))
 }
 
-async fn expire_and_fail_holders(pool: &SqlitePool) {
+async fn expire_and_fail_holders(
+    pool: &SqlitePool,
+    event_hub: &crate::pipeline_events::PipelineEventHub,
+) {
     let now = db::now();
     let holders = match db::pipeline_queue::expired_lock_holders(pool, &now).await {
         Ok(h) => h,
@@ -755,8 +758,12 @@ async fn expire_and_fail_holders(pool: &SqlitePool) {
     };
     for run_id in holders {
         let now = db::now();
-        if let Err(err) = db::pipeline_queue::close_expired_holder(pool, run_id, &now).await {
-            warn!(run_id, error = %err, "pipeline worker: failed to close expired holder");
+        match db::pipeline_queue::close_expired_holder(pool, run_id, &now).await {
+            Ok(Some(ev)) => event_hub.publish(ev),
+            Ok(None) => {}
+            Err(err) => {
+                warn!(run_id, error = %err, "pipeline worker: failed to close expired holder");
+            }
         }
     }
 }
@@ -798,7 +805,7 @@ async fn run_loop(
             .unwrap_or_else(|err| err.into_inner())
             .retain(|task| !task.is_finished());
 
-        expire_and_fail_holders(&pool).await;
+        expire_and_fail_holders(&pool, &event_hub).await;
 
         let vista = fila.geracao();
         let mut claimed_any = false;

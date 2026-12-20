@@ -110,14 +110,15 @@ async fn cancel_run(
     }
 
     match db::pipeline_queue::request_cancel(&state.pool, id).await {
-        Ok(db::pipeline_queue::CancelOutcome::NotFound) => {
+        Ok((db::pipeline_queue::CancelOutcome::NotFound, _)) => {
             not_found("pipeline_run_not_found")
         }
-        Ok(db::pipeline_queue::CancelOutcome::AlreadyCancelled) => api::json_status(
+        Ok((db::pipeline_queue::CancelOutcome::AlreadyCancelled, _)) => api::json_status(
             StatusCode::OK,
             &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
         ),
-        Ok(db::pipeline_queue::CancelOutcome::CancelledImmediate) => {
+        Ok((db::pipeline_queue::CancelOutcome::CancelledImmediate, ev)) => {
+            if let Some(ev) = ev { state.pipeline_events.publish(ev); }
             if let Some(worker) = &state.pipeline_worker {
                 worker.signal_cancel(id);
             }
@@ -126,7 +127,7 @@ async fn cancel_run(
                 &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
             )
         }
-        Ok(db::pipeline_queue::CancelOutcome::Requested) => {
+        Ok((db::pipeline_queue::CancelOutcome::Requested, _)) => {
             if let Some(worker) = &state.pipeline_worker {
                 worker.signal_cancel(id);
             }
@@ -141,13 +142,13 @@ async fn cancel_run(
                 &json!({"run_id": id, "status": status, "cancel_requested": true}),
             )
         }
-        Ok(db::pipeline_queue::CancelOutcome::Conflict(status)) if status == "cancelled" => {
+        Ok((db::pipeline_queue::CancelOutcome::Conflict(status), _)) if status == "cancelled" => {
             api::json_status(
                 StatusCode::OK,
                 &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
             )
         }
-        Ok(db::pipeline_queue::CancelOutcome::Conflict(status)) => api::json_status(
+        Ok((db::pipeline_queue::CancelOutcome::Conflict(status), _)) => api::json_status(
             StatusCode::CONFLICT,
             &json!({
                 "error": "run_not_cancellable",

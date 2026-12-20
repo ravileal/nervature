@@ -414,37 +414,37 @@ pub async fn expired_lock_holders(pool: &SqlitePool, now: &str) -> Result<Vec<i6
 /// If the run is still `running|waiting`, its open running steps are interrupted and the run is
 /// marked `failed` with `lock lease expired`. Expired locks for the holder are removed. Idempotent:
 /// a terminal holder only loses its expired locks; a renewed/non-expired holder is left untouched.
-pub async fn close_expired_holder(pool: &SqlitePool, run_id: i64, now: &str) -> Result<()> {
+/// When a run is actually closed as failed, a durable `pipeline.finished` event (code
+/// `lock_expired`) is recorded in the same transaction and returned for live publish.
+pub async fn close_expired_holder(
+    pool: &SqlitePool,
+    run_id: i64,
+    now: &str,
+) -> Result<Option<crate::pipeline_events::PipelineEvent>> {
     let (now, _) = parse_now(now)?;
-    let mut conn = pool
-        .acquire()
-        .await
-        .context("adquirindo conexao para expirar holder")?;
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *conn)
-        .await
-        .context("iniciando transacao de expirar holder")?;
+    let mut tx = pool.begin().await.context("begin close_expired_holder tx")?;
 
-    let result: Result<()> = async {
+    let result: Result<Option<crate::pipeline_events::PipelineEvent>> = async {
         let has_expired: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pipeline_run_locks WHERE run_id = ? AND expires_at <= ?)",
         )
         .bind(run_id)
         .bind(&now)
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *tx)
         .await
         .with_context(|| format!("checando locks expirados do holder {run_id}"))?;
         if !has_expired {
-            return Ok(());
+            return Ok(None);
         }
 
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
                 .bind(run_id)
-                .fetch_optional(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await
                 .with_context(|| format!("lendo status do holder {run_id}"))?;
-        if matches!(status.as_deref(), Some("running") | Some("waiting")) {
+
+        let finished_event = if matches!(status.as_deref(), Some("running") | Some("waiting")) {
             sqlx::query(
                 "UPDATE pipeline_steps SET status = 'interrupted', error = ?, finished_at = ? \
                  WHERE run_id = ? AND status = 'running'",
@@ -452,9 +452,10 @@ pub async fn close_expired_holder(pool: &SqlitePool, run_id: i64, now: &str) -> 
             .bind("lock lease expired")
             .bind(&now)
             .bind(run_id)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
             .with_context(|| format!("interrompendo steps do holder {run_id}"))?;
+
             sqlx::query(
                 "UPDATE pipeline_runs SET status = 'failed', error = ?, finished_at = ? \
                  WHERE id = ? AND status IN ('running','waiting')",
@@ -462,31 +463,48 @@ pub async fn close_expired_holder(pool: &SqlitePool, run_id: i64, now: &str) -> 
             .bind("lock lease expired")
             .bind(&now)
             .bind(run_id)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
             .with_context(|| format!("fechando holder {run_id}"))?;
-        }
+
+            let ev = crate::db::pipeline_events::record_run_event_tx(
+                &mut tx,
+                &now,
+                run_id,
+                "pipeline.finished",
+                None,
+                Some("failed"),
+                Some("lock lease expired"),
+                Some("lock_expired"),
+                None,
+            )
+            .await?;
+            Some(ev)
+        } else {
+            None
+        };
+
         // Terminal-or-just-closed holder: remove its expired locks.
         sqlx::query("DELETE FROM pipeline_run_locks WHERE run_id = ? AND expires_at <= ?")
             .bind(run_id)
             .bind(&now)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
             .with_context(|| format!("removendo locks expirados do holder {run_id}"))?;
-        Ok(())
+
+        Ok(finished_event)
     }
     .await;
 
     match result {
-        Ok(()) => {
-            sqlx::query("COMMIT")
-                .execute(&mut *conn)
+        Ok(ev) => {
+            tx.commit()
                 .await
                 .context("confirmando expirar holder")?;
-            Ok(())
+            Ok(ev)
         }
         Err(err) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            // tx drops and rolls back
             Err(err)
         }
     }
@@ -599,7 +617,10 @@ pub async fn set_run_waiting(
 ///   `cancelled_at` set (`CancelledImmediate`)
 /// - `running|waiting` -> `cancel_requested = 1` (`Requested`)
 /// - terminal statuses -> `Conflict(status)`
-pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutcome> {
+pub async fn request_cancel(
+    pool: &SqlitePool,
+    run_id: i64,
+) -> Result<(CancelOutcome, Option<crate::pipeline_events::PipelineEvent>)> {
     let now = crate::db::now();
     let mut conn = pool
         .acquire()
@@ -610,7 +631,7 @@ pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutc
         .await
         .context("iniciando transacao de cancel")?;
 
-    let result: Result<CancelOutcome> = async {
+    let result: Result<(CancelOutcome, Option<crate::pipeline_events::PipelineEvent>)> = async {
         let status: Option<String> =
             sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
                 .bind(run_id)
@@ -618,11 +639,11 @@ pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutc
                 .await
                 .with_context(|| format!("lendo status do run {run_id}"))?;
         let Some(status) = status else {
-            return Ok(CancelOutcome::NotFound);
+            return Ok((CancelOutcome::NotFound, None));
         };
         if CLAIMABLE_STATUSES.contains(&status.as_str()) {
             sqlx::query(
-                "UPDATE pipeline_runs                  SET status = 'cancelled', finished_at = ?1, cancelled_at = ?1                  WHERE id = ?2 AND status IN ('queued','waiting_dependencies','waiting_lock')",
+                "UPDATE pipeline_runs SET status = 'cancelled', finished_at = ?1, cancelled_at = ?1 WHERE id = ?2 AND status IN ('queued','waiting_dependencies','waiting_lock')",
             )
             .bind(&now)
             .bind(run_id)
@@ -638,7 +659,7 @@ pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutc
 
             // Durable terminal event in same tx.
             let row = sqlx::query(
-                "SELECT r.id as run_id, p.slug as pipeline, p.queue as queue,                         r.environment, r.\"commit\" as commit_sha, r.status, r.error, r.blocked_on                  FROM pipeline_runs r JOIN pipelines p ON p.id = r.pipeline_id WHERE r.id = ?",
+                "SELECT r.id as run_id, p.slug as pipeline, p.queue as queue, r.environment, r.\"commit\" as commit_sha, r.status, r.error, r.blocked_on FROM pipeline_runs r JOIN pipelines p ON p.id = r.pipeline_id WHERE r.id = ?",
             )
             .bind(run_id)
             .fetch_one(&mut *conn)
@@ -660,8 +681,8 @@ pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutc
                 blocked_on: row.try_get("blocked_on")?,
             };
             let payload = crate::db::pipeline_events::build_payload("pipeline.finished", &now, &ctx, None, Some("cancelled"), None, Some("cancelled"), ctx.blocked_on.as_deref());
-            sqlx::query(
-                "INSERT INTO pipeline_run_events (ts,type,run_id,pipeline,service,stack,environment,\"commit\",stage,status,error,code,payload)                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            let ev_id: i64 = sqlx::query_scalar(
+                "INSERT INTO pipeline_run_events (ts,type,run_id,pipeline,service,stack,environment,\"commit\",stage,status,error,code,payload) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) RETURNING id",
             )
             .bind(&now)
             .bind("pipeline.finished")
@@ -676,23 +697,48 @@ pub async fn request_cancel(pool: &SqlitePool, run_id: i64) -> Result<CancelOutc
             .bind(Option::<&str>::None)
             .bind(Some("cancelled"))
             .bind(&payload)
-            .execute(&mut *conn)
+            .fetch_one(&mut *conn)
             .await
             .context("inserting pipeline.finished event for immediate cancel")?;
-            return Ok(CancelOutcome::CancelledImmediate);
+            let row2 = sqlx::query(
+                "SELECT id, ts, type, run_id, pipeline, service, stack, environment, \"commit\", stage, status, error, code, payload FROM pipeline_run_events WHERE id = ?",
+            )
+            .bind(ev_id)
+            .fetch_one(&mut *conn)
+            .await
+            .context("reading immediate cancel event")?;
+            let payload_text: String = row2.try_get("payload")?;
+            let payload_val: serde_json::Value = serde_json::from_str(&payload_text).unwrap_or(serde_json::Value::Null);
+            let ev = crate::pipeline_events::PipelineEvent {
+                id: row2.try_get("id")?,
+                r#type: row2.try_get("type")?,
+                timestamp: row2.try_get("ts")?,
+                run_id: row2.try_get("run_id")?,
+                pipeline: row2.try_get("pipeline")?,
+                service: row2.try_get("service")?,
+                stack: row2.try_get("stack")?,
+                environment: row2.try_get("environment")?,
+                commit: row2.try_get("commit")?,
+                stage: row2.try_get("stage")?,
+                status: row2.try_get("status")?,
+                error: row2.try_get("error")?,
+                code: row2.try_get("code")?,
+                blocked_on: payload_val.get("blocked_on").cloned().filter(|v| !v.is_null()),
+                payload: payload_val,
+            };
+            return Ok((CancelOutcome::CancelledImmediate, Some(ev)));
         }
         if ACTIVE_STATUSES.contains(&status.as_str()) {
             sqlx::query(
-                "UPDATE pipeline_runs SET cancel_requested = 1 \
-                 WHERE id = ? AND status IN ('running','waiting')",
+                "UPDATE pipeline_runs SET cancel_requested = 1 WHERE id = ? AND status IN ('running','waiting')",
             )
             .bind(run_id)
             .execute(&mut *conn)
             .await
             .with_context(|| format!("pedindo cancelamento do run {run_id}"))?;
-            return Ok(CancelOutcome::Requested);
+            return Ok((CancelOutcome::Requested, None));
         }
-        Ok(CancelOutcome::Conflict(status))
+        Ok((CancelOutcome::Conflict(status), None))
     }
     .await;
 

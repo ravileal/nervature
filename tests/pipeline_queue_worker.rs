@@ -642,7 +642,7 @@ async fn cancelled_last_prerequisite_keeps_dependent_blocked() {
         .request("cancel-base", "manual", json!({"trigger_key": "manual:cb-1"}))
         .await
         .expect("base");
-    let outcome = db::pipeline_queue::request_cancel(&pool, cancelled)
+    let (outcome, _ev) = db::pipeline_queue::request_cancel(&pool, cancelled)
         .await
         .expect("cancel");
     assert_eq!(outcome, db::pipeline_queue::CancelOutcome::CancelledImmediate);

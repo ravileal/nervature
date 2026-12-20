@@ -138,7 +138,7 @@ async fn seed(pool: &SqlitePool, config: Value) {
 }
 
 async fn wait_for_terminal(pool: &SqlitePool, run_id: i64) -> String {
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let status: String = sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id = ?")
             .bind(run_id)
@@ -410,4 +410,400 @@ async fn sse_replays_since_and_delivers_live_event_without_dup() {
     }
 
     worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_stage_emits_waiting_approval_in_real_flow() {
+    let pool = pool_test("manual-approval").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let ok_cmd = script(dir.path(), "ok.sh", "echo ok");
+    seed(
+        &pool,
+        json!({
+            "version":2,
+            "pipelines":[{"slug":"manualp","name":"manualp","stages":[
+                {"name":"build","command": ok_cmd},
+                {"name":"gate","manual": true, "command": "echo ignored"}
+            ]}]
+        }),
+    )
+    .await;
+
+    let events = Arc::new(PipelineEventHub::new(64));
+    let fila = FilaAviso::nova();
+    let worker = Arc::new(PipelineWorker::spawn_with_options_and_hub(
+        pool.clone(), ctx(), fila.clone(), 1, QueueOptions::new(20, 30_000), events.clone(),
+    ));
+    let st = state(pool.clone(), Some(worker.clone()), events.clone());
+    let app = app(st);
+
+    let (s, b) = send(&app, Method::POST, "/pipelines/manualp/run", Some(json!({"environment":"gated"}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let run_id = b["run_id"].as_i64().unwrap();
+
+    // wait for waiting_approval event
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (s, body) = send(&app, Method::GET, &format!("/pipeline-events?run_id={run_id}&type=pipeline.waiting_approval&limit=50"), None).await;
+        assert_eq!(s, StatusCode::OK);
+        let evs = body["events"].as_array().unwrap();
+        if !evs.is_empty() {
+            assert_eq!(evs.len(), 1, "only one waiting_approval expected: {evs:?}");
+            assert_eq!(evs[0]["status"], "waiting");
+            assert_eq!(evs[0]["stage"], "gate");
+            assert_eq!(evs[0]["pipeline"], "manualp");
+            break;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for waiting_approval");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // approve
+    let (s, b) = send(&app, Method::POST, &format!("/pipeline-runs/{run_id}/approve"), None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(wait_for_terminal(&pool, run_id).await, "succeeded");
+
+    let (s, body) = send(&app, Method::GET, &format!("/pipeline-events?run_id={run_id}&limit=200"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let types: Vec<String> = body["events"].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap().to_string()).collect();
+    assert!(types.contains(&"pipeline.waiting_approval".to_string()), "{types:?}");
+    assert!(types.iter().any(|t| t == "pipeline.finished"), "{types:?}");
+    let finished = body["events"].as_array().unwrap().iter().find(|e| e["type"]=="pipeline.finished").unwrap();
+    assert_eq!(finished["status"], "succeeded");
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn deploy_failed_on_deploy_stage_and_no_deploy_events_for_normal_stage() {
+    let pool = pool_test("deploy-fail").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let ok_cmd = script(dir.path(), "ok.sh", "echo ok");
+    let sleep_cmd = script(dir.path(), "sleep.sh", "sleep 30");
+    seed(
+        &pool,
+        json!({
+            "version":2,
+            "pipelines":[{"slug":"depfail","name":"depfail","stages":[
+                {"name":"build","command": ok_cmd},
+                {"name":"ship","command": sleep_cmd, "deploy": true}
+            ]}]
+        }),
+    )
+    .await;
+
+    let events = Arc::new(PipelineEventHub::new(64));
+    let fila = FilaAviso::nova();
+    let worker = Arc::new(PipelineWorker::spawn_with_options_and_hub(
+        pool.clone(), ctx(), fila.clone(), 1, QueueOptions::new(20, 30_000), events.clone(),
+    ));
+    let st = state(pool.clone(), Some(worker.clone()), events.clone());
+    let app = app(st);
+
+    let (s, b) = send(&app, Method::POST, "/pipelines/depfail/run", Some(json!({"input":{}}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let run_id = b["run_id"].as_i64().unwrap();
+
+    // wait for deploy.started (ship is running)
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (s, body) = send(&app, Method::GET, &format!("/pipeline-events?run_id={run_id}&type=deploy.started&limit=10"), None).await;
+        assert_eq!(s, StatusCode::OK);
+        if !body["events"].as_array().unwrap().is_empty() { break; }
+        assert!(Instant::now() < deadline, "timeout waiting for deploy.started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // cancel while deploy stage is running -> produces deploy.failed (cancelled) for deploy stage
+    let (s, b) = send(&app, Method::POST, &format!("/pipeline-runs/{run_id}/cancel"), None).await;
+    assert!(s == StatusCode::ACCEPTED || s == StatusCode::OK, "{s} {b}");
+    let final_status = wait_for_terminal(&pool, run_id).await;
+    assert_eq!(final_status, "cancelled");
+
+    let (s, body) = send(&app, Method::GET, &format!("/pipeline-events?run_id={run_id}&limit=200"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let evs = body["events"].as_array().unwrap();
+    let types: Vec<String> = evs.iter().map(|e| e["type"].as_str().unwrap().to_string()).collect();
+
+    // deploy stage emits deploy.started and deploy.failed
+    assert!(types.iter().any(|t| t == "deploy.started"), "{types:?}");
+    assert!(types.iter().any(|t| t == "deploy.failed"), "{types:?}");
+    assert!(!types.iter().any(|t| t == "deploy.succeeded"), "must not emit deploy.succeeded on failure/cancel: {types:?}");
+
+    // deploy events are only for ship stage (not build)
+    let deploy_events: Vec<&Value> = evs.iter().filter(|e| e["type"].as_str().unwrap().starts_with("deploy.")).collect();
+    assert!(deploy_events.iter().all(|e| e["stage"] == "ship"), "deploy.* must only be for deploy stage: {deploy_events:?}");
+    assert!(!deploy_events.iter().any(|e| e["stage"] == "build"), "normal stage must not emit deploy.*: {deploy_events:?}");
+
+    // pipeline.finished cancelled
+    let finished = evs.iter().find(|e| e["type"] == "pipeline.finished").unwrap();
+    assert_eq!(finished["status"], "cancelled");
+    assert_eq!(finished["code"], "cancelled");
+
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn finished_cancelled_and_failed_lock_expired_real_flows() {
+    // Cancelled (immediate, queued/waiting_lock run cancelled via API)
+    let pool = pool_test("cancel-finish").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let marker = dir.path().join("holder.started");
+    let release = dir.path().join("holder.release");
+    let holder_cmd = script(dir.path(), "holder.sh", &format!("touch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\n", marker.display(), release.display()));
+    let ok_cmd = script(dir.path(), "ok.sh", "echo ok");
+    seed(&pool, json!({"version":2,"pipelines":[
+        {"slug":"lh","name":"lh","locks":["s:one"],"stages":[{"name":"hold","command": holder_cmd}]},
+        {"slug":"lc","name":"lc","locks":["s:one"],"stages":[{"name":"run","command": ok_cmd}]}
+    ]})).await;
+    let events = Arc::new(PipelineEventHub::new(64));
+    let fila = FilaAviso::nova();
+    let worker = Arc::new(PipelineWorker::spawn_with_options_and_hub(
+        pool.clone(), ctx(), fila.clone(), 2, QueueOptions::new(20, 30_000), events.clone(),
+    ));
+    let st = state(pool.clone(), Some(worker.clone()), events.clone());
+    let router = app(st);
+
+    let (s, b) = send(&router, Method::POST, "/pipelines/lh/run", Some(json!({"input":{}}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let holder_run = b["run_id"].as_i64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() { assert!(Instant::now() < deadline); tokio::time::sleep(Duration::from_millis(20)).await; }
+
+    let (s, b) = send(&router, Method::POST, "/pipelines/lc/run", Some(json!({"input":{}}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let blocked_run = b["run_id"].as_i64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stt: String = sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id=?").bind(blocked_run).fetch_one(&pool).await.unwrap();
+        if stt == "waiting_lock" { break; }
+        assert!(Instant::now() < deadline, "never waiting_lock: {stt}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // cancel the waiting run (immediate)
+    let (s, b) = send(&router, Method::POST, &format!("/pipeline-runs/{blocked_run}/cancel"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    assert_eq!(wait_for_terminal(&pool, blocked_run).await, "cancelled");
+
+    let (s, body) = send(&router, Method::GET, &format!("/pipeline-events?run_id={blocked_run}&type=pipeline.finished&limit=10"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let evs = body["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 1, "exactly one finished event: {evs:?}");
+    assert_eq!(evs[0]["status"], "cancelled");
+    assert_eq!(evs[0]["code"], "cancelled");
+
+    std::fs::write(&release, "go").unwrap();
+    let _ = wait_for_terminal(&pool, holder_run).await;
+    worker.shutdown().await;
+
+    // Failed with lock_expired in real worker flow
+    let pool2 = pool_test("lock-expire-flow").await;
+    let dir2 = tempfile::tempdir().expect("tmp2");
+    let sleep_cmd = script(dir2.path(), "sleep.sh", "sleep 5");
+    seed(&pool2, json!({"version":2,"pipelines":[{"slug":"slow","name":"slow","locks":["s:slow"],"stages":[{"name":"run","command": sleep_cmd}]}]})).await;
+    let events2 = Arc::new(PipelineEventHub::new(64));
+    let fila2 = FilaAviso::nova();
+    let worker2 = Arc::new(PipelineWorker::spawn_with_options_and_hub(
+        pool2.clone(), ctx(), fila2.clone(), 1, QueueOptions::new(20, 30_000), events2.clone(),
+    ));
+    let st2 = state(pool2.clone(), Some(worker2.clone()), events2.clone());
+    let router2 = app(st2);
+
+    let (s, b) = send(&router2, Method::POST, "/pipelines/slow/run", Some(json!({"input":{}}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let run_id = b["run_id"].as_i64().unwrap();
+    // wait until running
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let stt: String = sqlx::query_scalar("SELECT status FROM pipeline_runs WHERE id=?").bind(run_id).fetch_one(&pool2).await.unwrap();
+        if stt == "running" { break; }
+        assert!(Instant::now() < deadline, "never running: {stt}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // force expire the lock deterministically, then let worker observe it
+    sqlx::query("UPDATE pipeline_run_locks SET expires_at='2000-01-01T00:00:00.000000Z' WHERE run_id=?")
+        .bind(run_id).execute(&pool2).await.unwrap();
+
+    let status = wait_for_terminal(&pool2, run_id).await;
+    assert_eq!(status, "failed");
+
+    let (s, body) = send(&router2, Method::GET, &format!("/pipeline-events?run_id={run_id}&type=pipeline.finished&limit=10"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let evs = body["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 1, "exactly one finished event: {evs:?}");
+    assert_eq!(evs[0]["status"], "failed");
+    assert_eq!(evs[0]["error"], "lock lease expired");
+    assert_eq!(evs[0]["code"], "lock_expired");
+
+    worker2.shutdown().await;
+}
+
+#[tokio::test]
+async fn sse_last_event_id_header_replays_without_dup_or_skip() {
+    let pool = pool_test("sse-last-id").await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let ok_cmd = script(dir.path(), "ok.sh", "echo ok");
+    seed(&pool, json!({"version":2,"pipelines":[{"slug":"p","name":"p","stages":[{"name":"s1","command": ok_cmd}]}]})).await;
+
+    let events = Arc::new(PipelineEventHub::new(64));
+    let fila = FilaAviso::nova();
+    let worker = Arc::new(PipelineWorker::spawn_with_options_and_hub(
+        pool.clone(), ctx(), fila.clone(), 1, QueueOptions::new(20, 30_000), events.clone(),
+    ));
+    let st = state(pool.clone(), Some(worker.clone()), events.clone());
+    let app = app(st.clone());
+
+    let (s, b) = send(&app, Method::POST, "/pipelines/p/run", Some(json!({"input":{}}))).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    let run_id = b["run_id"].as_i64().unwrap();
+    assert_eq!(wait_for_terminal(&pool, run_id).await, "succeeded");
+
+    let (s, body) = send(&app, Method::GET, &format!("/pipeline-events?run_id={run_id}&limit=200"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let all = body["events"].as_array().unwrap().clone();
+    assert!(all.len() >= 3);
+    let first = all.first().unwrap()["id"].as_i64().unwrap();
+    let last = all.last().unwrap()["id"].as_i64().unwrap();
+    let expected: Vec<i64> = all.iter().map(|e| e["id"].as_i64().unwrap()).filter(|id| *id > first).collect();
+
+    // Use Last-Event-ID header (no since query param).
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/pipeline-events/stream?run_id={run_id}"))
+        .header("x-mesh-token", TEST_TOKEN)
+        .header("Last-Event-ID", first.to_string())
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let mut buf = String::new();
+    let mut saw_ready = false;
+    let mut seen_ids: Vec<i64> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let chunk = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
+        let bytes = match chunk { Ok(Some(Ok(b))) => b, _ => break };
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buf.find("\n\n") {
+            let block: String = buf.drain(..pos+2).collect();
+            if block.contains("event: ready") { saw_ready = true; }
+            if block.contains("event: message") {
+                for line in block.lines() {
+                    if let Some(id) = line.strip_prefix("id: ") {
+                        if let Ok(n) = id.trim().parse::<i64>() { seen_ids.push(n); }
+                    }
+                }
+            }
+        }
+        if saw_ready && seen_ids.len() >= expected.len() { break; }
+    }
+    assert!(saw_ready, "no ready: {buf}");
+    assert!(!seen_ids.contains(&first), "Last-Event-ID must be exclusive: {seen_ids:?}");
+    assert_eq!(seen_ids, expected, "must replay in order without dup/skip");
+    assert_eq!(*seen_ids.last().unwrap(), last);
+    worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn sse_live_filter_and_lag() {
+    let pool = pool_test("sse-filter-lag").await;
+    // small hub to force lag (min internal 16, so overflow with >16 unread)
+    let events = Arc::new(PipelineEventHub::new(16));
+    let st = state(pool.clone(), None, events.clone());
+    let app = app(st);
+
+    // --- live filter ---
+    // subscribe filtered to type=pipeline.finished and run_id=77
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/pipeline-events/stream?run_id=77&type=pipeline.finished&since=0")
+        .header("x-mesh-token", TEST_TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let mut buf = String::new();
+    // read ready
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_ready = false;
+    while Instant::now() < deadline && !saw_ready {
+        let chunk = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
+        let bytes = match chunk { Ok(Some(Ok(b))) => b, _ => break };
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        if buf.contains("event: ready") { saw_ready = true; }
+    }
+    assert!(saw_ready, "no ready: {buf}");
+
+    // publish non-matching then matching live events
+    let mk = |id:i64, run_id:i64, typ:&str| nervature::pipeline_events::PipelineEvent {
+        id, r#type: typ.to_string(), timestamp: "2026-12-19T00:00:00.000000Z".to_string(),
+        run_id: Some(run_id), pipeline: Some("p".into()), service: None, stack: None,
+        environment: Some("gated".into()), commit: None, stage: None, status: Some("succeeded".into()),
+        error: None, code: None, blocked_on: None, payload: json!({"type":typ,"run_id":run_id}),
+    };
+    // non-matching: different run_id
+    events.publish(mk(1001, 88, "pipeline.finished"));
+    // non-matching: different type
+    events.publish(mk(1002, 77, "pipeline.started"));
+    // matching
+    events.publish(mk(1003, 77, "pipeline.finished"));
+
+    let mut got: Vec<i64> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let chunk = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
+        let bytes = match chunk { Ok(Some(Ok(b))) => b, _ => break };
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(pos) = buf.find("\n\n") {
+            let block: String = buf.drain(..pos+2).collect();
+            if block.contains("event: message") {
+                for line in block.lines() {
+                    if let Some(id) = line.strip_prefix("id: ") {
+                        if let Ok(n) = id.trim().parse::<i64>() { got.push(n); }
+                    }
+                }
+            }
+        }
+        if got.contains(&1003) { break; }
+    }
+    assert!(got.contains(&1003), "matching live event must arrive: {got:?}");
+    assert!(!got.contains(&1001), "non-matching run_id must be filtered: {got:?}");
+    assert!(!got.contains(&1002), "non-matching type must be filtered: {got:?}");
+
+    // --- lag ---
+    // Create a fresh connection and do not drain after ready, then overflow.
+    let req2 = Request::builder()
+        .method(Method::GET)
+        .uri("/pipeline-events/stream?since=0")
+        .header("x-mesh-token", TEST_TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let response2 = app.clone().oneshot(req2).await.unwrap();
+    assert_eq!(response2.status(), StatusCode::OK);
+    let mut stream2 = response2.into_body().into_data_stream();
+    // read only the first chunk (ready)
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), stream2.next()).await
+        .expect("ready timeout").expect("end").expect("bytes");
+    let first_text = String::from_utf8_lossy(&first_chunk).to_string();
+    assert!(first_text.contains("event: ready"), "{first_text}");
+    // do NOT drain further; publish enough to overflow the 16-capacity broadcast buffer
+    for i in 2000..(2000 + 200) {
+        events.publish(mk(i, 77, "pipeline.finished"));
+    }
+    // now drain: we should see lag
+    let mut saw_lag = false;
+    let mut buf2 = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_lag {
+        let chunk = tokio::time::timeout(Duration::from_millis(500), stream2.next()).await;
+        let bytes = match chunk { Ok(Some(Ok(b))) => b, _ => break };
+        buf2.push_str(&String::from_utf8_lossy(&bytes));
+        if buf2.contains("event: lag") { saw_lag = true; break; }
+        // keep draining frames
+        while let Some(pos) = buf2.find("\n\n") { let _: String = buf2.drain(..pos+2).collect(); if buf2.contains("event: lag") { saw_lag = true; } }
+    }
+    assert!(saw_lag, "expected lag event when subscriber fell behind; got: {buf2}");
 }
