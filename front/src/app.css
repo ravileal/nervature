@@ -1445,3 +1445,128 @@ body {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
 }
+
+/* ---- queue (Fila) ---- */
+
+.hub-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hub-queue-status:empty {
+  display: none;
+}
+
+.hub-queue-status .ui-empty-state {
+  margin: 4px 0;
+}
+
+/* Run rows: same rhythm as the pipelines rows, plus a blocked accent. */
+.hub-queue-run {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 20px;
+  border-top: 1px solid var(--ui-border);
+}
+
+.hub-queue-run:first-child {
+  border-top: none;
+}
+
+.hub-queue-run--blocked {
+  background: color-mix(in srgb, var(--ui-amber) 7%, transparent);
+}
+
+.hub-queue-run .hub-name,
+.hub-queue-run .hub-target,
+.hub-queue-run .hub-sub {
+  overflow-wrap: anywhere;
+}
+
+/* Tables (locks + events): compact, tokenised, numbers in tabular figures. */
+.hub-queue-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.hub-queue-table th {
+  position: sticky;
+  top: 0;
+  text-align: left;
+  font-weight: 600;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  color: var(--ui-text-3);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ui-border);
+  background: var(--ui-surface);
+  white-space: nowrap;
+}
+
+.hub-queue-table td {
+  text-align: left;
+  color: var(--ui-text);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--ui-border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.hub-queue-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.hub-queue-num {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.hub-queue-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+/* Dependency graph: one line per pipeline, `slug → deps`. */
+.hub-queue-deps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.hub-queue-dep {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 20px;
+  border-top: 1px solid var(--ui-border);
+  font-size: 12px;
+}
+
+.hub-queue-dep:first-child {
+  border-top: none;
+}
+
+.hub-queue-dep > span[aria-hidden] {
+  color: var(--ui-text-3);
+  flex: 0 0 auto;
+}
+
+/* Event filter row lives in the section header actions. */
+.hub-queue-filters {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.hub-queue-events-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
