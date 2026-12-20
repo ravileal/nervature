@@ -62,6 +62,8 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" nervature
 
 ## Endpoints
 
+Documentação da fila CI/CD: [docs/CICD-QUEUE.md](docs/CICD-QUEUE.md).
+
 - `POST /events/{topic}` — publica um event (JSON livre)
 - `POST /ingest?origem=<name>` — receives o payload cru do producer e roteia pelos tópicos (precisa de `--routes`; sem auth)
 - `POST /run` — executa um command no container descartável e devolve `{exit_code,stdout}` na mesma request (sem auth)
