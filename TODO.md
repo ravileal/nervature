@@ -1756,3 +1756,10 @@ Sem spec formal nova (mudança de UX pedida direto). Sem push/deploy de release 
 
 - [done] UX-1: `nrv update hub|cli|source` subcommands; default `nrv update` reporta CLI+hub (sem efeito destrutivo).
   - Prova: `PATH=/home/ravi/.cargo/bin:$PATH cargo test --bin nrv` → `96 passed; 0 failed`.
+
+# Frente nrv-update-endpoint-test (branch `feat/nrv-update-endpoint-test`, worktree `~/projects/.worktrees/nervature-nrv-update-endpoint-test`, base `main` `ff71586`)
+
+Spec: `spec/56-update-info-endpoint-test.md`. Teste de integração de `GET /update` (`src/api.rs`, handler `update_info`), padrão `tests/ready_api.rs` (`app_state` + `router`). Ban: não tocar em `src/` nem em `src/bin/nervature-cli.rs`. Sem push/merge/deploy.
+
+- [done] UPT-1: criar `tests/update_info_api.rs` cobrindo 200 OK sem token, `version`, `hub_update.pipeline/environment/namespace`, `config` null|string e `config_candidates` array de strings; estados sequenciais (sem env = defaults; env `HUB_UPDATE_*` com override; fallback `DEPLOY_PROJECT` para namespace), com asserção positiva e negativa e restore do env no fim (Drop).
+  - Prova: `PATH=/home/ravi/.cargo/bin:$PATH CARGO_TARGET_DIR=/home/ravi/projects/nervature/target cargo test --test update_info_api` → `1 passed; 0 failed; 0 ignored` (EXIT=0). Repetido com env host contaminado (`HUB_UPDATE_PIPELINE=leak HUB_UPDATE_NAMESPACE=leak-ns DEPLOY_PROJECT=leak-proj`) → `1 passed` (teste independe do ambiente externo). `rustfmt --edition 2021 --check tests/update_info_api.rs` sem diff; `git diff --check` EXIT=0. `src/` e `src/bin/nervature-cli.rs` intocados (ban do spec). Sem push/merge/deploy.
