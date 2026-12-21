@@ -28,3 +28,24 @@ Adicionar teste de integração para `GET /update` cobrindo:
 ## Prova
 - `cargo test --test update_info_api` output
 
+## Resultado
+Teste único sequencial `update_info_reports_defaults_env_overrides_and_deploy_project_fallback`
+em `tests/update_info_api.rs` (padrão `ready_api.rs`: `app_state` + `router`, one-shot no router).
+Estados cobertos, cada um com asserção positiva e negativa:
+1. Sem env: 200 OK sem token, `version == CARGO_PKG_VERSION`, top-level com exatamente
+   `version`+`hub_update` (sem `error`), defaults `nervature-release`/`release`/`anime2`,
+   `config` null ou primeiro arquivo existente (medido no disco), `config_candidates` array
+   de 2 strings na ordem do handler.
+2. Env `HUB_UPDATE_*`: override em pipeline/environment/namespace, `config` string do env sem
+   checagem de existência, 3 candidatos com o env no início; negativas de que defaults não vazam.
+3. Sem `HUB_UPDATE_NAMESPACE` + `DEPLOY_PROJECT`: namespace cai no fallback (negativa: != `anime2`),
+   pipeline/environment voltam ao default, `config` volta a espelhar o disco.
+Env original capturado e restaurado via `Drop` (mesmo em panic).
+
+Prova medida: `PATH=/home/ravi/.cargo/bin:$PATH CARGO_TARGET_DIR=/home/ravi/projects/nervature/target
+cargo test --test update_info_api` → `test result: ok. 1 passed; 0 failed; 0 ignored` (EXIT=0).
+Repetido com env host contaminado (`HUB_UPDATE_PIPELINE=leak HUB_UPDATE_NAMESPACE=leak-ns
+DEPLOY_PROJECT=leak-proj`) → `1 passed`. `rustfmt --edition 2021 --check` sem diff no arquivo novo;
+`git diff --check` EXIT=0. Commit `03d9360` (spec + teste + TODO, caminhos explícitos); sem
+push/merge/deploy.
+
