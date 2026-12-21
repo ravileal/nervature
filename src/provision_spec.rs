@@ -539,11 +539,13 @@ impl ProvisionSpec {
             }
         }
 
-        // Execution policy: per-run isolation only, sane port preferences
-        // with the next-free fallback, per-run teardown scope.
+        // Execution policy: in-place (default/update) or per-run (new instance).
+        // `stack_dir`/`project_name` may carry templates; the engine decides
+        // whether {uuid8} is rendered per run or kept stable.
         if let Some(isolation) = &self.execution.isolation {
-            if isolation.trim() != "per-run" {
-                bail!("execution isolation must be per-run, got {isolation:?}");
+            match isolation.trim() {
+                "per-run" | "in-place" => {}
+                other => bail!("execution isolation must be per-run or in-place, got {other:?}"),
             }
         }
         if let Some(name) = &self.execution.project_name {

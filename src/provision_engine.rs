@@ -6214,11 +6214,35 @@ pub fn resolve_seam_plan(
             .filter(|t| !t.is_empty())
         {
             let media_dir = normalize_lexical(&resolved.media_dir);
-            let uuid8 = destination_uuid8(run_id, &media_dir);
+            let isolation = spec
+                .execution
+                .isolation
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("per-run");
+            let new_instance = inputs
+                .get("NEW_INSTANCE")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(false);
+            let per_run = isolation == "per-run" || new_instance;
+            let uuid8 = if per_run {
+                destination_uuid8(run_id, &media_dir)
+            } else {
+                // in-place: stable destination (no per-run suffix)
+                String::new()
+            };
             let render = |raw: &str| {
-                raw.replace("{media_dir}", &media_dir.to_string_lossy())
-                    .replace("{run_id}", &run_id.to_string())
-                    .replace("{uuid8}", &uuid8)
+                let rendered = raw
+                    .replace("{media_dir}", &media_dir.to_string_lossy())
+                    .replace("{run_id}", &run_id.to_string());
+                if per_run {
+                    rendered.replace("{uuid8}", &uuid8)
+                } else {
+                    rendered
+                        .replace("-{uuid8}", "")
+                        .replace("{uuid8}", "")
+                }
             };
             let rendered_dir = render(template);
             let destination = PathBuf::from(rendered_dir.trim());
