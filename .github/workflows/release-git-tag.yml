@@ -1,0 +1,68 @@
+# Prepared path (workflows disabled by policy; enable explicitly to use).
+# Moves the floating `latest` git tag when a stable semver tag (vX.Y.Z) is pushed.
+# Independent from the nerv pipeline: both can tag idempotently.
+name: release-git-tag
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag (vX.Y.Z or vX.Y.Z-pre)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  tag-stable:
+    name: Ensure stable tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve tag and channel
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME:-}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="${{ inputs.tag }}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid tag: $tag" >&2
+            exit 64
+          fi
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "channel=stable" >> "$GITHUB_OUTPUT"
+          else
+            echo "channel=prerelease" >> "$GITHUB_OUTPUT"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Move latest tag (stable only)
+        if: steps.meta.outputs.channel == 'stable'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.meta.outputs.tag }}"
+          commit="$(git rev-parse "${tag}^{commit}")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # stable is the only movable tag; version tag is immutable.
+          git tag -f latest "$commit"
+          git push --force origin "refs/tags/latest:refs/tags/latest"
+          echo "latest -> $commit (from $tag)"
+
+      - name: Skip latest move for prerelease
+        if: steps.meta.outputs.channel != 'stable'
+        run: echo "prerelease tag ${{ steps.meta.outputs.tag }} - latest not moved"
