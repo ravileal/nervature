@@ -20,11 +20,12 @@ use nervature::stream::StreamHub;
 fn app(pool: SqlitePool) -> Router {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     api::router(AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
@@ -33,7 +34,15 @@ fn app(pool: SqlitePool) -> Router {
         mesh: mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
+        nginx: None,
+        config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
 

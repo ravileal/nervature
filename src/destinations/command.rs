@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bollard::container::{
@@ -11,11 +12,13 @@ use bollard::models::{HostConfig, Mount, MountTypeEnum};
 use bollard::Docker;
 use futures_util::StreamExt;
 use std::process::Stdio;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use super::{DeliveryContext, Executor, ExecutorConfig, Outcome};
 use crate::cache::CachedSubscriber;
 use crate::models::Event;
+use crate::pipelines::redact_secrets;
 use crate::stream::STDOUT_LIMIT;
 
 /// Tamanho maximo of stdout+stderr persistido in `attempts.output`.
@@ -33,6 +36,11 @@ pub struct Capture {
     pub combined: bool,
 }
 
+/// Optional live-output sink: raw captured chunks are forwarded as they are
+/// produced (in memory only — a consumer must redact before persisting, see
+/// the pipeline forwarder). `None` keeps the historical buffered behavior.
+pub type LiveSink = tokio::sync::mpsc::Sender<String>;
+
 /// One execution of the disposable container, with the delivery detail already computed.
 ///
 /// `detail` keeps the exact text `deliver()` used to persist in `attempts.output`; the sync path
@@ -48,6 +56,10 @@ pub struct ExecRun {
     /// Transport failure (create/start/wait/spawn). `None` when the command itself ran, whatever
     /// its exit code. `detail` already carries the human-readable version.
     pub error: Option<String>,
+    /// TEL-1 structured container telemetry as serialized JSON, when the
+    /// builtin act observed any. Kept out of `stdout` so the artifact
+    /// `kind` detection and the text-output contract stay untouched.
+    pub telemetry_json: Option<String>,
 }
 
 /// The one lifecycle both `/run` and the delivery path use: create → start → wait/timeout → read
@@ -80,6 +92,80 @@ pub async fn execute_with_access(
     docker_access: bool,
     data_dir: Option<&str>,
 ) -> ExecRun {
+    execute_with_access_redacted(
+        executor,
+        config,
+        command,
+        env,
+        timeout,
+        capture,
+        docker_access,
+        data_dir,
+        &[],
+        None,
+    )
+    .await
+}
+
+/// Same as [`execute_with_access`], redacting `redactions` from the captured log **before** the
+/// history limit cuts it. Redacting after `truncate` would persist a prefix of a secret that
+/// crosses the boundary.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_access_redacted(
+    executor: &Executor,
+    config: &ExecutorConfig,
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    capture: Capture,
+    docker_access: bool,
+    data_dir: Option<&str>,
+    redactions: &[String],
+    live: Option<LiveSink>,
+) -> ExecRun {
+    execute_with_access_redacted_cancellable(
+        executor,
+        config,
+        command,
+        env,
+        timeout,
+        capture,
+        docker_access,
+        data_dir,
+        redactions,
+        live,
+        None,
+    )
+    .await
+}
+
+/// Like [`execute_with_access_redacted`] but aborts when `cancel` becomes `true`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_access_redacted_cancellable(
+    executor: &Executor,
+    config: &ExecutorConfig,
+    command: &str,
+    env: &[(String, String)],
+    timeout: Duration,
+    capture: Capture,
+    docker_access: bool,
+    data_dir: Option<&str>,
+    redactions: &[String],
+    live: Option<LiveSink>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+) -> ExecRun {
+    // Provision-engine dispatch guard: a builtin-looking but unknown action
+    // name fails here, before anything is spawned. Known builtin names are
+    // executed by the pipelines seam (which owns run/workspace context);
+    // every other command keeps the legacy path below byte-for-byte.
+    if let Err(err) = crate::provision_engine::builtin_action_for_command(command) {
+        let detail = err.to_string();
+        return ExecRun {
+            detail: detail.clone(),
+            error: Some(detail),
+            ..Default::default()
+        };
+    }
     match executor {
         Executor::Docker(docker) => {
             let env_owned = data_dir
@@ -97,6 +183,9 @@ pub async fn execute_with_access(
                 capture,
                 docker_access,
                 data_dir,
+                redactions,
+                live,
+                cancel,
             )
             .await
         }
@@ -110,6 +199,9 @@ pub async fn execute_with_access(
                 env_owned.as_deref().unwrap_or(env),
                 timeout,
                 capture,
+                redactions,
+                live,
+                cancel,
             )
             .await
         }
@@ -304,6 +396,20 @@ fn executor_mounts(
                 ..Default::default()
             });
         }
+
+        // Writable clone root (spec 12): only for docker stages of a pipeline run whose
+        // bootstrap produced a clone; the stage works on this copy, never on the
+        // read-only /stack. Absent/blank keeps the historical mounts byte-identical.
+        let writable = config.writable_root.trim();
+        if !writable.is_empty() {
+            mounts.push(Mount {
+                typ: Some(MountTypeEnum::BIND),
+                source: Some(writable.to_string()),
+                target: Some(crate::destinations::EXECUTOR_WRITABLE_TARGET.to_string()),
+                read_only: Some(false),
+                ..Default::default()
+            });
+        }
     }
 
     if let Some(data_dir) = data_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
@@ -323,6 +429,15 @@ fn executor_mounts(
     }
 }
 
+fn executor_env_strings(env: &[(String, String)], peer_routes: &str) -> Vec<String> {
+    let mut out: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let routes = peer_routes.trim();
+    if !routes.is_empty() {
+        out.push(format!("GATEWAY_PEER_ROUTES={routes}"));
+    }
+    out
+}
+
 fn executor_host_config(config: &ExecutorConfig, docker_access: bool, data_dir: Option<&str>) -> HostConfig {
     let limits = config.limits.read().unwrap_or_else(|e| e.into_inner()).clone();
     HostConfig {
@@ -332,6 +447,8 @@ fn executor_host_config(config: &ExecutorConfig, docker_access: bool, data_dir: 
         } else {
             Some(config.network.clone())
         },
+        // Captura east-west opt-in: o entrypoint injeta rotas /32 no proprio netns.
+        cap_add: (!config.peer_routes.trim().is_empty()).then(|| vec!["NET_ADMIN".to_string()]),
         mounts: executor_mounts(config, docker_access, data_dir),
         memory: limits.memory_bytes(),
         nano_cpus: limits.nano_cpus(),
@@ -348,6 +465,9 @@ async fn docker_run(
     capture: Capture,
     docker_access: bool,
     data_dir: Option<&str>,
+    redactions: &[String],
+    live: Option<LiveSink>,
+    mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -355,11 +475,7 @@ async fn docker_run(
     let body = Config {
         image: Some(config.image.clone()),
         cmd: Some(vec![command.to_string()]),
-        env: Some(
-            env.iter()
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect(),
-        ),
+        env: Some(executor_env_strings(env, &config.peer_routes)),
         attach_stdout: Some(true),
         attach_stderr: Some(true),
         labels: Some(std::collections::HashMap::from([(
@@ -386,6 +502,37 @@ async fn docker_run(
         }
     };
 
+    // Live follow (best-effort): replay + stream chunks while the container
+    // runs. The authoritative final logs are still read after the wait below.
+    let live_handle = live.map(|sink| {
+        let docker = docker.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            let opcoes = LogsOptions::<String> {
+                stdout: true,
+                stderr: true,
+                follow: true,
+                tail: "all".to_string(),
+                ..Default::default()
+            };
+            let mut stream = docker.logs(&id, Some(opcoes));
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(bloco) => {
+                        if sink
+                            .send(String::from_utf8_lossy(bloco.as_ref()).into_owned())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    });
+
     let wait = async {
         docker
             .start_container(&id, None::<StartContainerOptions<String>>)
@@ -402,17 +549,77 @@ async fn docker_run(
         Ok(None)
     };
 
-    let (code, estourou, error) = match tokio::time::timeout(timeout, wait).await {
-        Ok(Ok(Some(code))) => (Some(code), false, None),
-        Ok(Ok(None)) => (None, false, None),
-        Ok(Err(e)) => (None, false, Some(e.to_string())),
-        Err(_) => {
+    enum DockerWait {
+        Done(Result<Option<i64>, anyhow::Error>),
+        Timeout,
+        Cancelled,
+    }
+    let wait_out = if let Some(mut rx) = cancel.take() {
+        if *rx.borrow() {
+            DockerWait::Cancelled
+        } else {
+            let timeout_fut = tokio::time::sleep(timeout);
+            tokio::pin!(timeout_fut);
+            let mut wait_fut = Box::pin(wait);
+            loop {
+                tokio::select! {
+                    res = &mut wait_fut => break DockerWait::Done(res),
+                    _ = &mut timeout_fut => break DockerWait::Timeout,
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            break DockerWait::Cancelled;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        match tokio::time::timeout(timeout, wait).await {
+            Ok(res) => DockerWait::Done(res),
+            Err(_) => DockerWait::Timeout,
+        }
+    };
+
+    let (code, estourou, cancelado, error) = match wait_out {
+        DockerWait::Done(Ok(Some(code))) => (Some(code), false, false, None),
+        DockerWait::Done(Ok(None)) => (None, false, false, None),
+        DockerWait::Done(Err(e)) => (None, false, false, Some(e.to_string())),
+        DockerWait::Timeout => {
             let _ = docker
                 .kill_container(&id, Some(KillContainerOptions { signal: "SIGKILL" }))
                 .await;
-            (None, true, None)
+            (None, true, false, None)
+        }
+        DockerWait::Cancelled => {
+            let _ = docker
+                .kill_container(&id, Some(KillContainerOptions { signal: "SIGKILL" }))
+                .await;
+            (None, false, true, None)
         }
     };
+
+    if cancelado {
+        if let Some(handle) = live_handle {
+            handle.abort();
+        }
+        let _ = docker
+            .remove_container(
+                &id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        return ExecRun {
+            code: None,
+            detail: "cancelled".to_string(),
+            ms: start.elapsed().as_millis() as u64,
+            timed_out: false,
+            error: Some("cancelled".to_string()),
+            ..Default::default()
+        };
+    }
 
     // Tudo é lido ANTES de remover. `combined` é o texto histórico de `attempts.output`;
     // `stdout`/`stderr` puros só são lidos quando quem chamou os pediu (um run síncrono).
@@ -421,6 +628,9 @@ async fn docker_run(
     } else {
         String::new()
     };
+    // Redact before the history limit slices the text: a secret crossing the boundary would
+    // otherwise be persisted as a prefix.
+    let logs = redact_secrets(&logs, redactions);
     let stdout = if capture.stdout {
         docker_logs(docker, &id, true, false).await
     } else {
@@ -431,6 +641,10 @@ async fn docker_run(
     } else {
         String::new()
     };
+
+    if let Some(handle) = live_handle {
+        handle.abort();
+    }
 
     let _ = docker
         .remove_container(
@@ -453,6 +667,7 @@ async fn docker_run(
             ms,
             timed_out: true,
             error: None,
+            telemetry_json: None,
         };
     }
     if let Some(error) = error {
@@ -464,6 +679,7 @@ async fn docker_run(
             ms,
             timed_out: false,
             error: Some(error),
+            telemetry_json: None,
         };
     }
 
@@ -475,6 +691,7 @@ async fn docker_run(
         ms,
         timed_out: false,
         error: None,
+        telemetry_json: None,
     }
 }
 
@@ -497,11 +714,28 @@ async fn docker_logs(docker: &Docker, id: &str, stdout: bool, stderr: bool) -> S
     buffer
 }
 
+fn kill_local_process_group(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // Targeted kill of this run's process group only (pgid == pid because process_group(0)).
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .status();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.start_kill();
+}
+
 async fn local_run(
     command: &str,
     env: &[(String, String)],
     timeout: Duration,
     capture: Capture,
+    redactions: &[String],
+    live: Option<LiveSink>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> ExecRun {
     let start = Instant::now();
 
@@ -513,8 +747,13 @@ async fn local_run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
-    let filho = match cmd.spawn() {
+    let mut filho = match cmd.spawn() {
         Ok(filho) => filho,
         Err(e) => {
             let detail = format!("executando command local: {e}");
@@ -527,11 +766,97 @@ async fn local_run(
         }
     };
 
-    match tokio::time::timeout(timeout, filho.wait_with_output()).await {
-        Ok(Ok(output)) => {
+    // Live/manual path: drain pipes while watching timeout/cancel.
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    if let Some(mut pipe) = filho.stdout.take() {
+        let buf = Arc::clone(&stdout_buf);
+        let sink = live.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut live_on = sink.is_some();
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push_str(&text);
+                        }
+                        if live_on {
+                            if let Some(s) = &sink {
+                                if s.send(text).await.is_err() {
+                                    live_on = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    if let Some(mut pipe) = filho.stderr.take() {
+        let buf = Arc::clone(&stderr_buf);
+        let sink = live.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut live_on = sink.is_some();
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push_str(&text);
+                        }
+                        if live_on {
+                            if let Some(s) = &sink {
+                                if s.send(text).await.is_err() {
+                                    live_on = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    drop(live);
+
+    let mut cancel_rx = cancel;
+    let wait_status = async {
+        let status_fut = filho.wait();
+        tokio::pin!(status_fut);
+        loop {
+            if let Some(rx) = cancel_rx.as_mut() {
+                if *rx.borrow() {
+                    return Err("cancelled".to_string());
+                }
+                tokio::select! {
+                    res = &mut status_fut => {
+                        return res.map_err(|e| format!("executando command local: {e}"));
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() || *rx.borrow() {
+                            return Err("cancelled".to_string());
+                        }
+                    }
+                }
+            } else {
+                return status_fut.await.map_err(|e| format!("executando command local: {e}"));
+            }
+        }
+    };
+
+    match tokio::time::timeout(timeout, wait_status).await {
+        Ok(Ok(status)) => {
+            for reader in readers {
+                let _ = tokio::time::timeout(Duration::from_secs(5), reader).await;
+            }
             let ms = start.elapsed().as_millis() as u64;
-            let stdout_full = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr_full = String::from_utf8_lossy(&output.stderr).to_string();
+            let stdout_full = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let stderr_full = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
             let mut text = stdout_full.clone();
             if !stderr_full.is_empty() {
                 if !text.is_empty() {
@@ -539,8 +864,8 @@ async fn local_run(
                 }
                 text.push_str(&stderr_full);
             }
-
-            let code = output.status.code();
+            let code = status.code();
+            let text = redact_secrets(&text, redactions);
             let mut detail = truncate(&text);
             if code != Some(0) && detail.trim().is_empty() {
                 detail = match code {
@@ -548,7 +873,138 @@ async fn local_run(
                     None => "encerrado by sinal".to_string(),
                 };
             }
+            ExecRun {
+                code,
+                stdout: if capture.stdout { stdout_full } else { String::new() },
+                stderr: if capture.stderr { stderr_full } else { String::new() },
+                detail,
+                ms,
+                timed_out: false,
+                error: None,
+                telemetry_json: None,
+            }
+        }
+        Ok(Err(msg)) if msg == "cancelled" => {
+            kill_local_process_group(&mut filho);
+            for reader in readers { reader.abort(); }
+            ExecRun {
+                code: None,
+                detail: "cancelled".to_string(),
+                ms: start.elapsed().as_millis() as u64,
+                timed_out: false,
+                error: Some("cancelled".to_string()),
+                ..Default::default()
+            }
+        }
+        Ok(Err(msg)) => {
+            kill_local_process_group(&mut filho);
+            for reader in readers { reader.abort(); }
+            ExecRun {
+                detail: msg.clone(),
+                ms: start.elapsed().as_millis() as u64,
+                error: Some(msg),
+                ..Default::default()
+            }
+        }
+        Err(_) => {
+            kill_local_process_group(&mut filho);
+            for reader in readers { reader.abort(); }
+            ExecRun {
+                code: None,
+                detail: format!("timeout of {}ms", timeout.as_millis()),
+                ms: start.elapsed().as_millis() as u64,
+                timed_out: true,
+                ..Default::default()
+            }
+        }
+    }
+}
 
+/// Live local execution: piped readers forward chunks to the sink as they are
+/// produced and keep the full stdout/stderr for the final detail, preserving
+/// the buffered path's semantics (concat order, redact, truncate, timeout
+/// string). Partial output on timeout exists only in the live chunks.
+async fn local_run_live(
+    mut child: tokio::process::Child,
+    timeout: Duration,
+    capture: Capture,
+    redactions: &[String],
+    sink: LiveSink,
+    start: Instant,
+) -> ExecRun {
+    let stdout_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let buf = Arc::clone(&stdout_buf);
+        let sink = sink.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut live_on = true;
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push_str(&text);
+                        }
+                        if live_on && sink.send(text).await.is_err() {
+                            live_on = false;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let buf = Arc::clone(&stderr_buf);
+        let sink = sink.clone();
+        readers.push(tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut live_on = true;
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                        if let Ok(mut guard) = buf.lock() {
+                            guard.push_str(&text);
+                        }
+                        if live_on && sink.send(text).await.is_err() {
+                            live_on = false;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    drop(sink);
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            for reader in readers {
+                let _ = tokio::time::timeout(Duration::from_secs(5), reader).await;
+            }
+            let ms = start.elapsed().as_millis() as u64;
+            let stdout_full = stdout_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let stderr_full = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
+            let mut text = stdout_full.clone();
+            if !stderr_full.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&stderr_full);
+            }
+            let code = status.code();
+            let text = redact_secrets(&text, redactions);
+            let mut detail = truncate(&text);
+            if code != Some(0) && detail.trim().is_empty() {
+                detail = match code {
+                    Some(code) => format!("exit {code}"),
+                    None => "encerrado by sinal".to_string(),
+                };
+            }
             ExecRun {
                 code,
                 stdout: if capture.stdout {
@@ -565,9 +1021,13 @@ async fn local_run(
                 ms,
                 timed_out: false,
                 error: None,
+                telemetry_json: None,
             }
         }
         Ok(Err(e)) => {
+            for reader in readers {
+                reader.abort();
+            }
             let detail = format!("executando command local: {e}");
             ExecRun {
                 detail: detail.clone(),
@@ -576,13 +1036,19 @@ async fn local_run(
                 ..Default::default()
             }
         }
-        Err(_) => ExecRun {
-            code: None,
-            detail: format!("timeout of {}ms", timeout.as_millis()),
-            ms: start.elapsed().as_millis() as u64,
-            timed_out: true,
-            ..Default::default()
-        },
+        Err(_) => {
+            let _ = child.kill().await;
+            for reader in readers {
+                reader.abort();
+            }
+            ExecRun {
+                code: None,
+                detail: format!("timeout of {}ms", timeout.as_millis()),
+                ms: start.elapsed().as_millis() as u64,
+                timed_out: true,
+                ..Default::default()
+            }
+        }
     }
 }
 
@@ -671,7 +1137,8 @@ fn failure(motivo: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::{
-        coletar_env_executor, executor_host_config, executor_mounts, scripts_mount, ExecutorConfig,
+        coletar_env_executor, executor_env_strings, executor_host_config, executor_mounts,
+        scripts_mount, ExecutorConfig,
     };
     use bollard::models::MountTypeEnum;
 
@@ -682,8 +1149,11 @@ mod tests {
             network: String::new(),
             timeout_ms: 60000,
             env: Vec::new(),
+            peer_routes: String::new(),
             scripts: scripts.to_string(),
+            bootstrap_dir: String::new(),
             stack_dir: stack_dir.to_string(),
+            writable_root: String::new(),
             run_timeout_max_ms: 60000,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
                 crate::destinations::ExecutorLimits::default(),
@@ -709,6 +1179,21 @@ mod tests {
         let (presentes, ausentes) = coletar_env_executor(&[], |_| Some("x".to_string()));
         assert!(presentes.is_empty());
         assert!(ausentes.is_empty());
+    }
+
+    #[test]
+    fn peer_routes_adicionam_cap_net_admin_e_env() {
+        let mut config = executor_config("", "", "");
+        config.peer_routes = " 172.23.0.9=172.23.0.2 ".to_string();
+        let host = executor_host_config(&config, false, None);
+        assert_eq!(host.cap_add, Some(vec!["NET_ADMIN".to_string()]));
+        assert_eq!(
+            executor_env_strings(&[], &config.peer_routes),
+            vec!["GATEWAY_PEER_ROUTES=172.23.0.9=172.23.0.2".to_string()]
+        );
+        let sem = executor_config("", "", "");
+        assert!(executor_host_config(&sem, false, None).cap_add.is_none());
+        assert!(executor_env_strings(&[], &sem.peer_routes).is_empty());
     }
 
     #[test]
@@ -765,6 +1250,35 @@ mod tests {
         assert_eq!(mounts[2].target.as_deref(), Some("/stack"));
         assert_eq!(mounts[2].typ, Some(MountTypeEnum::BIND));
         assert_eq!(mounts[2].read_only, Some(true));
+    }
+
+    #[test]
+    fn executor_mounts_with_writable_root_adds_rw_work_only_for_docker() {
+        let mut config = executor_config("/srv/commands", "/srv/stack", "/run/host-docker.sock");
+        config.writable_root = "/srv/clone-root".to_string();
+        let mounts = executor_mounts(&config, true, Some("/srv/data")).expect("mounts");
+
+        // scripts ro, socket rw, stack ro, writable rw at /work, data_dir rw last.
+        assert_eq!(mounts.len(), 5);
+        let work = &mounts[3];
+        assert_eq!(work.source.as_deref(), Some("/srv/clone-root"));
+        assert_eq!(
+            work.target.as_deref(),
+            Some(crate::destinations::EXECUTOR_WRITABLE_TARGET)
+        );
+        assert_eq!(work.read_only, Some(false));
+        assert_eq!(
+            mounts[4].target.as_deref(),
+            Some(crate::destinations::EXECUTOR_DATA_TARGET)
+        );
+
+        // Without docker the writable root is never mounted (host stages run on the host fs).
+        let local = executor_mounts(&config, false, None).expect("mounts");
+        assert_eq!(local.len(), 1);
+        assert!(local
+            .iter()
+            .all(|mount| mount.target.as_deref()
+                != Some(crate::destinations::EXECUTOR_WRITABLE_TARGET)));
     }
 
     #[test]
@@ -860,5 +1374,61 @@ mod tests {
         assert!(ajustado.contains(&("EVENT_HUB_DATA_DIR".to_string(), "/data".to_string())));
         assert!(ajustado.contains(&("OTHER".to_string(), "1".to_string())));
         assert!(!ajustado.contains(&("EVENT_HUB_DATA_DIR".to_string(), "/stale".to_string())));
+    }
+
+    #[tokio::test]
+    async fn local_live_sink_delivers_chunks_during_run() {
+        // DURANTE: com sink vivo, chunk chega enquanto o processo ainda roda
+        // (script dorme 2x1s); o ExecRun final mantem a semantica de hoje.
+        let secret = "SEGREDO-LIVE-xyz";
+        let dir = std::env::temp_dir().join(format!("nrv-live-sink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let script = dir.join("stub.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'PROGRESS 1/17 primeira secao\\n'\nsleep 1\nprintf 'token=%s\\n' 'SEGREDO-LIVE-xyz'\nprintf 'PROGRESS 2/17 segunda secao\\n'\nsleep 1\nprintf 'PROGRESS 3/17 terceira secao\\n'\n",
+        )
+        .expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        let started = std::time::Instant::now();
+        let script_str = script.to_str().expect("path").to_string();
+        let redactions = vec![secret.to_string()];
+        let handle = tokio::spawn(async move {
+            super::local_run(
+                &script_str,
+                &[],
+                std::time::Duration::from_secs(30),
+                super::Capture {
+                    stdout: true,
+                    stderr: false,
+                    combined: true,
+                },
+                &redactions,
+                Some(tx),
+                None,
+            )
+            .await
+        });
+        let first = tokio::time::timeout(std::time::Duration::from_millis(900), rx.recv())
+            .await
+            .expect("primeiro chunk DURANTE o run")
+            .expect("sink aberto");
+        assert!(first.contains("PROGRESS 1/17"), "primeiro chunk durante: {first}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1900),
+            "chunk so chegou depois do fim: {:?}",
+            started.elapsed()
+        );
+        let result = handle.await.expect("join local_run");
+        assert_eq!(result.code, Some(0));
+        assert!(result.detail.contains("PROGRESS 3/17"), "detail final: {}", result.detail);
+        assert!(!result.detail.contains(secret), "segredo vazou no detail: {}", result.detail);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

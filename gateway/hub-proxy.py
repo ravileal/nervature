@@ -7,6 +7,7 @@ registra payload nem token: so destino original, contadores e metadados do span.
 
 import json
 import os
+import queue
 import secrets
 import select
 import socket
@@ -15,7 +16,7 @@ import subprocess
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 SO_ORIGINAL_DST = getattr(socket, "SO_ORIGINAL_DST", 80)
 IP_TRANSPARENT = getattr(socket, "IP_TRANSPARENT", 19)
@@ -23,17 +24,86 @@ IP_TRANSPARENT = getattr(socket, "IP_TRANSPARENT", 19)
 # VIP fora da subnet dos containers: sem a rota /32 o cliente vai ao default
 # gateway e nao chega ao hub; com a rota, o next-hop e o proprio hub. Assim a
 # rota e o discriminador real, sem depender de arp_ignore (read-only no Docker).
-VIP = os.environ.get("VIP", "10.99.0.100")
+DEFAULT_VIP = os.environ.get("VIP", "10.99.0.100")
 HUB_IP = os.environ.get("HUB_IP", "172.28.0.2")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "18081"))
-ALVO_HOST = os.environ.get("ALVO_HOST", "172.28.0.4")
-ALVO_PORT = int(os.environ.get("ALVO_PORT", "8080"))
+DEFAULT_BACKEND_HOST = os.environ.get("ALVO_HOST", "172.28.0.4")
+DEFAULT_BACKEND_PORT = int(os.environ.get("ALVO_PORT", "8080"))
 INGEST_PORT = int(os.environ.get("INGEST_PORT", "18082"))
 MESH_TOKEN = os.environ.get("MESH_TOKEN", "gateway-local-token")
+INGEST_URL = os.environ.get("INGEST_URL", f"http://127.0.0.1:{INGEST_PORT}/trace/spans/ingest")
 NF_TABLES = "/gateway/nftables.conf"
 # Contagem deterministica: logs de docker podem perder linhas sob concorrencia.
 SPAN_FILE = "/tmp/hub-gateway-spans.jsonl"
 SPAN_LOCK = threading.Lock()
+# Fila limitada: relay nunca bloqueia no POST de span.
+SPAN_QUEUE = queue.Queue(maxsize=2048)
+SPAN_DROPPED = 0
+SPAN_DROPPED_LOCK = threading.Lock()
+
+
+class Target:
+    """Par configurado: destino virtual (VIP:dport) e backend real."""
+
+    __slots__ = ("vip", "dport", "backend_host", "backend_port")
+
+    def __init__(self, vip, dport, backend_host, backend_port):
+        self.vip = vip
+        self.dport = dport
+        self.backend_host = backend_host
+        self.backend_port = backend_port
+
+    @property
+    def backend(self):
+        return f"{self.backend_host}:{self.backend_port}"
+
+
+def _target_fields(item, index):
+    """Valida um item do JSON sem ecoar segredo ou payload em erro."""
+    if not isinstance(item, dict):
+        raise SystemExit(f"GATEWAY_TARGETS[{index}] deve ser objeto")
+    for key in ("vip", "backend_host"):
+        value = item.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise SystemExit(f"GATEWAY_TARGETS[{index}].{key} ausente ou vazio")
+    ports = {}
+    for key in ("dport", "backend_port"):
+        try:
+            ports[key] = int(item.get(key))
+        except (TypeError, ValueError):
+            raise SystemExit(f"GATEWAY_TARGETS[{index}].{key} nao e inteiro")
+        if not 1 <= ports[key] <= 65535:
+            raise SystemExit(f"GATEWAY_TARGETS[{index}].{key} fora de 1..65535")
+    return Target(item["vip"].strip(), ports["dport"],
+                  item["backend_host"].strip(), ports["backend_port"])
+
+
+def load_targets():
+    """Lista declarativa de alvos; ausente vira o item unico legado."""
+    raw = os.environ.get("GATEWAY_TARGETS", "").strip()
+    if not raw:
+        return [Target(DEFAULT_VIP, DEFAULT_BACKEND_PORT,
+                       DEFAULT_BACKEND_HOST, DEFAULT_BACKEND_PORT)]
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        raise SystemExit("GATEWAY_TARGETS invalido: JSON malformado")
+    if not isinstance(parsed, list) or not parsed:
+        raise SystemExit("GATEWAY_TARGETS invalido: lista vazia")
+    targets = [_target_fields(item, i) for i, item in enumerate(parsed)]
+    keys = [(t.vip, t.dport) for t in targets]
+    if len(set(keys)) != len(keys):
+        raise SystemExit("GATEWAY_TARGETS invalido: par vip+dport duplicado")
+    return targets
+
+
+TARGETS = load_targets()
+# Decisao unica do mapeamento: (vip, dport) -> backend real.
+TARGET_MAP = {(t.vip, t.dport): t for t in TARGETS}
+VIPS = []
+for _t in TARGETS:
+    if _t.vip not in VIPS:
+        VIPS.append(_t.vip)
 
 
 def _run(argv):
@@ -47,10 +117,26 @@ def _run(argv):
 
 
 def render_nftables():
-    """Instancia os valores de ambiente sobre a unica fonte das regras nft."""
+    """Instancia a lista de alvos sobre o esqueleto unico das regras nft.
+
+    O template so guarda as chains e os hooks; drop/tproxy/DNAT sao gerados um
+    por alvo, entao nao existe dport/LISTEN fixo no arquivo. Um drop por VIP
+    fica antes dos accepts para cortar o pacote reentrante com ct invalid.
+    """
     with open(NF_TABLES, "r", encoding="utf-8") as fh:
         text = fh.read()
-    text = text.replace("10.99.0.100", VIP).replace("172.28.0.4", ALVO_HOST)
+    prerouting = [f"    ip daddr {vip} ct state invalid counter drop" for vip in VIPS]
+    prerouting += [
+        f"    ip daddr {t.vip} tcp dport {t.dport} "
+        f"counter tproxy to :{LISTEN_PORT} accept"
+        for t in TARGETS
+    ]
+    relay_output = [
+        f"    ip daddr {t.vip} tcp dport {t.dport} dnat to {t.backend}"
+        for t in TARGETS
+    ]
+    text = text.replace("@@GATEWAY_PREROUTING@@", "\n".join(prerouting))
+    text = text.replace("@@GATEWAY_RELAY_OUTPUT@@", "\n".join(relay_output))
     path = "/tmp/hub-gateway-nftables.conf"
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
@@ -58,7 +144,7 @@ def render_nftables():
 
 
 def setup_network():
-    """Torna o VIP entregavel no hub e aplica o TPROXY escopado por destino.
+    """Torna cada VIP entregavel no hub e aplica o TPROXY escopado por destino.
 
     Policy routing por `ip rule iif eth0 to VIP`, sem fwmark: marcar a resposta
     a desviaria via lo e derrubaria a conexao (medido no spike anterior).
@@ -66,8 +152,9 @@ def setup_network():
     # iif e obrigatorio: uma rule apenas por destino tambem sequestra o OUTPUT
     # do proprio hub, a tabela local ganha antes do DNAT e o relay morre com
     # ENETUNREACH (medido). Assim so o pacote que chega de eth0 usa a tabela 100.
-    _run(["/sbin/ip", "rule", "add", "iif", "eth0", "to", f"{VIP}/32", "lookup", "100"])
-    _run(["/sbin/ip", "route", "add", "local", f"{VIP}/32", "dev", "lo", "table", "100"])
+    for vip in VIPS:
+        _run(["/sbin/ip", "rule", "add", "iif", "eth0", "to", f"{vip}/32", "lookup", "100"])
+        _run(["/sbin/ip", "route", "add", "local", f"{vip}/32", "dev", "lo", "table", "100"])
     _run(["/usr/sbin/nft", "-f", render_nftables()])
 
 
@@ -92,7 +179,8 @@ def traceparent_from(data):
     return None, None
 
 
-def post_span(trace_id, parent_id, start_ns, duration_ns, status, original):
+def post_span(trace_id, parent_id, start_ns, duration_ns, status, original,
+              vip, backend):
     """POST de span no endpoint de ingestao do hub; token so em header."""
     span = {
         "trace_id": trace_id,
@@ -105,12 +193,13 @@ def post_span(trace_id, parent_id, start_ns, duration_ns, status, original):
         "service": "nervature-hub-gateway",
         "attributes": {
             "gateway.hub": HUB_IP,
-            "gateway.vip": VIP,
+            "gateway.vip": vip,
             "original_dst": original,
+            "gateway.backend": backend,
         },
     }
     body = json.dumps({"spans": [span]}, separators=(",", ":")).encode("utf-8")
-    url = f"http://127.0.0.1:{INGEST_PORT}/trace/spans/ingest"
+    url = INGEST_URL
     try:
         req = urllib.request.Request(
             url,
@@ -122,6 +211,26 @@ def post_span(trace_id, parent_id, start_ns, duration_ns, status, original):
             resp.read()
     except Exception as exc:
         print(f"span post error={type(exc).__name__} trace_id={trace_id}", flush=True)
+
+
+def enqueue_span(*args):
+    """Nao bloqueia o relay: span perdido e contado, nunca acumulado."""
+    global SPAN_DROPPED
+    try:
+        SPAN_QUEUE.put_nowait(args)
+    except queue.Full:
+        with SPAN_DROPPED_LOCK:
+            SPAN_DROPPED += 1
+        print("span drop reason=queue_full", flush=True)
+
+
+def span_worker():
+    while True:
+        args = SPAN_QUEUE.get()
+        try:
+            post_span(*args)
+        finally:
+            SPAN_QUEUE.task_done()
 
 
 class IngestHandler(BaseHTTPRequestHandler):
@@ -150,10 +259,13 @@ class IngestHandler(BaseHTTPRequestHandler):
             with open(SPAN_FILE, "a", encoding="utf-8") as fh:
                 for span in spans:
                     trace_id = str(span.get("trace_id", "unknown"))
+                    attrs = span.get("attributes") or {}
                     fh.write(json.dumps({
                         "trace_id": trace_id,
                         "name": str(span.get("name", "unknown")),
                         "status": str(span.get("status", "unknown")),
+                        "original_dst": str(attrs.get("original_dst", "unknown")),
+                        "backend": str(attrs.get("gateway.backend", "unknown")),
                     }, separators=(",", ":")) + "\n")
             for span in spans:
                 print(
@@ -168,24 +280,45 @@ class IngestHandler(BaseHTTPRequestHandler):
 
 def start_ingest():
     """Sobe o sink de span no loopback do hub; nada e exposto na rede."""
-    server = ThreadingHTTPServer(("127.0.0.1", INGEST_PORT), IngestHandler)
+    # Single-thread: um worker posta por vez, sem pilha de threads no sink.
+    server = HTTPServer(("127.0.0.1", INGEST_PORT), IngestHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=span_worker, daemon=True).start()
     print(f"READY span ingest port={INGEST_PORT}", flush=True)
 
 
 def relay(conn):
-    """Encaminha para o original_dst e emite um span sintetico por request."""
+    """Encaminha para o backend mapeado e emite um span sintetico por request."""
     start_ns = time.time_ns()
     t0 = time.monotonic_ns()
     dst_host, dst_port = original_dst(conn)
     original = "unavailable" if dst_host is None else f"{dst_host}:{dst_port}"
     if dst_host is None:
-        target_host, target_port = ALVO_HOST, ALVO_PORT
-        via = "fallback"
+        # Fallback so existe sem original_dst e com exatamente 1 alvo: com mais
+        # de um par nao ha como escolher backend sem inventar decisao.
+        if len(TARGETS) != 1:
+            print(
+                f"relay error=no_original_dst targets={len(TARGETS)}",
+                flush=True,
+            )
+            conn.close()
+            return
+        target = TARGETS[0]
+        vip, via = target.vip, "fallback"
     else:
-        target_host, target_port = dst_host, dst_port
-        via = "original_dst"
-    target = f"{target_host}:{target_port}"
+        target = TARGET_MAP.get((dst_host, dst_port))
+        if target is None:
+            # Destino fora do mapa nao roteia: responder por chute seria pior que falhar.
+            print(
+                f"relay error=unmapped_target original_dst={original} "
+                f"targets={len(TARGETS)}",
+                flush=True,
+            )
+            conn.close()
+            return
+        vip, via = target.vip, "original_dst"
+    target_host, target_port = target.backend_host, target.backend_port
+    backend_label = target.backend
 
     trace_id = parent_id = None
     head_buf = b""
@@ -197,7 +330,7 @@ def relay(conn):
         except OSError as exc:
             print(
                 f"relay error={type(exc).__name__} original_dst={original} "
-                f"via={via} backend={target}",
+                f"via={via} backend={backend_label}",
                 flush=True,
             )
             return
@@ -235,8 +368,8 @@ def relay(conn):
         finally:
             backend.close()
             print(
-                f"relay original_dst={original} via={via} backend={target} "
-                f"up={up} down={down}",
+                f"relay original_dst={original} via={via} vip={vip} "
+                f"backend={backend_label} up={up} down={down}",
                 flush=True,
             )
     finally:
@@ -249,13 +382,15 @@ def relay(conn):
             )
         if trace_id:
             duration_ns = time.monotonic_ns() - t0
-            post_span(
+            enqueue_span(
                 trace_id,
                 parent_id or "0000000000000000",
                 start_ns,
                 duration_ns,
                 "ok" if down > 0 else "error",
                 original,
+                vip,
+                backend_label,
             )
 
 
@@ -267,7 +402,11 @@ def main():
     listener.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
     listener.bind(("0.0.0.0", LISTEN_PORT))
     listener.listen(128)
-    print(f"READY hub proxy listen={LISTEN_PORT} vip={VIP} tproxy=1", flush=True)
+    print(
+        f"READY hub proxy listen={LISTEN_PORT} vips={','.join(VIPS)} "
+        f"targets={len(TARGETS)} tproxy=1",
+        flush=True,
+    )
     while True:
         conn, _ = listener.accept()
         threading.Thread(target=relay, args=(conn,), daemon=True).start()

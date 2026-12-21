@@ -30,17 +30,19 @@ const KEYS: [&str; 6] = ["id", "channel", "from", "ts", "type", "payload"];
 fn base_state(pool: SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),
         started: chrono::Utc::now(),
         stream: nervature::stream::StreamHub::new(),
         executor: None,
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         mesh: mesh::MeshConfig {
             name: Some("node-a".into()),
             token: Some(TOKEN.into()),
@@ -48,6 +50,13 @@ fn base_state(pool: SqlitePool) -> AppState {
         },
         group_gate: None,
         ephemeral: None,
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
+        nginx: None,
+        config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 

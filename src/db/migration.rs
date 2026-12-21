@@ -290,6 +290,9 @@ CREATE TABLE IF NOT EXISTS pipelines (
     name TEXT NOT NULL,
     description TEXT,
     stages TEXT NOT NULL DEFAULT '[]',
+    executor_source TEXT,
+    default_environment TEXT,
+    queue TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -304,7 +307,13 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
     error TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
-    finished_at TEXT
+    finished_at TEXT,
+    "commit" TEXT,
+    environment TEXT,
+    waiting_reason TEXT,
+    blocked_on TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    cancelled_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_runs_pipeline ON pipeline_runs(pipeline_id, created_at);
 -- At most one `running` run per pipeline: the worker takes the slot, and a second claim fails at
@@ -340,6 +349,61 @@ CREATE TABLE IF NOT EXISTS pipeline_step_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_pipeline_step_attempts_step
     ON pipeline_step_attempts(step_id, attempt);
+
+-- CI/CD queue: exclusive resource leases, durable event log and opt-in event subscriptions.
+-- Additive schema: old databases keep their runs and gain the tables/columns through migrate().
+CREATE TABLE IF NOT EXISTS pipeline_run_locks (
+    resource TEXT PRIMARY KEY,
+    run_id INTEGER NOT NULL,
+    acquired_at TEXT NOT NULL,
+    renewed_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_run_locks_run
+    ON pipeline_run_locks(run_id);
+CREATE TABLE IF NOT EXISTS pipeline_run_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    type TEXT NOT NULL,
+    run_id INTEGER,
+    pipeline TEXT,
+    service TEXT,
+    stack TEXT,
+    environment TEXT,
+    "commit" TEXT,
+    stage TEXT,
+    status TEXT,
+    error TEXT,
+    code TEXT,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_run_events_run
+    ON pipeline_run_events(run_id);
+CREATE INDEX IF NOT EXISTS idx_pipeline_run_events_type
+    ON pipeline_run_events(type);
+CREATE TABLE IF NOT EXISTS pipeline_event_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT,
+    channel_kind TEXT NOT NULL CHECK(channel_kind IN ('chat','http')),
+    channel TEXT NOT NULL,
+    filters TEXT NOT NULL DEFAULT '{}',
+    secret TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    idempotency_key TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pipeline_event_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subscription_id INTEGER NOT NULL,
+    event_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT,
+    UNIQUE(subscription_id, event_id)
+);
 
 CREATE TABLE IF NOT EXISTS ephemeral_services (
     name TEXT PRIMARY KEY,
@@ -391,6 +455,18 @@ CREATE TABLE IF NOT EXISTS agent_chat_cursors (
     ack_id INTEGER NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (channel, name)
+);
+
+-- Fontes externas de manifesto (`nrv pipeline run --from`/`nrv update`). PK por nome
+-- logico; a linha fixa origem, ref, caminho e o SHA-256 do manifesto aplicado.
+CREATE TABLE IF NOT EXISTS nerv_sources (
+    name TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    source TEXT NOT NULL,
+    git_ref TEXT NOT NULL DEFAULT '',
+    manifest_path TEXT NOT NULL DEFAULT '',
+    hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 "#;
 
@@ -507,6 +583,29 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         "TEXT NOT NULL DEFAULT '{}'",
     )
     .await?;
+    add_column(pool, "pipelines", "executor_source", "TEXT").await?;
+    // Queue config persisted alongside the pipeline row (scheduler reads it after boot).
+    add_column(pool, "pipelines", "queue", "TEXT").await?;
+    add_column(pool, "pipelines", "default_environment", "TEXT").await?;
+    // TEL-1: structured container telemetry JSON per step/attempt.
+    add_column(pool, "pipeline_steps", "telemetry", "TEXT").await?;
+    add_column(pool, "pipeline_step_attempts", "telemetry", "TEXT").await?;
+    // FB-1: generic granular progress snapshot JSON per step (nullable: legacy
+    // steps and non-builtin commands have none).
+    add_column(pool, "pipeline_steps", "progress", "TEXT").await?;
+    // CI/CD queue: additive columns on existing pipeline_runs rows.
+    add_column(pool, "pipeline_runs", "commit", "TEXT").await?;
+    add_column(pool, "pipeline_runs", "environment", "TEXT").await?;
+    add_column(pool, "pipeline_runs", "waiting_reason", "TEXT").await?;
+    add_column(pool, "pipeline_runs", "blocked_on", "TEXT").await?;
+    add_column(
+        pool,
+        "pipeline_runs",
+        "cancel_requested",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
+    add_column(pool, "pipeline_runs", "cancelled_at", "TEXT").await?;
     add_column(pool, "mesh_group_state", "preferred_leader_id", "TEXT").await?;
     add_column(pool, "attempts", "exit_code", "INTEGER").await?;
     add_column(pool, "attempts", "output", "TEXT").await?;
@@ -627,7 +726,7 @@ async fn add_column(pool: &SqlitePool, table: &str, column: &str, definicao: &st
     if column_exists(pool, table, column).await? {
         return Ok(());
     }
-    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definicao}");
+    let sql = format!("ALTER TABLE {table} ADD COLUMN \"{column}\" {definicao}");
     sqlx::raw_sql(&sql)
         .execute(pool)
         .await

@@ -20,11 +20,12 @@ const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 fn app_state(pool: SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: std::sync::Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: std::sync::Arc::new(std::sync::RwLock::new(None)),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
@@ -33,7 +34,15 @@ fn app_state(pool: SqlitePool) -> AppState {
         mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
+        mdns: std::sync::Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: std::sync::Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: std::sync::Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
+        nginx: None,
+        config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
+        reload_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 

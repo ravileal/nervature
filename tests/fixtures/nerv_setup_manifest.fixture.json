@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "namespace": "media-stack",
+  "pipelines": [
+    {
+      "slug": "setup-apply",
+      "name": "Media stack setup (declarative)",
+      "inputs": [
+        {
+          "name": "MEDIA_DIR",
+          "label": "Media directory",
+          "kind": "text",
+          "required": true
+        },
+        {
+          "name": "DOWNLOAD_DIR",
+          "label": "Download directory",
+          "kind": "text",
+          "required": true
+        },
+        {
+          "name": "STACK",
+          "label": "Media server stack",
+          "kind": "select",
+          "required": true,
+          "default": "plex",
+          "options": ["plex", "jellyfin", "headless"]
+        },
+        {
+          "name": "LAN_DOMAIN",
+          "label": "LAN domain",
+          "kind": "text",
+          "required": false
+        },
+        {
+          "name": "PLEX_CLAIM",
+          "label": "Plex claim token",
+          "kind": "secret",
+          "required": false
+        }
+      ],
+      "stages": [
+        {
+          "name": "provision",
+          "command": "pipeline-provision-stack",
+          "docker": true,
+          "timeout_ms": 1800000,
+          "env": [
+            "EVENT_HUB_INPUT_MEDIA_DIR",
+            "EVENT_HUB_INPUT_DOWNLOAD_DIR",
+            "EVENT_HUB_INPUT_STACK",
+            "EVENT_HUB_INPUT_LAN_DOMAIN",
+            "EVENT_HUB_INPUT_PLEX_CLAIM"
+          ]
+        },
+        {
+          "name": "sync-stack",
+          "command": "pipeline-sync-stack",
+          "docker": true,
+          "timeout_ms": 900000,
+          "env": [
+            "EVENT_HUB_ARTIFACT",
+            "STACK_DIR",
+            "PIPELINE_STACK_RENDER_ARGS",
+            "PIPELINE_RESTART_SCRIPT"
+          ]
+        },
+        {
+          "name": "verify",
+          "command": "pipeline-verify-stack",
+          "docker": true,
+          "timeout_ms": 300000,
+          "env": [
+            "EVENT_HUB_ARTIFACT",
+            "STACK_DIR",
+            "EVENT_HUB_INPUT_STACK",
+            "EVENT_HUB_INPUT_LAN_DOMAIN"
+          ]
+        }
+      ],
+      "environments": {
+        "anime2": {
+          "STACK_DIR": "/opt/stacks/anime2",
+          "PIPELINE_RESTART_SCRIPT": "/scripts/pipeline-restart-hub.sh"
+        }
+      }
+    }
+  ]
+}

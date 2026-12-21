@@ -171,6 +171,10 @@ pub struct ConfigManifest {
     /// Ephemeral services. Optional and skipped when empty for manifest hash stability.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ephemeral_services: Vec<crate::routes::EphemeralServiceConfig>,
+    /// mDNS publisher block owned by the originating node. Skipped when absent so revisions
+    /// published before this field existed keep their canonical hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns: Option<crate::routes::MdnsConfig>,
 }
 
 pub fn canonical_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
@@ -181,6 +185,11 @@ pub fn canonical_json(value: &impl Serialize) -> Result<String, serde_json::Erro
 /// Validate mesh manifest topology using the same rules as route provisioning.
 /// Rejects unknown topic references from producers/default_topic/activities.
 pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
+    // Validate the transported block before any mutation; a disabled block is inert.
+    if let Some(mdns) = manifest.mdns.as_ref() {
+        mdns.validate()?;
+    }
+
     let config = EventsConfig {
         producers: manifest.producers.clone(),
         default_topic: manifest.default_topic.clone(),
@@ -188,6 +197,11 @@ pub fn validate_manifest(manifest: &ConfigManifest) -> Result<(), String> {
         activities: manifest.activities.clone(),
         pipelines: manifest.pipelines.clone(),
         ephemeral_services: manifest.ephemeral_services.clone(),
+        // mDNS is validated explicitly above; the mesh manifest carries no nginx block.
+        mdns: Default::default(),
+        nginx: Default::default(),
+        nerv_sources: Default::default(),
+        tray: Default::default(),
     };
 
     // EventsConfig::validate() skips reference checks when topics is empty.
@@ -603,6 +617,7 @@ mod tests {
             activities: vec![],
             pipelines: Vec::new(),
             ephemeral_services: Vec::new(),
+            mdns: None,
         }
     }
 
@@ -622,12 +637,14 @@ mod tests {
         // activity always failed validate_manifest ("pipeline not declared").
         let mut m = sample_manifest();
         m.pipelines.push(crate::routes::PipelineConfig {
+            default_environment: None,
             slug: "pipe1".into(),
             name: "Pipe".into(),
             description: None,
             stages: vec![crate::routes::StageConfig {
                 name: "s1".into(),
-                command: "echo".into(),
+                command: Some("echo".into()),
+                action: None,
                 timeout_ms: None,
                 docker: false,
                 env: Vec::new(),
@@ -638,8 +655,15 @@ mod tests {
                 manual: false,
                 data_dir: None,
                 when: std::collections::BTreeMap::new(),
+                deploy: false,
             }],
             environments: std::collections::BTreeMap::new(),
+            inputs: Vec::new(),
+            executor_source: None,
+            service: None,
+            stack: None,
+            locks: Vec::new(),
+            depends_on: Vec::new(),
         });
         m.activities.push(crate::routes::ActivityConfig {
             slug: "tick".into(),

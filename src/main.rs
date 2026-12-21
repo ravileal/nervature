@@ -1,22 +1,23 @@
 use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::watch;
-use tracing::{info, warn};
+use tokio::sync::{watch, Mutex};
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use nervature::api::{self, AppState};
 use nervature::cache::SubscriberCache;
 use nervature::destinations::{DeliveryContext, Executor, ExecutorConfig};
 use nervature::fila;
-use nervature::mdns::{self, BackendKind};
+use nervature::mdns::{self, AddressBackend, BackendKind, LegacyMdns, MdnsManager};
+use nervature::routes::MdnsConfig;
 use nervature::routes::EventsConfig;
 use nervature::{
-    agent_chat_config, backup, cleanup, db, dispatcher, pipelines, provision, proxy, proxy_server,
-    retention, scheduler,
+    agent_chat_config, backup, cleanup, db, dispatcher, gateway, pipelines, provision, proxy,
+    proxy_server, retention, scheduler,
 };
 #[derive(Debug, Parser)]
 #[command(name = "nervature", version, about = "Hub of events by webhook")]
@@ -77,8 +78,14 @@ struct Args {
     backup_keep: usize,
 
     /// Socket of the Docker for the deliveries by command
-    #[arg(long, default_value = "/var/run/docker.sock")]
+    #[arg(long, default_value_t = nervature::platform::docker_socket_default())]
     docker_socket: String,
+
+    /// Habilita o plugin Nginx no modo `host-docker` (render + escrita do conf + recreate via
+    /// Docker API). Default desligado: o container `anime2-hub` nunca ganha escrita no host.
+    /// Só tem efeito junto com `--docker-socket` disponível (gate AND do `docker_plugin`).
+    #[arg(long, default_value_t = false)]
+    nginx_host_mode: bool,
 
     /// Imagem of the executor usada in the deliveries by command
     #[arg(long, default_value = "hub-executor:local")]
@@ -95,6 +102,15 @@ struct Args {
     /// resolves the mount source on the daemon side, not inside this process.
     #[arg(long, default_value = "")]
     executor_scripts: String,
+
+    /// Cache directory holding executor clones (see `executor_bootstrap`), a path that is
+    /// IDENTICAL inside the hub container and on the host (shared volume wired by the
+    /// deployment): the hub clones there and the daemon bind-mounts the clone's scripts
+    /// directory read-only at /scripts. Empty falls back to HUB_EXECUTOR_BOOTSTRAP_DIR,
+    /// then to `<parent of --db>/executor-bootstrap`; a pipeline declaring an executor
+    /// source fails by name before any stage only when nothing is derivable.
+    #[arg(long, default_value = "")]
+    executor_bootstrap_dir: String,
 
     /// HOST directory of the compose stack, mounted read-only at /stack for subscribers that
     /// declare `docker: true` (empty = no mount).
@@ -144,6 +160,20 @@ struct Args {
     /// este arquivo sempre existe — a flag vazia serve para rodar o hub sem proxy (testes).
     #[arg(long = "proxy-config", default_value = "")]
     proxy_config: String,
+
+    /// Gateway TPROXY (opcao B): lista JSON de alvos `[{vip,dport,backend_host,backend_port}]`.
+    /// Vazio = gateway desligado e boot byte-identico ao hub sem essa feature.
+    #[arg(long = "gateway-targets", default_value = "")]
+    gateway_targets: String,
+
+    /// Porta de escuta do TPROXY quando `--gateway-targets` esta definido.
+    #[arg(long = "gateway-listen-port", default_value_t = 18081)]
+    gateway_listen_port: u16,
+
+    /// Captura east-west por IP real: JSON `[{ip,port}]` dos destinos a capturar.
+    /// Vazio = captura desligada; valor nao vazio e' validado no boot.
+    #[arg(long = "gateway-capture", default_value = "")]
+    gateway_capture: String,
 
     /// Habilita OpenTelemetry (ou `NERVATURE_OTEL_POC=1`).
     #[arg(long, default_value_t = false)]
@@ -198,6 +228,276 @@ struct Args {
     stream_journal_path: String,
 }
 
+/// Resolve the local mesh token for boot: explicit flag wins untouched; otherwise the
+/// `mesh-token` file beside `--db` is reused, or auto-provisioned (0600, parent created)
+/// so a clean install needs no manual token. `no_auto_token` (opt-out env) neither reads
+/// nor creates the file. Logs name the path only — never the value. Any read/write failure
+/// warns by name and returns `None` (boot stays fail-closed, never crashes).
+fn resolve_local_mesh_token(
+    flag: &str,
+    db_path: &std::path::Path,
+    no_auto_token: bool,
+) -> Option<String> {
+    let flag = flag.trim();
+    if !flag.is_empty() {
+        return Some(flag.to_string());
+    }
+    if no_auto_token {
+        return None;
+    }
+
+    // `--db event-hub.db` gives `parent() == Some("")` and `./event-hub.db`
+    // gives `Some(".")`: pairing there would write the token into the process
+    // cwd (the default DB path would litter every start). Only a real
+    // directory enables the auto-provision.
+    let parent = match db_path.parent() {
+        Some(parent)
+            if parent
+                .components()
+                .any(|c| !matches!(c, std::path::Component::CurDir)) =>
+        {
+            parent.to_path_buf()
+        }
+        _ => {
+            debug!(
+                db = %db_path.display(),
+                "mesh token: --db has no directory; starting without auto token"
+            );
+            return None;
+        }
+    };
+    let token_path = parent.join("mesh-token");
+
+    match std::fs::read_to_string(&token_path) {
+        Ok(contents) if !contents.trim().is_empty() => {
+            info!(path = %token_path.display(), "mesh token: reusing local token file");
+            return Some(contents.trim().to_string());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            warn!(
+                path = %token_path.display(),
+                error = %err,
+                "mesh token: failed to read local token file; starting without mesh token"
+            );
+            return None;
+        }
+    }
+
+    let secret = nervature::mesh::generate_placeholder_secret();
+    let write_result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&parent)?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&token_path)?;
+            file.write_all(secret.as_bytes())?;
+            file.write_all(b"\n")?;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&token_path, format!("{secret}\n"))?;
+        }
+        Ok(())
+    })();
+    match write_result {
+        Ok(()) => {
+            info!(path = %token_path.display(), "mesh token: generated local token file");
+            Some(secret)
+        }
+        Err(err) => {
+            warn!(
+                path = %token_path.display(),
+                error = %err,
+                "mesh token: failed to write auto-provisioned token file; starting without mesh token"
+            );
+            None
+        }
+    }
+}
+
+/// Resolve mDNS config templates: ${HOSTNAME} -> actual hostname, "auto" address -> first non-loopback IPv4
+fn resolve_mdns_config(mut config: MdnsConfig) -> MdnsConfig {
+    if !config.enabled {
+        return config;
+    }
+
+    // Resolve ${HOSTNAME} in domain
+    if config.domain.contains("${HOSTNAME}") {
+        let hostname = std::env::var("HOSTNAME")
+            .ok()
+            .or_else(|| std::env::var("COMPUTERNAME").ok()) // Windows fallback
+            .or_else(|| {
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|| "nervature".to_string());
+        
+        // Sanitize hostname for DNS label
+        let sanitized = hostname
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+            .collect::<String>();
+        let sanitized = sanitized.trim_matches(|c| c == '.' || c == '-');
+        
+        config.domain = config.domain.replace("${HOSTNAME}", sanitized);
+    }
+
+    // Resolve "auto" address -> first non-loopback IPv4
+    if config.address.trim().eq_ignore_ascii_case("auto") {
+        config.address = get_first_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
+    }
+
+    config
+}
+
+/// Expand mDNS names template with environments from pipelines.
+/// Template syntax in names: {env} -> environment name
+/// Returns expanded MdnsConfig with all combinations.
+fn expand_mdns_names_with_envs(mut config: MdnsConfig, routes_config: &Option<EventsConfig>) -> MdnsConfig {
+    if !config.enabled {
+        return config;
+    }
+
+    // Collect all unique environments from all pipelines
+    let mut envs = std::collections::BTreeSet::new();
+    if let Some(routes) = routes_config {
+        for pipeline in &routes.pipelines {
+            for env_name in pipeline.environments.keys() {
+                envs.insert(env_name.clone());
+            }
+        }
+    }
+    // Fallback: explicit environment name(s) from the deployment process env
+    // (generic: NERVATURE_ENV, then docker-compose's COMPOSE_PROJECT_NAME).
+    if envs.is_empty() {
+        if let Ok(raw) = std::env::var("NERVATURE_ENV") {
+            for part in raw.split(',') {
+                let name = part.trim();
+                if !name.is_empty() {
+                    envs.insert(name.to_string());
+                }
+            }
+        }
+    }
+    if envs.is_empty() {
+        if let Ok(project) = std::env::var("COMPOSE_PROJECT_NAME") {
+            let name = project.trim();
+            if !name.is_empty() {
+                envs.insert(name.to_string());
+            }
+        }
+    }
+    
+    if envs.is_empty() {
+        return config;
+    }
+
+    // If template is set, use it to generate names; otherwise fall back to {env} in names
+    let Some(template) = config.template.as_ref() else {
+        // Legacy names list expansion below
+        let mut expanded_names = Vec::new();
+        for name_template in &config.names {
+            if name_template.contains("{env}") {
+                for env in &envs {
+                    expanded_names.push(name_template.replace("{env}", env));
+                }
+            } else {
+                expanded_names.push(name_template.clone());
+            }
+        }
+        config.names = expanded_names;
+        return config;
+    };
+    if config.services.is_empty() {
+        return config;
+    }
+    
+    let mut expanded_names = Vec::new();
+    // Hostname for {hostname}: explicit NERVATURE_HOSTNAME wins; otherwise use the
+    // host part of the configured domain when it ends with ".local"; else the process
+    // hostname (inside containers HOSTNAME is the container id, so the domain is safer).
+    let domain = config.domain.trim().trim_start_matches('.');
+    let hostname = std::env::var("NERVATURE_HOSTNAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            domain
+                .strip_suffix(".local")
+                .map(str::to_string)
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| "nervature".to_string());
+    
+    let sanitized_hostname = hostname
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+        .collect::<String>();
+    let sanitized_hostname = sanitized_hostname.trim_matches(|c| c == '.' || c == '-');
+    let domain_suffix = format!(".{domain}");
+    
+    for service in &config.services {
+        for env in &envs {
+            let mut name = template.as_str()
+                .replace("{service}", service.as_str())
+                .replace("{env}", env.as_str())
+                .replace("{hostname}", &sanitized_hostname)
+                .replace("{domain}", config.domain.as_str());
+            // The publisher appends ".<domain>" to every name: when the template already
+            // spells the full FQDN, strip that suffix so we never double it.
+            if !domain.is_empty() {
+                if let Some(stripped) = name.strip_suffix(&domain_suffix) {
+                    name = stripped.to_string();
+                }
+            }
+            expanded_names.push(name);
+        }
+    }
+    config.names = expanded_names;
+    config
+}
+
+/// Get first non-loopback IPv4 address from network interfaces
+fn get_first_lan_ipv4() -> Option<String> {
+    use std::net::Ipv4Addr;
+    
+    let interfaces = netdev::get_interfaces();
+    for interface in interfaces {
+        if !interface.is_up() || interface.is_loopback() {
+            continue;
+        }
+        for ip_net in interface.ipv4 {
+            let addr: Ipv4Addr = ip_net.addr().into();
+            if !addr.is_loopback() && !addr.is_link_local() {
+                return Some(addr.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -230,12 +530,57 @@ async fn main() -> Result<()> {
             from_flag.to_string()
         }
     };
+    // Resolution (single owner: `executor_bootstrap::resolve_bootstrap_dir`): explicit flag
+    // wins, then HUB_EXECUTOR_BOOTSTRAP_DIR, then derived from the --db parent directory so a
+    // clean install needs no pre-configuration. Same flag-wins-over-env convention as the
+    // scripts dir above: an old hub image ignores the unknown env var, an unknown flag would
+    // refuse the boot.
+    let executor_bootstrap_dir = match nervature::executor_bootstrap::resolve_bootstrap_dir(
+        &args.executor_bootstrap_dir,
+        std::env::var("HUB_EXECUTOR_BOOTSTRAP_DIR").ok().as_deref(),
+        std::path::Path::new(&args.db),
+    ) {
+        Some(path) => {
+            // Clean installs derive this path from --db: create it at boot so the
+            // provision engine's pre-check and the destination compose identity mount
+            // find an existing directory on the host without manual setup.
+            match std::fs::create_dir_all(&path) {
+                Ok(()) => info!("executor bootstrap dir: {}", path.display()),
+                Err(err) => warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "executor bootstrap dir: could not create; pipelines may fail the bootstrap pre-check"
+                ),
+            }
+            path.to_string_lossy().into_owned()
+        }
+        None => {
+            warn!(
+                "executor bootstrap dir: none derivable from --db {:?}; pipelines declaring \
+                 an executor source will be refused by name",
+                args.db
+            );
+            String::new()
+        }
+    };
+
+    // Single owner of the local mesh token: `--mesh-token` wins untouched; opt-out
+    // `NERVATURE_NO_AUTO_TOKEN=1` keeps the explicit-only boot; otherwise the token beside
+    // `--db` is reused or auto-provisioned (path logged, value never).
+    let no_auto_token = std::env::var("NERVATURE_NO_AUTO_TOKEN")
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false);
+    let resolved_mesh_token = resolve_local_mesh_token(
+        &args.mesh_token,
+        std::path::Path::new(&args.db),
+        no_auto_token,
+    );
 
     let mesh_config = nervature::mesh::MeshConfig {
         name: (!args.mesh_name.trim().is_empty()).then(|| args.mesh_name.trim().to_string()),
         namespace: (!args.mesh_namespace.trim().is_empty())
             .then(|| args.mesh_namespace.trim().to_string()),
-        token: (!args.mesh_token.trim().is_empty()).then(|| args.mesh_token.trim().to_string()),
+        token: resolved_mesh_token,
         peers: args
             .mesh_peer
             .iter()
@@ -255,22 +600,59 @@ async fn main() -> Result<()> {
         },
     };
 
-    // Erro de seleção/configuração do mDNS é determinístico: aborta o boot com 3
-    // antes de abrir o banco, para não depender de estado compartilhado.
-    let mdns_kind = match BackendKind::parse(&args.mdns_backend) {
-        Ok(kind) => kind,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(3);
-        }
+    // A config declarativa é lida ANTES do mDNS: o bloco `mdns` é dono único dos registros A
+    // quando habilitado, e o mesmo `EventsConfig` segue para o reconcile (uma única leitura).
+    let routes_config = if args.routes.trim().is_empty() {
+        info!("routing of /ingest disabled (without --routes)");
+        None
+    } else {
+        let config = EventsConfig::load(PathBuf::from(&args.routes).as_path())?;
+        // Recusa subir if the file citar topic that not exists in the secao `topics`.
+        config.validate().map_err(anyhow::Error::msg)?;
+        Some(config)
     };
-    let mdns_name = match mdns::resolve_name(args.mdns_name.as_deref(), mesh_config.name.as_deref())
-    {
-        Ok(name) => name,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(3);
-        }
+    let mdns_config = routes_config
+        .as_ref()
+        .map(|config| config.mdns.clone())
+        .unwrap_or_default();
+
+    // Auto-resolve mDNS config templates (HOSTNAME, auto address)
+    let mut mdns_config = mdns_config;
+    if mdns_config.enabled {
+        mdns_config = resolve_mdns_config(mdns_config);
+        // Expand {env} template in names with environments from pipelines
+        mdns_config = expand_mdns_names_with_envs(mdns_config, &routes_config);
+    }
+    let managed_mdns = mdns_config.enabled;
+    if managed_mdns && (args.mdns_backend.trim() != "none" || args.mdns_name.is_some()) {
+        warn!(
+            backend = %args.mdns_backend,
+            name = ?args.mdns_name,
+            "mdns block enabled: legacy --mdns-backend/--mdns-name ignored (single owner)"
+        );
+    }
+
+    // Erro de seleção/configuração do mDNS é determinístico: aborta o boot com 3 antes de abrir o
+    // banco. Com o bloco ativo as flags legadas nem são interpretadas — nunca dois donos.
+    let (mdns_kind, mdns_name) = if managed_mdns {
+        (BackendKind::None, String::new())
+    } else {
+        let kind = match BackendKind::parse(&args.mdns_backend) {
+            Ok(kind) => kind,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(3);
+            }
+        };
+        let name = match mdns::resolve_name(args.mdns_name.as_deref(), mesh_config.name.as_deref())
+        {
+            Ok(name) => name,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(3);
+            }
+        };
+        (kind, name)
     };
 
     #[cfg(feature = "mdns-fake")]
@@ -279,13 +661,18 @@ async fn main() -> Result<()> {
         .unwrap_or(false);
     #[cfg(not(feature = "mdns-fake"))]
     let fake_fail = false;
-    let mdns = match mdns::manager_from_kind(mdns_kind, fake_fail) {
-        Ok(manager) => manager,
-        Err(err) => {
-            eprintln!("{err}");
-            std::process::exit(3);
+    // O bloco publica registros A (`avahi-publish -a -R`); as flags legadas mantêm o backend SRV.
+    let mdns = Arc::new(if managed_mdns {
+        MdnsManager::with_backend(Box::new(AddressBackend::new()))
+    } else {
+        match mdns::manager_from_kind(mdns_kind, fake_fail) {
+            Ok(manager) => manager,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(3);
+            }
         }
-    };
+    });
 
     let pool = db::init(&args.db).await?;
 
@@ -372,15 +759,9 @@ async fn main() -> Result<()> {
         None
     };
 
-    // A table (with the secao `topics`) and lida ANTES of the cache: the reconcile creates the topics
-    // and the subscribers that faltam, and the `cache.load` logo abaixo already the fetches.
-    let routes = if args.routes.trim().is_empty() {
-        info!("routing of /ingest disabled (without --routes)");
-        None
-    } else {
-        let config = EventsConfig::load(PathBuf::from(&args.routes).as_path())?;
-        // Recusa subir if the file citar topic that not exists in the secao `topics`.
-        config.validate().map_err(anyhow::Error::msg)?;
+    // A topologia (secao `topics`, `activities`, `pipelines`) é reconciliada aqui; o bloco `mdns`
+    // já foi consumido no boot do publisher e não entra no reconcile (ver `has_declarative_section`).
+    let routes = if let Some(config) = routes_config {
         if config.has_declarative_section() {
             let summary =
                 provision::aplicar(&pool, &config, args.config_dry_run, args.config_prune).await?;
@@ -423,6 +804,8 @@ async fn main() -> Result<()> {
             config.topics.len()
         );
         Some(Arc::new(config))
+    } else {
+        None
     };
 
     let recovered = db::recover_delivering(&pool).await?;
@@ -444,12 +827,36 @@ async fn main() -> Result<()> {
         info!("boot: no pipeline run stuck in 'running'");
     }
 
+    // Activity runs left `running` by a crash lost their slot when `claim_due` cleared
+    // `next_run_at`: close them as interrupted and hand the slot back before the scheduler
+    // starts, or the activity would stay claimed forever.
+    let activity_recovered = db::recover_orphaned_activity_runs(&pool).await?;
+    if activity_recovered > 0 {
+        warn!("boot: {activity_recovered} activity run(s) órfãs recuperadas");
+    } else {
+        info!("boot: no orphaned activity run in 'running'");
+    }
+
     let cache = Arc::new(SubscriberCache::new());
     let total = cache.load(&pool).await?;
     tracing::info!("{} active subscribers loaded into cache", total);
 
     let (recarga_tx, recarga_rx) = watch::channel(0u64);
     let (encerrar_tx, encerrar_rx) = watch::channel(false);
+
+    // Captura east-west (Task 1): as regras alimentam o gateway e as rotas de peer
+    // que o executor injeta no proprio netns. `GATEWAY_PEER_ROUTES` e override manual.
+    let capture_rules = if args.gateway_capture.trim().is_empty() {
+        Vec::new()
+    } else {
+        gateway::GatewayConfig::parse_capture(&args.gateway_capture)
+            .map_err(|erro| anyhow::anyhow!(erro))?
+    };
+    let peer_routes = gateway::peer_routes(
+        &capture_rules,
+        &gateway::hub_address(),
+        std::env::var("GATEWAY_PEER_ROUTES").ok().as_deref(),
+    );
 
     let executor = match bollard::Docker::connect_with_socket(
         &args.docker_socket,
@@ -538,8 +945,11 @@ async fn main() -> Result<()> {
             network: args.executor_network.clone(),
             timeout_ms: args.executor_timeout_ms,
             env: args.executor_env.clone(),
+            peer_routes: peer_routes.clone(),
             scripts: executor_scripts.clone(),
+            bootstrap_dir: executor_bootstrap_dir.clone(),
             stack_dir: args.executor_stack_dir.clone(),
+            writable_root: String::new(),
             run_timeout_max_ms: args.run_timeout_max_ms,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
                 nervature::destinations::ExecutorLimits {
@@ -582,12 +992,29 @@ async fn main() -> Result<()> {
 
     // O coordenador de pipelines usa o MESMO pool, executor/contexto e StreamHub — nenhum segundo
     // cliente Docker, nenhum segundo pool. Task 4 expõe `request` ao scheduler e à API.
-    let pipeline_worker = Arc::new(pipelines::PipelineWorker::spawn_with_shutdown(
+    let pipeline_events = Arc::new(nervature::pipeline_events::PipelineEventHub::default());
+    {
+        let retention = nervature::pipeline_events::retention_days_from_env();
+        if let Err(err) = nervature::db::pipeline_events::purge_expired(&pool, &nervature::db::now(), retention).await {
+            tracing::warn!(error = %err, "pipeline events: boot purge failed");
+        }
+    }
+    let encerrar_rx_delivery = encerrar_tx.subscribe();
+    let pipeline_delivery = nervature::pipeline_delivery::PipelineDeliveryWorker::spawn_with_options(
+        pool.clone(),
+        pipeline_events.clone(),
+        nervature::api_agent_chat::hub_for_state_pool(&pool),
+        reqwest::Client::new(),
+        Some(encerrar_rx_delivery),
+        nervature::pipeline_delivery::delivery_tick_from_env(),
+    );
+    let pipeline_worker = Arc::new(pipelines::PipelineWorker::spawn_with_shutdown_and_hub(
         pool.clone(),
         ctx_run.clone(),
         fila.clone(),
         pipelines::MAX_RUNS_PADRAO,
         encerrar_rx_pipelines,
+        pipeline_events.clone(),
     ));
     pipeline_worker.notify();
     // One shared instance for the scheduler (activity triggers) and one for the HTTP API (manual
@@ -662,12 +1089,82 @@ async fn main() -> Result<()> {
         mgr.spawn_reaper();
         Some(mgr)
     };
+    // Plugin Nginx: o gate `--nginx-host-mode` (default off) liga o backend Docker real; sem
+    // ele o processo fica com o NoOp (recusa escrita) e as rotas `/nginx/*` continuam válidas
+    // para `status`/`plan` em modo `container`.
+    let nginx_config = routes.as_ref().map(|r| r.nginx.clone()).unwrap_or_default();
+    let nginx_runtime = {
+        // Confinamento não circular: a raiz de escrita vem do schema (`render.stack`), nunca
+        // do parent do próprio `config_path` que será escrito.
+        let allowed_roots: Vec<PathBuf> = {
+            let stack = nginx_config.render.stack.trim();
+            if stack.is_empty() {
+                Vec::new()
+            } else {
+                vec![PathBuf::from(stack)]
+            }
+        };
+        let docker = if args.nginx_host_mode {
+            bollard::Docker::connect_with_socket(
+                &args.docker_socket,
+                120,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let host_mode = args.nginx_host_mode && docker.is_some();
+        let backend: Arc<dyn nervature::docker_plugin::DockerControl> = Arc::from(
+            nervature::docker_plugin::plugin_for(args.nginx_host_mode, docker, allowed_roots),
+        );
+        info!(
+            nginx_host_mode = host_mode,
+            nginx_instances = nginx_config.instances.len(),
+            nginx_mode = ?nginx_config.mode,
+            "nginx plugin"
+        );
+        Arc::new(nervature::nginx_plugin::NginxRuntime::new(
+            nginx_config,
+            backend,
+            host_mode,
+            Arc::new(nervature::nginx_plugin::RenderEngine),
+        ))
+    };
+    // Handles que o reload usa para criar/retirar o manager e para devolver o mDNS às flags
+    // legadas. O dono legado só é preenchido depois do bind (a porta anunciada é a real).
+    let mdns_slot = Arc::new(RwLock::new(managed_mdns.then(|| mdns.clone())));
+    let legacy_mdns = Arc::new(RwLock::new(None));
+
+    let logs_auth = match std::env::var("NERVATURE_LOG_TOKENS") {
+        Ok(raw) if !raw.trim().is_empty() => match nervature::logstore::LogsAuth::from_json(&raw) {
+            Ok(auth) => {
+                info!(
+                    services = auth.len(),
+                    "logs: service tokens loaded (NERVATURE_LOG_TOKENS)"
+                );
+                auth
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "logs: invalid NERVATURE_LOG_TOKENS; service log tokens disabled"
+                );
+                nervature::logstore::LogsAuth::default()
+            }
+        },
+        _ => nervature::logstore::LogsAuth::default(),
+    };
+
     let estado = AppState {
         pool: pool.clone(),
         cache,
         recarga: recarga_tx,
         hmac_secret: args.hmac_secret.map(Arc::new),
-        routes,
+        routes: Arc::new(RwLock::new(routes)),
+        config_path: PathBuf::from(&args.routes),
+        executor_scripts: PathBuf::from(&executor_scripts),
+        reload_lock: Arc::new(Mutex::new(())),
         fila,
         http: nervature::dashboard::probe_client()?,
         started: chrono::Utc::now(),
@@ -675,8 +1172,14 @@ async fn main() -> Result<()> {
         executor: Some(ctx_run),
         mesh: mesh_config.clone(),
         pipeline_worker: Some(pipeline_worker_api),
+        pipeline_events: pipeline_events.clone(),
         group_gate: group_gate.clone(),
         ephemeral: ephemeral_mgr,
+        mdns: mdns_slot.clone(),
+        mdns_config: Arc::new(RwLock::new(mdns_config.clone())),
+        legacy_mdns: legacy_mdns.clone(),
+        nginx: Some(nginx_runtime),
+        logs: logs_auth,
     };
 
     let app = api::router(estado);
@@ -762,10 +1265,39 @@ async fn main() -> Result<()> {
     tracing::info!("nervature ouvindo in http://{}", endereco);
 
     // bind → announce → serve: a porta anunciada é a real do listener, não --port.
-    info!(backend = %args.mdns_backend, name = %mdns_name, "mdns configurado");
     let announced_port = listener.local_addr()?.port();
-    if mdns.announce(&mdns_name, announced_port).is_ok() {
-        info!(backend = %args.mdns_backend, port = announced_port, "mdns anunciado");
+    if managed_mdns {
+        info!(
+            names = mdns_config.names.len(),
+            domain = %mdns_config.domain.trim(),
+            address = %mdns_config.address.trim(),
+            "mdns gerenciado configurado"
+        );
+        // Gate em `enabled` (já é `managed_mdns`): bloco ausente/desligado nunca chama o caminho A
+        // e portanto não gera warn na config legada.
+        if mdns.announce_addresses(&mdns_config).is_ok() {
+            info!(
+                names = mdns_config.names.len(),
+                domain = %mdns_config.domain.trim(),
+                "mdns gerenciado anunciado"
+            );
+        }
+    } else {
+        info!(backend = %args.mdns_backend, name = %mdns_name, "mdns configurado");
+        if mdns.announce(&mdns_name, announced_port).is_ok() {
+            info!(backend = %args.mdns_backend, port = announced_port, "mdns anunciado");
+            // Guarda o dono legado para o reload devolver o mDNS quando o bloco desligar.
+            if mdns_kind != BackendKind::None {
+                if let Ok(mut slot) = legacy_mdns.write() {
+                    *slot = Some(LegacyMdns {
+                        manager: mdns.clone(),
+                        kind: mdns_kind,
+                        name: mdns_name.clone(),
+                        port: announced_port,
+                    });
+                }
+            }
+        }
     }
     // Falha de runtime já tem warn estruturado em src/mdns.rs; o serve segue.
 
@@ -831,11 +1363,46 @@ async fn main() -> Result<()> {
         }))
     };
 
+    // Opcao B — o TPROXY pode rodar no proprio hub. Sempre atras da flag: sem
+    // alvos o boot nao cria task nem listener, entao o hub fica como antes.
+    let gateway_task =
+        if !gateway::gateway_boot_enabled(&args.gateway_targets, &args.gateway_capture) {
+            info!("gateway TPROXY desligado (sem --gateway-targets/--gateway-capture)");
+            None
+        } else {
+            let cfg = gateway::GatewayConfig::from_flags(
+                &args.gateway_targets,
+                capture_rules,
+                args.gateway_listen_port,
+            )
+            .map_err(|erro| anyhow::anyhow!(erro))?;
+            // Mesmo pool/store do caminho OTel: nada de segundo pool para spans.
+            let store = nervature::spanstore::SpanStore::new(pool.clone());
+            let shutdown_gateway = encerrar_tx.subscribe();
+            Some(tokio::spawn(async move {
+                if let Err(e) = gateway::serve(
+                    nervature::platform::PlatformAdapter::default(),
+                    cfg,
+                    store,
+                    shutdown_gateway,
+                )
+                .await
+                {
+                    tracing::error!("gateway TPROXY encerrado com erro: {e}");
+                }
+            }))
+        };
+
     let encerrar_http = encerrar_tx.clone();
     let shutdown = async move {
         wait_shutdown().await;
+        // Shutdown comecou: o /ready cai para 503 antes de qualquer drenagem.
+        api::set_ready(false);
         let _ = encerrar_http.send(true);
     };
+
+    // Boot completo (scheduler, journal e workers no ar): so agora o /ready pode dizer 200.
+    api::set_ready(true);
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
@@ -843,6 +1410,13 @@ async fn main() -> Result<()> {
 
     // Uma única retirada explícita; Drop depois é no-op (estado Disabled).
     mdns.withdraw();
+    // O reload pode ter criado um manager novo em runtime: retira também o dono atual do slot
+    // (se for o mesmo do boot, o segundo withdraw é no-op).
+    if let Ok(slot) = mdns_slot.read() {
+        if let Some(managed) = slot.as_ref() {
+            managed.withdraw();
+        }
+    }
 
     info!("servidor http encerrado; aguardando deliveries in voo (until 15s)");
     let _ = encerrar_tx.send(true);
@@ -851,6 +1425,10 @@ async fn main() -> Result<()> {
     match tokio::time::timeout(Duration::from_secs(5), pipeline_worker.shutdown()).await {
         Ok(_) => info!("pipeline worker encerrado"),
         Err(_) => warn!("timeout aguardando pipeline worker"),
+    }
+    match tokio::time::timeout(Duration::from_secs(5), pipeline_delivery.shutdown()).await {
+        Ok(_) => info!("pipeline delivery worker encerrado"),
+        Err(_) => warn!("timeout aguardando pipeline delivery worker"),
     }
 
     match tokio::time::timeout(Duration::from_secs(15), &mut dispatcher_task).await {
@@ -881,6 +1459,13 @@ async fn main() -> Result<()> {
     // O proxy encerrou junto do http (mesmo `encerrar_tx`); so' aguardamos a task sair.
     if let Some(tarefa) = proxy_task {
         let _ = tokio::time::timeout(Duration::from_secs(5), tarefa).await;
+    }
+
+    if let Some(tarefa) = gateway_task {
+        match tokio::time::timeout(Duration::from_secs(5), tarefa).await {
+            Ok(_) => info!("gateway TPROXY encerrado"),
+            Err(_) => warn!("timeout aguardando gateway TPROXY; abortando"),
+        }
     }
 
     if let Some(ref mut tarefa) = mesh_sync_task {
@@ -950,5 +1535,163 @@ async fn wait_shutdown() {
     tokio::select! {
         _ = finish.recv() => info!("SIGTERM received, encerrando"),
         _ = interromper.recv() => info!("SIGINT received, encerrando"),
+    }
+}
+
+#[cfg(test)]
+mod zero_token_tests {
+    use super::resolve_local_mesh_token;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn flag_wins_without_touching_disk() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = dir.path().join("state").join("nervature.db");
+        let token_file = dir.path().join("state").join("mesh-token");
+
+        // ANTES: no file exists; DURANTE: flag resolves; DEPOIS: still no file.
+        assert!(!token_file.exists());
+        let resolved = resolve_local_mesh_token("  flag-token  ", &db, false);
+        assert_eq!(resolved.as_deref(), Some("flag-token"));
+        assert!(!token_file.exists(), "flag must not create the token file");
+
+        // Existing file stays byte-identical when the flag wins.
+        std::fs::create_dir_all(token_file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&token_file, "file-token\n").expect("seed token file");
+        let resolved = resolve_local_mesh_token("flag-token", &db, false);
+        assert_eq!(resolved.as_deref(), Some("flag-token"));
+        assert_eq!(
+            std::fs::read_to_string(&token_file).expect("read back"),
+            "file-token\n"
+        );
+    }
+
+    #[test]
+    fn existing_token_file_is_reused_trimmed() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = dir.path().join("nervature.db");
+        let token_file = dir.path().join("mesh-token");
+        std::fs::write(&token_file, "  existing-token\n").expect("seed token file");
+
+        let resolved = resolve_local_mesh_token("", &db, false);
+        assert_eq!(resolved.as_deref(), Some("existing-token"));
+        assert_eq!(
+            std::fs::read_to_string(&token_file).expect("read back"),
+            "  existing-token\n",
+            "reuse must not rewrite the file"
+        );
+    }
+
+    #[test]
+    fn missing_token_file_is_created_0600_and_reused_on_second_boot() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        // Parent dir does not exist yet: boot must create it (clean-install path).
+        let db = dir.path().join("state").join("nervature.db");
+        let token_file = dir.path().join("state").join("mesh-token");
+        assert!(!token_file.exists());
+
+        let first = resolve_local_mesh_token("", &db, false).expect("auto-provisioned token");
+        assert!(
+            !first.trim().is_empty(),
+            "generated token must be non-empty"
+        );
+        assert!(
+            first.len() >= 32,
+            "generated token must carry >=128 bits: {}",
+            first.len()
+        );
+        assert!(token_file.exists(), "token file created beside the db");
+        let mode = std::fs::metadata(&token_file)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "token file must be 0600");
+        assert_eq!(
+            std::fs::read_to_string(&token_file)
+                .expect("read back")
+                .trim(),
+            first
+        );
+
+        let second = resolve_local_mesh_token("", &db, false).expect("reused token");
+        assert_eq!(second, first, "second boot reuses the same token");
+    }
+
+    #[test]
+    fn empty_token_file_is_replaced_with_a_generated_token() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = dir.path().join("nervature.db");
+        let token_file = dir.path().join("mesh-token");
+        std::fs::write(&token_file, "  \n").expect("seed empty token file");
+
+        let resolved = resolve_local_mesh_token("", &db, false).expect("generated token");
+        assert!(!resolved.trim().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&token_file)
+                .expect("read back")
+                .trim(),
+            resolved
+        );
+        let mode = std::fs::metadata(&token_file)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "replaced token file must be 0600");
+    }
+
+    #[test]
+    fn opt_out_neither_creates_nor_reads_token_file() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let db = dir.path().join("state").join("nervature.db");
+        let token_file = dir.path().join("state").join("mesh-token");
+
+        let resolved = resolve_local_mesh_token("", &db, true);
+        assert_eq!(resolved, None);
+        assert!(!token_file.exists(), "opt-out must not create the file");
+
+        std::fs::create_dir_all(token_file.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&token_file, "file-token\n").expect("seed token file");
+        let resolved = resolve_local_mesh_token("", &db, true);
+        assert_eq!(resolved, None, "opt-out must not read the file");
+        assert_eq!(
+            std::fs::read_to_string(&token_file).expect("read back"),
+            "file-token\n"
+        );
+    }
+
+    #[test]
+    fn unwritable_token_location_fails_soft_to_none() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        // Parent path is a regular file: creating the token beside the db must fail soft.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("seed blocker file");
+        let db = blocker.join("nervature.db");
+
+        let resolved = resolve_local_mesh_token("", &db, false);
+        assert_eq!(
+            resolved, None,
+            "write failure boots without token, never crashes"
+        );
+    }
+
+    #[test]
+    fn bare_db_name_never_pairs_into_cwd() {
+        // ANTES: snapshot of the cwd token file.
+        let before = std::path::Path::new("mesh-token").exists();
+        // `event-hub.db` (parent "") and `./event-hub.db` (parent ".") have no
+        // real directory: no read, no generation, no write into the cwd.
+        for db in ["event-hub.db", "./event-hub.db"] {
+            assert_eq!(
+                resolve_local_mesh_token("", std::path::Path::new(db), false),
+                None,
+                "bare --db must not auto-pair ({db})"
+            );
+        }
+        // DEPOIS: nothing was created in the cwd.
+        assert_eq!(
+            std::path::Path::new("mesh-token").exists(),
+            before,
+            "bare --db must never write mesh-token into the cwd"
+        );
     }
 }

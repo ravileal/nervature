@@ -1,0 +1,93 @@
+# Fixture da prova multi-alvo do hub gateway (F1). Projeto e rede gw-f1-*:
+# nenhum nome de producao, nada de anime2. Dois backends em portas distintas
+# atras de um VIP com dois dports, declarados por GATEWAY_TARGETS em JSON.
+name: gw-f1-test
+
+services:
+  hub:
+    image: python:3.12-alpine
+    container_name: gw-f1-hub
+    cap_add:
+      - NET_ADMIN
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache nftables iproute2 >/dev/null 2>&1 && exec python3 -u /gateway/hub-proxy.py"
+    environment:
+      GATEWAY_TARGETS: "${GATEWAY_TARGETS:?GATEWAY_TARGETS com 2 itens}"
+      HUB_IP: "${HUB_IP:-172.30.0.2}"
+      LISTEN_PORT: "18081"
+      INGEST_PORT: "18082"
+      MESH_TOKEN: "gw-f1-token"
+    volumes:
+      - ./:/gateway:ro
+    networks:
+      gw-f1-net:
+        ipv4_address: "${HUB_IP:-172.30.0.2}"
+    restart: "no"
+
+  alvo-a:
+    image: python:3.12-alpine
+    container_name: gw-f1-alvo-a
+    command: ["python3", "-u", "/gateway/target.py"]
+    environment:
+      TARGET_PORT: "8481"
+      TARGET_MARKER: "gw-f1-alvo-a"
+      TARGET_DELAY_MS: "300"
+    volumes:
+      - ./:/gateway:ro
+    networks:
+      gw-f1-net:
+        ipv4_address: "${ALVO_A_IP:-172.30.0.4}"
+    restart: "no"
+
+  alvo-b:
+    image: python:3.12-alpine
+    container_name: gw-f1-alvo-b
+    command: ["python3", "-u", "/gateway/target.py"]
+    environment:
+      TARGET_PORT: "9091"
+      TARGET_MARKER: "gw-f1-alvo-b"
+      TARGET_DELAY_MS: "300"
+    volumes:
+      - ./:/gateway:ro
+    networks:
+      gw-f1-net:
+        ipv4_address: "${ALVO_B_IP:-172.30.0.5}"
+    restart: "no"
+
+  # Cliente compartilha a netns do alvo-a: e o trafego que queremos desviar.
+  cliente:
+    image: python:3.12-alpine
+    container_name: gw-f1-cliente
+    network_mode: service:alvo-a
+    command: ["python3", "-c", "import time; time.sleep(100000)"]
+    restart: "no"
+
+  # Sidecar de rota: NET_ADMIN so aqui e no hub, na netns do cliente.
+  route-init:
+    image: python:3.12-alpine
+    container_name: gw-f1-route-init
+    network_mode: service:alvo-a
+    cap_add:
+      - NET_ADMIN
+    command:
+      - sh
+      - -c
+      - "apk add --no-cache iproute2 >/dev/null 2>&1 && exec sh /gateway/route-init.sh"
+    environment:
+      VIP: "${VIP:-10.99.0.100}"
+      HUB_IP: "${HUB_IP:-172.30.0.2}"
+      ROUTE_ENABLE: "${ROUTE_ENABLE:-1}"
+    volumes:
+      - ./:/gateway:ro
+    restart: "no"
+
+networks:
+  gw-f1-net:
+    name: gw-f1-net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${GATEWAY_SUBNET:-172.30.0.0/16}"
+          gateway: "${GATEWAY_GATEWAY:-172.30.0.1}"

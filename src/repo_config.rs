@@ -23,6 +23,21 @@ pub struct RepoConfigFile {
     pub pipelines: Vec<crate::routes::PipelineConfig>,
     #[serde(default)]
     pub ephemeral_services: Vec<crate::routes::EphemeralServiceConfig>,
+    /// Managed mDNS publisher: hub owns the A records for `names` when enabled.
+    ///
+    /// Absent keeps every pre-existing file valid and leaves mDNS to the legacy flags.
+    #[serde(default)]
+    pub mdns: crate::routes::MdnsConfig,
+    /// Managed Nginx plugin: mode/instances/render inputs owned by the host nerv in
+    /// `host-docker` mode. Absent keeps every pre-existing file valid (`container` mode).
+    #[serde(default)]
+    pub nginx: crate::routes::NginxConfig,
+    /// Allowlist of external manifest sources (section `nerv_sources`).
+    ///
+    /// Absent keeps every pre-existing file valid and means no allowlist was declared
+    /// (`None`, distinct from a present-but-empty section; see `nerv_source_access`).
+    #[serde(default)]
+    pub nerv_sources: Option<crate::routes::NervSourcesConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +98,21 @@ pub fn validate(cfg: &RepoConfigFile, expected_namespace: &str) -> Result<()> {
     scan_for_secrets(&serde_json::to_value(cfg).context("serializing config for validation")?)?;
     // Reuse existing structural validation by converting to EventsConfig.
     let events = to_events_config(cfg);
+    // Single source of the mDNS rules lives in `MdnsConfig::validate` (also called by
+    // `EventsConfig::validate`). An inactive block stays inert.
+    events.mdns.validate().map_err(anyhow::Error::msg)?;
+    // Same single-source rule as mDNS: `NginxConfig::validate` owns the nginx rules.
+    events.nginx.validate().map_err(anyhow::Error::msg)?;
+    // `NervSourcesConfig::validate` owns the allowlist rules (HTTPS-only, owner/repo, no dups).
+    if let Some(nerv_sources) = &events.nerv_sources {
+        nerv_sources.validate().map_err(anyhow::Error::msg)?;
+    }
+    // `PipelineConfig::validate` owns the declared-input rules. `EventsConfig::validate` calls it
+    // too, but this function is the entry point of `/nerv/run` and `/nerv/update`, so the block
+    // must be refused here, before `apply_text` writes anything.
+    for pipeline in &cfg.pipelines {
+        pipeline.validate().map_err(anyhow::Error::msg)?;
+    }
     // Validate pipeline/topic references the same way provision expects.
     validate_references(&events)?;
     Ok(())
@@ -164,6 +194,11 @@ pub fn to_events_config(cfg: &RepoConfigFile) -> EventsConfig {
         activities: cfg.activities.clone(),
         pipelines: cfg.pipelines.clone(),
         ephemeral_services: cfg.ephemeral_services.clone(),
+        mdns: cfg.mdns.clone(),
+        nginx: cfg.nginx.clone(),
+        nerv_sources: cfg.nerv_sources.clone(),
+        // Repo-owned config files do not carry the hub-local tray menu.
+        tray: Default::default(),
     }
 }
 

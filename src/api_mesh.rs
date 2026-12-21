@@ -253,6 +253,8 @@ fn manifest_from_routes(namespace: &str, routes: &EventsConfig) -> ConfigManifes
         activities: routes.activities.clone(),
         pipelines: routes.pipelines.clone(),
         ephemeral_services: routes.ephemeral_services.clone(),
+        // A disabled/absent block stays out of the revision so legacy hashes are preserved.
+        mdns: routes.mdns.enabled.then(|| routes.mdns.clone()),
     }
 }
 
@@ -295,7 +297,7 @@ pub struct ResolveRequest {
     pub action: String,
 }
 
-fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
+pub(crate) fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
     EventsConfig {
         producers: manifest.producers.clone(),
         default_topic: manifest.default_topic.clone(),
@@ -303,7 +305,43 @@ fn manifest_to_events_config(manifest: &ConfigManifest) -> EventsConfig {
         activities: manifest.activities.clone(),
         pipelines: manifest.pipelines.clone(),
         ephemeral_services: manifest.ephemeral_services.clone(),
+        // The transported block is preserved here only so the two apply paths never diverge;
+        // `provision::aplicar` ignores it and the owner applies it explicitly (Task 3).
+        mdns: manifest.mdns.clone().unwrap_or_default(),
+        nginx: Default::default(),
+        nerv_sources: Default::default(),
+        tray: Default::default(),
     }
+}
+
+/// Single owner of the "may this node apply the transported mDNS block?" decision.
+///
+/// Only the node that authored the revision applies it: a third party allowed to write to the
+/// local namespace must never rewrite the published names. The consumer keeps transporting the
+/// block in the revision without storing or publishing it.
+///
+/// This gate is an **operational convention, not a security boundary**. Mesh tokens are shared
+/// by every node of the mesh, so `author_node_id` is a self-declared claim and the HMAC only
+/// proves that the sender holds the mesh token. A peer that can write a revision (which the
+/// token already authorizes) can also claim the local author and have its block applied; no
+/// signature-per-node check backs this gate. What it does guarantee is that a legitimate third
+/// party writing the namespace does not accidentally overwrite the owner's published names.
+///
+/// A block with `enabled: false` means "no mDNS desired here", i.e. the same as an absent block:
+/// it is transported but never applied. Disabling mDNS is a local action on the owner (config
+/// reload), never a remote request, so a disabled block must not withdraw the owner publisher.
+pub(crate) fn mdns_block_for_local_author<'a>(
+    manifest: &'a ConfigManifest,
+    revision_author: &str,
+    local_node_id: Option<&str>,
+) -> Option<&'a crate::routes::MdnsConfig> {
+    let block = manifest.mdns.as_ref()?;
+    if !block.enabled {
+        return None;
+    }
+    local_node_id
+        .is_some_and(|node_id| node_id == revision_author)
+        .then_some(block)
 }
 
 fn mode_allows_apply(mode: &str) -> bool {
@@ -343,10 +381,10 @@ async fn apply_revision_if_allowed(
 
     // Safety v1: only apply when namespace matches node's own namespace OR subscription explicitly mode apply.
     // Explicit apply subscription is present here; log namespace context clearly.
-    let own_namespace = db::mesh::get_node_identity(&state.pool)
+    let identity = db::mesh::get_node_identity(&state.pool)
         .await
-        .map_err(|e| e.to_string())?
-        .map(|n| n.namespace);
+        .map_err(|e| e.to_string())?;
+    let own_namespace = identity.as_ref().map(|n| n.namespace.clone());
     let is_own = own_namespace.as_deref() == Some(namespace);
     if !is_own {
         info!(
@@ -368,10 +406,39 @@ async fn apply_revision_if_allowed(
     if manifest.namespace != namespace {
         return Err("manifest namespace mismatch".to_string());
     }
+    // Gate by author (not by namespace): only the node that authored the revision may apply
+    // the transported mDNS block. The block of a third party is carried but never published.
+    // Convention, not a security boundary: see `mdns_block_for_local_author`.
+    let local_mdns = mdns_block_for_local_author(
+        &manifest,
+        &revision.author_node_id,
+        identity.as_ref().map(|n| n.node_id.as_str()),
+    );
+    if manifest.mdns.as_ref().is_some_and(|b| b.enabled) && local_mdns.is_none() {
+        info!(
+            namespace = namespace,
+            revision_id = %revision.revision_id,
+            author = %revision.author_node_id,
+            "mesh apply: mdns block transported but not applied (revision authored by another node)"
+        );
+    }
     let config = manifest_to_events_config(&manifest);
     provision::aplicar(&state.pool, &config, false, false)
         .await
         .map_err(|e| e.to_string())?;
+    // Owner-origin apply: after the DB commit and before the caller promotes the head, so a
+    // failed apply returns an error, the revision is marked rejected and the previous head
+    // stays (the provisioned topology remains, idempotent).
+    if let Some(block) = local_mdns {
+        if !crate::config_reload::apply_mdns_block(state, block) {
+            warn!(
+                namespace = namespace,
+                revision_id = %revision.revision_id,
+                "mesh apply: mdns apply failed; head not promoted"
+            );
+            return Err("mdns apply failed".to_string());
+        }
+    }
     info!(
         namespace = namespace,
         revision_id = %revision.revision_id,
@@ -1176,7 +1243,7 @@ async fn propose(
     let mut manifest = match req.and_then(|r| r.manifest) {
         Some(m) => m,
         None => {
-            let Some(routes) = state.routes.as_ref() else {
+            let Some(routes) = state.routes.read().ok().and_then(|guard| guard.clone()) else {
                 return bad_request("manifest ausente e nenhuma config de rotas carregada");
             };
             manifest_from_routes(&namespace, routes.as_ref())
@@ -1199,6 +1266,46 @@ async fn propose(
         }
         Err(e) => return internal(&e),
     };
+
+    // Owner-origin apply, in the spec order: validate (above) → provision → apply mDNS → promote
+    // the head. The authoring node applies its own enabled block before the head moves, so a
+    // failed apply returns an error without publishing a revision this hub did not apply. The
+    // provisioned DB stays (idempotent); the revision is not stored, so the previous head keeps
+    // the namespace. A transported block with `enabled:false` is treated as absent: topology is
+    // provisioned, the publisher is never withdrawn (disabling is a local action on the owner).
+    let local_mdns = mdns_block_for_local_author(
+        &manifest,
+        &identity.node_id,
+        Some(identity.node_id.as_str()),
+    );
+    if manifest.mdns.is_some() {
+        if let Err(e) = provision::aplicar(
+            &state.pool,
+            &manifest_to_events_config(&manifest),
+            false,
+            false,
+        )
+        .await
+        {
+            return internal(&e);
+        }
+    }
+    if let Some(block) = local_mdns {
+        if !crate::config_reload::apply_mdns_block(&state, block) {
+            warn!(
+                namespace = %namespace,
+                "mesh propose: mdns apply failed; head not promoted"
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": "mdns apply failed",
+                    "namespace": namespace,
+                    "promoted": false,
+                })),
+            );
+        }
+    }
 
     let head = match db::mesh::get_namespace_head(&state.pool, &namespace).await {
         Ok(v) => v,
@@ -1389,8 +1496,13 @@ async fn resolve_conflict(
     {
         return internal(&e);
     }
-    if let Err(e) = db::mesh::supersede_active_heads(&state.pool, &namespace, revision_id).await {
-        return internal(&e);
+    // Same order rule as ingest: an mDNS revision promotes the head only after the apply.
+    let carries_mdns = manifest.mdns.is_some();
+    if !carries_mdns {
+        if let Err(e) = db::mesh::supersede_active_heads(&state.pool, &namespace, revision_id).await
+        {
+            return internal(&e);
+        }
     }
     let row = match db::mesh::get_revision(&state.pool, revision_id).await {
         Ok(Some(v)) => v,
@@ -1430,6 +1542,13 @@ async fn resolve_conflict(
             );
         }
     };
+
+    if carries_mdns {
+        if let Err(e) = db::mesh::supersede_active_heads(&state.pool, &namespace, revision_id).await
+        {
+            return internal(&e);
+        }
+    }
 
     {
         let pool = state.pool.clone();
@@ -1666,14 +1785,20 @@ async fn ingest_revision(
                     effective_classification,
                     RevisionClassification::AcceptedFastForward
                 ) {
-                    if let Err(e) = db::mesh::supersede_active_heads(
-                        &state.pool,
-                        &namespace_path,
-                        &req.revision_id,
-                    )
-                    .await
-                    {
-                        return internal(&e);
+                    // Revisions carrying an mDNS block promote the head only after the apply
+                    // succeeds, so a failed apply leaves the previous head in place. Revisions
+                    // without the block keep the legacy order (promote, then apply).
+                    let carries_mdns = manifest.mdns.is_some();
+                    if !carries_mdns {
+                        if let Err(e) = db::mesh::supersede_active_heads(
+                            &state.pool,
+                            &namespace_path,
+                            &req.revision_id,
+                        )
+                        .await
+                        {
+                            return internal(&e);
+                        }
                     }
                     let row = match db::mesh::get_revision(&state.pool, &req.revision_id).await {
                         Ok(Some(v)) => v,
@@ -1706,6 +1831,17 @@ async fn ingest_revision(
                                     "namespace": namespace_path,
                                 })),
                             );
+                        }
+                    }
+                    if carries_mdns {
+                        if let Err(e) = db::mesh::supersede_active_heads(
+                            &state.pool,
+                            &namespace_path,
+                            &req.revision_id,
+                        )
+                        .await
+                        {
+                            return internal(&e);
                         }
                     }
 
@@ -1794,7 +1930,7 @@ async fn trigger_sync(
     let ctx = crate::mesh_sync::SyncContext {
         pool: state.pool.clone(),
         mesh: state.mesh.clone(),
-        routes: state.routes.clone(),
+        routes: state.routes.read().ok().and_then(|guard| guard.clone()),
         gate: state.group_gate.clone(),
     };
     let summary = crate::mesh_sync::run_round(&ctx).await;
@@ -2314,7 +2450,7 @@ async fn accelerate_and_wait_pending_acks(
     let ctx = crate::mesh_sync::SyncContext {
         pool: state.pool.clone(),
         mesh: state.mesh.clone(),
-        routes: state.routes.clone(),
+        routes: state.routes.read().ok().and_then(|guard| guard.clone()),
         gate: Some(gate.clone()),
     };
     for _ in 0..20 {

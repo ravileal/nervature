@@ -1,7 +1,7 @@
 use crate::trace;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, State};
-use axum::http::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{HeaderValue, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -14,16 +14,25 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Mutex};
 use tracing::{error, warn, Instrument};
 
 use crate::cache::SubscriberCache;
 use crate::db;
 use crate::destinations::command;
 use crate::destinations::{DeliveryContext, Executor};
+use crate::hub_trace;
 use crate::ingest::{self, ErrorIngest};
+use crate::logstore::{
+    canonicalize_level, is_canonical_level, normalize_ts, LogDraft, LogFilter, LogOrder, LogStore,
+    DEFAULT_EXPORT_LIMIT, DEFAULT_LIST_LIMIT, MAX_ATTRS_JSON_BYTES, MAX_ATTR_KEYS, MAX_BATCH,
+    MAX_BODY_BYTES, MAX_CONTAINER_BYTES, MAX_EXPORT_LIMIT, MAX_LIST_LIMIT, MAX_MESSAGE_BYTES,
+    MAX_MODULE_BYTES, MAX_SERVICE_BYTES, MAX_TRACE_ID_BYTES,
+};
 use crate::models::{NewSubscriberRequest, NewTipoRequest};
 use crate::otel;
 use crate::routes::{comando_valido, EventsConfig};
@@ -33,13 +42,62 @@ use crate::spanstore::{
     MAX_ATTRIBUTE_VALUE_BYTES,
 };
 
+/// T3: span da leg app->hub nos POSTs de trabalho (`/run` e `/activities*`).
+///
+/// Mesmo contrato do span do `/ingest`: `traceparent` W3C válido vira um
+/// `hub.ingest` com `original_dst=172.23.0.2:8095`, método, rota e status reais.
+/// GETs (inclusive `/health`) não geram span: a checagem de método está aqui, não
+/// na rota. Fail-open: a resposta nunca depende do span.
+pub(crate) async fn hub_span_layer(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let traceparent = request
+        .headers()
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let route = request.uri().path().to_string();
+    let response = next.run(request).await;
+    // Grupo com proxy para o líder: o líder emite o span; evita span duplicado.
+    let proxied = state
+        .group_gate
+        .as_ref()
+        .is_some_and(|gate| gate.config().enabled() && !gate.allows_execution());
+    if !proxied {
+        hub_trace::record(
+            SpanStore::new(state.pool.clone()),
+            traceparent.as_deref(),
+            "POST",
+            &route,
+            response.status().as_u16(),
+        );
+    }
+    response
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub cache: Arc<SubscriberCache>,
     pub recarga: watch::Sender<u64>,
     pub hmac_secret: Option<Arc<String>>,
-    pub routes: Option<Arc<EventsConfig>>,
+    /// Routes config, swappable at runtime by `POST /config/reload`. Readers clone the
+    /// `Arc<EventsConfig>` out of the guard and drop it before awaiting; `None` means the hub
+    /// booted without `--config` (same semantics as before the reload feature).
+    pub routes: Arc<RwLock<Option<Arc<EventsConfig>>>>,
+    /// Path given to `--config`, reloaded by `POST /config/reload`. Empty in tests.
+    pub config_path: PathBuf,
+    /// Directory given to `--executor-scripts` (host path, captured at boot). `GET /tray/menu`
+    /// filters declared items against it only when it exists in this process's filesystem; empty
+    /// or absent means "no local view" and the declared items are served as-is.
+    pub executor_scripts: PathBuf,
+    /// Serializes reloads: one writer applies DB/mDNS/nginx/routes at a time.
+    pub reload_lock: Arc<Mutex<()>>,
     /// Fila em memória: o `/ingest` avisa por aqui que entrou trabalho, e o dispatcher acorda na
     /// hora em vez de esperar o próximo tick de polling. Ver `src/fila.rs` para o desenho.
     pub fila: crate::fila::FilaAviso,
@@ -59,16 +117,34 @@ pub struct AppState {
     /// Shared coordinator used by the activity scheduler and the manual `/pipelines/.../run` API.
     /// `None` in tests that do not trigger pipelines; the binary always fills it.
     pub pipeline_worker: Option<Arc<crate::pipelines::PipelineWorker>>,
+
+    /// Durable pipeline event log + live fan-out (SSE). Always present.
+    pub pipeline_events: Arc<crate::pipeline_events::PipelineEventHub>,
     /// Host-group runtime gate (opt-in via `--mesh-host-group`). `None` when
     /// group mode is off or in tests that do not exercise it; the binary
     /// fills it whenever the group is enabled.
     pub group_gate: Option<Arc<crate::mesh_group::GroupGate>>,
     /// Ephemeral service manager (optional).
     pub ephemeral: Option<Arc<crate::ephemeral::EphemeralManager>>,
+    /// Managed mDNS publisher (config block `mdns`). `None` when the legacy
+    /// `--mdns-backend`/`--mdns-name` path owns mDNS or when mDNS is off. Swap-able at runtime.
+    pub mdns: Arc<RwLock<Option<Arc<crate::mdns::MdnsManager>>>>,
+    /// Validated `mdns` block that built `mdns`; supplies `domain` to `/mdns/address`.
+    pub mdns_config: Arc<RwLock<crate::routes::MdnsConfig>>,
+    /// Legacy `--mdns-backend`/`--mdns-name` publisher captured at boot (resolved kind, name and
+    /// the real listener port). The reload withdraws it when the managed `mdns` block turns on
+    /// and announces it again when the block turns off. `None` when no legacy publisher ran.
+    pub legacy_mdns: Arc<RwLock<Option<crate::mdns::LegacyMdns>>>,
+    /// Nginx plugin runtime (versioned config + Docker backend + render seam).
+    ///
+    /// `None` in tests that do not exercise `/nginx/*`; the binary always fills it.
+    pub nginx: Option<Arc<crate::nginx_plugin::NginxRuntime>>,
+    /// Logs centralizados: mapa serviço -> token (`NERVATURE_LOG_TOKENS`, carregado no `main`).
+    pub logs: crate::logstore::LogsAuth,
 }
 
 impl AppState {
-    fn sinalizar_recarga(&self) {
+    pub(crate) fn sinalizar_recarga(&self) {
         let atual = *self.recarga.borrow();
         let _ = self.recarga.send(atual.wrapping_add(1));
     }
@@ -79,16 +155,34 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(dashboard))
         .route("/status", get(status))
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
-        .route("/executor/config", get(get_executor_config).put(put_executor_config))
+        .route(
+            "/executor/config",
+            get(get_executor_config).put(put_executor_config),
+        )
         .route("/topics", post(create_topic).get(list_topics))
         .route("/topics/{topic}/subscribers", post(create_subscriber))
         .route("/events/{topic}", post(receber_event))
         .route("/ingest", post(ingest))
+        .route(
+            "/logs",
+            get(list_logs)
+                .post(post_logs)
+                .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route("/logs/export", get(export_logs))
+        .route("/logs/stream", get(stream_logs))
         // Execução síncrona: um command no container descartável, resposta com stdout/exit code.
         // Não é delivery: nada vai para `deliveries`/`attempts`.
-        .route("/run", post(run_command))
+        .route(
+            "/run",
+            post(run_command).layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                hub_span_layer,
+            )),
+        )
         // Apply a versioned repo-owned config file into a namespace (dry-run supported).
         .route("/config/apply", post(apply_repo_config))
         .route("/config/plan", post(plan_repo_config))
@@ -104,12 +198,33 @@ pub fn router(state: AppState) -> Router {
             axum::routing::delete(delete_config_mapping),
         )
         .route("/config/sync/github", post(sync_github_config))
+        // Reload of the `--config` file in place. Same fail-closed auth as `/nginx/*`: a hub
+        // without a configured token answers 401 (never the permissive `/ingest` guard).
+        .merge(
+            crate::config_reload::router().route_layer(
+                axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    require_configured_token_layer,
+                ),
+            ),
+        )
+        // Tray launcher menu: read-only, same fail-closed guard as `/nginx/*` (a hub without a
+        // configured token answers 401 and never renders the menu).
+        .merge(
+            crate::tray_api::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                require_configured_token_layer,
+            )),
+        )
+        // Managed mDNS: resolve one name of the config block to its FQDN/A record.
+        .route("/mdns/address", get(mdns_address))
         .route("/deliveries", get(list_deliveries))
         .route("/deliveries/{id}/retry", post(retry_delivery))
         .route("/deliveries/retry-falhas", post(post_retry_falhas))
         .route("/proxied", get(list_proxied))
         .route("/trace", get(get_trace))
         // Spans técnicos da request e wide event derivado da mesma tabela `spans`.
+        .route("/trace/flame", get(get_trace_flame))
         .route("/trace/{trace_id}/spans", get(get_trace_spans))
         .route("/trace/{trace_id}/wide", get(get_trace_wide))
         // Ruling aceito: o limite de corpo do axum responde 413 antes do handler,
@@ -134,11 +249,40 @@ pub fn router(state: AppState) -> Router {
             "/ephemeral/services/{name}/sleep",
             post(sleep_ephemeral_service),
         )
+        // Plugin Nginx: status/plan/apply com token fail closed (`src/nginx_plugin.rs`).
+        // A auth é um layer das rotas, não um check no handler: sem token a resposta é 401
+        // antes de qualquer extractor de body (nunca 415/400 por corpo ausente/inválido).
+        .merge(
+            crate::nginx_plugin::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                crate::nginx_plugin::auth_layer,
+            )),
+        )
         // Atividades agendadas: o router delas tem o mesmo `AppState`, entao o merge acontece
         // antes do `with_state` (que fecha o estado de todos os routers de uma vez).
-        .merge(crate::api_activities::router())
+        .merge(crate::api_activities::router().route_layer(
+            axum::middleware::from_fn_with_state(state.clone(), hub_span_layer),
+        ))
         .merge(crate::api_pipelines::router())
-        .merge(crate::api_agent_chat::router());
+        .merge(crate::api_pipeline_events::router())
+        .merge(crate::api_pipeline_subscriptions::router())
+        // Write trigger isolado: auth fail-closed (`x-mesh-token` configurado) so nesta rota.
+        // O layer roda antes dos extractors, entao corpo vazio/invalido sem token = 401, nunca
+        // 400/415. As rotas de leitura (`GET /pipelines/...`) seguem sem auth.
+        .merge(crate::api_pipelines::run_router().route_layer(
+            axum::middleware::from_fn_with_state(state.clone(), require_configured_token_layer),
+        ))
+        .merge(crate::api_pipeline_subscriptions::write_router().route_layer(
+            axum::middleware::from_fn_with_state(state.clone(), require_configured_token_layer),
+        ))
+        .merge(crate::api_agent_chat::router())
+        // `/nerv/*`: same fail-closed token layer as the pipeline trigger.
+        .merge(
+            crate::nerv_api::router().route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                require_configured_token_layer,
+            )),
+        );
 
     let app = if state.mesh.enabled() {
         app.merge(crate::api_mesh::router())
@@ -464,6 +608,115 @@ pub(crate) fn require_mesh_token(
     None
 }
 
+/// Igualdade em tempo constante (sem dependência nova): não para no primeiro byte diferente.
+/// Único dono do primitivo — o plugin Nginx consome este helper.
+pub(crate) fn constant_time_eq(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.len() != provided.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in expected.iter().zip(provided.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
+/// Token configurado do hub (`--mesh-token`), se houver um valor não vazio.
+fn configured_mesh_token(state: &AppState) -> Option<&str> {
+    state
+        .mesh
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Guard **fail closed**: sem token configurado a rota fica fechada (401); com token configurado
+/// exige o header `x-mesh-token` correto. Query `?token=` nunca autentica.
+pub(crate) fn require_configured_token(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(StatusCode, Json<Value>)> {
+    let Some(expected) = configured_mesh_token(state) else {
+        return Some((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        ));
+    };
+    let provided = headers
+        .get("x-mesh-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq(expected, provided) {
+        return Some((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        ));
+    }
+    None
+}
+
+/// Layer do guard: roda **antes** dos extractors de body, então `POST` sem corpo/inválido sem
+/// token responde `401`, nunca `400`/`415`.
+pub(crate) async fn require_configured_token_layer(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Some((status, Json(body))) = require_configured_token(&state, request.headers()) {
+        return (status, Json(body)).into_response();
+    }
+    next.run(request).await
+}
+
+#[derive(Debug, Deserialize)]
+struct MdnsAddressQuery {
+    name: Option<String>,
+}
+
+/// `GET /mdns/address?name=<nome>` — A record gerenciado pelo bloco `mdns` do `--config`.
+///
+/// Auth exclusivamente por `x-mesh-token` (header); token na query nunca autentica. Nome fora
+/// do bloco ativo, bloco desligado e mDNS não configurado respondem o mesmo `404 not_found`:
+/// distinguir os casos exporia a config a quem não tem token.
+async fn mdns_address(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<MdnsAddressQuery>,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let not_found = || (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"})));
+    let name = query.name.as_deref().map(str::trim).unwrap_or_default();
+    if name.is_empty() {
+        return not_found();
+    }
+    let manager = state.mdns.read().ok().and_then(|guard| guard.clone());
+    let Some(manager) = manager else {
+        return not_found();
+    };
+    let Some(address) = manager.address_of(name) else {
+        return not_found();
+    };
+    let domain = state
+        .mdns_config
+        .read()
+        .map(|config| config.domain.trim().to_string())
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "name": name,
+            "fqdn": format!("{name}.{domain}"),
+            "address": address,
+            "domain": domain,
+        })),
+    )
+}
+
 async fn list_config_mappings(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -603,8 +856,656 @@ pub(crate) fn json_status<T: Serialize>(
     }
 }
 
-async fn health() -> impl IntoResponse {
-    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }))
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    let uptime_s = (Utc::now() - state.started).num_seconds().max(0);
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_s": uptime_s
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LogActor {
+    Admin,
+    Service(String),
+}
+
+type LogApiError = (StatusCode, Json<Value>);
+
+fn log_json_error(status: StatusCode, error: &str) -> LogApiError {
+    (status, Json(json!({ "error": error })))
+}
+
+fn log_invalid(index: usize, reason: &str) -> LogApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "invalid_log",
+            "index": index,
+            "reason": reason
+        })),
+    )
+}
+
+fn log_internal_error() -> LogApiError {
+    log_json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+}
+
+/// Auth dos logs: `x-mesh-token` (admin) => escopo All; `x-log-token` => escopo Service.
+/// Fail-closed: sem admin configurado e sem log token válido devolve `None` (401).
+fn log_actor(state: &AppState, headers: &HeaderMap) -> Option<LogActor> {
+    if let Some(expected) = configured_mesh_token(state) {
+        let provided = headers
+            .get("x-mesh-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if !provided.is_empty() && constant_time_eq(expected, provided) {
+            return Some(LogActor::Admin);
+        }
+    }
+    let provided = headers
+        .get("x-log-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !provided.is_empty() {
+        if let Some(service) = state.logs.authenticate(provided) {
+            return Some(LogActor::Service(service));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LogsQuery {
+    service: Option<String>,
+    module: Option<String>,
+    level: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    q: Option<String>,
+    trace_id: Option<String>,
+    container: Option<String>,
+    limit: Option<String>,
+    cursor: Option<String>,
+    order: Option<String>,
+    after: Option<String>,
+}
+
+fn clean_log_opt(value: Option<String>) -> Option<String> {
+    value.filter(|item| !item.is_empty())
+}
+
+fn parse_log_filter(query: &LogsQuery) -> Result<LogFilter, LogApiError> {
+    let level = match clean_log_opt(query.level.clone()) {
+        Some(level) => {
+            if !is_canonical_level(&level) {
+                return Err(log_json_error(StatusCode::BAD_REQUEST, "invalid_level"));
+            }
+            Some(level)
+        }
+        None => None,
+    };
+    let since = match clean_log_opt(query.since.clone()) {
+        Some(raw) => Some(
+            normalize_ts(&raw)
+                .map_err(|_| log_json_error(StatusCode::BAD_REQUEST, "invalid_time"))?,
+        ),
+        None => None,
+    };
+    let until = match clean_log_opt(query.until.clone()) {
+        Some(raw) => Some(
+            normalize_ts(&raw)
+                .map_err(|_| log_json_error(StatusCode::BAD_REQUEST, "invalid_time"))?,
+        ),
+        None => None,
+    };
+    Ok(LogFilter {
+        service: clean_log_opt(query.service.clone()),
+        module: clean_log_opt(query.module.clone()),
+        level,
+        since,
+        until,
+        q: clean_log_opt(query.q.clone()),
+        trace_id: clean_log_opt(query.trace_id.clone()),
+        container: clean_log_opt(query.container.clone()),
+    })
+}
+
+fn parse_log_limit(raw: Option<&str>, default: usize, max: usize) -> Result<usize, LogApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(default);
+    };
+    let parsed: i64 = raw
+        .parse()
+        .map_err(|_| log_json_error(StatusCode::BAD_REQUEST, "invalid_limit"))?;
+    Ok(parsed.clamp(1, max as i64) as usize)
+}
+
+fn parse_log_cursor(raw: Option<&str>) -> Result<Option<i64>, LogApiError> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    raw.parse::<i64>()
+        .map(Some)
+        .map_err(|_| log_json_error(StatusCode::BAD_REQUEST, "invalid_cursor"))
+}
+
+fn parse_log_order(raw: Option<&str>) -> Result<LogOrder, LogApiError> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok(LogOrder::Desc),
+        Some(value) if value.eq_ignore_ascii_case("desc") => Ok(LogOrder::Desc),
+        Some(value) if value.eq_ignore_ascii_case("asc") => Ok(LogOrder::Asc),
+        Some(_) => Err(log_json_error(StatusCode::BAD_REQUEST, "invalid_order")),
+    }
+}
+
+fn resolve_log_read_service(
+    actor: LogActor,
+    requested: Option<String>,
+) -> Result<Option<String>, LogApiError> {
+    match actor {
+        LogActor::Admin => Ok(requested),
+        LogActor::Service(service) => {
+            if let Some(requested) = requested {
+                if requested != service {
+                    return Err(log_json_error(StatusCode::FORBIDDEN, "forbidden_service"));
+                }
+            }
+            Ok(Some(service))
+        }
+    }
+}
+
+fn parse_log_payload(text: &str) -> Result<Vec<Value>, LogApiError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(log_invalid(0, "empty_body"));
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value @ Value::Object(_)) => Ok(vec![value]),
+        Ok(Value::Array(items)) => Ok(items),
+        Ok(_) => Err(log_invalid(0, "invalid_record")),
+        Err(_) => {
+            let mut records = Vec::new();
+            for line in trimmed.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let value: Value = serde_json::from_str(line)
+                    .map_err(|_| log_invalid(records.len(), "invalid_json"))?;
+                if !value.is_object() {
+                    return Err(log_invalid(records.len(), "invalid_record"));
+                }
+                records.push(value);
+            }
+            if records.is_empty() {
+                Err(log_invalid(0, "invalid_json"))
+            } else {
+                Ok(records)
+            }
+        }
+    }
+}
+
+fn compile_log_draft(
+    actor: &LogActor,
+    index: usize,
+    value: &Value,
+) -> Result<LogDraft, LogApiError> {
+    let Some(obj) = value.as_object() else {
+        return Err(log_invalid(index, "invalid_record"));
+    };
+
+    let service = match actor {
+        LogActor::Admin => match obj.get("service") {
+            Some(Value::String(service)) if !service.trim().is_empty() => {
+                if service.len() > MAX_SERVICE_BYTES {
+                    return Err(log_invalid(index, "service_too_long"));
+                }
+                service.clone()
+            }
+            None | Some(Value::Null) | Some(Value::String(_)) => {
+                return Err(log_json_error(StatusCode::BAD_REQUEST, "missing_service"));
+            }
+            Some(_) => return Err(log_invalid(index, "invalid_service")),
+        },
+        LogActor::Service(token_service) => match obj.get("service") {
+            None | Some(Value::Null) => token_service.clone(),
+            Some(Value::String(service)) if service.trim().is_empty() => token_service.clone(),
+            Some(Value::String(service)) => {
+                if service != token_service {
+                    return Err(log_json_error(StatusCode::FORBIDDEN, "forbidden_service"));
+                }
+                if service.len() > MAX_SERVICE_BYTES {
+                    return Err(log_invalid(index, "service_too_long"));
+                }
+                service.clone()
+            }
+            Some(_) => return Err(log_invalid(index, "invalid_service")),
+        },
+    };
+
+    let module = match obj.get("module") {
+        Some(Value::String(module)) => {
+            if module.trim().is_empty() {
+                return Err(log_invalid(index, "missing_module"));
+            }
+            if module.len() > MAX_MODULE_BYTES {
+                return Err(log_invalid(index, "module_too_long"));
+            }
+            module.clone()
+        }
+        None | Some(Value::Null) => return Err(log_invalid(index, "missing_module")),
+        Some(_) => return Err(log_invalid(index, "invalid_module")),
+    };
+
+    let raw_level = match obj.get("level") {
+        Some(Value::String(level)) => level,
+        None | Some(Value::Null) => return Err(log_invalid(index, "missing_level")),
+        Some(_) => return Err(log_invalid(index, "invalid_level")),
+    };
+    let level = canonicalize_level(raw_level)
+        .ok_or_else(|| log_invalid(index, "invalid_level"))?
+        .to_string();
+
+    let message = match obj.get("message") {
+        Some(Value::String(message)) => {
+            if message.is_empty() {
+                return Err(log_invalid(index, "missing_message"));
+            }
+            if message.len() > MAX_MESSAGE_BYTES {
+                return Err(log_invalid(index, "message_too_long"));
+            }
+            message.clone()
+        }
+        None | Some(Value::Null) => return Err(log_invalid(index, "missing_message")),
+        Some(_) => return Err(log_invalid(index, "invalid_message")),
+    };
+
+    let ts = match obj.get("ts") {
+        None | Some(Value::Null) => db::now(),
+        Some(Value::String(raw)) => {
+            normalize_ts(raw).map_err(|_| log_invalid(index, "invalid_ts"))?
+        }
+        Some(_) => return Err(log_invalid(index, "invalid_ts")),
+    };
+
+    let trace_id = match obj.get("trace_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(trace_id)) => {
+            if trace_id.len() > MAX_TRACE_ID_BYTES {
+                return Err(log_invalid(index, "trace_id_too_long"));
+            }
+            Some(trace_id.clone())
+        }
+        Some(_) => return Err(log_invalid(index, "invalid_trace_id")),
+    };
+
+    let container = match obj.get("container") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(container)) => {
+            if container.len() > MAX_CONTAINER_BYTES {
+                return Err(log_invalid(index, "container_too_long"));
+            }
+            Some(container.clone())
+        }
+        Some(_) => return Err(log_invalid(index, "invalid_container")),
+    };
+
+    let attrs = match obj.get("attrs") {
+        None | Some(Value::Null) => Value::Object(Map::new()),
+        Some(Value::Object(map)) => {
+            if map.len() > MAX_ATTR_KEYS {
+                return Err(log_invalid(index, "too_many_attrs"));
+            }
+            let attrs = Value::Object(map.clone());
+            let size = serde_json::to_vec(&attrs)
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX);
+            if size > MAX_ATTRS_JSON_BYTES {
+                return Err(log_invalid(index, "attrs_too_large"));
+            }
+            attrs
+        }
+        Some(_) => return Err(log_invalid(index, "invalid_attrs")),
+    };
+
+    Ok(LogDraft {
+        ts,
+        service,
+        module,
+        level,
+        message,
+        trace_id,
+        container,
+        attrs,
+    })
+}
+
+async fn post_logs(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(actor) = log_actor(&state, &headers) else {
+        return log_json_error(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return log_invalid(0, "invalid_json").into_response();
+    };
+    let records = match parse_log_payload(text) {
+        Ok(records) => records,
+        Err(err) => return err.into_response(),
+    };
+    if records.len() > MAX_BATCH {
+        return log_json_error(StatusCode::BAD_REQUEST, "batch_too_large").into_response();
+    }
+    let mut drafts = Vec::with_capacity(records.len());
+    for (index, value) in records.iter().enumerate() {
+        match compile_log_draft(&actor, index, value) {
+            Ok(draft) => drafts.push(draft),
+            Err(err) => return err.into_response(),
+        }
+    }
+    let accepted = drafts.len();
+    match LogStore::new(state.pool.clone()).insert_batch(drafts).await {
+        Ok(_) => (StatusCode::ACCEPTED, Json(json!({ "accepted": accepted }))).into_response(),
+        Err(error) => {
+            error!(error = %error, "logs: falha ao gravar lote");
+            log_internal_error().into_response()
+        }
+    }
+}
+
+async fn list_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    let Some(actor) = log_actor(&state, &headers) else {
+        return log_json_error(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let mut filter = match parse_log_filter(&query) {
+        Ok(filter) => filter,
+        Err(err) => return err.into_response(),
+    };
+    let cursor = match parse_log_cursor(query.cursor.as_deref()) {
+        Ok(cursor) => cursor,
+        Err(err) => return err.into_response(),
+    };
+    let limit = match parse_log_limit(query.limit.as_deref(), DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT) {
+        Ok(limit) => limit,
+        Err(err) => return err.into_response(),
+    };
+    let order = match parse_log_order(query.order.as_deref()) {
+        Ok(order) => order,
+        Err(err) => return err.into_response(),
+    };
+    filter.service = match resolve_log_read_service(actor, filter.service.take()) {
+        Ok(service) => service,
+        Err(err) => return err.into_response(),
+    };
+    match LogStore::new(state.pool.clone())
+        .query_page(&filter, cursor, limit, order)
+        .await
+    {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(error) => {
+            error!(error = %error, "logs: falha na consulta");
+            log_internal_error().into_response()
+        }
+    }
+}
+
+async fn export_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    let Some(actor) = log_actor(&state, &headers) else {
+        return log_json_error(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let mut filter = match parse_log_filter(&query) {
+        Ok(filter) => filter,
+        Err(err) => return err.into_response(),
+    };
+    let cursor = match parse_log_cursor(query.cursor.as_deref()) {
+        Ok(cursor) => cursor,
+        Err(err) => return err.into_response(),
+    };
+    let limit = match parse_log_limit(
+        query.limit.as_deref(),
+        DEFAULT_EXPORT_LIMIT,
+        MAX_EXPORT_LIMIT,
+    ) {
+        Ok(limit) => limit,
+        Err(err) => return err.into_response(),
+    };
+    let order = match parse_log_order(query.order.as_deref()) {
+        Ok(order) => order,
+        Err(err) => return err.into_response(),
+    };
+    filter.service = match resolve_log_read_service(actor, filter.service.take()) {
+        Ok(service) => service,
+        Err(err) => return err.into_response(),
+    };
+    let rows = match LogStore::new(state.pool.clone())
+        .query_rows(&filter, cursor, limit, order)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            error!(error = %error, "logs: falha no export");
+            return log_internal_error().into_response();
+        }
+    };
+    let mut body = String::new();
+    for row in rows {
+        let message: String = row
+            .message
+            .chars()
+            .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+            .collect();
+        body.push_str(&format!(
+            "[{}] [{}] {} {}\n",
+            row.ts,
+            row.module.to_uppercase(),
+            row.level.to_uppercase(),
+            message
+        ));
+    }
+    let mut response = body.into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response_headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"logs.log\""),
+    );
+    response
+}
+
+struct LogStreamState {
+    store: LogStore,
+    filter: LogFilter,
+    cursor: i64,
+    queue: std::collections::VecDeque<crate::logstore::LogRecord>,
+    interval: tokio::time::Interval,
+}
+
+async fn stream_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Response {
+    let Some(actor) = log_actor(&state, &headers) else {
+        return log_json_error(StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let mut filter = match parse_log_filter(&query) {
+        Ok(filter) => filter,
+        Err(err) => return err.into_response(),
+    };
+    let after = if let Some(raw) = query
+        .after
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match raw.parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return log_json_error(StatusCode::BAD_REQUEST, "invalid_cursor").into_response()
+            }
+        }
+    } else if let Some(raw) = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        match raw.parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return log_json_error(StatusCode::BAD_REQUEST, "invalid_cursor").into_response()
+            }
+        }
+    } else {
+        None
+    };
+    filter.service = match resolve_log_read_service(actor, filter.service.take()) {
+        Ok(service) => service,
+        Err(err) => return err.into_response(),
+    };
+    let store = LogStore::new(state.pool.clone());
+    let cursor = match after {
+        Some(cursor) => cursor,
+        None => match store.max_id().await {
+            Ok(max) => max,
+            Err(error) => {
+                error!(error = %error, "logs: falha ao ler max id do stream");
+                0
+            }
+        },
+    };
+    let ready = json!({ "cursor": cursor }).to_string();
+    let abertura = futures_util::stream::once(async move {
+        Ok::<_, Infallible>(Event::default().event("ready").data(ready))
+    });
+    let mut interval = tokio::time::interval(Duration::from_millis(200));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+    let stream_state = LogStreamState {
+        store,
+        filter,
+        cursor,
+        queue: std::collections::VecDeque::new(),
+        interval,
+    };
+    let ao_vivo = futures_util::stream::unfold(stream_state, |mut stream_state| async move {
+        loop {
+            if let Some(log) = stream_state.queue.pop_front() {
+                let data = serde_json::to_string(&log).unwrap_or_default();
+                let event = Event::default()
+                    .event("log")
+                    .id(log.id.to_string())
+                    .data(data);
+                return Some((Ok::<_, Infallible>(event), stream_state));
+            }
+            match stream_state
+                .store
+                .fetch_after(&stream_state.filter, stream_state.cursor, 200)
+                .await
+            {
+                Ok(rows) if !rows.is_empty() => {
+                    for log in rows {
+                        if log.id > stream_state.cursor {
+                            stream_state.cursor = log.id;
+                        }
+                        stream_state.queue.push_back(log);
+                    }
+                    continue;
+                }
+                Ok(_) => {
+                    stream_state.interval.tick().await;
+                }
+                Err(error) => {
+                    error!(error = %error, "logs: falha no stream SSE");
+                    let data = json!({ "error": "internal_error" }).to_string();
+                    let event = Event::default().event("error").data(data);
+                    stream_state.interval.tick().await;
+                    return Some((Ok(event), stream_state));
+                }
+            }
+        }
+    });
+    let mut response = Sse::new(abertura.chain(ao_vivo))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response_headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+}
+
+/// Process-wide readiness for `GET /ready`: flipped to `true` only after boot completes
+/// (scheduler armed, stream journal writer up, workers running) and back to `false` at the
+/// start of shutdown. A process static rather than an `AppState` field — readiness belongs
+/// to the process (one hub per process), and the dozens of test-built states stay untouched.
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// Marks the hub ready/not-ready for `GET /ready`. The binary calls this at boot completion
+/// and at shutdown start; tests call it to stand up a ready router.
+pub fn set_ready(ready: bool) {
+    READY.store(ready, Ordering::Relaxed);
+}
+
+/// Whether the hub currently reports itself ready (see [`set_ready`]).
+pub fn is_ready() -> bool {
+    READY.load(Ordering::Relaxed)
+}
+
+/// Readiness gate for smooth deploys: 200 only when boot completed (`set_ready(true)`, which
+/// implies scheduler/journal armed) and the pool answers `SELECT 1` within 1s; 503 with a
+/// `reason` otherwise. `/health` stays the constant liveness probe — this one is the
+/// "deploy finished, safe to send traffic" signal. No auth, same regime as `/health`.
+async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    if !is_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ready": false, "reason": "hub not ready" })),
+        )
+            .into_response();
+    }
+    let probe = tokio::time::timeout(
+        Duration::from_millis(900),
+        sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&state.pool),
+    )
+    .await;
+    match probe {
+        Ok(Ok(_)) => (
+            StatusCode::OK,
+            Json(json!({ "ready": true, "version": env!("CARGO_PKG_VERSION") })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ready": false,
+                "reason": format!("database unavailable: {e}"),
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ready": false, "reason": "database probe timed out" })),
+        )
+            .into_response(),
+    }
 }
 
 /// A pagina do dashboard (HTML unico, sem build de front). O JS dela chama `/status`.
@@ -664,7 +1565,12 @@ async fn get_executor_config(State(state): State<AppState>) -> impl IntoResponse
             Json(json!({ "error": "executor not configured" })),
         );
     };
-    let limits = ctx.config.limits.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let limits = ctx
+        .config
+        .limits
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     (
         StatusCode::OK,
         Json(json!({
@@ -1265,6 +2171,7 @@ mod otel_tests {
             ms: 1,
             timed_out,
             error: error.map(str::to_string),
+            telemetry_json: None,
         }
     }
 
@@ -1756,10 +2663,16 @@ async fn ingest(
     {
         return resp;
     }
-    match ingest::process(
+    let traceparent = headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    // Clone the Arc out of the lock: the guard must not be held across the await.
+    let routes = state.routes.read().ok().and_then(|guard| guard.clone());
+    let (status, payload) = match ingest::process(
         &state.pool,
         &state.cache,
-        state.routes.as_deref(),
+        routes.as_deref(),
         params.origem.as_deref(),
         &body,
     )
@@ -1802,7 +2715,16 @@ async fn ingest(
             error!("failure in /ingest: {}", e);
             error_internal(&e)
         }
-    }
+    };
+    // Best-effort/fail-open: o span da leg app->hub nunca altera a resposta.
+    hub_trace::record(
+        SpanStore::new(state.pool.clone()),
+        traceparent.as_deref(),
+        "POST",
+        "/ingest",
+        status.as_u16(),
+    );
+    (status, payload)
 }
 
 /// Reads the idempotency key from the request headers, preferring the English
@@ -2150,6 +3072,83 @@ async fn get_trace_wide(
         Ok(wide) => json_status(StatusCode::OK, &wide),
         Err(_) => {
             error!("falha ao derivar wide event");
+            json_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({"error":"spanstore_unavailable"}),
+            )
+        }
+    }
+}
+
+/// Teto de varredura da flame agregada: spans lidos do banco por request.
+const FLAME_SCAN_CAP: usize = 5000;
+/// Teto de traces recentes no modo `?limit=` da flame agregada.
+const FLAME_TRACE_CAP: usize = 100;
+
+#[derive(Debug, Deserialize)]
+struct FlameQuery {
+    window: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Janela textual (`30s`, `15m`, `1h`, `7d`) em segundos; teto de 30 dias.
+fn parse_window_secs(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let (digits, multiplier) = match value.chars().last()? {
+        's' => (&value[..value.len() - 1], 1_i64),
+        'm' => (&value[..value.len() - 1], 60),
+        'h' => (&value[..value.len() - 1], 60 * 60),
+        'd' => (&value[..value.len() - 1], 60 * 60 * 24),
+        _ => return None,
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = digits.parse().ok()?;
+    let secs = n.checked_mul(multiplier)?;
+    (1..=30 * 60 * 60 * 24).contains(&secs).then_some(secs)
+}
+
+/// `GET /trace/flame` — árvore agregada (service → name → rota) sobre o
+/// spanstore, pronta para a flame do front: `?window=1h` (padrão) ou
+/// `?limit=N` traces recentes. Janela vazia devolve a raiz `all` com valor 0.
+/// Mesma auth dos demais endpoints de trace; nenhum token vai para log.
+async fn get_trace_flame(
+    State(state): State<AppState>,
+    Query(query): Query<FlameQuery>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    if let Some(err) = require_mesh_token(&state, &headers) {
+        return err;
+    }
+    let store = SpanStore::new(state.pool.clone());
+    let rows = if let Some(limit) = query.limit {
+        let traces = limit.clamp(1, FLAME_TRACE_CAP);
+        store.flame_rows_recent_traces(traces, FLAME_SCAN_CAP).await
+    } else {
+        let secs = match query.window.as_deref() {
+            Some(window) => match parse_window_secs(window) {
+                Some(secs) => secs,
+                None => {
+                    return json_status(
+                        StatusCode::BAD_REQUEST,
+                        &json!({"error":"invalid_window"}),
+                    )
+                }
+            },
+            None => 60 * 60,
+        };
+        let since = db::formatar(Utc::now() - chrono::Duration::seconds(secs));
+        store.flame_rows_since(&since, FLAME_SCAN_CAP).await
+    };
+    match rows {
+        Ok(rows) => json_status(
+            StatusCode::OK,
+            &serde_json::to_value(crate::spanstore::aggregate_flame(&rows))
+                .unwrap_or(Value::Null),
+        ),
+        Err(_) => {
+            error!("falha ao agregar spans da flame");
             json_status(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &json!({"error":"spanstore_unavailable"}),

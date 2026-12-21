@@ -1,17 +1,19 @@
 import FooterNote from '@ravileal/ui/components/FooterNote';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import type { Flow, Pipeline, PipelineRun, PipelineRunDetail, Status, Trace } from './api';
-import { anchorLabel, approvePipelineRun, errorMessage, fetchFlow, fetchPipelines, fetchPipelineRun, fetchPipelineRuns, fetchStatus, fetchTrace, rejectPipelineRun, triggerPipeline, triggeredRunId } from './api';
+import type { Flow, Pipeline, PipelineEventsPage, PipelineQueue, PipelineRun, PipelineRunDetail, Status, Trace } from './api';
+import { anchorLabel, approvePipelineRun, errorMessage, fetchFlow, fetchPipelines, fetchPipelineEvents, fetchPipelineQueue, fetchPipelineRun, fetchPipelineRuns, fetchStatus, fetchTrace, rejectPipelineRun, triggerPipeline, triggeredRunId } from './api';
 import DetailSheet from './components/DetailSheet';
 import type { DetailNode } from './components/DetailSheet';
 import GraphView from './components/GraphView';
 import ListView from './components/ListView';
 import MeshView from './components/MeshView';
 import PipelinesView from './components/PipelinesView';
+import QueueView from './components/QueueView';
 import Schedules from './components/Schedules';
 import SequenceView from './components/SequenceView';
 import Shell from './components/Shell';
+import SpanTraceView from './components/SpanTraceView';
 import TraceView from './components/TraceView';
 import { isView } from './views';
 import type { View } from './views';
@@ -24,6 +26,8 @@ const LS_TOPIC = 'hub.seq.topic';
 const LS_PER = 'hub.seq.per';
 
 const PER_OPTIONS = [3, 5, 10];
+/** How many of the newest durable pipeline events the Fila tab keeps on screen. */
+const QUEUE_EVENTS_LIMIT = 50;
 /** Page refresh cadence; `document.hidden` pauses it exactly like the vanilla page. */
 const POLL_MS = 10_000;
 /**
@@ -92,6 +96,15 @@ export default function App() {
   const [triggerError, setTriggerError] = useState<string | null>(null);
   const [runActionBusy, setRunActionBusy] = useState<'approve' | 'reject' | null>(null);
   const [runActionError, setRunActionError] = useState<string | null>(null);
+
+  // The Fila tab reads two endpoints that fail independently: the queue
+  // (`/pipeline-queue`) and the events feed (`/pipeline-events`), so each keeps
+  // its own data + error and one failing endpoint degrades only its own section.
+  const [queue, setQueue] = useState<PipelineQueue | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [queueLoading, setQueueLoading] = useState(false);
+  const [queueEvents, setQueueEvents] = useState<PipelineEventsPage | null>(null);
+  const [queueEventsError, setQueueEventsError] = useState<string | null>(null);
 
   const flowInflight = useRef(false);
   const flowLast = useRef(0);
@@ -184,6 +197,32 @@ export default function App() {
     }
   }, [loadPipelineRun]);
 
+  /**
+   * The Fila tab reads: queue and events land independently (Promise.allSettled),
+   * so a late or failed events response never hides the queue and vice versa.
+   * Background ticks keep the current data on screen and only refresh errors.
+   */
+  const loadQueue = useCallback(async (opts?: { background?: boolean }) => {
+    if (!opts?.background) setQueueLoading(true);
+    const [queueResult, eventsResult] = await Promise.allSettled([
+      fetchPipelineQueue(),
+      fetchPipelineEvents({ limit: QUEUE_EVENTS_LIMIT }),
+    ]);
+    if (queueResult.status === 'fulfilled') {
+      setQueue(queueResult.value);
+      setQueueError(null);
+    } else {
+      setQueueError(errorMessage(queueResult.reason));
+    }
+    if (eventsResult.status === 'fulfilled') {
+      setQueueEvents(eventsResult.value);
+      setQueueEventsError(null);
+    } else {
+      setQueueEventsError(errorMessage(eventsResult.reason));
+    }
+    if (!opts?.background) setQueueLoading(false);
+  }, []);
+
   // Latest state, read from the 10 s tick without re-creating the interval.
   const flowTick = useCallback(() => loadFlow(per, topic), [loadFlow, per, topic]);
   const traceTick = useCallback(() => (anchorKey ? loadTrace(anchorKey) : undefined), [loadTrace, anchorKey]);
@@ -191,16 +230,21 @@ export default function App() {
     void loadPipelines(opts);
     if (selectedPipeline) void loadPipelineRuns(selectedPipeline, { autoSelectLatest: true });
   }, [loadPipelines, loadPipelineRuns, selectedPipeline]);
+  const queueTick = useCallback((opts?: { background?: boolean }) => {
+    void loadQueue(opts);
+  }, [loadQueue]);
   const viewRef = useRef(view);
   const anchorRef = useRef(anchorKey);
   const flowTickRef = useRef(flowTick);
   const traceTickRef = useRef(traceTick);
   const pipelineTickRef = useRef(pipelineTick);
+  const queueTickRef = useRef(queueTick);
   viewRef.current = view;
   anchorRef.current = anchorKey;
   flowTickRef.current = flowTick;
   traceTickRef.current = traceTick;
   pipelineTickRef.current = pipelineTick;
+  queueTickRef.current = queueTick;
 
   useEffect(() => {
     let alive = true;
@@ -215,6 +259,7 @@ export default function App() {
         // otherwise they would only move on a tab change or an anchor click.
         if (viewRef.current === 'seq') void flowTickRef.current();
         if (viewRef.current === 'pipelines') void pipelineTickRef.current({ background: true });
+        if (viewRef.current === 'queue') void queueTickRef.current({ background: true });
         if (anchorRef.current) void traceTickRef.current();
       } catch (error) {
         if (!alive) return;
@@ -254,6 +299,11 @@ export default function App() {
   useEffect(() => {
     if (view === 'pipelines') void pipelineTick();
   }, [view, pipelineTick]);
+
+  // Entering the Fila tab loads the queue and the events feed right away.
+  useEffect(() => {
+    if (view === 'queue') void loadQueue();
+  }, [view, loadQueue]);
 
   // A chosen anchor is written and loaded immediately (a user pick beats the guard).
   useEffect(() => {
@@ -387,6 +437,17 @@ export default function App() {
             onTopic={onTopic}
           />
         ) : null}
+        {view === 'queue' ? (
+          <QueueView
+            queue={queue}
+            queueError={queueError}
+            events={queueEvents}
+            eventsError={queueEventsError}
+            loading={queueLoading}
+            retrying={queueLoading}
+            onRetry={() => { void loadQueue(); }}
+          />
+        ) : null}
         {view === 'mesh' ? <MeshView /> : null}
         {view === 'pipelines' ? (
           <PipelinesView
@@ -417,6 +478,7 @@ export default function App() {
           error={traceError}
           onAnchor={setAnchorKey}
         />
+        <SpanTraceView />
         <FooterNote>
           each particle is one event received · probes run from inside the docker network ·
           auto-refresh 10s

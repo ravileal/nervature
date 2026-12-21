@@ -291,6 +291,9 @@ fn divergiu_pipeline(atual: &db::pipelines::Pipeline, cfg: &PipelineConfig) -> b
         // The upsert stores normalized stages; comparing against the raw file would report a
         // change on every boot when a name, env name or output topic carries padding.
         || atual.stages != db::pipelines::normalize_stages(&cfg.stages)
+        || atual.executor_source != cfg.executor_source
+        || atual.queue != crate::pipeline_queue::PipelineQueueConfig::from_config(cfg)
+        || atual.default_environment != cfg.default_environment
         || atual.enabled != 1
 }
 
@@ -546,60 +549,71 @@ pub async fn aplicar(
     // but an absent/empty section still means "this file does not manage pipelines", and nothing
     // is disabled (same guard as `activities`).
     let pipelines = db::pipelines::list_pipelines(pool).await?;
-    let mut slugs: BTreeSet<&str> = BTreeSet::new();
-    for cfg in &config.pipelines {
-        if !slugs.insert(cfg.slug.as_str()) {
-            anyhow::bail!(
-                "pipeline {}: declared twice in the section `pipelines`",
-                cfg.slug
-            );
-        }
-        match pipelines.iter().find(|atual| atual.slug == cfg.slug) {
-            None => {
-                if dry_run {
-                    info!("[dry_run] criaria o pipeline {}", cfg.slug);
-                } else {
-                    db::pipelines::upsert_pipeline(pool, cfg)
-                        .await
-                        .with_context(|| format!("criando o pipeline {}", cfg.slug))?;
-                    info!("pipeline {}: created", cfg.slug);
-                }
-                summary.pipelines_created += 1;
+    // Queue dependency graph validation: a config with a missing/disabled prerequisite or a cycle
+    // is rejected with a named error, without failing the boot and leaving stored rows untouched.
+    let entries: Vec<(String, bool, PipelineConfig)> = config
+        .pipelines
+        .iter()
+        .map(|cfg| (cfg.slug.clone(), true, cfg.clone()))
+        .collect();
+    if let Err(err) = crate::pipeline_queue::validate_dependency_graph(&entries) {
+        warn!(error = %err, "pipelines: queue config rejected; keeping stored pipelines");
+    } else {
+        let mut slugs: BTreeSet<&str> = BTreeSet::new();
+        for cfg in &config.pipelines {
+            if !slugs.insert(cfg.slug.as_str()) {
+                anyhow::bail!(
+                    "pipeline {}: declared twice in the section `pipelines`",
+                    cfg.slug
+                );
             }
-            Some(atual) => {
-                if !divergiu_pipeline(atual, cfg) {
+            match pipelines.iter().find(|atual| atual.slug == cfg.slug) {
+                None => {
+                    if dry_run {
+                        info!("[dry_run] criaria o pipeline {}", cfg.slug);
+                    } else {
+                        db::pipelines::upsert_pipeline(pool, cfg)
+                            .await
+                            .with_context(|| format!("criando o pipeline {}", cfg.slug))?;
+                        info!("pipeline {}: created", cfg.slug);
+                    }
+                    summary.pipelines_created += 1;
+                }
+                Some(atual) => {
+                    if !divergiu_pipeline(atual, cfg) {
+                        continue;
+                    }
+                    if dry_run {
+                        info!("[dry_run] atualizaria o pipeline {}", cfg.slug);
+                    } else {
+                        db::pipelines::upsert_pipeline(pool, cfg)
+                            .await
+                            .with_context(|| format!("atualizando o pipeline {}", cfg.slug))?;
+                        info!("pipeline {}: updated (divergia of file)", cfg.slug);
+                    }
+                    summary.pipelines_updated += 1;
+                }
+            }
+        }
+
+        if !config.pipelines.is_empty() {
+            let declarados: BTreeSet<&str> = config
+                .pipelines
+                .iter()
+                .map(|cfg| cfg.slug.as_str())
+                .collect();
+            for atual in &pipelines {
+                if declarados.contains(atual.slug.as_str()) || atual.enabled == 0 {
                     continue;
                 }
                 if dry_run {
-                    info!("[dry_run] atualizaria o pipeline {}", cfg.slug);
+                    info!("[dry_run] desabilitaria o pipeline {}", atual.slug);
                 } else {
-                    db::pipelines::upsert_pipeline(pool, cfg)
-                        .await
-                        .with_context(|| format!("atualizando o pipeline {}", cfg.slug))?;
-                    info!("pipeline {}: updated (divergia of file)", cfg.slug);
+                    db::pipelines::disable_pipeline(pool, atual.id).await?;
+                    warn!("pipeline {}: disabled (not esta in file)", atual.slug);
                 }
-                summary.pipelines_updated += 1;
+                summary.pipelines_disabled += 1;
             }
-        }
-    }
-
-    if !config.pipelines.is_empty() {
-        let declarados: BTreeSet<&str> = config
-            .pipelines
-            .iter()
-            .map(|cfg| cfg.slug.as_str())
-            .collect();
-        for atual in &pipelines {
-            if declarados.contains(atual.slug.as_str()) || atual.enabled == 0 {
-                continue;
-            }
-            if dry_run {
-                info!("[dry_run] desabilitaria o pipeline {}", atual.slug);
-            } else {
-                db::pipelines::disable_pipeline(pool, atual.id).await?;
-                warn!("pipeline {}: disabled (not esta in file)", atual.slug);
-            }
-            summary.pipelines_disabled += 1;
         }
     }
 

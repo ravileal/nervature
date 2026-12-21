@@ -195,8 +195,11 @@ fn spawn_dispatcher(pool: &SqlitePool, fila: FilaAviso) {
             network: String::new(),
             timeout_ms: 5_000,
             env: Vec::new(),
+            peer_routes: String::new(),
             scripts: String::new(),
+            bootstrap_dir: String::new(),
             stack_dir: String::new(),
+            writable_root: String::new(),
             run_timeout_max_ms: 60_000,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
                 nervature::destinations::ExecutorLimits::default(),

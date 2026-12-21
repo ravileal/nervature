@@ -21,18 +21,27 @@ use tracing::error;
 
 use crate::api::{self, AppState};
 use crate::db;
+use crate::pipelines::public_input;
 
-/// All pipeline routes. The read handlers live next to the write trigger so `api.rs` keeps a
-/// single merge point and the route tree stays in one file.
+/// All pipeline read/approval routes. The write trigger lives in [`run_router`] so `api.rs` can
+/// attach the fail-closed token layer to that route alone.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/pipelines", get(list))
         .route("/pipelines/{slug}", get(show))
         .route("/pipelines/{slug}/runs", get(list_runs))
         .route("/pipeline-runs/{id}", get(run_detail))
+        .route("/pipeline-queue", get(pipeline_queue))
         .route("/pipeline-runs/{id}/approve", post(approve))
         .route("/pipeline-runs/{id}/reject", post(reject))
+}
+
+/// Write trigger isolated in its own router: `POST /pipelines/{slug}/run` requires the configured
+/// `x-mesh-token` (fail closed). Keeping it apart avoids an auth layer over the read routes.
+pub fn run_router() -> Router<AppState> {
+    Router::new()
         .route("/pipelines/{slug}/run", post(run))
+        .route("/pipeline-runs/{id}/cancel", post(cancel_run))
 }
 
 async fn approve(
@@ -75,6 +84,80 @@ async fn reject(
             (StatusCode::OK, Json(json!({"ok": true, "run_id": id, "action": "rejected"})))
         }
         Ok(false) => not_found("no_waiting_step"),
+        Err(err) => internal(&err),
+    }
+}
+
+async fn cancel_run(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> (StatusCode, Json<Value>) {
+    let path_q = uri
+        .path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| format!("/pipeline-runs/{id}/cancel"));
+    if let Some(resp) = crate::api::ensure_local_or_proxy_to_leader(
+        &state,
+        &headers,
+        Method::POST,
+        &path_q,
+        &axum::body::Bytes::new(),
+    )
+    .await
+    {
+        return resp;
+    }
+
+    match db::pipeline_queue::request_cancel(&state.pool, id).await {
+        Ok((db::pipeline_queue::CancelOutcome::NotFound, _)) => {
+            not_found("pipeline_run_not_found")
+        }
+        Ok((db::pipeline_queue::CancelOutcome::AlreadyCancelled, _)) => api::json_status(
+            StatusCode::OK,
+            &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
+        ),
+        Ok((db::pipeline_queue::CancelOutcome::CancelledImmediate, ev)) => {
+            if let Some(ev) = ev { state.pipeline_events.publish(ev); }
+            if let Some(worker) = &state.pipeline_worker {
+                worker.signal_cancel(id);
+            }
+            api::json_status(
+                StatusCode::ACCEPTED,
+                &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
+            )
+        }
+        Ok((db::pipeline_queue::CancelOutcome::Requested, _)) => {
+            if let Some(worker) = &state.pipeline_worker {
+                worker.signal_cancel(id);
+            }
+            let status = db::pipelines::get_run(&state.pool, id)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.status)
+                .unwrap_or_else(|| "running".to_string());
+            api::json_status(
+                StatusCode::ACCEPTED,
+                &json!({"run_id": id, "status": status, "cancel_requested": true}),
+            )
+        }
+        Ok((db::pipeline_queue::CancelOutcome::Conflict(status), _)) if status == "cancelled" => {
+            api::json_status(
+                StatusCode::OK,
+                &json!({"run_id": id, "status": "cancelled", "cancel_requested": true}),
+            )
+        }
+        Ok((db::pipeline_queue::CancelOutcome::Conflict(status), _)) => api::json_status(
+            StatusCode::CONFLICT,
+            &json!({
+                "error": "run_not_cancellable",
+                "run_id": id,
+                "status": status,
+                "cancel_requested": false
+            }),
+        ),
         Err(err) => internal(&err),
     }
 }
@@ -133,11 +216,17 @@ fn run_json(run: &db::pipelines::Run) -> Value {
         "trigger": run.trigger,
         "trigger_key": run.trigger_key,
         "status": run.status,
-        "input": stored_json(run.input.as_deref()),
+        // The persisted body carries `__nrv_inputs` for the worker; the read API never exposes it.
+        "input": public_input(&stored_json(run.input.as_deref())),
         "error": run.error,
         "created_at": run.created_at,
         "started_at": run.started_at,
         "finished_at": run.finished_at,
+        "commit": run.commit,
+        "environment": run.environment,
+        "waiting_reason": run.waiting_reason,
+        "blocked_on": stored_json(run.blocked_on.as_deref()),
+        "cancel_requested": run.cancel_requested,
     })
 }
 
@@ -150,6 +239,7 @@ fn attempt_json(attempt: &db::pipelines::StepAttempt) -> Value {
         "output": stored_json(attempt.output.as_deref()),
         "error": attempt.error,
         "ms": attempt.ms,
+        "telemetry": stored_json(attempt.telemetry.as_deref()),
         "created_at": attempt.created_at,
     })
 }
@@ -165,6 +255,8 @@ fn step_json(step: &db::pipelines::Step) -> Value {
         "exit_code": step.exit_code,
         "output": stored_json(step.output.as_deref()),
         "error": step.error,
+        "telemetry": stored_json(step.telemetry.as_deref()),
+        "progress": stored_json(step.progress.as_deref()),
         "created_at": step.created_at,
         "started_at": step.started_at,
         "finished_at": step.finished_at,
@@ -263,6 +355,76 @@ async fn run_detail(State(state): State<AppState>, Path(id): Path<String>) -> im
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// GET /pipeline-queue (spec 53): thin read-only aggregation for the queue view.
+// ---------------------------------------------------------------------------------------------
+
+/// One declared pipeline with its persisted queue config: `service`/`stack`/`locks`/`depends_on`
+/// come from `Pipeline.queue`, the canonical copy written by boot reconcile. Locks pass through
+/// `pipeline_queue::normalize_locks` (the single normalization owner) so even a manually edited
+/// row reports the same normalized names the scheduler uses.
+fn queue_pipeline_json(pipeline: &db::pipelines::Pipeline) -> Value {
+    json!({
+        "slug": pipeline.slug,
+        "service": pipeline.queue.service,
+        "stack": pipeline.queue.stack,
+        "locks": crate::pipeline_queue::normalize_locks(&pipeline.queue.locks),
+        "depends_on": pipeline.queue.depends_on,
+    })
+}
+
+/// Queue-view run summary: the contract keys `nrv pipeline queue` / MCP `pipelines.queue` read.
+/// `blocked_on` keeps the run-detail convention (parsed JSON, raw-string fallback, null when
+/// absent) and the persisted `input` never leaks into the view.
+fn queue_run_json(run: &db::pipelines::Run) -> Value {
+    json!({
+        "id": run.id,
+        "pipeline": run.pipeline_slug,
+        "status": run.status,
+        "commit": run.commit,
+        "environment": run.environment,
+        "waiting_reason": run.waiting_reason,
+        "blocked_on": stored_json(run.blocked_on.as_deref()),
+    })
+}
+
+fn queue_lock_json(lock: &db::pipeline_queue::LockRow) -> Value {
+    json!({
+        "resource": lock.resource,
+        "run_id": lock.run_id,
+        "pipeline": lock.pipeline,
+        "expires_at": lock.expires_at,
+        "renewed_at": lock.renewed_at,
+    })
+}
+
+/// `GET /pipeline-queue` → `{pipelines, runs, locks}`: every declared pipeline (id order) with
+/// its queue config, every non-terminal run (`queued|waiting_dependencies|waiting_lock|running|
+/// waiting`, id order) and the current locks (resource order). Read-only: no token (writes are
+/// the fail-closed routes), no state change, no secret in the payload.
+async fn pipeline_queue(State(state): State<AppState>) -> impl IntoResponse {
+    let pipelines = match db::pipelines::list_pipelines(&state.pool).await {
+        Ok(pipelines) => pipelines,
+        Err(err) => return read_internal("pipeline_db_error", &err),
+    };
+    let runs = match db::pipelines::list_active_runs(&state.pool).await {
+        Ok(runs) => runs,
+        Err(err) => return read_internal("pipeline_db_error", &err),
+    };
+    let locks = match db::pipeline_queue::list_locks(&state.pool).await {
+        Ok(locks) => locks,
+        Err(err) => return read_internal("pipeline_db_error", &err),
+    };
+    api::json_status(
+        StatusCode::OK,
+        &json!({
+            "pipelines": pipelines.iter().map(queue_pipeline_json).collect::<Vec<_>>(),
+            "runs": runs.iter().map(queue_run_json).collect::<Vec<_>>(),
+            "locks": locks.iter().map(queue_lock_json).collect::<Vec<_>>(),
+        }),
+    )
+}
+
 /// Empty body means no input (`NULL` in `pipeline_runs.input`); any JSON other than an object is a
 /// client error — the stage expects a JSON event in `EVENT_HUB_EVENT`, not a bare scalar.
 fn parse_input(body: &Bytes) -> Result<Value, (StatusCode, Json<Value>)> {
@@ -319,6 +481,12 @@ fn expand_matrix(input: &Value) -> Option<Vec<Value>> {
 
 /// `POST /pipelines/{slug}/run` → 202 `{"run_id": N}`; 404 for an absent or disabled pipeline.
 /// When `input.matrix` is an object of key -> array, enqueues one run per cartesian combination.
+///
+/// Boundary: this route is not `/nerv/run`, so it does not revalidate `input.inputs` against the
+/// manifest. Only `/nerv/run`, after validating the manifest, may write the reserved
+/// `__nrv_inputs` key that authorizes `EVENT_HUB_INPUT_*`; the direct route strips it, so a caller
+/// that forges the metadata still gets its input in `EVENT_HUB_EVENT` only. The route requires the
+/// fail-closed `x-mesh-token`, but the token alone must not grant the injection contract.
 async fn run(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -345,10 +513,24 @@ async fn run(
         return not_found("pipeline_not_found");
     }
 
+    // Queue dependency graph validation (spec 45): reject missing/disabled/cycle with a named 400.
+    match db::pipelines::queue_entries(&state.pool).await {
+        Ok(entries) => {
+            if let Err(err) = crate::pipeline_queue::validate_dependency_graph(&entries) {
+                return bad_request(&err.to_string());
+            }
+        }
+        Err(err) => return internal(&err),
+    }
+
     let input = match parse_input(&body) {
         Ok(input) => input,
         Err(response) => return response,
     };
+    // Only `/nerv/run`, after revalidating the manifest, may record the declaration metadata that
+    // authorizes `EVENT_HUB_INPUT_*`. Rejecting the whole body would break arbitrary input on this
+    // route, so the reserved key is stripped here and the input stays in `EVENT_HUB_EVENT`.
+    let input = public_input(&input);
 
     let Some(worker) = state.pipeline_worker.as_deref() else {
         return api::json_status(
@@ -357,10 +539,47 @@ async fn run(
         );
     };
 
+    // Resolve pinned commit once at request time (spec 47). Single owner: pipeline_queue.
+    // Invalid explicit commit => 400 named. URL+ref intended but resolution fails => 502 named.
+    // No resolvable URL/ref => NULL (worker resolves once at claim).
+    let executor_source = match db::pipelines::executor_source_for_pipeline(
+        &state.pool,
+        match db::pipelines::get_pipeline(&state.pool, &slug).await {
+            Ok(Some(p)) => p.id,
+            Ok(None) => return not_found("pipeline_not_found"),
+            Err(err) => return internal(&err),
+        },
+    )
+    .await
+    {
+        Ok(src) => src,
+        Err(err) => return internal(&err),
+    };
+    let input_for_resolve = input.clone();
+    let source_for_resolve = executor_source.clone();
+    let pinned_commit = match tokio::task::spawn_blocking(move || {
+        crate::pipeline_queue::resolve_commit_for_request(
+            &input_for_resolve,
+            source_for_resolve.as_ref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(commit)) => commit,
+        Ok(Err(err)) if err.starts_with(crate::pipeline_queue::ERR_INVALID_COMMIT) => {
+            return bad_request(&err);
+        }
+        Ok(Err(err)) if err.starts_with(crate::pipeline_queue::ERR_COMMIT_RESOLUTION_FAILED) => {
+            return api::json_status(StatusCode::BAD_GATEWAY, &json!({"error": err}));
+        }
+        Ok(Err(err)) => return internal(&err),
+        Err(err) => return internal(&err),
+    };
+
     if let Some(expanded) = expand_matrix(&input) {
         let mut run_ids = Vec::new();
         for item in expanded {
-            match worker.request(&slug, "manual", item).await {
+            match worker.request_with_commit(&slug, "manual", item, Default::default(), pinned_commit.clone()).await {
                 Ok(run_id) => run_ids.push(run_id),
                 Err(err) => return internal(&err),
             }
@@ -368,7 +587,7 @@ async fn run(
         return api::json_status(StatusCode::ACCEPTED, &json!({"run_ids": run_ids, "count": run_ids.len()}));
     }
 
-    match worker.request(&slug, "manual", input).await {
+    match worker.request_with_commit(&slug, "manual", input, Default::default(), pinned_commit).await {
         Ok(run_id) => api::json_status(StatusCode::ACCEPTED, &json!({ "run_id": run_id })),
         Err(err) => internal(&err),
     }

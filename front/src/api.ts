@@ -200,6 +200,64 @@ export function fetchTrace(key: string): Promise<Trace> {
   return getJson<Trace>(traceUrl(key));
 }
 
+// ---------------------------------------------------------------------------------------------
+// Spans por trace_id W3C (`GET /trace/{id}/spans` + `/wide`). Both endpoints are
+// behind the mesh token on the hub, so unlike the reads above these send
+// `x-mesh-token` (when one is configured) on GETs too; a 401 surfaces as a
+// TraceApiError carrying the status, so the view can say so plainly.
+// ---------------------------------------------------------------------------------------------
+
+import { normalizeFlame, normalizeSpansDoc } from './traceSpans';
+import type { FlameAggNode, TraceSpansDoc } from './traceSpans';
+
+export type { FlameAggNode, TraceSpansDoc };
+
+/** `GET /trace/{trace_id}/wide` (summary fields the view actually shows). */
+export interface TraceWide {
+  trace_id: string;
+  started_at: string;
+  duration_ms: number;
+  status: string;
+  error: string | null;
+  span_count: number;
+  phases_ms: Record<string, unknown>;
+  attributes: Record<string, unknown>;
+}
+
+export class TraceApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'TraceApiError';
+    this.status = status;
+  }
+}
+
+async function getTraceJson<T>(url: string): Promise<T> {
+  const headers: Record<string, string> = {};
+  const token = meshToken();
+  if (token) headers['x-mesh-token'] = token;
+  const response = await fetch(url, { cache: 'no-store', headers });
+  if (!response.ok) throw new TraceApiError(response.status, `HTTP ${response.status}`);
+  return (await response.json()) as T;
+}
+
+export function fetchTraceSpans(traceId: string): Promise<TraceSpansDoc> {
+  return getTraceJson<unknown>(`trace/${encodeURIComponent(traceId)}/spans`).then(normalizeSpansDoc);
+}
+
+export function fetchTraceWide(traceId: string): Promise<TraceWide> {
+  return getTraceJson<TraceWide>(`trace/${encodeURIComponent(traceId)}/wide`);
+}
+
+/** Aggregated flame tree over a window (`GET /trace/flame?window=1h`). */
+export function fetchFlameAgg(windowLabel: string): Promise<FlameAggNode> {
+  return getTraceJson<unknown>(`trace/flame?window=${encodeURIComponent(windowLabel)}`).then(
+    normalizeFlame,
+  );
+}
+
 /** `e.message` for anything thrown, without leaking `undefined`. */
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -401,6 +459,111 @@ export function triggeredRunId(response: TriggerPipelineResponse | null | undefi
   const candidate = response.id ?? response.run_id ?? response.run?.id;
   if (typeof candidate === 'number' || typeof candidate === 'string') return candidate;
   return null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pipeline queue (spec 51/53). Shapes mirror `queue_pipeline_json`, `queue_run_json` and
+// `queue_lock_json` in `src/api_pipelines.rs` (backed by `src/pipeline_queue.rs`); the events
+// page mirrors `PipelineEvent` in `src/pipeline_events.rs`. Read-only, no token, same-origin.
+// ---------------------------------------------------------------------------------------------
+
+/** One declared pipeline with its persisted queue config (`Pipeline.queue`). */
+export interface QueuePipelineConfig {
+  slug: string;
+  /** Declared service label, or null when the pipeline does not declare one. */
+  service: string | null;
+  stack: string | null;
+  /** Canonical lock resource names this pipeline contends for (`normalize_locks`). */
+  locks: string[];
+  /** Pipeline slugs that must finish first (`depends_on`). */
+  depends_on: string[];
+}
+
+/**
+ * Non-terminal run summary. `blocked_on` keeps the run-detail convention: parsed JSON
+ * (`{resources:[...]}` / `{dependencies:[...]}`), a raw string fallback, or null.
+ */
+export interface QueueRun {
+  id: number;
+  pipeline: string;
+  status: string;
+  commit: string | null;
+  environment: string | null;
+  waiting_reason: string | null;
+  blocked_on: unknown;
+}
+
+/** One currently held lock. */
+export interface QueueLock {
+  resource: string;
+  run_id: number;
+  pipeline: string;
+  expires_at: string;
+  renewed_at: string;
+}
+
+/** `GET /pipeline-queue` → `{pipelines, runs, locks}`. */
+export interface PipelineQueue {
+  pipelines: QueuePipelineConfig[];
+  runs: QueueRun[];
+  locks: QueueLock[];
+}
+
+/** One durable pipeline event (`PipelineEvent`; `blocked_on` is skipped when absent). */
+export interface PipelineEventRow {
+  id: number;
+  /** Event type, e.g. `pipeline.trigger` / `pipeline.started` / `pipeline.blocked`. */
+  type: string;
+  timestamp: string;
+  run_id: number | null;
+  pipeline: string | null;
+  service: string | null;
+  stack: string | null;
+  environment: string | null;
+  commit: string | null;
+  stage: string | null;
+  status: string | null;
+  error: string | null;
+  code: string | null;
+  blocked_on?: unknown;
+  payload: unknown;
+}
+
+/** `GET /pipeline-events` → `{events, next_since, has_more}`. */
+export interface PipelineEventsPage {
+  events: PipelineEventRow[];
+  next_since: number;
+  has_more: boolean;
+}
+
+export interface PipelineEventsQuery {
+  limit?: number;
+  since?: number;
+  pipeline?: string;
+  status?: string;
+}
+
+export function pipelineQueueUrl(): string {
+  return 'pipeline-queue';
+}
+
+export function fetchPipelineQueue(): Promise<PipelineQueue> {
+  return getJson<PipelineQueue>(pipelineQueueUrl());
+}
+
+export function pipelineEventsUrl(query: PipelineEventsQuery = {}): string {
+  // Built by hand (not URLSearchParams) so a space in a filter encodes as `%20`,
+  // the form the rest of the page uses for query values.
+  const parts: string[] = [];
+  if (query.limit != null) parts.push(`limit=${query.limit}`);
+  if (query.since != null) parts.push(`since=${query.since}`);
+  if (query.pipeline) parts.push(`pipeline=${encodeURIComponent(query.pipeline)}`);
+  if (query.status) parts.push(`status=${encodeURIComponent(query.status)}`);
+  return parts.length ? `pipeline-events?${parts.join('&')}` : 'pipeline-events';
+}
+
+export function fetchPipelineEvents(query: PipelineEventsQuery = {}): Promise<PipelineEventsPage> {
+  return getJson<PipelineEventsPage>(pipelineEventsUrl(query));
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 use nervature::db;
-use nervature::ephemeral::EphemeralManager;
+use nervature::ephemeral::{EphemeralManager, EphemeralState};
 use nervature::routes::{EphemeralServiceConfig, EventsConfig};
 
 async fn pool(name: &str) -> sqlx::SqlitePool {
@@ -31,6 +31,10 @@ fn validate_rejects_bad_ephemeral_config() {
         activities: vec![],
         pipelines: vec![],
         ephemeral_services: vec![svc("Bad Name", "ns", 9001)],
+        mdns: Default::default(),
+        nginx: Default::default(),
+        nerv_sources: Default::default(),
+        tray: Default::default(),
     };
     assert!(cfg.validate().is_err());
 
@@ -106,4 +110,63 @@ async fn manager_touch_namespace_marks_access() {
         .unwrap()
         .unwrap();
     assert!(got.last_access_at.is_some());
+}
+
+/// Reload is the complete truth: a service that leaves the file is `disabled`, and a service
+/// that comes back must be wakeable again (`idle`), never stuck in the terminal `disabled` state
+/// carried by the runtime row (the boot guard is not the reload contract).
+#[tokio::test]
+async fn reconcile_replacing_reactivates_a_service_that_returns_to_the_file() {
+    let p = pool("reactivate").await;
+    let mgr = EphemeralManager::new(p.clone(), None);
+
+    // ANTES: the service is present and idle, with the gate eligible to wake it.
+    mgr.reconcile_replacing(&[svc("svc1", "ns1", 9001)])
+        .await
+        .unwrap();
+    let status = mgr.list_status().await;
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].state, EphemeralState::Idle);
+
+    // DURANTE: the file drops it -> disabled in memory and in the DB.
+    assert_eq!(mgr.reconcile_replacing(&[]).await.unwrap(), 1);
+    assert_eq!(mgr.list_status().await[0].state, EphemeralState::Disabled);
+    assert_eq!(
+        db::ephemeral::get_service(&p, "svc1")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "disabled"
+    );
+
+    // DURANTE/DEPOIS: the file brings it back -> idle again (no duplicate runtime entry).
+    assert_eq!(
+        mgr.reconcile_replacing(&[svc("svc1", "ns1", 9001)])
+            .await
+            .unwrap(),
+        0,
+        "re-adding an existing row disables nobody"
+    );
+    let status = mgr.list_status().await;
+    assert_eq!(status.len(), 1, "one runtime entry per name");
+    assert_eq!(
+        status[0].state,
+        EphemeralState::Idle,
+        "a re-added service must be wakeable again"
+    );
+    assert_ne!(
+        status[0].state,
+        EphemeralState::Disabled,
+        "the terminal marker from the previous reload cannot survive"
+    );
+    assert_eq!(
+        db::ephemeral::get_service(&p, "svc1")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "idle",
+        "the DB mirrors the reactivated state"
+    );
 }

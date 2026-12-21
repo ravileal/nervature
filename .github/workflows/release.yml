@@ -1,6 +1,20 @@
+# HISTORICAL / DISABLED REFERENCE — not a publish or deploy path.
+# GitHub Actions is disabled_manually in this repo (see ~/AGENTS.md). The
+# canonical publication path is the media-stack hub pipeline:
+# - hub image: build local -> publish (immutable exact tag/digest) -> smoke in
+#   a clean daemon -> separate promote of `latest` only after green smoke.
+#   `latest` is never pushed implicitly by the build or the publish stage.
+# - distro packages: media-stack pipeline-package-build.sh ->
+#   pipeline-package-publish.sh (git push HTTPS to gh-pages with GITHUB_TOKEN;
+#   mandatory SHA256SUMS; backup/commit/rollback) -> pipeline-package-prune.sh.
+# Common builds stay local. This file keeps its name release.yml because the
+# PyPI trusted publishers (nervature, full-event-hub) are registered with this
+# workflow filename for OIDC. Do not re-enable Actions as a publish/deploy path.
 name: Release
 
 on:
+  # Manual-only historical reference; Actions is disabled_manually and is not
+  # a trigger or proof path for release publication.
   workflow_dispatch:
 
 permissions:
@@ -28,6 +42,9 @@ jobs:
   release:
     name: Semantic release
     needs: [verify]
+    # HISTORICAL/DISABLED: releasing/publishing runs from the hub pipeline,
+    # not GitHub Actions. The make_latest step is kept only as reference.
+    if: false
     runs-on: ubuntu-latest
     outputs:
       published: ${{ steps.semantic.outputs.published }}
@@ -48,29 +65,33 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx semantic-release
-      - name: Mark beta release as prerelease
-        if: steps.semantic.outputs.published == 'true' && contains(steps.semantic.outputs.version, '-')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="v${{ steps.semantic.outputs.version }}"
-          ID=$(gh api "repos/{owner}/{repo}/releases/tags/$TAG" --jq '.id')
-          if [ -z "$ID" ] || [ "$ID" = "null" ]; then echo "no release id for $TAG" >&2; exit 1; fi
-          gh api -X PATCH "repos/{owner}/{repo}/releases/$ID" -F prerelease=true -F make_latest=false
-      - name: Mark stable release as latest
+      - name: Mark release as latest
         if: steps.semantic.outputs.published == 'true' && !contains(steps.semantic.outputs.version, '-')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v${{ steps.semantic.outputs.version }}"
-          ID=$(gh api "repos/{owner}/{repo}/releases/tags/$TAG" --jq '.id')
-          if [ -z "$ID" ] || [ "$ID" = "null" ]; then echo "no release id for $TAG" >&2; exit 1; fi
-          gh api -X PATCH "repos/{owner}/{repo}/releases/$ID" -F prerelease=false -f make_latest=true
+          if ! ID=$(gh api "repos/{owner}/{repo}/releases/tags/$TAG" --jq '.id'); then
+            echo "failed to GET release by tag $TAG" >&2
+            exit 1
+          fi
+          if [ -z "$ID" ] || [ "$ID" = "null" ]; then
+            echo "failed to resolve release id for GET tag $TAG (empty id)" >&2
+            exit 1
+          fi
+          if ! gh api -X PATCH "repos/{owner}/{repo}/releases/$ID" -f make_latest=true; then
+            echo "failed to PATCH make_latest=true for release $TAG (id $ID)" >&2
+            exit 1
+          fi
+          echo "release $TAG (id $ID) marked as latest"
 
   publish:
     name: Publish image
     needs: [release]
-    if: needs.release.outputs.published == 'true'
+    # HISTORICAL/DISABLED: canonical image publication is the hub pipeline
+    # publish stage (exact immutable tag + digest), followed by a separate
+    # promote stage that moves `latest` only after a green smoke test.
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout release commit
@@ -87,13 +108,11 @@ jobs:
         id: tags
         run: |
           V='${{ needs.release.outputs.version }}'
-          # Canonical name first; event-hub is kept as a deprecated alias for at
-          # least one release so existing pull commands keep working.
-          TAGS="ghcr.io/ravileal/nervature:${V},ghcr.io/ravileal/event-hub:${V}"
-          case "$V" in
-            *-*) ;;   # pre-release: somente a versao exata
-            *)   TAGS="${TAGS},ghcr.io/ravileal/nervature:${V%.*},ghcr.io/ravileal/nervature:latest,ghcr.io/ravileal/event-hub:${V%.*},ghcr.io/ravileal/event-hub:latest" ;;
-          esac
+          # HISTORICAL/DISABLED reference only: canonical pipeline publishes
+          # the immutable exact tag (vX.Y.Z / vX.Y.Z-beta.N) plus digest and
+          # never pushes `latest` or mutable X.Y tags in the same step.
+          # `latest` promotion is a separate audited step after a green smoke.
+          TAGS="ghcr.io/ravileal/nervature:v${V}"
           echo "tags=${TAGS}" >> $GITHUB_OUTPUT
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -114,7 +133,9 @@ jobs:
   sdk-e2e:
     name: SDK end-to-end against published image
     needs: [release, publish]
-    if: needs.release.outputs.published == 'true'
+    # HISTORICAL/DISABLED: post-publish smoke belongs to the hub pipeline
+    # (clean daemon pulling the exact published tag/digest before promotion).
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -133,7 +154,7 @@ jobs:
       - name: Start the published hub
         run: |
           docker run -d --name hub --network host \
-            ghcr.io/ravileal/nervature:${{ needs.release.outputs.version }} \
+            ghcr.io/ravileal/nervature:v${{ needs.release.outputs.version }} \
             --port 18095 --db /tmp/hub.db
       - name: Wait for the hub to be ready
         run: |
@@ -175,8 +196,10 @@ jobs:
   publish-npm:
     name: Publish npm package
     needs: [release, sdk-e2e]
-    # PUBLISH_NPM is the opt-in switch for npm; leave it unset until the npm trusted publisher is registered.
-    if: needs.release.outputs.published == 'true' && vars.PUBLISH_NPM == 'true'
+    # HISTORICAL/DISABLED: release publication belongs to the hub pipeline.
+    # PUBLISH_NPM was the old opt-in switch; leave off until the npm trusted
+    # publisher (if any) is registered.
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -272,8 +295,8 @@ jobs:
   publish-pypi:
     name: Publish PyPI package
     needs: [release, sdk-e2e]
-    # PUBLISH_PYPI is the opt-in switch for PyPI; leave it unset until the PyPI pending publisher is created.
-    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PYPI == 'true'
+    # HISTORICAL/DISABLED: release publication belongs to the hub pipeline.
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -357,9 +380,8 @@ jobs:
   publish-pypi-legacy:
     name: Publish PyPI legacy alias
     needs: [release, publish-pypi]
-    # One pypa/gh-action-pypi-publish invocation per job: the upstream action
-    # explicitly does not support being called twice in the same job.
-    if: needs.release.outputs.published == 'true' && vars.PUBLISH_PYPI == 'true'
+    # HISTORICAL/DISABLED: see publish-pypi.
+    if: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -375,3 +397,170 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: packages/python-legacy/dist/
+
+  publish-macos:
+    name: Publish macOS arm64 binaries
+    needs: [release]
+    # HISTORICAL/DISABLED: release asset publication belongs to the hub pipeline.
+    if: false
+    runs-on: macos-14
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Apply release version
+        run: |
+          n=$(grep -c '^version = ' Cargo.toml)
+          if [ "$n" != "1" ]; then echo "expected exactly 1 '^version = ' line, found $n"; exit 1; fi
+          sed -i '' 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' Cargo.toml
+          grep -m1 '^version = ' Cargo.toml
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Pack tarball and checksum
+        run: |
+          STAGE="$RUNNER_TEMP/nerv-macos-arm64"
+          mkdir -p "$STAGE"
+          cp target/release/nervature target/release/nrv target/release/nerv_mcp "$STAGE/"
+          tar -czf "$RUNNER_TEMP/nerv-macos-arm64.tar.gz" -C "$STAGE" nervature nrv nerv_mcp
+          (cd "$RUNNER_TEMP" && shasum -a 256 nerv-macos-arm64.tar.gz > SHA256SUMS-macos-arm64.txt)
+      - name: Upload binaries to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          gh release upload "v$V" "$RUNNER_TEMP/nerv-macos-arm64.tar.gz" "$RUNNER_TEMP/SHA256SUMS-macos-arm64.txt" --clobber
+
+  bump-homebrew-tap:
+    name: Bump Homebrew tap
+    needs: [release, publish-macos]
+    # HISTORICAL/DISABLED: tap bump belongs to the release pipeline, not Actions.
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check tap token
+        id: gate
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "TAP_TOKEN not set; skipping tap bump (macOS asset is published in the release)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout tap
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ravileal/homebrew-nervature
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+      - name: Resolve asset checksum
+        if: steps.gate.outputs.skip != 'true'
+        id: sum
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          gh release download "v$V" --repo ravileal/nervature --pattern SHA256SUMS-macos-arm64.txt --dir "$RUNNER_TEMP" --clobber
+          SHA=$(awk '{print $1}' "$RUNNER_TEMP/SHA256SUMS-macos-arm64.txt")
+          if [ -z "$SHA" ]; then echo "empty checksum from release asset"; exit 1; fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Update formula and push tap
+        if: steps.gate.outputs.skip != 'true'
+        working-directory: tap
+        env:
+          V: ${{ steps.sum.outputs.version }}
+          SHA: ${{ steps.sum.outputs.sha }}
+        run: |
+          sed -i "s/^  version \".*\"/  version \"$V\"/" Formula/nervature.rb
+          sed -i "s/^      sha256 \".*\"/      sha256 \"$SHA\"/" Formula/nervature.rb
+          grep -E '^  version|^      sha256' Formula/nervature.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Formula/nervature.rb
+          if git diff --cached --quiet; then
+            echo "tap already at this version/sha; nothing to push"
+          else
+            git commit -m "nervature $V"
+            git push origin HEAD
+          fi
+
+  publish-linux:
+    name: Publish Linux x86_64 binaries and distro packages
+    needs: [release]
+    # HISTORICAL/DISABLED: distro packages are built/published by the
+    # media-stack hub pipeline (pipeline-package-build.sh ->
+    # pipeline-package-publish.sh with mandatory SHA256 and backup/rollback;
+    # pipeline-package-prune.sh after green). GitHub Releases/Actions are not
+    # the package repository path.
+    if: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.release.outputs.version }}
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+      - name: Apply release version
+        run: |
+          n=$(grep -c '^version = ' Cargo.toml)
+          if [ "$n" != "1" ]; then echo "esperado exatamente 1 linha '^version = ', achei $n"; exit 1; fi
+          sed -i 's/^version = ".*"/version = "${{ needs.release.outputs.version }}"/' Cargo.toml
+          grep -m1 '^version = ' Cargo.toml
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Pack tarball and checksum
+        run: |
+          STAGE="$RUNNER_TEMP/nerv-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/nervature target/release/nrv target/release/nerv_mcp "$STAGE/"
+          tar -czf "$RUNNER_TEMP/nerv-linux-x86_64.tar.gz" -C "$STAGE" nervature nrv nerv_mcp
+          (cd "$RUNNER_TEMP" && sha256sum nerv-linux-x86_64.tar.gz > SHA256SUMS-linux-x86_64.txt)
+      - name: Install nfpm
+        run: |
+          NFPM_URL=$(curl -sSfL https://api.github.com/repos/goreleaser/nfpm/releases/latest \
+            | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print([a['browser_download_url'] for a in assets if a['name'].endswith('_Linux_x86_64.tar.gz')][0])")
+          echo "Downloading nfpm from: $NFPM_URL"
+          curl -sSfL "$NFPM_URL" -o /tmp/nfpm.tar.gz
+          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
+          sudo install -m 0755 /tmp/nfpm /usr/local/bin/nfpm
+          nfpm --version
+      - name: Package .deb and .rpm
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          nfpm package -f packaging/nfpm.yaml -p deb -t .
+          nfpm package -f packaging/nfpm.yaml -p rpm -t .
+      - name: Package .apk and archlinux
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          nfpm package -f packaging/nfpm.yaml -p apk -t .
+          nfpm package -f packaging/nfpm.yaml -p archlinux -t .
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V='${{ needs.release.outputs.version }}'
+          gh release upload "v$V" \
+            "$RUNNER_TEMP/nerv-linux-x86_64.tar.gz" \
+            "$RUNNER_TEMP/SHA256SUMS-linux-x86_64.txt" \
+            ./*.deb \
+            ./*.rpm \
+            ./*.apk \
+            ./*.pkg.tar.* \
+            --clobber

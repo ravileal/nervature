@@ -1,0 +1,44 @@
+name: nervature
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: utils
+priority: optional
+maintainer: "Ravi Leal <pauloravileal@outlook.com>"
+description: Nervature hub, CLI (nrv) and MCP server (nerv_mcp).
+homepage: https://github.com/ravileal/nervature
+license: MIT
+
+depends:
+  - git
+
+contents:
+  - src: target/release/nervature
+    dst: /usr/bin/nervature
+    file_info:
+      mode: 0755
+  - src: target/release/nrv
+    dst: /usr/bin/nrv
+    file_info:
+      mode: 0755
+  - src: target/release/nerv_mcp
+    dst: /usr/bin/nerv_mcp
+    file_info:
+      mode: 0755
+  - src: packaging/nervature.service
+    dst: /usr/lib/systemd/user/nervature.service
+    file_info:
+      mode: 0644
+
+deb:
+  signature:
+    key_file: ${NFPM_SIGN_KEY_FILE}
+    type: origin
+    method: debsign
+rpm:
+  signature:
+    key_file: ${NFPM_SIGN_KEY_FILE}
+apk:
+  signature:
+    key_file: ${NFPM_APK_KEY_FILE}
+    key_name: nervature-apk-e9744779da154175.rsa.pub

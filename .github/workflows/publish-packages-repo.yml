@@ -1,0 +1,44 @@
+# HISTORICAL / DISABLED REFERENCE — not a publish path.
+#
+# GitHub Actions is disabled_manually in this repo (~/AGENTS.md). The canonical
+# package path is the media-stack hub pipeline:
+#   pipeline-package-build.sh -> pipeline-package-publish.sh
+#   -> pipeline-package-prune.sh (after green smoke)
+#
+# Contract summary (see ~/projects/specs/media-stack/pipeline-publish-contract.md
+# sections 1.7 and 3.2, and packaging/README.md):
+# - publish is a normal commit pushed over HTTPS to the `gh-pages` branch with
+#   GITHUB_TOKEN from the hub environment (git header; never in URL/argv/log);
+# - SHA256SUMS covering the 4 packages and index files is mandatory and checked
+#   in the local and post-push smoke; signing (GPG) remains a separate decision;
+# - the previous gh-pages commit SHA is recorded as backup; on failure the
+#   pipeline force-pushes with lease back to it;
+# - `force_orphan: true` (used by the removed historical logic) is NOT
+#   the path: it erases history without backup/rollback;
+# - stable releases publish packages and promote stable indices only after
+#   smoke; pre-releases publish only exact-version files without touching the
+#   stable indices or creating a mutable channel;
+# - prune keeps only the latest published version after green and refuses to
+#   remove versions still referenced by a stack/node.
+#
+# The previous step logic (APT/RPM/APK/pacman index build + actions-gh-pages
+# with force_orphan) had no SHA256 verification and no backup/rollback; it was
+# removed from this file and remains available in git history only as
+# reference. Do not re-enable Actions as the package publication path.
+name: publish-packages-repo (historical, disabled)
+
+on:
+  # Manual-only historical stub; never triggered by release events.
+  workflow_dispatch:
+
+jobs:
+  historical-disabled:
+    name: Historical reference (disabled)
+    if: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Point to the canonical pipeline path
+        run: |
+          echo "Historical/disabled workflow. Publish packages with the media-stack hub pipeline: pipeline-package-build.sh, pipeline-package-publish.sh, pipeline-package-prune.sh."

@@ -42,8 +42,11 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
             network: String::new(),
             timeout_ms,
             env: Vec::new(),
+            peer_routes: String::new(),
             scripts: String::new(),
+            bootstrap_dir: String::new(),
             stack_dir: String::new(),
+            writable_root: String::new(),
             run_timeout_max_ms,
             limits: std::sync::Arc::new(std::sync::RwLock::new(
                 nervature::destinations::ExecutorLimits::default(),
@@ -54,11 +57,12 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
     });
 
     router(AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: Utc::now(),
@@ -67,7 +71,15 @@ fn app_local(pool: SqlitePool, timeout_ms: u64, run_timeout_max_ms: u64) -> Rout
         mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
+        nginx: None,
+        config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
 

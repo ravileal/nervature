@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::SqlitePool;
 
 use crate::db;
@@ -263,6 +263,50 @@ pub async fn activities(pool: &SqlitePool) -> Result<Vec<ActivityLine>> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Contagens de runs por status (gate de deploy do hub: leitura exata, sem limite de pagina).
+// ---------------------------------------------------------------------------------------------
+
+/// Status reais de `pipeline_runs`: `queued`/`waiting_dependencies`/`waiting_lock` na fila,
+/// `running` no claim, `waiting` aguardando aprovacao manual, `succeeded`/`failed`/`interrupted`
+/// no fim, `cancelled` por cancelamento.
+const PIPELINE_RUN_STATUSES: [&str; 9] = [
+    "running",
+    "queued",
+    "waiting",
+    "succeeded",
+    "failed",
+    "interrupted",
+    "waiting_dependencies",
+    "waiting_lock",
+    "cancelled",
+];
+
+/// Status reais de `activity_runs`: `running`, `published`, `error`, `interrupted` (recovery).
+const ACTIVITY_RUN_STATUSES: [&str; 4] = ["running", "published", "error", "interrupted"];
+
+/// Contagem exata de runs por status de uma tabela de runs, via `GROUP BY` sobre a tabela
+/// inteira — nunca a lista paginada do dashboard (LIMIT 50), que subcontaria `running` num hub
+/// cheio. Todo status conhecido entra com 0 quando nao ha' linhas; um status desconhecido que
+/// aparecer no banco entra com a contagem dele. `tabela` e' literal interno (so' os dois
+/// chamadores em `status`), nunca entrada do usuario.
+async fn contagem_runs(pool: &SqlitePool, tabela: &str, conhecidos: &[&str]) -> Result<Value> {
+    let linhas: Vec<(String, i64)> = sqlx::query_as(&format!(
+        "SELECT status, COUNT(*) FROM {tabela} GROUP BY status"
+    ))
+    .fetch_all(pool)
+    .await
+    .context("contando runs por status")?;
+    let mut contagens = Map::new();
+    for status in conhecidos {
+        contagens.insert((*status).to_string(), json!(0));
+    }
+    for (status, total) in linhas {
+        contagens.insert(status, json!(total));
+    }
+    Ok(Value::Object(contagens))
+}
+
+// ---------------------------------------------------------------------------------------------
 // Recent anchors (the entry point of the trace waterfall).
 // ---------------------------------------------------------------------------------------------
 
@@ -332,6 +376,9 @@ pub async fn status(
     let stats = contadores(pool).await?;
     let agendamentos = activities(pool).await?;
     let ancoras = anchors(pool).await?;
+    let contagem_pipelines = contagem_runs(pool, "pipeline_runs", &PIPELINE_RUN_STATUSES).await?;
+    let contagem_activity_runs =
+        contagem_runs(pool, "activity_runs", &ACTIVITY_RUN_STATUSES).await?;
 
     let subs: Vec<&SubscriberSummary> = topics.iter().flat_map(|t| t.subscribers.iter()).collect();
 
@@ -404,6 +451,8 @@ pub async fn status(
         "stats": stats,
         "topics": topics_json,
         "activities": agendamentos,
+        "activity_runs": contagem_activity_runs,
+        "pipelines": contagem_pipelines,
         "anchors": ancoras,
     }))
 }

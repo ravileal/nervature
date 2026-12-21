@@ -52,11 +52,12 @@ async fn make_state(
     ));
     gate.set_self(name.to_string(), public_url);
     let st = AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga: watch::channel(0u64).0,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().unwrap(),
         started: Utc::now(),
@@ -64,8 +65,16 @@ async fn make_state(
         executor: None,
         mesh: cfg,
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
         group_gate: Some(gate.clone()),
         ephemeral: None,
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
+        nginx: None,
+        config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     (st, gate, node_id)
 }
@@ -464,6 +473,7 @@ async fn owner_first_revision_is_pending_until_owner_acks() {
         activities: vec![],
         pipelines: vec![],
         ephemeral_services: vec![],
+        mdns: None,
     };
     let (revision_id, body_hash, body_json, created_at, signature) =
         signed_revision("member", &member_id, "", "secret", manifest);

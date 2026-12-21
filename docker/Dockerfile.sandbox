@@ -1,0 +1,35 @@
+# Sandbox Arch — usuário final com o nerv instalado (imagem de bancada).
+# Não é a imagem de produção do hub (essa é o Dockerfile na raiz do repo).
+#
+# Estado: Arch limpo + pacote `nervature` (gerado LOCALMENTE de target/release
+# por docker/build-sandbox.sh, nunca baixado do repo remoto) + dependências
+# para instalar o media-stack via `nrv pipeline run`: python3, Docker
+# (cli + compose + buildx) e git. Usuário comum `ravi` (uid 1000), sem
+# media-stack pré-instalado.
+#
+# O repo [nervature] do pacman.conf fica configurado como numa máquina real
+# (atualizações remotas são responsabilidade da pipeline de publicação), mas a
+# instalação desta imagem usa o pacote local via `pacman -U`.
+#
+# Build (use o script; ele gera o pacote e monta o contexto):
+#   docker/build-sandbox.sh
+FROM archlinux:latest
+
+# Camada base (cacheada entre updates do nerv): deps + usuário.
+RUN printf '\n[nervature]\nSigLevel = Never\nServer = https://ravileal.github.io/nervature/pacman\n' >> /etc/pacman.conf \
+    && pacman -Sy --noconfirm --needed git python docker docker-compose docker-buildx \
+    && pacman -Scc --noconfirm \
+    && useradd -m -u 1000 -s /bin/bash ravi
+
+# Camada fina: só o pacote local do nerv (invalida a cada build novo).
+COPY nervature-local.pkg.tar.zst /tmp/nervature.pkg.tar.zst
+RUN pacman -U --noconfirm /tmp/nervature.pkg.tar.zst \
+    && rm -f /tmp/nervature.pkg.tar.zst
+
+COPY sandbox-entrypoint.sh /usr/local/bin/nerv-entrypoint.sh
+RUN chmod +x /usr/local/bin/nerv-entrypoint.sh
+ENV HOME=/home/ravi
+USER ravi
+WORKDIR /home/ravi
+ENTRYPOINT ["/usr/local/bin/nerv-entrypoint.sh"]
+CMD ["sleep", "infinity"]

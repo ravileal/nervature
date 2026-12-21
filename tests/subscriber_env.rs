@@ -109,8 +109,11 @@ async fn missing_env_name_does_not_fail_delivery() {
         network: String::new(),
         timeout_ms: 10_000,
         env: vec![global_name.clone()],
+        peer_routes: String::new(),
         scripts: String::new(),
+        bootstrap_dir: String::new(),
         stack_dir: String::new(),
+        writable_root: String::new(),
         run_timeout_max_ms: 60_000,
         limits: std::sync::Arc::new(std::sync::RwLock::new(
             nervature::destinations::ExecutorLimits::default(),
@@ -142,8 +145,11 @@ fn global_env_forwarded_alongside_subscriber_env() {
         network: String::new(),
         timeout_ms: 10_000,
         env: vec![global_name.clone()],
+        peer_routes: String::new(),
         scripts: String::new(),
+        bootstrap_dir: String::new(),
         stack_dir: String::new(),
+        writable_root: String::new(),
         run_timeout_max_ms: 60_000,
         limits: std::sync::Arc::new(std::sync::RwLock::new(
             nervature::destinations::ExecutorLimits::default(),

@@ -52,6 +52,13 @@ pub const EXECUTOR_SCRIPTS_TARGET: &str = "/scripts";
 /// environment pointing at this same path (on the Local executor it points at the host path).
 pub const EXECUTOR_DATA_TARGET: &str = "/data";
 
+/// Where the writable clone root appears inside the disposable executor container,
+/// mounted READ-WRITE for docker stages in pipeline mode (spec 12): the stage works on
+/// this copy instead of the read-only `/stack`. Paired with `EXECUTOR_WRITABLE_ROOT`
+/// (this path) and `EXECUTOR_WRITABLE_ROOT_HOST` (the same clone on the host) in the
+/// stage environment.
+pub const EXECUTOR_WRITABLE_TARGET: &str = "/work";
+
 /// Runtime-editable resource limits for disposable executor containers.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExecutorLimits {
@@ -87,13 +94,24 @@ pub struct ExecutorConfig {
     /// HOST directory mounted read-only at `EXECUTOR_SCRIPTS_TARGET`. Empty = no mount: the
     /// container dispatches only what its image carries.
     pub scripts: String,
+    /// Shared hub/host cache directory for executor clones (see `executor_bootstrap`):
+    /// identical path inside the hub container and on the host. Empty = no bootstrap, and
+    /// a pipeline that declares an executor source then fails by name before any stage.
+    pub bootstrap_dir: String,
     /// HOST directory of the compose stack, mounted read-only at `/stack` for subscribers that
     /// declare `docker: true`. Empty = no mount.
     pub stack_dir: String,
+    /// HOST path of the writable bootstrap clone root for this run, mounted READ-WRITE at
+    /// `EXECUTOR_WRITABLE_TARGET` for docker stages (per-run override; empty at boot = no
+    /// writable mount, legacy behaviour).
+    pub writable_root: String,
     /// Teto do `timeout_ms` de uma execução síncrona (`POST /run`). Um pedido acima disto é
     /// limitado, não recusado; o default de um run sem `timeout_ms` é o menor entre este teto e
     /// `timeout_ms`.
     pub run_timeout_max_ms: u64,
+    /// Rotas de peer do complete-tracing (`<ip>=<hub_ip> ...`). Vazio = captura
+    /// off: executor sem NET_ADMIN e sem `GATEWAY_PEER_ROUTES`.
+    pub peer_routes: String,
     /// Mutable runtime limits (editable via API/UI); initial values come from CLI.
     pub limits: std::sync::Arc<std::sync::RwLock<ExecutorLimits>>,
 }

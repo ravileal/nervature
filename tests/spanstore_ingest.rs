@@ -22,11 +22,12 @@ const SPAN_B: &str = "b7ad6b7169203331";
 fn state(pool: SqlitePool) -> AppState {
     let (recarga, _rx) = tokio::sync::watch::channel(0u64);
     AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: nervature::fila::FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("cliente de probe"),
         started: chrono::Utc::now(),
@@ -38,7 +39,15 @@ fn state(pool: SqlitePool) -> AppState {
         },
         group_gate: None,
         ephemeral: None,
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
+        nginx: None,
+        config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 
@@ -55,8 +64,11 @@ fn state_with_local_executor(pool: SqlitePool) -> AppState {
             network: String::new(),
             timeout_ms: 20_000,
             env: Vec::new(),
+            peer_routes: String::new(),
             scripts: String::new(),
+            bootstrap_dir: String::new(),
             stack_dir: String::new(),
+            writable_root: String::new(),
             run_timeout_max_ms: 60_000,
             limits: Arc::new(std::sync::RwLock::new(ExecutorLimits::default())),
         },

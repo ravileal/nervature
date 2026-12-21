@@ -62,6 +62,8 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" nervature
 
 ## Endpoints
 
+Documentação da fila CI/CD: [docs/CICD-QUEUE.md](docs/CICD-QUEUE.md).
+
 - `POST /events/{topic}` — publica um event (JSON livre)
 - `POST /ingest?origem=<name>` — receives o payload cru do producer e roteia pelos tópicos (precisa de `--routes`; sem auth)
 - `POST /run` — executa um command no container descartável e devolve `{exit_code,stdout}` na mesma request (sem auth)
@@ -70,7 +72,11 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" nervature
 - `POST /topics/{topic}/subscribers` — creates subscriber
 - `GET  /deliveries?status=&topic=&limite=` — lista deliveries
 - `POST /deliveries/{id}/retry` — reagenda uma delivery
-- `GET  /health` — health check
+- `GET  /health` — health check (`{"ok":true,"version":"...","uptime_s":N}`)
+- `POST /logs` — ingestão de logs estruturados (objeto, array ou NDJSON; até 500/lote e 1 MiB de corpo)
+- `GET  /logs` — consulta filtrada (`service/module/level/since/until/q/trace_id/container`) com `cursor`, `order`, `total` e `modules`
+- `GET  /logs/stream` — tail SSE dos logs (filtros da consulta; `after` ou `Last-Event-ID`, sem replay sem cursor)
+- `GET  /logs/export` — export `.log` em texto puro (`[ts] [MODULE] LEVEL message`), sem efeito colateral
 - `GET  /metrics` — contadores
 - `GET  /` — dashboard (página única; mede na hora se cada destino está de pé)
 - `GET  /status` — JSON que alimenta o dashboard
@@ -79,6 +85,27 @@ docker run --rm -p 8095:8095 -v "$PWD/data:/data" nervature
 - `POST /stream/{topic}` — publica no canal ao vivo (sem banco, sem retry); corpo = um objeto ou um lote
 - `GET  /stream?topic=a,b` — assina o canal ao vivo (SSE)
 - `GET  /stream/stats` — presença: conexões abertas, publicadas e descartadas
+
+### Logs centralizados
+
+O hub é o dono único dos logs: tabela `logs` no SQLite (id de sequência do hub como cursor,
+`ts` RFC3339 normalizado UTC, `received_at` do hub, `attrs_json`), redaction no ponto único
+de ingestão e de leitura (segredos em `message`/`attrs` viram `[REDACTED]`), retenção pelo
+mesmo `--retention-days` do hub e streaming/export sem apagar dados.
+
+- `POST /logs` aceita `x-mesh-token` (admin, `service` obrigatório) ou `x-log-token` (serviço
+  do token; `service` ausente é forçado, divergente responde 403). Nível canônico
+  `debug|info|warn|error`, com aliases maiúsculos e `SUCCESS`/`success` gravados como `info`.
+- Leitura (`GET /logs`, `/logs/stream`, `/logs/export`): token admin lê todos os serviços
+  (ou filtra por `service`); `x-log-token` só lê o próprio serviço e nega outro com 403.
+  Sem token válido a resposta é 401 fail-closed.
+- Tokens de serviço vêm de `NERVATURE_LOG_TOKENS` (JSON `{"anideck":"<token>"}`), lidos no
+  boot; o valor nunca é logado. Token de serviço é comparado em tempo constante.
+- `GET /logs` devolve `logs`, `next_cursor`, `total`, `order` e `modules`; `limit` padrão 100
+  (clamp 1..500). `/logs/export` usa os mesmos filtros, `limit` padrão 1000 (clamp
+  1..10000), `text/plain; charset=utf-8` e `Content-Disposition: attachment; filename="logs.log"`.
+- `GET /logs/stream` emite `event: ready` com `{"cursor":N}`, depois `event: log` para novos
+  registros filtrados; erro de banco vira `event: error` sem derrubar o hub.
 
 ### Dashboard
 
@@ -492,6 +519,103 @@ test "$ESPERADO" = "$(cat header-signature.txt)" && echo "signature ok"
 A delivery é **at-least-once**: um mesmo event pode chegar mais de uma vez
 (retry, reenvio manual ou recuperação após restart). Deduplique pela key
 `X-Event-Hub-Event`, **nunca** pelo número da attempt.
+
+## Instalação (binários do hub)
+
+Pacotes de distro (`.deb`, `.rpm`, `.apk`, `.pkg.tar.zst`) são publicados
+pela pipeline de release do hub no
+[site de pacotes](https://ravileal.github.io/nervature/), junto dos
+repositórios assinados apt/rpm/apk/pacman. Release estável promove os índices
+assinados só depois do smoke; pré-release publica apenas arquivos da versão
+exata, sem mover canal mutável; a poda remove versões antigas depois do verde
+e preserva as chaves públicas. O pacote instala `nervature`, `nrv` e
+`nerv_mcp` em `/usr/bin` e um serviço systemd de usuário
+(`nervature.service`, porta 8097, estado em `~/.local/state/nervature`).
+
+Chaves públicas publicadas em `https://ravileal.github.io/nervature/keys/`:
+
+- GPG (APT/RPM/pacman):
+  `https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc`
+  — fingerprint `C15736F4DDC4BA2B38D8E3265779C88E23E83A59` (key ID
+  `5779c88e23e83a59`).
+- RSA do APK:
+  `https://ravileal.github.io/nervature/keys/nervature-apk-e9744779da154175.rsa.pub`
+  — ID `e9744779da154175` (primeiros 16 hex do SHA256 do SPKI DER
+  `e9744779da15417570e07779c7dc4836a5ad87f1950317f9c22556cbb867fd67`);
+  SHA256 do arquivo público
+  `7fee7d6b15ff0a5084a6e6bb70e1be0c15d02dea4fbb07203b6619a2521b2a7d`.
+
+Conferência fora-de-banda:
+
+```sh
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc \
+  | gpg --show-keys --with-fingerprint
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-apk-e9744779da154175.rsa.pub \
+  | sha256sum
+```
+
+Instalação assinada nos quatro formatos (sem opções que desligam a
+verificação):
+
+```sh
+# Arch/CachyOS (pacman): importa e assina localmente a chave GPG
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc -o /tmp/nervature.asc
+sudo pacman-key --add /tmp/nervature.asc
+sudo pacman-key --lsign-key C15736F4DDC4BA2B38D8E3265779C88E23E83A59
+rm /tmp/nervature.asc
+sudo tee -a /etc/pacman.conf >/dev/null <<'EOF'
+[nervature]
+SigLevel = Required DatabaseOptional
+Server = https://ravileal.github.io/nervature/pacman
+EOF
+sudo pacman -Sy nervature
+
+# Debian/Ubuntu (APT): chave em /etc/apt/keyrings e signed-by
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc \
+  | sudo tee /etc/apt/keyrings/nervature.asc >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/nervature.asc] https://ravileal.github.io/nervature/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/nervature.list
+sudo apt-get update && sudo apt-get install nervature
+
+# Fedora/RHEL/openSUSE (RPM): /etc/yum.repos.d/nervature.repo
+sudo tee /etc/yum.repos.d/nervature.repo >/dev/null <<'EOF'
+[nervature]
+name=Nervature
+baseurl=https://ravileal.github.io/nervature/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://ravileal.github.io/nervature/keys/nervature-5779c88e23e83a59.asc
+EOF
+sudo dnf install nervature
+
+# Alpine (APK): chave RSA em /etc/apk/keys; cliente anexa /x86_64 à URL
+curl -fsSL https://ravileal.github.io/nervature/keys/nervature-apk-e9744779da154175.rsa.pub \
+  | sudo tee /etc/apk/keys/nervature-apk-e9744779da154175.rsa.pub >/dev/null
+echo "https://ravileal.github.io/nervature/apk" | sudo tee -a /etc/apk/repositories
+sudo apk update && sudo apk add nervature
+
+systemctl --user enable --now nervature   # sobe o hub local
+nrv --help                                # CLI no PATH
+```
+
+**Rotação de chaves:** as chaves não expiram e a rotação é manual com
+sobreposição: gere as chaves novas na custódia do operador, copie as públicas
+novas para `packaging/keys/` mantendo as antigas, atualize o `key_name`
+literal da chave APK em `packaging/nfpm.yaml` e os fingerprints/SHA256 nos
+docs, publique um release estável (as chaves novas vão para `keys/` ao lado
+das antigas) e atualize os clientes para a chave nova antes de retirar a
+antiga; a pública antiga só sai quando não houver mais pacote ou índice
+publicado assinado por ela. Runbook completo em
+[`packaging/README.md`](packaging/README.md).
+
+Sem gerenciador de pacotes, baixe o tarball
+`nerv-linux-x86_64-<commit>.tar.gz` do release mais recente em
+<https://github.com/ravileal/nervature/releases/latest> e extraia para
+`~/.local/bin` (com o diretório no `PATH`, `nrv` e `nervature` ficam
+disponíveis). Detalhes de montagem e instalação por família em
+[`packaging/README.md`](packaging/README.md).
 
 ## Pacotes cliente
 

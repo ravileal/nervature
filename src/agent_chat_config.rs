@@ -1,16 +1,18 @@
-//! Configuração do chat nativo WS-only (500 mensagens / 7 dias / 20 conexões).
+//! Configuração do chat nativo WS-only (500 mensagens / 7 dias / limpeza de canal ocioso / 20 conexões).
 //! O binário do hub não é alterado: as flags também podem vir do ambiente.
 
 use std::sync::OnceLock;
 
 pub const DEFAULT_MAX_MSGS: i64 = 500;
 pub const DEFAULT_RETENTION_DAYS: i64 = 7;
+pub const DEFAULT_IDLE_CLEANUP_HOURS: i64 = 1;
 pub const DEFAULT_MAX_CONNECTIONS: usize = 20;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AgentChatConfig {
     pub max_msgs_per_channel: i64,
     pub retention_days: i64,
+    pub idle_cleanup_hours: i64,
     pub max_connections_per_channel: usize,
 }
 
@@ -19,13 +21,14 @@ impl Default for AgentChatConfig {
         Self {
             max_msgs_per_channel: DEFAULT_MAX_MSGS,
             retention_days: DEFAULT_RETENTION_DAYS,
+            idle_cleanup_hours: DEFAULT_IDLE_CLEANUP_HOURS,
             max_connections_per_channel: DEFAULT_MAX_CONNECTIONS,
         }
     }
 }
 
 impl AgentChatConfig {
-    /// Lê as três flags longas sobre o ambiente: só os valores presentes são
+    /// Lê as flags longas sobre o ambiente: só os valores presentes são
     /// sobrescritos; os demais continuam vindos das variáveis de ambiente.
     pub fn parse_args(args: &[String]) -> Self {
         let mut config = Self::from_env();
@@ -45,6 +48,11 @@ impl AgentChatConfig {
                     .as_deref()
                     .and_then(|value| value.parse::<i64>().ok())
                     .map(|parsed| config.retention_days = parsed.max(0))
+                    .is_some(),
+                "--agent-chat-idle-cleanup-hours" => value
+                    .as_deref()
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .map(|parsed| config.idle_cleanup_hours = parsed.max(0))
                     .is_some(),
                 "--agent-chat-max-connections-per-channel" => value
                     .as_deref()
@@ -69,6 +77,11 @@ impl AgentChatConfig {
         if let Ok(value) = std::env::var("NERVATURE_AGENT_CHAT_RETENTION_DAYS") {
             if let Ok(parsed) = value.parse::<i64>() {
                 config.retention_days = parsed.max(0);
+            }
+        }
+        if let Ok(value) = std::env::var("NERVATURE_AGENT_CHAT_IDLE_CLEANUP_HOURS") {
+            if let Ok(parsed) = value.parse::<i64>() {
+                config.idle_cleanup_hours = parsed.max(0);
             }
         }
         if let Ok(value) = std::env::var("NERVATURE_AGENT_CHAT_MAX_CONNECTIONS_PER_CHANNEL") {

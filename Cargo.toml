@@ -47,11 +47,14 @@ futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
+cliclack = "0.5"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
+socket2 = "0.6"
+netdev = "0.48"
 
 uuid = { version = "1", features = ["v4"] }
 tokio-tungstenite = "0.29"

@@ -44,11 +44,12 @@ async fn pool_test(name: &str) -> SqlitePool {
 fn app(pool: SqlitePool) -> Router {
     let (recarga, _rx) = watch::channel(0u64);
     let state = AppState {
+        logs: Default::default(),
         pool,
         cache: Arc::new(SubscriberCache::new()),
         recarga,
         hmac_secret: None,
-        routes: None,
+        routes: Arc::new(std::sync::RwLock::new(None)),
         fila: FilaAviso::nova(),
         http: nervature::dashboard::probe_client().expect("probe client"),
         started: Utc::now(),
@@ -57,7 +58,15 @@ fn app(pool: SqlitePool) -> Router {
         mesh: nervature::mesh::MeshConfig::default(),
         group_gate: None,
         ephemeral: None,
+        mdns: Arc::new(std::sync::RwLock::new(None)),
+        mdns_config: Arc::new(std::sync::RwLock::new(Default::default())),
+        legacy_mdns: Arc::new(std::sync::RwLock::new(None)),
         pipeline_worker: None,
+        pipeline_events: std::sync::Arc::new(nervature::pipeline_events::PipelineEventHub::default()),
+        nginx: None,
+        config_path: std::path::PathBuf::new(),
+        executor_scripts: std::path::PathBuf::new(),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     Router::new().merge(pipelines_router()).with_state(state)
 }
@@ -280,6 +289,7 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
             "manual",
             &format!("manual:run-{i}"),
             Some(&format!(r#"{{"i":{i}}}"#)),
+            None,
         )
         .await
         .expect("create run");
@@ -298,10 +308,15 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
     assert_eq!(runs.len(), 50, "default limit");
     assert_eq!(runs[0]["id"], json!(52));
     assert_eq!(runs[49]["id"], json!(3));
+    // Spec 45 extends run shape with queue fields; summary still has no steps/pipeline_id.
     assert_eq!(
         sorted_keys(&runs[0]),
         [
+            "blocked_on",
+            "cancel_requested",
+            "commit",
             "created_at",
+            "environment",
             "error",
             "finished_at",
             "id",
@@ -310,7 +325,8 @@ async fn runs_are_newest_first_without_steps_and_the_limit_is_validated() {
             "started_at",
             "status",
             "trigger",
-            "trigger_key"
+            "trigger_key",
+            "waiting_reason"
         ],
         "run summary has no steps and no internal pipeline_id"
     );
@@ -378,6 +394,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         "manual",
         "manual:detail",
         Some(r#"{"url":"episode-1"}"#),
+        None,
     )
     .await
     .expect("create run");
@@ -399,10 +416,11 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         Some("second"),
         Some("boom"),
         20,
+        None,
     )
     .await
     .expect("attempt 2");
-    db::pipelines::add_step_attempt(&pool, capture.id, 1, None, Some("first"), None, 10)
+    db::pipelines::add_step_attempt(&pool, capture.id, 1, None, Some("first"), None, 10, None)
         .await
         .expect("attempt 1");
     db::pipelines::finish_step(
@@ -412,6 +430,8 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         Some(0),
         Some(r#"{"ok":true}"#),
         None,
+        None,
+        None,
     )
     .await
     .expect("finish capture");
@@ -419,9 +439,18 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
     let deploy = db::pipelines::start_step(&pool, run.id, 1)
         .await
         .expect("start deploy");
-    db::pipelines::add_step_attempt(&pool, deploy.id, 1, Some(1), Some("deployed"), None, 30)
-        .await
-        .expect("attempt 1");
+    db::pipelines::add_step_attempt(
+        &pool,
+        deploy.id,
+        1,
+        Some(1),
+        Some("deployed"),
+        None,
+        30,
+        None,
+    )
+    .await
+    .expect("attempt 1");
     db::pipelines::finish_step(
         &pool,
         deploy.id,
@@ -429,6 +458,8 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         Some(1),
         Some("plain output"),
         Some("boom"),
+        None,
+        None,
     )
     .await
     .expect("finish deploy");
@@ -437,7 +468,7 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
         .expect("finish run");
 
     // A queued run with no steps is the empty case for the same endpoint.
-    let empty = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:no-steps", None)
+    let empty = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:no-steps", None, None)
         .await
         .expect("create empty run");
     let router = app(pool.clone());
@@ -483,7 +514,8 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
             "id",
             "ms",
             "output",
-            "step_id"
+            "step_id",
+            "telemetry"
         ],
         "fixed attempt shape"
     );
@@ -513,4 +545,227 @@ async fn run_detail_orders_steps_by_idx_and_attempts_by_attempt_number() {
     let (status, body) = get(&router, "/pipeline-runs/not-a-number").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body, json!({"error": "invalid_run_id"}));
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /pipeline-runs/{id} — TEL-1 telemetry field.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn run_detail_exposes_telemetry_as_parsed_json_and_legacy_null() {
+    let pool = pool_test("detail-telemetry").await;
+    seed_pipeline(
+        &pool,
+        "anime-tracker",
+        json!([
+            {"name": "provision", "command": "/bin/true"},
+            {"name": "verify", "command": "/bin/true"}
+        ]),
+    )
+    .await;
+    let pipeline = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .next()
+        .expect("one pipeline");
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:tel1-detail", None, None)
+        .await
+        .expect("create run");
+    db::pipelines::claim_next_run(&pool)
+        .await
+        .expect("claim")
+        .expect("claimable run");
+
+    let events = json!([{
+        "kind": "healthy",
+        "source": "wait:vpn-health",
+        "service": "vpn",
+        "container": "media-stack-42-vpn-1",
+        "container_id": "vpn-id",
+        "before_container_id": null,
+        "before_restart_count": null,
+        "healthy_at": "2026-12-16T03:00:01.000Z",
+        "started_at": "2026-12-16T03:00:00.000Z",
+        "restart_count": 0,
+        "running": true,
+        "health_status": "healthy",
+        "observed_at": "2026-12-16T03:00:01.000Z",
+        "networks": {"media-network": {"ip_address": "10.99.0.2", "ipv6_address": null, "gateway": "10.99.0.1", "ipv6_gateway": null}}
+    }]);
+    let telemetry_text = events.to_string();
+
+    let provision = db::pipelines::start_step(&pool, run.id, 0)
+        .await
+        .expect("start provision");
+    db::pipelines::add_step_attempt(
+        &pool,
+        provision.id,
+        1,
+        Some(0),
+        Some("plain output"),
+        None,
+        10,
+        Some(&telemetry_text),
+    )
+    .await
+    .expect("attempt");
+    db::pipelines::finish_step(
+        &pool,
+        provision.id,
+        "succeeded",
+        Some(0),
+        Some("plain output"),
+        None,
+        Some(&telemetry_text),
+        None,
+    )
+    .await
+    .expect("finish provision");
+
+    // Step legado: nenhum payload de telemetria gravado.
+    let verify = db::pipelines::start_step(&pool, run.id, 1)
+        .await
+        .expect("start verify");
+    db::pipelines::add_step_attempt(&pool, verify.id, 1, Some(0), Some("ok"), None, 5, None)
+        .await
+        .expect("legacy attempt");
+    db::pipelines::finish_step(
+        &pool,
+        verify.id,
+        "succeeded",
+        Some(0),
+        Some("ok"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("finish verify");
+
+    let router = app(pool.clone());
+    let (status, body) = get(&router, &format!("/pipeline-runs/{}", run.id)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let steps = body["steps"].as_array().expect("steps array");
+
+    // Positive: telemetria exposta como JSON parseado (array de eventos).
+    assert_eq!(steps[0]["telemetry"], events);
+    assert_eq!(steps[0]["attempts"][0]["telemetry"], events);
+    // Negative: output continua string pura — nao virou objeto (contrato).
+    assert_eq!(steps[0]["output"], json!("plain output"));
+    assert!(steps[0]["output"].is_string());
+    // Negative: legado sem telemetria le null explicito, nao campo ausente.
+    assert!(steps[1].get("telemetry").is_some());
+    assert_eq!(steps[1]["telemetry"], Value::Null);
+    assert_eq!(steps[1]["attempts"][0]["telemetry"], Value::Null);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GET /pipeline-runs/{id} — FB-1 structured progress field.
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn run_detail_exposes_progress_while_running_and_after_finish_with_legacy_null() {
+    let pool = pool_test("detail-progress").await;
+    seed_pipeline(
+        &pool,
+        "anime-tracker",
+        json!([
+            {"name": "provision", "command": "provision_stack"},
+            {"name": "verify", "command": "/bin/true"}
+        ]),
+    )
+    .await;
+    let pipeline = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .next()
+        .expect("one pipeline");
+    let run = db::pipelines::create_run(&pool, pipeline.id, "manual", "manual:fb1-detail", None, None)
+        .await
+        .expect("create run");
+    db::pipelines::claim_next_run(&pool)
+        .await
+        .expect("claim")
+        .expect("claimable run");
+    let provision = db::pipelines::start_step(&pool, run.id, 0)
+        .await
+        .expect("start provision");
+
+    let live = json!({
+        "total": 9,
+        "completed": 4,
+        "percent": 44,
+        "current": {"name": "vpn healthy", "waiting": true, "timeout_secs": 600},
+        "last_completed": "vpn up",
+        "failed": null,
+        "done": false
+    });
+    db::pipelines::update_step_progress(&pool, provision.id, &live.to_string())
+        .await
+        .expect("live progress");
+
+    let router = app(pool.clone());
+    let (status, body) = get(&router, &format!("/pipeline-runs/{}", run.id)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let steps = body["steps"].as_array().expect("steps array");
+    // DURANTE: objeto JSON estruturado exposto enquanto o step roda.
+    assert_eq!(steps[0]["status"], json!("running"));
+    assert_eq!(steps[0]["progress"], live);
+    assert!(steps[0]["progress"].is_object(), "progress e objeto JSON");
+    // Negativo: output textual continua null (nao virou progresso).
+    assert_eq!(steps[0]["output"], Value::Null);
+    assert_eq!(steps[0]["name"], json!("provision"));
+
+    let final_progress = json!({
+        "total": 9,
+        "completed": 9,
+        "percent": 100,
+        "current": null,
+        "last_completed": "nginx healthy",
+        "failed": null,
+        "done": true
+    });
+    db::pipelines::finish_step(
+        &pool,
+        provision.id,
+        "succeeded",
+        Some(0),
+        Some("plain output"),
+        None,
+        None,
+        Some(&final_progress.to_string()),
+    )
+    .await
+    .expect("finish provision");
+
+    // Step legado: sem progresso declarado.
+    let verify = db::pipelines::start_step(&pool, run.id, 1)
+        .await
+        .expect("start verify");
+    db::pipelines::finish_step(
+        &pool,
+        verify.id,
+        "succeeded",
+        Some(0),
+        Some("ok"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("finish verify");
+
+    let (status, body) = get(&router, &format!("/pipeline-runs/{}", run.id)).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let steps = body["steps"].as_array().expect("steps array");
+    // DEPOIS: snapshot final congelado exposto; demais campos intactos.
+    assert_eq!(steps[0]["status"], json!("succeeded"));
+    assert_eq!(steps[0]["progress"], final_progress);
+    assert_eq!(steps[0]["output"], json!("plain output"));
+    // Negativo: legado expõe a chave com null explícito, não ausente.
+    assert!(steps[1].get("progress").is_some());
+    assert_eq!(steps[1]["progress"], Value::Null);
+    assert_eq!(steps[1]["output"], json!("ok"));
 }

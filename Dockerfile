@@ -12,6 +12,8 @@ COPY src ./src
 COPY tests ./tests
 # a pagina do dashboard entra por include_str! (src/dashboard.rs) — precisa estar no contexto
 COPY static ./static
+# a skill embutida do MCP entra por include_str! (src/mcp_hub_skill.rs)
+COPY skills ./skills
 
 RUN cargo build --release
 
@@ -21,12 +23,14 @@ RUN cargo build --release
 # imagens na mesma release do Debian evita o erro "version GLIBC_2.39 not found".
 FROM debian:trixie-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl avahi-utils iproute2 nftables sqlite3 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /app/target/release/nervature /usr/local/bin/nervature
 # Alias historico: permite `docker exec <hub> event-hub ...` dentro do container.
 COPY --from=build /app/target/release/event-hub /usr/local/bin/event-hub
+# Servidor MCP (stdio): agentes conectam via `docker exec -i <hub> nerv-mcp`.
+COPY --from=build /app/target/release/nerv_mcp /usr/local/bin/nerv-mcp
 
 RUN mkdir -p /data
 
