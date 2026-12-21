@@ -3159,6 +3159,21 @@ enum Command {
     Update {
         #[command(subcommand)]
         command: Option<UpdateCommand>,
+        /// Confirma execução (para update padrão hub+cli)
+        #[arg(long)]
+        yes: bool,
+        /// Pipeline de self-deploy do hub (default: nervature-release)
+        #[arg(long, default_value = "nervature-release")]
+        pipeline: String,
+        /// Config/manifest JSON (events.json) para atualizar hub via /nerv/run
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Environment da pipeline do hub
+        #[arg(long, default_value = "release")]
+        environment: String,
+        /// Namespace do manifest
+        #[arg(long, default_value = "anime2")]
+        namespace: String,
     },
 }
 
@@ -3635,6 +3650,31 @@ fn build_hub_update_nerv_run_body(
     })
 }
 
+async fn fetch_latest_nervature_version() -> Result<String, CliError> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent("nrv")
+        .build()
+        .map_err(|e| CliError { code: 4, message: format!("network error: {e}") })?;
+    let resp = client
+        .get("https://api.github.com/repos/ravileal/nervature/releases/latest")
+        .send()
+        .await
+        .map_err(|e| CliError { code: 4, message: format!("network error: {e}") })?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(CliError { code: 4, message: format!("failed to fetch latest release: HTTP {status}") });
+    }
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| CliError { code: 1, message: format!("invalid JSON response: {e}") })?;
+    let tag = value.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if tag.is_empty() {
+        return Err(CliError { code: 1, message: "latest release missing tag_name".to_string() });
+    }
+    Ok(normalize_version(tag).to_string())
+}
+
 fn update_cli_status(compact: bool) -> Result<(), CliError> {
     let version = env!("CARGO_PKG_VERSION");
     let out = serde_json::json!({
@@ -3647,6 +3687,64 @@ fn update_cli_status(compact: bool) -> Result<(), CliError> {
         println!("cli_version: {version}");
         println!("update_hint: update the local nrv/nervature package (e.g. pacman/apt/dnf/cargo install) then restart terminals if needed");
     }
+    Ok(())
+}
+
+async fn update_all(
+    base: &str,
+    token: Option<&str>,
+    pipeline: &str,
+    config_path: Option<&std::path::Path>,
+    environment: &str,
+    namespace: &str,
+    yes: bool,
+    compact: bool,
+) -> Result<(), CliError> {
+    let cli_version = env!("CARGO_PKG_VERSION").to_string();
+    let latest = fetch_latest_nervature_version().await?;
+    let hub_version = fetch_hub_health_version(base).await?;
+
+    let (hub_cmp, hub_needs, _) = compare_versions(&hub_version, &latest);
+    let (cli_cmp, cli_needs, _) = compare_versions(&cli_version, &latest);
+
+    let mut result = serde_json::json!({
+        "cli_version": cli_version,
+        "hub_version": hub_version,
+        "latest_version": latest,
+        "cli_comparison": cli_cmp,
+        "hub_comparison": hub_cmp,
+        "cli_update_available": cli_needs,
+        "hub_update_available": hub_needs,
+    });
+
+    if !hub_needs && !cli_needs {
+        result["status"] = serde_json::json!("up_to_date");
+        print_json(&result, compact);
+        return Ok(());
+    }
+
+    if cli_needs {
+        result["cli_action"] = serde_json::json!("manual");
+        result["cli_hint"] = serde_json::json!("update local package: pacman -S nervature (or apt/dnf/cargo install nervature) and restart terminal");
+    } else {
+        result["cli_action"] = serde_json::json!("none");
+    }
+
+    if hub_needs {
+        if !yes {
+            result["hub_action"] = serde_json::json!("confirmation_required");
+            result["status"] = serde_json::json!("needs_confirmation");
+            print_json(&result, compact);
+            return Err(CliError { code: 2, message: "hub update available; rerun with --yes to dispatch hub update".to_string() });
+        }
+        let cfg = config_path
+            .ok_or_else(|| CliError { code: 2, message: "hub update needs --config <events.json> (or pass --config)".to_string() })?;
+        hub_update(base, token, pipeline, &latest, None, Some("main"), Some(environment), namespace, Some(cfg), true, compact).await?;
+        return Ok(());
+    }
+
+    result["status"] = serde_json::json!("checked");
+    print_json(&result, compact);
     Ok(())
 }
 
@@ -4517,7 +4615,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 pipeline_unsubscribe(&base, token.as_deref(), id, compact).await
             }
         },
-        Command::Update { command } => match command {
+        Command::Update { command, yes, pipeline, config, environment, namespace } => match command {
             Some(UpdateCommand::Hub {
                 pipeline,
                 target_version,
@@ -4548,14 +4646,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 update_source(&base, token.as_deref(), name, force, compact).await
             }
             None => {
-                update_cli_status(compact)?;
-                hub_version(&base, None, compact).await?;
-                if !compact {
-                    println!("hint: use `nrv update hub --pipeline <slug> --target-version <v> --config <events.json> --yes` to update the connected hub");
-                    println!("hint: use `nrv update cli` for CLI version/update guidance");
-                    println!("hint: use `nrv update source <name>` for manifest/source update (legacy)");
-                }
-                Ok(())
+                update_all(&base, token.as_deref(), &pipeline, config.as_deref(), &environment, &namespace, yes, compact).await
             }
         },
         Command::Chat { command } => match command {
