@@ -1738,3 +1738,14 @@ Spec: `spec/54-pipeline-environments-reconcile.md`. Causa raiz: `divergiu_pipeli
   - Prova: GREEN `PATH=/home/ravi/.cargo/bin:$PATH cargo test --test pipelines_config` → `19 passed; 0 failed; 0 ignored`, EXIT=0 (log `/tmp/opencode/env-rec-green.log`); regressão `PATH=/home/ravi/.cargo/bin:$PATH cargo test --test pipelines_db --test pipeline_worker --test pipelines_trigger` → `42 passed; 0 failed; 0 ignored` (20+14+8), EXIT=0 (log `/tmp/opencode/env-rec-regression-2.log`). Ressalva: primeira rodada da regressão teve 1 falha intermitente em `pipeline_worker::shutdown_drains_the_in_flight_run` (`active_runs` 0 vs 1), passou isolada (`1 passed; 0 failed`, `/tmp/opencode/env-rec-worker-isolated.log`) e na repetição completa; worker não foi alterado pelo diff.
 - [done] ENV-REC-3: `git diff --check`, commit local explícito, `## Resultado` no spec e reviewer separado.
   - Prova: `git diff --check` EXIT=0; commit de código `eb932cf` (`fix(provision): reconcile pipeline environments on config reload`, 5 owner paths, +417/-3); reviewer separado read-only PASS no contrato 1–5 e critérios de aceite, sem achado obrigatório (2 opcionais de docs endereçados); registro em commit próprio de docs; sem push/merge/deploy.
+
+# Frente hub-update-cli (branch `feat/hub-update-cli`, worktree `~/projects/.worktrees/nervature-hub-update-cli`, base `main` `eb7ae79`)
+
+Spec: `spec/55-hub-update-cli.md`. Spec de negócio: `~/projects/specs/nervature/hub-update.md`. Sem push/merge/deploy.
+
+- [done] HUCLI-1: spec/55 + plano.
+- [done] HUCLI-2: `nrv hub version [--target]` (GET /health, comparação explícita `up_to_date|outdated|not_comparable`).
+- [done] HUCLI-3: `nrv hub update --pipeline --target-version --yes` (confirmação explícita; recusa sem --yes; já atualizado não dispara; dispara `POST /pipelines/{slug}/run` com inputs).
+- [done] HUCLI-4: testes unitários (normalização, comparação, confirmação obrigatória, body do disparo).
+  - Prova: `PATH=/home/ravi/.cargo/bin:$PATH cargo test --bin nrv` → `95 passed; 0 failed; 0 ignored` (inclui 7 testes novos).
+- [blocked] HUCLI-5: review separado subagente read-only não despachado nesta sessão (gestor deve rodar).

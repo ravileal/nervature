@@ -3360,6 +3360,34 @@ enum HubCommand {
     /// GET /status (dashboard do hub)
     #[command(visible_alias = "st")]
     Status,
+    /// Versão do hub conectado e comparação com alvo
+    #[command(visible_alias = "v")]
+    Version {
+        /// Versão alvo para comparar (ex.: 1.17.1 ou v1.17.1)
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Atualiza o hub via canal suportado (pipeline), sem tocar no runtime do host
+    Update {
+        /// Pipeline do hub que executa o update (canal suportado)
+        #[arg(long)]
+        pipeline: String,
+        /// Versão alvo esperada após update
+        #[arg(long = "target-version")]
+        target_version: String,
+        /// Commit do release (repassado ao pipeline)
+        #[arg(long)]
+        commit: Option<String>,
+        /// Ref do release (repassado ao pipeline)
+        #[arg(long)]
+        r#ref: Option<String>,
+        /// Environment da pipeline
+        #[arg(long)]
+        environment: Option<String>,
+        /// Confirmação explícita para disparar o update
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -3421,6 +3449,164 @@ enum ConfigCommand {
     },
 }
 
+
+fn normalize_version(v: &str) -> &str {
+    v.trim().trim_start_matches('v').trim_start_matches('V')
+}
+
+fn compare_versions(hub_version: &str, target: &str) -> (&'static str, bool, Option<String>) {
+    let h = normalize_version(hub_version);
+    let t = normalize_version(target);
+    if h.is_empty() || t.is_empty() {
+        return ("not_comparable", false, Some("empty version".to_string()));
+    }
+    if h == t {
+        ("up_to_date", false, None)
+    } else {
+        ("outdated", true, None)
+    }
+}
+
+async fn fetch_hub_health_version(base_url: &str) -> Result<String, CliError> {
+    let value = request_json(base_url, "/health", None, None).await?;
+    let version = value
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| CliError {
+            code: 4,
+            message: "hub health response missing version".to_string(),
+        })?;
+    Ok(version.to_string())
+}
+
+async fn hub_version(base: &str, target: Option<&str>, compact: bool) -> Result<(), CliError> {
+    let hub_version = fetch_hub_health_version(base).await?;
+    let (comparison, update_available, reason) = match target {
+        Some(t) if !t.trim().is_empty() => {
+            let (cmp, avail, reason) = compare_versions(&hub_version, t);
+            (cmp.to_string(), Some(avail), reason)
+        }
+        _ => (
+            "not_comparable".to_string(),
+            None,
+            Some("target version not provided".to_string()),
+        ),
+    };
+    let mut out = serde_json::json!({
+        "hub_url": base,
+        "hub_version": hub_version,
+        "target_version": target.map(str::trim).filter(|s| !s.is_empty()),
+        "comparison": comparison,
+        "update_available": update_available,
+    });
+    if let Some(reason) = reason {
+        out["reason"] = serde_json::Value::String(reason);
+    }
+    if compact {
+        print_json(&out, true);
+    } else {
+        println!("hub_url: {}", base);
+        println!("hub_version: {}", out["hub_version"].as_str().unwrap_or(""));
+        println!("target_version: {}", out["target_version"].as_str().unwrap_or(""));
+        println!("comparison: {}", out["comparison"].as_str().unwrap_or(""));
+        if let Some(r) = out.get("reason").and_then(|v| v.as_str()) {
+            println!("reason: {r}");
+        }
+    }
+    Ok(())
+}
+
+fn build_hub_update_body(
+    target_version: &str,
+    commit: Option<&str>,
+    git_ref: Option<&str>,
+    environment: Option<&str>,
+) -> serde_json::Value {
+    let mut inputs = serde_json::Map::new();
+    inputs.insert(
+        "PIPELINE_RELEASE_VERSION".to_string(),
+        serde_json::Value::String(target_version.trim().to_string()),
+    );
+    inputs.insert(
+        "PIPELINE_RELEASE_CHANNEL".to_string(),
+        serde_json::Value::String("stable".to_string()),
+    );
+    if let Some(c) = commit.map(str::trim).filter(|s| !s.is_empty()) {
+        inputs.insert(
+            "PIPELINE_RELEASE_COMMIT".to_string(),
+            serde_json::Value::String(c.to_string()),
+        );
+    }
+    if let Some(r) = git_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        inputs.insert(
+            "PIPELINE_RELEASE_REF".to_string(),
+            serde_json::Value::String(r.to_string()),
+        );
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("inputs".to_string(), serde_json::Value::Object(inputs));
+    if let Some(env) = environment.map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert(
+            "environment".to_string(),
+            serde_json::Value::String(env.to_string()),
+        );
+    }
+    serde_json::Value::Object(body)
+}
+
+fn hub_update_confirmation_error() -> CliError {
+    CliError {
+        code: 2,
+        message: "confirmation required: rerun with --yes to dispatch hub update".to_string(),
+    }
+}
+
+async fn hub_update(
+    base: &str,
+    token: Option<&str>,
+    pipeline: &str,
+    target_version: &str,
+    commit: Option<&str>,
+    git_ref: Option<&str>,
+    environment: Option<&str>,
+    yes: bool,
+    compact: bool,
+) -> Result<(), CliError> {
+    if !yes {
+        return Err(hub_update_confirmation_error());
+    }
+    let secret = require_token(token)?;
+    let hub_version = fetch_hub_health_version(base).await?;
+    let (cmp, _, _) = compare_versions(&hub_version, target_version);
+    if cmp == "up_to_date" {
+        let out = serde_json::json!({
+            "hub_url": base,
+            "hub_version_before": hub_version,
+            "target_version": target_version,
+            "pipeline": pipeline,
+            "status": "already_up_to_date"
+        });
+        print_json(&out, compact);
+        return Ok(());
+    }
+
+    let body = build_hub_update_body(target_version, commit, git_ref, environment);
+    let path = format!("/pipelines/{}/run", pipeline);
+    let value = request_json(base, &path, Some(body), Some(secret)).await?;
+    let run_id = value.get("run_id").cloned().unwrap_or(serde_json::Value::Null);
+    let out = serde_json::json!({
+        "hub_url": base,
+        "hub_version_before": hub_version,
+        "target_version": target_version,
+        "pipeline": pipeline,
+        "run_id": run_id,
+        "status": "dispatched"
+    });
+    print_json(&out, compact);
+    Ok(())
+}
 fn resolve_base_url(cli: &Cli) -> String {
     cli.base_url
         .clone()
@@ -3995,6 +4181,30 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 print_json(&value, compact);
                 Ok(())
             }
+            HubCommand::Version { target } => {
+                hub_version(&base, target.as_deref(), compact).await
+            }
+            HubCommand::Update {
+                pipeline,
+                target_version,
+                commit,
+                r#ref,
+                environment,
+                yes,
+            } => {
+                hub_update(
+                    &base,
+                    token.as_deref(),
+                    &pipeline,
+                    &target_version,
+                    commit.as_deref(),
+                    r#ref.as_deref(),
+                    environment.as_deref(),
+                    yes,
+                    compact,
+                )
+                .await
+            }
         },
         Command::Config { command } => match command {
             ConfigCommand::Validate { file, namespace } => {
@@ -4378,6 +4588,74 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_version_strips_v_prefix() {
+        assert_eq!(normalize_version("v1.2.3"), "1.2.3");
+        assert_eq!(normalize_version("V1.2.3"), "1.2.3");
+        assert_eq!(normalize_version("1.2.3"), "1.2.3");
+        assert_eq!(normalize_version("  v1.2.3  "), "1.2.3");
+    }
+
+    #[test]
+    fn compare_versions_equal() {
+        let (cmp, avail, reason) = compare_versions("1.17.1", "v1.17.1");
+        assert_eq!(cmp, "up_to_date");
+        assert!(!avail);
+        assert!(reason.is_none());
+    }
+
+    #[test]
+    fn compare_versions_outdated() {
+        let (cmp, avail, reason) = compare_versions("1.17.0", "1.17.1");
+        assert_eq!(cmp, "outdated");
+        assert!(avail);
+        assert!(reason.is_none());
+    }
+
+    #[test]
+    fn compare_versions_empty_is_not_comparable() {
+        let (cmp, avail, reason) = compare_versions("", "1.0.0");
+        assert_eq!(cmp, "not_comparable");
+        assert!(!avail);
+        assert_eq!(reason.as_deref(), Some("empty version"));
+    }
+
+    #[test]
+    fn hub_update_requires_yes_confirmation() {
+        let err = hub_update_confirmation_error();
+        assert_eq!(err.code, 2);
+        assert!(err.message.contains("--yes"));
+    }
+
+    #[test]
+    fn build_hub_update_body_maps_release_inputs() {
+        let body = build_hub_update_body(
+            "1.17.1",
+            Some("eb7ae792bcb752ee6a3c87dc4fbba19c8192affd"),
+            Some("main"),
+            Some("release"),
+        );
+        assert_eq!(body["environment"], "release");
+        assert_eq!(body["inputs"]["PIPELINE_RELEASE_VERSION"], "1.17.1");
+        assert_eq!(body["inputs"]["PIPELINE_RELEASE_CHANNEL"], "stable");
+        assert_eq!(
+            body["inputs"]["PIPELINE_RELEASE_COMMIT"],
+            "eb7ae792bcb752ee6a3c87dc4fbba19c8192affd"
+        );
+        assert_eq!(body["inputs"]["PIPELINE_RELEASE_REF"], "main");
+    }
+
+    #[test]
+    fn build_hub_update_body_omits_optional_fields() {
+        let body = build_hub_update_body("1.17.1", None, None, None);
+        assert_eq!(body["inputs"]["PIPELINE_RELEASE_VERSION"], "1.17.1");
+        assert_eq!(body["inputs"]["PIPELINE_RELEASE_CHANNEL"], "stable");
+        assert!(body.get("environment").is_none());
+        assert!(body["inputs"].get("PIPELINE_RELEASE_COMMIT").is_none());
+        assert!(body["inputs"].get("PIPELINE_RELEASE_REF").is_none());
+    }
+
 
     const BEFORE: &str =
         "version: 1\nnamespace: anime2\ntopics:\n  anime.downloaded: {}\n  anime.legacy: {}\n";
