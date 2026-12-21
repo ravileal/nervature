@@ -294,6 +294,7 @@ fn divergiu_pipeline(atual: &db::pipelines::Pipeline, cfg: &PipelineConfig) -> b
         || atual.executor_source != cfg.executor_source
         || atual.queue != crate::pipeline_queue::PipelineQueueConfig::from_config(cfg)
         || atual.default_environment != cfg.default_environment
+        || atual.environments != cfg.environments
         || atual.enabled != 1
 }
 

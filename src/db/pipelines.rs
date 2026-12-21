@@ -35,6 +35,8 @@ pub struct Pipeline {
     pub queue: PipelineQueueConfig,
     /// Default environment name used to label runs without an explicit input environment.
     pub default_environment: Option<String>,
+    /// Named environment variable sets persisted as JSON.
+    pub environments: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// One queued/running/finished execution. `pipeline_slug` is carried so the API can render a run
@@ -344,11 +346,22 @@ type PipelineRow = (
     i64,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 fn pipeline_from(row: PipelineRow) -> Pipeline {
-    let (id, slug, name, description, stages, executor_source, enabled, default_environment, queue) =
-        row;
+    let (
+        id,
+        slug,
+        name,
+        description,
+        stages,
+        executor_source,
+        enabled,
+        default_environment,
+        queue,
+        environments,
+    ) = row;
     Pipeline {
         id,
         slug,
@@ -360,11 +373,14 @@ fn pipeline_from(row: PipelineRow) -> Pipeline {
         enabled,
         queue: PipelineQueueConfig::from_json(queue.as_deref()),
         default_environment,
+        environments: environments
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default(),
     }
 }
 
 const PIPELINE_SELECT: &str = "SELECT id, slug, name, description, stages, executor_source, \
-     enabled, default_environment, queue FROM pipelines";
+     enabled, default_environment, queue, environments FROM pipelines";
 
 /// All pipelines in the order the boot reconcile first inserted them (that is the declared
 /// config order). `id` survives upserts and disables, so later reboots do not shuffle the list.

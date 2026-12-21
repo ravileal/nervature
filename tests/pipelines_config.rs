@@ -67,6 +67,295 @@ fn sem_pipeline(cfg: &mut EventsConfig, slug: &str) {
     cfg.pipelines.retain(|p| p.slug != slug);
 }
 
+fn environments_cfg(foo: &str) -> EventsConfig {
+    use std::collections::BTreeMap;
+    let mut cfg = config();
+    let anime = cfg
+        .pipelines
+        .iter_mut()
+        .find(|p| p.slug == "anime-tracker")
+        .expect("anime-tracker in fixture");
+    anime.environments = BTreeMap::from([(
+        "release".to_string(),
+        BTreeMap::from([("FOO".to_string(), foo.to_string())]),
+    )]);
+    cfg.validate().expect("config com environments valida");
+    cfg
+}
+
+async fn pipeline_id(pool: &SqlitePool, slug: &str) -> i64 {
+    db::pipelines::list_pipelines(pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.slug == slug)
+        .expect("pipeline exists")
+        .id
+}
+
+#[tokio::test]
+async fn environments_iniciais_sao_persistidos_e_listados() {
+    use std::collections::BTreeMap;
+
+    let pool = pool_test("env-inicial").await;
+    let cfg = environments_cfg("antes");
+
+    let r = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("1a passada");
+    assert_eq!(r.pipelines_created, 2, "should create both: {r:?}");
+    assert_eq!(r.pipelines_updated, 0, "nothing to update: {r:?}");
+
+    let esperado = BTreeMap::from([(
+        "release".to_string(),
+        BTreeMap::from([("FOO".to_string(), "antes".to_string())]),
+    )]);
+    let anime = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.slug == "anime-tracker")
+        .expect("anime-tracker");
+    assert_eq!(anime.environments, esperado, "model should carry envs");
+    assert_eq!(
+        db::pipelines::environments_for_pipeline(&pool, anime.id)
+            .await
+            .expect("environments"),
+        esperado
+    );
+    let nightly = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.slug == "nightly")
+        .expect("nightly");
+    assert!(
+        nightly.environments.is_empty(),
+        "nightly declares no environments: {:?}",
+        nightly.environments
+    );
+}
+
+#[tokio::test]
+async fn mudanca_so_de_environment_vira_update_e_reconcilia() {
+    use std::collections::BTreeMap;
+
+    let pool = pool_test("env-update").await;
+    provision::aplicar(&pool, &environments_cfg("velho"), false, false)
+        .await
+        .expect("1a");
+
+    let cfg = environments_cfg("novo");
+    let r = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("2a");
+    assert_eq!(r.pipelines_created, 0, "no create: {r:?}");
+    assert_eq!(
+        r.pipelines_updated, 1,
+        "env-only change must update once: {r:?}"
+    );
+    assert!(r.mudou(), "pipelines_updated counts in mudou(): {r:?}");
+
+    let id = pipeline_id(&pool, "anime-tracker").await;
+    let novo = BTreeMap::from([(
+        "release".to_string(),
+        BTreeMap::from([("FOO".to_string(), "novo".to_string())]),
+    )]);
+    let velho = BTreeMap::from([(
+        "release".to_string(),
+        BTreeMap::from([("FOO".to_string(), "velho".to_string())]),
+    )]);
+    let anime = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.id == id)
+        .expect("anime-tracker");
+    assert_eq!(anime.environments, novo, "model has the new map");
+    assert_ne!(anime.environments, velho, "old map must be gone");
+    let no_banco = db::pipelines::environments_for_pipeline(&pool, id)
+        .await
+        .expect("environments");
+    assert_eq!(no_banco, novo, "database has the new map");
+    assert_ne!(no_banco, velho, "old value must not remain in the bank");
+
+    // Third pass with the same config is a no-op.
+    let r = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("3a");
+    assert!(!r.mudou(), "third pass changed something: {r:?}");
+    assert_eq!(r.pipelines_updated, 0, "idempotent: {r:?}");
+}
+
+#[tokio::test]
+async fn dry_run_reporta_mudanca_de_environment_sem_gravar() {
+    use std::collections::BTreeMap;
+
+    let pool = pool_test("env-dry-run").await;
+    provision::aplicar(&pool, &environments_cfg("antes"), false, false)
+        .await
+        .expect("1a");
+    let id = pipeline_id(&pool, "anime-tracker").await;
+
+    let cfg = environments_cfg("depois-dry");
+    let r = provision::aplicar(&pool, &cfg, true, false)
+        .await
+        .expect("dry-run");
+    assert_eq!(r.pipelines_updated, 1, "dry-run reports update: {r:?}");
+    assert!(r.mudou(), "dry-run changed summary: {r:?}");
+
+    let antes = BTreeMap::from([(
+        "release".to_string(),
+        BTreeMap::from([("FOO".to_string(), "antes".to_string())]),
+    )]);
+    let depois = BTreeMap::from([(
+        "release".to_string(),
+        BTreeMap::from([("FOO".to_string(), "depois-dry".to_string())]),
+    )]);
+    let no_banco = db::pipelines::environments_for_pipeline(&pool, id)
+        .await
+        .expect("environments");
+    assert_eq!(no_banco, antes, "dry-run must keep the old value");
+    assert_ne!(no_banco, depois, "dry-run must not apply the new value");
+    let anime = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.id == id)
+        .expect("anime-tracker");
+    assert_eq!(anime.environments, antes, "model keeps the old value");
+    assert_ne!(anime.environments, depois, "model must not carry new");
+}
+
+#[tokio::test]
+async fn nova_chave_de_environment_tambem_conta_update() {
+    use std::collections::BTreeMap;
+
+    let pool = pool_test("env-nova-chave").await;
+    let mut cfg = environments_cfg("1");
+    provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("1a");
+
+    let anime = cfg
+        .pipelines
+        .iter_mut()
+        .find(|p| p.slug == "anime-tracker")
+        .expect("anime-tracker");
+    anime.environments.insert(
+        "staging".to_string(),
+        BTreeMap::from([("FOO".to_string(), "2".to_string())]),
+    );
+    let r = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("2a");
+    assert_eq!(r.pipelines_updated, 1, "new key counts update: {r:?}");
+    assert_eq!(r.pipelines_created, 0);
+
+    let id = pipeline_id(&pool, "anime-tracker").await;
+    let no_banco = db::pipelines::environments_for_pipeline(&pool, id)
+        .await
+        .expect("environments");
+    assert_eq!(
+        no_banco,
+        BTreeMap::from([
+            (
+                "release".to_string(),
+                BTreeMap::from([("FOO".to_string(), "1".to_string())])
+            ),
+            (
+                "staging".to_string(),
+                BTreeMap::from([("FOO".to_string(), "2".to_string())])
+            ),
+        ])
+    );
+    assert!(
+        !no_banco.contains_key("outro"),
+        "unexpected environment key: {no_banco:?}"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_desabilitado_redeclarado_com_env_novo_reabilita_com_mapa_novo() {
+    use std::collections::BTreeMap;
+
+    let pool = pool_test("env-reenable").await;
+    provision::aplicar(&pool, &environments_cfg("velho"), false, false)
+        .await
+        .expect("1a");
+
+    let mut sem_anime = config();
+    sem_pipeline(&mut sem_anime, "anime-tracker");
+    let r = provision::aplicar(&pool, &sem_anime, false, false)
+        .await
+        .expect("disable");
+    assert_eq!(r.pipelines_disabled, 1, "should disable: {r:?}");
+
+    let cfg = environments_cfg("reabilitado");
+    let r = provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("re-enable");
+    assert_eq!(
+        r.pipelines_updated, 1,
+        "re-enabled with changed env counts update: {r:?}"
+    );
+    let anime = db::pipelines::list_pipelines(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.slug == "anime-tracker")
+        .expect("anime-tracker");
+    assert_eq!(anime.enabled, 1, "pipeline must be enabled again");
+    let esperado = BTreeMap::from([(
+        "release".to_string(),
+        BTreeMap::from([("FOO".to_string(), "reabilitado".to_string())]),
+    )]);
+    assert_eq!(anime.environments, esperado);
+    assert_eq!(
+        db::pipelines::environments_for_pipeline(&pool, anime.id)
+            .await
+            .expect("environments"),
+        esperado
+    );
+}
+
+#[tokio::test]
+async fn environments_invalido_nulo_ou_vazio_degrada_para_mapa_vazio() {
+    let pool = pool_test("env-fallback").await;
+    let cfg = environments_cfg("1");
+    provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("1a");
+    let id = pipeline_id(&pool, "anime-tracker").await;
+
+    for raw in ["", "not-json"] {
+        sqlx::query("UPDATE pipelines SET environments = ? WHERE id = ?")
+            .bind(raw)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("update environments");
+        let anime = db::pipelines::list_pipelines(&pool)
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|p| p.id == id)
+            .expect("anime-tracker");
+        assert!(
+            anime.environments.is_empty(),
+            "raw {raw:?} should degrade to empty map: {:?}",
+            anime.environments
+        );
+        assert!(
+            db::pipelines::environments_for_pipeline(&pool, id)
+                .await
+                .expect("environments")
+                .is_empty(),
+            "helper should match the same fallback for {raw:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn primeira_passada_cria_e_a_segunda_nao_mexe() {
     let pool = pool_test("idempotente").await;
