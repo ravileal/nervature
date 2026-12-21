@@ -155,6 +155,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(dashboard))
         .route("/status", get(status))
         .route("/health", get(health))
+        .route("/update", get(update_info))
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
         .route("/metrics/prometheus", get(metrics_prometheus))
@@ -862,6 +863,45 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_s": uptime_s
+    }))
+}
+
+async fn update_info() -> impl IntoResponse {
+    let config_env = std::env::var("HUB_UPDATE_CONFIG").ok().filter(|v| !v.trim().is_empty());
+    let config = config_env.clone()
+        .or_else(|| {
+            ["/data/events.json", "/opt/stacks/anime2/events.json"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .map(str::to_string)
+        });
+    let config_candidates: Vec<String> = [
+        config_env,
+        Some("/opt/stacks/anime2/events.json".to_string()),
+        Some("/data/events.json".to_string()),
+    ].into_iter().flatten().collect();
+    let pipeline = std::env::var("HUB_UPDATE_PIPELINE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "nervature-release".to_string());
+    let environment = std::env::var("HUB_UPDATE_ENVIRONMENT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "release".to_string());
+    let namespace = std::env::var("HUB_UPDATE_NAMESPACE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("DEPLOY_PROJECT").ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "anime2".to_string());
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "hub_update": {
+            "pipeline": pipeline,
+            "environment": environment,
+            "namespace": namespace,
+            "config": config,
+            "config_candidates": config_candidates,
+        }
     }))
 }
 

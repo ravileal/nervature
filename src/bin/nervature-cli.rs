@@ -3739,6 +3739,10 @@ fn update_cli_status(compact: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+async fn fetch_hub_update_info(base: &str) -> Option<serde_json::Value> {
+    request_json(base, "/update", None, None).await.ok()
+}
+
 async fn update_all(
     base: &str,
     token: Option<&str>,
@@ -3752,6 +3756,7 @@ async fn update_all(
     let cli_version = env!("CARGO_PKG_VERSION").to_string();
     let latest = fetch_latest_nervature_version().await?;
     let hub_version = fetch_hub_health_version(base).await?;
+    let hub_info = fetch_hub_update_info(base).await;
 
     let (hub_cmp, hub_needs, _) = compare_versions(&hub_version, &latest);
     let (cli_cmp, cli_needs, _) = compare_versions(&cli_version, &latest);
@@ -3780,15 +3785,29 @@ async fn update_all(
     }
 
     if hub_needs {
+        let info = hub_info.as_ref().and_then(|v| v.get("hub_update"));
+        let cfg_str = config_path.map(|p| p.to_string_lossy().to_string())
+            .or_else(|| {
+                // prefer candidate that exists on this host
+                info.and_then(|v| v.get("config_candidates")).and_then(|v| v.as_array())
+                    .and_then(|arr| arr.iter().filter_map(|v| v.as_str()).find(|p| std::path::Path::new(p).is_file()).map(str::to_string))
+            })
+            .or_else(|| info.and_then(|v| v.get("config")).and_then(|v| v.as_str()).map(str::to_string));
+        let pipeline = info.and_then(|v| v.get("pipeline")).and_then(|v| v.as_str()).unwrap_or(pipeline).to_string();
+        let environment = info.and_then(|v| v.get("environment")).and_then(|v| v.as_str()).unwrap_or(environment).to_string();
+        let namespace = info.and_then(|v| v.get("namespace")).and_then(|v| v.as_str()).unwrap_or(namespace).to_string();
+        let cfg_path_buf = cfg_str.as_ref().map(std::path::PathBuf::from);
+
         if !yes {
             result["hub_action"] = serde_json::json!("confirmation_required");
+            result["hub_update_pipeline"] = serde_json::json!(pipeline);
+            result["hub_update_config"] = serde_json::json!(cfg_str);
             result["status"] = serde_json::json!("needs_confirmation");
             print_json(&result, compact);
-            return Err(CliError { code: 2, message: "hub update available; rerun with --yes to dispatch hub update".to_string() });
+            return Err(CliError { code: 2, message: "hub update available; rerun with --yes to apply hub update".to_string() });
         }
-        let cfg = config_path
-            .ok_or_else(|| CliError { code: 2, message: "hub update needs --config <events.json> (or pass --config)".to_string() })?;
-        hub_update(base, token, pipeline, &latest, None, Some("main"), Some(environment), namespace, Some(cfg), true, compact).await?;
+        let cfg = cfg_path_buf.ok_or_else(|| CliError { code: 2, message: "hub update needs config; set --config or configure HUB_UPDATE_CONFIG on the hub".to_string() })?;
+        hub_update(base, token, &pipeline, &latest, None, Some("main"), Some(&environment), &namespace, Some(cfg.as_path()), true, compact).await?;
         return Ok(());
     }
 
