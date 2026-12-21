@@ -3513,6 +3513,16 @@ fn normalize_version(v: &str) -> &str {
     v.trim().trim_start_matches('v').trim_start_matches('V')
 }
 
+fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    let n = normalize_version(v);
+    let mut parts = n.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch_raw = parts.next().unwrap_or("0");
+    let patch = patch_raw.split(['-', '+']).next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
 fn compare_versions(hub_version: &str, target: &str) -> (&'static str, bool, Option<String>) {
     let h = normalize_version(hub_version);
     let t = normalize_version(target);
@@ -3520,9 +3530,17 @@ fn compare_versions(hub_version: &str, target: &str) -> (&'static str, bool, Opt
         return ("not_comparable", false, Some("empty version".to_string()));
     }
     if h == t {
-        ("up_to_date", false, None)
-    } else {
-        ("outdated", true, None)
+        return ("up_to_date", false, None);
+    }
+    match (parse_semver(h), parse_semver(t)) {
+        (Some(hv), Some(tv)) => {
+            if hv >= tv {
+                ("up_to_date", false, None)
+            } else {
+                ("outdated", true, None)
+            }
+        }
+        _ => ("outdated", true, None),
     }
 }
 
@@ -3656,23 +3674,54 @@ async fn fetch_latest_nervature_version() -> Result<String, CliError> {
         .user_agent("nrv")
         .build()
         .map_err(|e| CliError { code: 4, message: format!("network error: {e}") })?;
+    let mut best: Option<((u64,u64,u64), String)> = None;
+    // Check releases
     let resp = client
-        .get("https://api.github.com/repos/ravileal/nervature/releases/latest")
+        .get("https://api.github.com/repos/ravileal/nervature/releases?per_page=20")
         .send()
         .await
         .map_err(|e| CliError { code: 4, message: format!("network error: {e}") })?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(CliError { code: 4, message: format!("failed to fetch latest release: HTTP {status}") });
+    if resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(arr) = value.as_array() {
+                for item in arr {
+                    if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) { continue; }
+                    if item.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false) { continue; }
+                    let tag = item.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if tag.is_empty() { continue; }
+                    let norm = normalize_version(tag).to_string();
+                    if let Some(sv) = parse_semver(&norm) {
+                        let take = match &best { Some((b,_)) => sv > *b, None => true };
+                        if take { best = Some((sv, norm)); }
+                    }
+                }
+            }
+        }
     }
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| CliError { code: 1, message: format!("invalid JSON response: {e}") })?;
-    let tag = value.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").trim();
-    if tag.is_empty() {
-        return Err(CliError { code: 1, message: "latest release missing tag_name".to_string() });
+    // Also check tags (repo publishes tags via pipeline; releases may lag).
+    let resp = client
+        .get("https://api.github.com/repos/ravileal/nervature/tags?per_page=30")
+        .send()
+        .await
+        .map_err(|e| CliError { code: 4, message: format!("network error: {e}") })?;
+    if resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(arr) = value.as_array() {
+                for item in arr {
+                    let tag = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if tag.is_empty() || tag == "latest" { continue; }
+                    let norm = normalize_version(tag).to_string();
+                    if let Some(sv) = parse_semver(&norm) {
+                        let take = match &best { Some((b,_)) => sv > *b, None => true };
+                        if take { best = Some((sv, norm)); }
+                    }
+                }
+            }
+        }
     }
-    Ok(normalize_version(tag).to_string())
+    best.map(|(_,v)| v).ok_or_else(|| CliError { code: 1, message: "no stable release/tag found".to_string() })
 }
 
 fn update_cli_status(compact: bool) -> Result<(), CliError> {
