@@ -3384,6 +3384,12 @@ enum HubCommand {
         /// Environment da pipeline
         #[arg(long)]
         environment: Option<String>,
+        /// Namespace para POST /nerv/run (default: anime2)
+        #[arg(long, default_value = "anime2")]
+        namespace: String,
+        /// Config/manifest JSON (events.json) para POST /nerv/run (canal com inputs declarados)
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
         /// Confirmação explícita para disparar o update
         #[arg(long)]
         yes: bool,
@@ -3518,12 +3524,11 @@ async fn hub_version(base: &str, target: Option<&str>, compact: bool) -> Result<
     Ok(())
 }
 
-fn build_hub_update_body(
+fn build_hub_update_inputs(
     target_version: &str,
     commit: Option<&str>,
     git_ref: Option<&str>,
-    environment: Option<&str>,
-) -> serde_json::Value {
+) -> serde_json::Map<String, serde_json::Value> {
     let mut inputs = serde_json::Map::new();
     inputs.insert(
         "PIPELINE_RELEASE_VERSION".to_string(),
@@ -3545,6 +3550,16 @@ fn build_hub_update_body(
             serde_json::Value::String(r.to_string()),
         );
     }
+    inputs
+}
+
+fn build_hub_update_body(
+    target_version: &str,
+    commit: Option<&str>,
+    git_ref: Option<&str>,
+    environment: Option<&str>,
+) -> serde_json::Value {
+    let inputs = build_hub_update_inputs(target_version, commit, git_ref);
     let mut body = serde_json::Map::new();
     body.insert("inputs".to_string(), serde_json::Value::Object(inputs));
     if let Some(env) = environment.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3554,6 +3569,32 @@ fn build_hub_update_body(
         );
     }
     serde_json::Value::Object(body)
+}
+
+fn build_hub_update_nerv_run_body(
+    namespace: &str,
+    config: &str,
+    pipeline: &str,
+    target_version: &str,
+    commit: Option<&str>,
+    git_ref: Option<&str>,
+    environment: Option<&str>,
+) -> serde_json::Value {
+    let inputs = build_hub_update_inputs(target_version, commit, git_ref);
+    let mut input = serde_json::Map::new();
+    input.insert("inputs".to_string(), serde_json::Value::Object(inputs));
+    if let Some(env) = environment.map(str::trim).filter(|s| !s.is_empty()) {
+        input.insert(
+            "environment".to_string(),
+            serde_json::Value::String(env.to_string()),
+        );
+    }
+    serde_json::json!({
+        "namespace": namespace,
+        "config": config,
+        "pipeline": pipeline,
+        "input": serde_json::Value::Object(input),
+    })
 }
 
 fn hub_update_confirmation_error() -> CliError {
@@ -3571,20 +3612,29 @@ async fn hub_update(
     commit: Option<&str>,
     git_ref: Option<&str>,
     environment: Option<&str>,
+    namespace: &str,
+    config_path: Option<&std::path::Path>,
     yes: bool,
     compact: bool,
 ) -> Result<(), CliError> {
     if !yes {
         return Err(hub_update_confirmation_error());
     }
+    let target = target_version.trim();
+    if target.is_empty() {
+        return Err(CliError {
+            code: 2,
+            message: "target version must not be empty".to_string(),
+        });
+    }
     let secret = require_token(token)?;
     let hub_version = fetch_hub_health_version(base).await?;
-    let (cmp, _, _) = compare_versions(&hub_version, target_version);
+    let (cmp, _, _) = compare_versions(&hub_version, target);
     if cmp == "up_to_date" {
         let out = serde_json::json!({
             "hub_url": base,
             "hub_version_before": hub_version,
-            "target_version": target_version,
+            "target_version": target,
             "pipeline": pipeline,
             "status": "already_up_to_date"
         });
@@ -3592,17 +3642,34 @@ async fn hub_update(
         return Ok(());
     }
 
-    let body = build_hub_update_body(target_version, commit, git_ref, environment);
-    let path = format!("/pipelines/{}/run", pipeline);
+    let (path, body, channel) = if let Some(cfg_path) = config_path {
+        let config = std::fs::read_to_string(cfg_path).map_err(|err| CliError {
+            code: 2,
+            message: format!("failed to read config {}: {err}", cfg_path.display()),
+        })?;
+        (
+            "/nerv/run".to_string(),
+            build_hub_update_nerv_run_body(namespace, &config, pipeline, target, commit, git_ref, environment),
+            "nerv_run",
+        )
+    } else {
+        (
+            format!("/pipelines/{}/run", pipeline),
+            build_hub_update_body(target, commit, git_ref, environment),
+            "pipelines_run",
+        )
+    };
+
     let value = request_json(base, &path, Some(body), Some(secret)).await?;
     let run_id = value.get("run_id").cloned().unwrap_or(serde_json::Value::Null);
     let out = serde_json::json!({
         "hub_url": base,
         "hub_version_before": hub_version,
-        "target_version": target_version,
+        "target_version": target,
         "pipeline": pipeline,
         "run_id": run_id,
-        "status": "dispatched"
+        "status": "dispatched",
+        "channel": channel
     });
     print_json(&out, compact);
     Ok(())
@@ -4190,6 +4257,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 commit,
                 r#ref,
                 environment,
+                namespace,
+                config,
                 yes,
             } => {
                 hub_update(
@@ -4200,6 +4269,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     commit.as_deref(),
                     r#ref.as_deref(),
                     environment.as_deref(),
+                    &namespace,
+                    config.as_deref(),
                     yes,
                     compact,
                 )
@@ -4654,6 +4725,26 @@ mod tests {
         assert!(body.get("environment").is_none());
         assert!(body["inputs"].get("PIPELINE_RELEASE_COMMIT").is_none());
         assert!(body["inputs"].get("PIPELINE_RELEASE_REF").is_none());
+    }
+
+    #[test]
+    fn build_hub_update_nerv_run_body_targets_pipeline_with_config() {
+        let body = build_hub_update_nerv_run_body(
+            "anime2",
+            "{\"version\":1}",
+            "nervature-release",
+            "1.17.2",
+            Some("abc123"),
+            Some("main"),
+            Some("release"),
+        );
+        assert_eq!(body["namespace"], "anime2");
+        assert_eq!(body["config"], "{\"version\":1}");
+        assert_eq!(body["pipeline"], "nervature-release");
+        assert_eq!(body["input"]["environment"], "release");
+        assert_eq!(body["input"]["inputs"]["PIPELINE_RELEASE_VERSION"], "1.17.2");
+        assert_eq!(body["input"]["inputs"]["PIPELINE_RELEASE_COMMIT"], "abc123");
+        assert_eq!(body["input"]["inputs"]["PIPELINE_RELEASE_REF"], "main");
     }
 
 
