@@ -3155,13 +3155,10 @@ enum Command {
         #[command(subcommand)]
         command: PipelineCommand,
     },
-    /// Re-busca a fonte salva de um manifesto e reaplica se o hash permitir
+    /// Atualiza hub/CLI (ou fonte salva com `source`)
     Update {
-        /// Nome lógico salvo por `nrv pipeline run --from`
-        name: String,
-        /// Aceita um hash diferente do salvo (re-aplica o manifesto)
-        #[arg(long)]
-        force: bool,
+        #[command(subcommand)]
+        command: Option<UpdateCommand>,
     },
 }
 
@@ -3352,6 +3349,47 @@ enum ChatCommand {
         timeout: u64,
         #[arg(long)]
         allow_empty: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum UpdateCommand {
+    /// Atualiza o hub conectado (canal suportado pelo hub)
+    Hub {
+        /// Pipeline do hub que executa o update (canal suportado)
+        #[arg(long)]
+        pipeline: String,
+        /// Versão alvo esperada após update
+        #[arg(long = "target-version")]
+        target_version: String,
+        /// Commit do release (repassado ao pipeline)
+        #[arg(long)]
+        commit: Option<String>,
+        /// Ref do release (repassado ao pipeline)
+        #[arg(long)]
+        r#ref: Option<String>,
+        /// Environment da pipeline
+        #[arg(long)]
+        environment: Option<String>,
+        /// Namespace para POST /nerv/run (default: anime2)
+        #[arg(long, default_value = "anime2")]
+        namespace: String,
+        /// Config/manifest JSON (events.json) para POST /nerv/run (canal com inputs declarados)
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+        /// Confirmação explícita para disparar o update
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Mostra versão da CLI e como atualizar o binário local
+    Cli,
+    /// Re-busca a fonte salva de um manifesto e reaplica se o hash permitir (compat)
+    Source {
+        /// Nome lógico salvo por `nrv pipeline run --from`
+        name: String,
+        /// Aceita um hash diferente do salvo (re-aplica o manifesto)
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -3595,6 +3633,21 @@ fn build_hub_update_nerv_run_body(
         "pipeline": pipeline,
         "input": serde_json::Value::Object(input),
     })
+}
+
+fn update_cli_status(compact: bool) -> Result<(), CliError> {
+    let version = env!("CARGO_PKG_VERSION");
+    let out = serde_json::json!({
+        "cli_version": version,
+        "update_hint": "update the local nrv/nervature package (e.g. pacman/apt/dnf/cargo install) then restart terminals if needed"
+    });
+    if compact {
+        print_json(&out, true);
+    } else {
+        println!("cli_version: {version}");
+        println!("update_hint: update the local nrv/nervature package (e.g. pacman/apt/dnf/cargo install) then restart terminals if needed");
+    }
+    Ok(())
 }
 
 fn hub_update_confirmation_error() -> CliError {
@@ -4464,9 +4517,47 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 pipeline_unsubscribe(&base, token.as_deref(), id, compact).await
             }
         },
-        Command::Update { name, force } => {
-            update_source(&base, token.as_deref(), name, force, compact).await
-        }
+        Command::Update { command } => match command {
+            Some(UpdateCommand::Hub {
+                pipeline,
+                target_version,
+                commit,
+                r#ref,
+                environment,
+                namespace,
+                config,
+                yes,
+            }) => {
+                hub_update(
+                    &base,
+                    token.as_deref(),
+                    &pipeline,
+                    &target_version,
+                    commit.as_deref(),
+                    r#ref.as_deref(),
+                    environment.as_deref(),
+                    &namespace,
+                    config.as_deref(),
+                    yes,
+                    compact,
+                )
+                .await
+            }
+            Some(UpdateCommand::Cli) => update_cli_status(compact),
+            Some(UpdateCommand::Source { name, force }) => {
+                update_source(&base, token.as_deref(), name, force, compact).await
+            }
+            None => {
+                update_cli_status(compact)?;
+                hub_version(&base, None, compact).await?;
+                if !compact {
+                    println!("hint: use `nrv update hub --pipeline <slug> --target-version <v> --config <events.json> --yes` to update the connected hub");
+                    println!("hint: use `nrv update cli` for CLI version/update guidance");
+                    println!("hint: use `nrv update source <name>` for manifest/source update (legacy)");
+                }
+                Ok(())
+            }
+        },
         Command::Chat { command } => match command {
             ChatCommand::Send {
                 channel,

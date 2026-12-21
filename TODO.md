@@ -1749,3 +1749,10 @@ Spec: `spec/55-hub-update-cli.md`. Spec de negócio: `~/projects/specs/nervature
 - [done] HUCLI-4: testes unitários (normalização, comparação, confirmação obrigatória, body do disparo).
   - Prova: `PATH=/home/ravi/.cargo/bin:$PATH cargo test --bin nrv` → `95 passed; 0 failed; 0 ignored` (inclui 7 testes novos).
 - [blocked] HUCLI-5: review separado subagente read-only não despachado nesta sessão (gestor deve rodar).
+
+# Frente nrv-update-ux (branch `feat/nrv-update-ux`, worktree `~/projects/.worktrees/nervature-nrv-update-ux`, base `main` `6b0e11e`)
+
+Sem spec formal nova (mudança de UX pedida direto). Sem push/deploy de release latest; push/merge só quando pedido.
+
+- [done] UX-1: `nrv update hub|cli|source` subcommands; default `nrv update` reporta CLI+hub (sem efeito destrutivo).
+  - Prova: `PATH=/home/ravi/.cargo/bin:$PATH cargo test --bin nrv` → `96 passed; 0 failed`.
