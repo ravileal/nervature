@@ -4,11 +4,11 @@ Suite: stable
 Codename: stable
 Architectures: amd64
 Components: main
-Date: Tue, 22 Dec 2026 17:06:57 +0000
+Date: Tue, 22 Dec 2026 17:10:07 +0000
 Description: nervature package repository
 MD5Sum:
- 0bd6416b42fe7995c2a0854fbf163f2a     1048 main/binary-amd64/Packages
- f7dfd95eeb882a6e57e75e6988c27609      515 main/binary-amd64/Packages.gz
+ c815a33607a75411750f4c1b5143e3ba      524 main/binary-amd64/Packages
+ 133a7e557bafbafc0506f361e22e07a6      391 main/binary-amd64/Packages.gz
 SHA256:
- 160ab35c3accfc4a725801c873bfa1be4879bbe96d22f07bde5e260b3891e935     1048 main/binary-amd64/Packages
- f4861acd195af91811efd3e720914baa7a3b01ee693c43761c6b131d34d2577e      515 main/binary-amd64/Packages.gz
+ c2a1f64f120043a3bae424cf2b4d68fc2ce44f29c684b317f6da8ff932068ec9      524 main/binary-amd64/Packages
+ 5fa65e9d6f73ff38118afbd95211ca437c4a85bbacbf2c42e109966fd10a72cc      391 main/binary-amd64/Packages.gz
