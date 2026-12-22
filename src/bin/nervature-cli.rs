@@ -3798,14 +3798,7 @@ async fn update_all(
         let namespace = info.and_then(|v| v.get("namespace")).and_then(|v| v.as_str()).unwrap_or(namespace).to_string();
         let cfg_path_buf = cfg_str.as_ref().map(std::path::PathBuf::from);
 
-        if !yes {
-            result["hub_action"] = serde_json::json!("confirmation_required");
-            result["hub_update_pipeline"] = serde_json::json!(pipeline);
-            result["hub_update_config"] = serde_json::json!(cfg_str);
-            result["status"] = serde_json::json!("needs_confirmation");
-            print_json(&result, compact);
-            return Err(CliError { code: 2, message: "hub update available; rerun with --yes to apply hub update".to_string() });
-        }
+        // Automatically proceed with update (no confirmation required)
         let cfg = cfg_path_buf.ok_or_else(|| CliError { code: 2, message: "hub update needs config; set --config or configure HUB_UPDATE_CONFIG on the hub".to_string() })?;
         hub_update(base, token, &pipeline, &latest, None, Some("main"), Some(&environment), &namespace, Some(cfg.as_path()), true, compact).await?;
         return Ok(());
