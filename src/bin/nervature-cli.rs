@@ -3726,17 +3726,97 @@ async fn fetch_latest_nervature_version() -> Result<String, CliError> {
 
 fn update_cli_status(compact: bool) -> Result<(), CliError> {
     let version = env!("CARGO_PKG_VERSION");
-    let out = serde_json::json!({
+    
+    // Try to auto-update the CLI
+    let update_result = try_auto_update_cli();
+    
+    let (update_status, update_method, update_error) = match update_result {
+        Ok(method) => ("completed", Some(method), None),
+        Err(err) => ("manual_required", None, Some(err)),
+    };
+    
+    let mut out = serde_json::json!({
         "cli_version": version,
-        "update_hint": "update the local nrv/nervature package (e.g. pacman/apt/dnf/cargo install) then restart terminals if needed"
+        "update_status": update_status
     });
+    
+    if let Some(ref method) = update_method {
+        out["update_method"] = serde_json::Value::String(method.clone());
+    }
+    
+    if let Some(ref err) = update_error {
+        out["update_error"] = serde_json::Value::String(err.clone());
+        out["update_hint"] = serde_json::Value::String("update the local nrv/nervature package (e.g. pacman/apt/dnf/cargo install) then restart terminals if needed".to_string());
+    }
+    
     if compact {
         print_json(&out, true);
     } else {
         println!("cli_version: {version}");
-        println!("update_hint: update the local nrv/nervature package (e.g. pacman/apt/dnf/cargo install) then restart terminals if needed");
+        println!("update_status: {update_status}");
+        if let Some(ref method) = update_method {
+            println!("update_method: {method}");
+        }
+        if let Some(ref err) = update_error {
+            println!("update_error: {err}");
+            println!("update_hint: update the local nrv/nervature package (e.g. pacman/apt/dnf/cargo install) then restart terminals if needed");
+        }
     }
     Ok(())
+}
+
+fn try_auto_update_cli() -> Result<String, String> {
+    use std::process::Command;
+    
+    // Detect installation method by checking binary location
+    let exe_path = std::env::current_exe()
+        .map_err(|e| format!("cannot determine binary path: {e}"))?;
+    
+    // Check if installed via cargo
+    if let Ok(cargo_home) = std::env::var("CARGO_HOME") {
+        let cargo_bin = std::path::Path::new(&cargo_home).join("bin");
+        if exe_path.starts_with(&cargo_bin) {
+            // Try cargo install
+            let output = Command::new("cargo")
+                .args(["install", "nervature", "--force"])
+                .output()
+                .map_err(|e| format!("cargo install failed to start: {e}"))?;
+            
+            if output.status.success() {
+                return Ok("cargo".to_string());
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!("cargo install failed: {stderr}"));
+            }
+        }
+    }
+    
+    // Check for system package managers
+    let system_managers = vec![
+        ("pacman", vec!["-Syu", "--needed", "nervature"]),
+        ("apt-get", vec!["install", "--only-upgrade", "nervature"]),
+        ("dnf", vec!["upgrade", "nervature"]),
+    ];
+    
+    for (manager, args) in system_managers {
+        // Check if command exists
+        if Command::new(manager).arg("--version").output().is_ok() {
+            // Try to update using this package manager
+            let output = Command::new(manager)
+                .args(&args)
+                .output()
+                .map_err(|e| format!("{manager} failed to start: {e}"))?;
+            
+            if output.status.success() {
+                return Ok(manager.to_string());
+            } else {
+                // Don't fail immediately, try next manager
+                continue;
+            }
+        }
+    }
+    
+    Err("no supported package manager detected or update requires sudo".to_string())
 }
 
 async fn fetch_hub_update_info(base: &str) -> Option<serde_json::Value> {
