@@ -3858,8 +3858,18 @@ async fn update_all(
     }
 
     if cli_needs {
-        result["cli_action"] = serde_json::json!("manual");
-        result["cli_hint"] = serde_json::json!("update local package: pacman -S nervature (or apt/dnf/cargo install nervature) and restart terminal");
+        // Try to auto-update the CLI
+        match try_auto_update_cli() {
+            Ok(method) => {
+                result["cli_action"] = serde_json::json!("auto_updated");
+                result["cli_update_method"] = serde_json::Value::String(method);
+            }
+            Err(err) => {
+                result["cli_action"] = serde_json::json!("manual");
+                result["cli_update_error"] = serde_json::Value::String(err);
+                result["cli_hint"] = serde_json::json!("update local package: pacman -S nervature (or apt/dnf/cargo install nervature) and restart terminal");
+            }
+        }
     } else {
         result["cli_action"] = serde_json::json!("none");
     }
