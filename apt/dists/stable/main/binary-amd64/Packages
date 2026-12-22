@@ -15,3 +15,20 @@ Homepage: https://github.com/ravileal/nervature
 Description: Nervature hub, CLI (nrv) and MCP server (nerv_mcp).
 License: MIT
 
+Package: nervature
+Version: 1.18.3
+Architecture: amd64
+Maintainer: Ravi Leal <pauloravileal@outlook.com>
+Installed-Size: 48357
+Depends: git
+Filename: pool/main/nervature_1.18.3_amd64.deb
+Size: 18605174
+MD5sum: 9098c4c872a346a571e96125d161f2be
+SHA1: fdaaaadf95aec9a4eaeeb0c1c491d5666c85415e
+SHA256: 49ec6187f94e2689e4ede680eac89f6b8d8828882be2e6bb04464c67cadae15f
+Section: utils
+Priority: optional
+Homepage: https://github.com/ravileal/nervature
+Description: Nervature hub, CLI (nrv) and MCP server (nerv_mcp).
+License: MIT
+
