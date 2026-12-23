@@ -394,3 +394,176 @@ async fn par_legado_do_arquivo_e_normalizado_para_outputs() {
     let r = provision::aplicar(&pool, &cfg, false, false).await.expect("2a");
     assert!(!r.mudou(), "normalizar uma vez não pode reescrever sempre: {r:?}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Reativacao de subscriber declarado que voltou ao arquivo (§ reactivate-declared-subscribers)
+// ---------------------------------------------------------------------------------------------
+
+async fn contar_linhas(pool: &SqlitePool, nome: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM subscribers WHERE name = ?")
+        .bind(nome)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+async fn valor_texto(pool: &SqlitePool, coluna: &str, nome: &str) -> Option<String> {
+    let sql = format!("SELECT {coluna} FROM subscribers WHERE name = ?");
+    sqlx::query_scalar(&sql)
+        .bind(nome)
+        .fetch_one(pool)
+        .await
+        .expect("scalar")
+}
+
+async fn total_deliveries(pool: &SqlitePool, subscriber_id: i64) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM deliveries WHERE subscriber_id = ?")
+        .bind(subscriber_id)
+        .fetch_one(pool)
+        .await
+        .expect("deliveries count")
+}
+
+#[tokio::test]
+async fn subscriber_declarado_volta_a_ser_ativo_apos_prune() {
+    let pool = pool_test("reactivate").await;
+    let cfg = config();
+    provision::aplicar(&pool, &cfg, false, false).await.expect("1a");
+
+    // Estado inicial: declarado e ativo; grava secret e historico de entrega para provar preservacao.
+    let original = subscriber_no_banco(&pool, "media.imported", "ptbr-subs").await;
+    assert_eq!(original.active, 1);
+    let topic_id = db::topics::list_topics(&pool)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|t| t.name == "media.imported")
+        .expect("media.imported")
+        .id;
+    sqlx::query("UPDATE subscribers SET secret = 'keep-me' WHERE id = ?")
+        .bind(original.id)
+        .execute(&pool)
+        .await
+        .expect("secret seed");
+    let event_id: i64 = sqlx::query_scalar(
+        "INSERT INTO events (topic_id, payload, received_em) VALUES (?, '{}', '2026-01-01T00:00:00Z') RETURNING id",
+    )
+    .bind(topic_id)
+    .fetch_one(&pool)
+    .await
+    .expect("event seed");
+    sqlx::query(
+        "INSERT INTO deliveries (event_id, subscriber_id, status, attempts, created_at, updated_at) \
+         VALUES (?, ?, 'delivered', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(event_id)
+    .bind(original.id)
+    .execute(&pool)
+    .await
+    .expect("delivery seed");
+
+    // ANTES: subscriber fora do arquivo + prune=true -> aposentado, historia preservada.
+    let mut sem_sub = config();
+    sem_subscriber(&mut sem_sub, "media.imported", "ptbr-subs");
+    let r = provision::aplicar(&pool, &sem_sub, false, true)
+        .await
+        .expect("prune");
+    assert_eq!(r.subscribers_pruned, 1);
+    assert_eq!(r.subscribers_atualizados, 0);
+    assert_eq!(r.subscribers_criados, 0);
+    let aposentado = subscriber_no_banco(&pool, "media.imported", "ptbr-subs").await;
+    assert_eq!(aposentado.id, original.id);
+    assert_eq!(aposentado.active, 0, "deveria estar aposentado");
+    assert_eq!(contar_linhas(&pool, "ptbr-subs").await, 1);
+    assert_eq!(
+        valor_texto(&pool, "secret", "ptbr-subs").await.as_deref(),
+        Some("keep-me")
+    );
+    assert_eq!(total_deliveries(&pool, original.id).await, 1);
+
+    // DURANTE: dry_run relata a reativacao sem escrever; continua inativo.
+    let r = provision::aplicar(&pool, &cfg, true, false)
+        .await
+        .expect("dry_run");
+    assert_eq!(r.subscribers_atualizados, 1, "dry-run: {r:?}");
+    assert_eq!(r.subscribers_criados, 0);
+    let durante = subscriber_no_banco(&pool, "media.imported", "ptbr-subs").await;
+    assert_eq!(durante.active, 0, "dry-run nao pode escrever");
+    assert_eq!(durante.id, original.id);
+    assert_eq!(contar_linhas(&pool, "ptbr-subs").await, 1);
+
+    // DEPOIS: reativado na mesma linha, sem duplicar, preservando secret/historico.
+    let r = provision::aplicar(&pool, &cfg, false, false).await.expect("real");
+    assert_eq!(r.subscribers_atualizados, 1, "real: {r:?}");
+    assert_eq!(r.subscribers_criados, 0, "nao pode criar linha nova");
+    assert_eq!(r.subscribers_pruned, 0);
+    let depois = subscriber_no_banco(&pool, "media.imported", "ptbr-subs").await;
+    assert_eq!(depois.active, 1, "deveria voltar a ativo");
+    assert_eq!(depois.id, original.id, "id preservado");
+    assert_eq!(contar_linhas(&pool, "ptbr-subs").await, 1);
+    assert_eq!(
+        valor_texto(&pool, "secret", "ptbr-subs").await.as_deref(),
+        Some("keep-me"),
+        "secret preservado"
+    );
+    assert_eq!(total_deliveries(&pool, original.id).await, 1, "historico preservado");
+
+    // Idempotencia: reaplicar o mesmo arquivo nao muda nada nem conta atualizacao.
+    let r = provision::aplicar(&pool, &cfg, false, false).await.expect("2a");
+    assert!(!r.mudou(), "segunda passada mexeu: {r:?}");
+    assert_eq!(r.subscribers_atualizados, 0);
+    let depois_idempotente =
+        subscriber_no_banco(&pool, "media.imported", "ptbr-subs").await;
+    assert_eq!(depois_idempotente.active, 1);
+}
+
+#[tokio::test]
+async fn subscriber_inativo_com_campo_divergente_atualiza_e_reativa_numa_passada() {
+    let pool = pool_test("reactivate-combined").await;
+    provision::aplicar(&pool, &config(), false, false).await.expect("1a");
+
+    let mut sem_sub = config();
+    sem_subscriber(&mut sem_sub, "media.imported", "import-progressivo");
+    provision::aplicar(&pool, &sem_sub, false, true).await.expect("prune");
+    let antes = subscriber_no_banco(&pool, "media.imported", "import-progressivo").await;
+    assert_eq!(antes.active, 0);
+    assert_eq!(antes.timeout_ms, Some(300000));
+
+    let mut divergente = config();
+    divergente
+        .topics
+        .get_mut("media.imported")
+        .expect("topic")
+        .subscribers
+        .iter_mut()
+        .find(|a| a.name == "import-progressivo")
+        .expect("subscriber")
+        .timeout_ms = Some(999000);
+
+    let r = provision::aplicar(&pool, &divergente, false, false)
+        .await
+        .expect("combinado");
+    assert_eq!(r.subscribers_atualizados, 1, "uma atualizacao so: {r:?}");
+    assert_eq!(r.subscribers_criados, 0);
+    let depois = subscriber_no_banco(&pool, "media.imported", "import-progressivo").await;
+    assert_eq!(depois.id, antes.id);
+    assert_eq!(depois.active, 1, "deveria reativar na mesma passada");
+    assert_eq!(depois.timeout_ms, Some(999000), "campo atualizado");
+    assert_eq!(contar_linhas(&pool, "import-progressivo").await, 1);
+}
+
+#[tokio::test]
+async fn subscriber_fora_do_config_continua_aposentado_com_prune() {
+    let pool = pool_test("reactivate-prune-negative").await;
+    provision::aplicar(&pool, &config(), false, false).await.expect("1a");
+
+    let mut sem_sub = config();
+    sem_subscriber(&mut sem_sub, "media.imported", "ptbr-subs");
+    provision::aplicar(&pool, &sem_sub, false, true).await.expect("prune 1");
+
+    // Reaplicar o arquivo sem o subscriber e com prune=true nao pode reativa-lo.
+    provision::aplicar(&pool, &sem_sub, false, true).await.expect("prune 2");
+    let depois = subscriber_no_banco(&pool, "media.imported", "ptbr-subs").await;
+    assert_eq!(depois.active, 0, "prune continua aposentando quem esta fora do arquivo");
+    assert_eq!(contar_linhas(&pool, "ptbr-subs").await, 1);
+}

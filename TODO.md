@@ -1763,3 +1763,16 @@ Spec: `spec/56-update-info-endpoint-test.md`. Teste de integração de `GET /upd
 
 - [done] UPT-1: criar `tests/update_info_api.rs` cobrindo 200 OK sem token, `version`, `hub_update.pipeline/environment/namespace`, `config` null|string e `config_candidates` array de strings; estados sequenciais (sem env = defaults; env `HUB_UPDATE_*` com override; fallback `DEPLOY_PROJECT` para namespace), com asserção positiva e negativa e restore do env no fim (Drop).
   - Prova: `PATH=/home/ravi/.cargo/bin:$PATH CARGO_TARGET_DIR=/home/ravi/projects/nervature/target cargo test --test update_info_api` → `1 passed; 0 failed; 0 ignored` (EXIT=0). Repetido com env host contaminado (`HUB_UPDATE_PIPELINE=leak HUB_UPDATE_NAMESPACE=leak-ns DEPLOY_PROJECT=leak-proj`) → `1 passed` (teste independe do ambiente externo). `rustfmt --edition 2021 --check tests/update_info_api.rs` sem diff; `git diff --check` EXIT=0. `src/` e `src/bin/nervature-cli.rs` intocados (ban do spec). Sem push/merge/deploy.
+
+# Frente reactivate-declared-subscribers (branch `fix/reactivate-declared-subscribers`, worktree `~/projects/.worktrees/nervature-reactivate-declared`)
+
+Spec: `spec/reactivate-declared-subscribers.md`. Reconcila subscriber declarado que esta `active=0` no banco, preservando id/secret/deliveries e mantendo o contrato de prune. Sem push/merge/deploy.
+
+- [done] RDS-1: escrever testes de regressao em `tests/provision.rs` (antes/durante/depois, combinado, dry-run, idempotencia, prune negativo) e capturar RED real.
+  - Prova: `PATH=/home/ravi/.cargo/bin:$PATH cargo test --test provision` antes do fix -> `13 passed; 2 failed; 0 ignored` (log `/tmp/opencode/reactivate-declared-red.log`); falhas esperadas `subscriber_declarado_volta_a_ser_ativo_apos_prune` (dry-run reportou `subscribers_atualizados: 0`) e `subscriber_inativo_com_campo_divergente_atualiza_e_reativa_numa_passada` (`active` 0 vs 1).
+- [done] RDS-2: corrigir `src/provision.rs`/`src/db/subscribers.rs` para reativar subscriber declarado no reconcile; GREEN focado e regressao.
+  - Prova: `divergiu` passou a considerar `atual.active != 1` e `update_subscriber` grava `active = 1` sem tocar `secret`; `PATH=/home/ravi/.cargo/bin:$PATH cargo test --test provision` -> `15 passed; 0 failed; 0 ignored` (log `/tmp/opencode/reactivate-declared-green.log`); `PATH=/home/ravi/.cargo/bin:$PATH cargo test --lib provision` -> `3 passed; 0 failed; 0 ignored`, incluindo `subscriber_inativo_contra_file_e_divergencia`.
+- [done] RDS-3: opcional `tests/config_reload.rs` provando `POST /config/reload` reativa via `provision::aplicar`.
+  - Prova: `PATH=/home/ravi/.cargo/bin:$PATH cargo test --test config_reload` -> `8 passed; 0 failed; 0 ignored` (log `/tmp/opencode/reactivate-declared-config-reload.log`), incluindo `reload_reactivates_declared_inactive_subscriber`.
+- [done] RDS-4: `git diff --check`, atualizar spec/TODO com provas, commit local explicito e informar o gestor.
+  - Prova: `git diff --check` EXIT=0; spec atualizado com secao Resultado; commit unico com caminhos explicidos na branch `fix/reactivate-declared-subscribers`; sem push/merge/deploy.
