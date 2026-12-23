@@ -77,6 +77,10 @@ pub async fn deactivate_subscriber(pool: &SqlitePool, id: i64) -> Result<u64> {
 ///
 /// `secret` fica of outside of proposito: it not vem of the repo (the file of routes not
 /// guarda key), then not can ser apagado by the reconcile.
+///
+/// Tambem reativa (`active = 1`): o reconcile so chama `update_subscriber` para subscriber
+/// declarado no arquivo, entao um que foi aposentado pelo `prune` e voltou ao arquivo precisa
+/// voltar a receber. Id e historico de deliveries ficam (UPDATE na mesma linha).
 pub async fn update_subscriber(
     pool: &SqlitePool,
     id: i64,
@@ -93,7 +97,7 @@ pub async fn update_subscriber(
         .unwrap_or_else(|_| "[]".to_string());
     let subscriber = sqlx::query_as::<_, Subscriber>(
         "UPDATE subscribers \
-            SET name = ?, url = ?, max_attempts = ?, backoff_ms = ?, \
+            SET name = ?, url = ?, active = 1, max_attempts = ?, backoff_ms = ?, \
                 kind = ?, command = ?, timeout_ms = ?, \
                 output_kind = ?, output_topic = ?, outputs = ?, docker = ?, env = ?, data_dir = ? \
           WHERE id = ? RETURNING *",

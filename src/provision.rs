@@ -135,8 +135,11 @@ fn validar_outputs(
 ///
 /// `secret` fica of outside of proposito: it not vem of the repo (the file not guarda key),
 /// then not can ser motivo pra "update" — senao every boot reescreveria the subscriber.
+/// `active` conta: um subscriber declarado no arquivo que foi aposentado pelo `prune` precisa
+/// voltar a `active = 1`, mesmo sem nenhum outro campo divergente.
 fn divergiu(atual: &SubscriberSummary, req: &NewSubscriberRequest) -> bool {
-    atual.kind != req.kind
+    atual.active != 1
+        || atual.kind != req.kind
         || atual.url != req.url
         || atual.command != req.command
         || atual.timeout_ms != req.timeout_ms
@@ -735,6 +738,18 @@ mod tests {
         assert!(!divergiu(&summary(true), &request(true)));
         assert!(divergiu(&summary(false), &request(true)));
         assert!(divergiu(&summary(true), &request(false)));
+    }
+
+    #[test]
+    fn subscriber_inativo_contra_file_e_divergencia() {
+        let mut stored = summary(false);
+        assert!(!divergiu(&stored, &request(false)));
+
+        stored.active = 0;
+        assert!(
+            divergiu(&stored, &request(false)),
+            "declarado no arquivo com active=0 deve contar divergencia para reativar"
+        );
     }
 
     #[test]

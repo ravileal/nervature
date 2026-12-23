@@ -19,7 +19,8 @@ use nervature::cache::SubscriberCache;
 use nervature::db;
 use nervature::ephemeral::EphemeralManager;
 use nervature::mesh;
-use nervature::routes::EphemeralServiceConfig;
+use nervature::provision;
+use nervature::routes::{EphemeralServiceConfig, EventsConfig};
 
 fn base_state(
     pool: SqlitePool,
@@ -342,4 +343,72 @@ async fn failed_db_apply_does_not_reconcile_ephemeral_or_promote_db() {
     );
     assert!(topic_names(&pool).await.is_empty());
     assert!(!rx.has_changed().unwrap());
+}
+
+const RELOAD_CONFIG: &str = r#"{
+  "topics": {
+    "anime.downloaded": {
+      "subscribers": [
+        {"name": "anideck-api", "kind": "webhook", "url": "http://anideck-api:8080/events"}
+      ]
+    }
+  }
+}"#;
+
+/// `POST /config/reload` reativa via `provision::aplicar` um subscriber declarado que estava
+/// `active=0`, preservando a linha.
+#[tokio::test]
+async fn reload_reactivates_declared_inactive_subscriber() {
+    let (pool, dir) = pool_temporario().await;
+    let path = dir.path().join("events.json");
+    write_config(&path, RELOAD_CONFIG);
+    let cfg: EventsConfig = serde_json::from_str(RELOAD_CONFIG).expect("config");
+    provision::aplicar(&pool, &cfg, false, false)
+        .await
+        .expect("seed");
+
+    let antes = db::topics::list_topics(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "anime.downloaded")
+        .unwrap()
+        .subscribers
+        .into_iter()
+        .find(|a| a.name == "anideck-api")
+        .unwrap();
+    assert_eq!(antes.active, 1);
+    db::subscribers::deactivate_subscriber(&pool, antes.id)
+        .await
+        .expect("deactivate");
+    let inativo = db::topics::list_topics(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "anime.downloaded")
+        .unwrap()
+        .subscribers
+        .into_iter()
+        .find(|a| a.name == "anideck-api")
+        .unwrap();
+    assert_eq!(inativo.active, 0, "ANTES: subscriber inativo");
+
+    let (app, rx) = app(pool.clone(), Some("secret"), path);
+    let (status, body) = send(&app, Some("secret")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["failed"], json!([]), "{body}");
+    assert!(rx.has_changed().unwrap(), "reload sinaliza recarga do cache");
+
+    let depois = db::topics::list_topics(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "anime.downloaded")
+        .unwrap()
+        .subscribers
+        .into_iter()
+        .find(|a| a.name == "anideck-api")
+        .unwrap();
+    assert_eq!(depois.id, antes.id, "mesma linha");
+    assert_eq!(depois.active, 1, "DEPOIS: reativado pelo reload");
 }
