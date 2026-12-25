@@ -1776,3 +1776,12 @@ Spec: `spec/reactivate-declared-subscribers.md`. Reconcila subscriber declarado 
   - Prova: `PATH=/home/ravi/.cargo/bin:$PATH cargo test --test config_reload` -> `8 passed; 0 failed; 0 ignored` (log `/tmp/opencode/reactivate-declared-config-reload.log`), incluindo `reload_reactivates_declared_inactive_subscriber`.
 - [done] RDS-4: `git diff --check`, atualizar spec/TODO com provas, commit local explicito e informar o gestor.
   - Prova: `git diff --check` EXIT=0; spec atualizado com secao Resultado; commit unico com caminhos explicidos na branch `fix/reactivate-declared-subscribers`; sem push/merge/deploy.
+
+# Frente ephemeral-translator-idle final-fix (branch `feat/ephemeral-translator-idle`, worktree `~/projects/.worktrees/nervature-ephemeral-translator`)
+
+Finding (Important): residual wake/stop TOCTOU between reaper re-read and `sleep`, plus pre-existing `Running` expiry branch.
+
+- [done] FX-1: testes RED em `tests/ephemeral.rs` — matriz pura dos guards (estado + frescor) e testes async de `sleep_if_idle`/`sleep_if_expired`/`sleep` em estados não elegíveis (Error pós-wake falho sem docker, Running fresco, Idle sem docker best-effort, Disabled no sleep explícito) provando estado/DB intactos.
+- [done] FX-2: `src/ephemeral.rs` — `wake_lock` em `sleep` e variantes guardadas; recheck de estado/frescor sob lock; guards puros `should_sleep_if_idle`/`should_sleep_if_expired` + `WAKE_GRACE`; reaper usa variantes guardadas.
+- [done] FX-3: GREEN (`cargo test --test ephemeral`, focados, `cargo build`), `git diff --check`, commit com paths explícitos, report em `.superpowers/sdd/.../final-fix-nervature-report.md`.
+  - Prova: RED `tests/ephemeral.rs` não compilava (6 erros E0432/E0599: `WAKE_GRACE`, `should_sleep_if_idle`, `should_sleep_if_expired`, `sleep_if_idle`, `sleep_if_expired` ausentes); GREEN `cargo test --test ephemeral` → `11 passed; 0 failed`; focados `ephemeral_gate_stream` 1/0, `config_reload` 8/0; `cargo build` exit 0; `rustfmt --check` dos 2 arquivos exit 0; `git diff --check` exit 0.

@@ -30,12 +30,37 @@ pub enum EphemeralState {
     Disabled,
 }
 
+/// Grace window after the last access during which a reaper-initiated sleep aborts: `touch_name`
+/// records the access before `ensure_running` sets `Starting`, so a fresh instant means a wake
+/// was requested and the reaper must not stop the service underneath it.
+pub const WAKE_GRACE: Duration = Duration::from_secs(5);
+
 /// Pure decision for the reaper's idle-container branch: an `Idle` service whose container is
 /// still running (e.g. `compose up` restarted the stack) must be stopped so it does not stay up
 /// 24h. `Running` keeps its `last_access`/`idle_after_seconds` rule; `Starting`, `Stopping`,
 /// `Error` and `Disabled` are never touched by this branch.
 pub fn idle_container_should_stop(state: EphemeralState, container_running: bool) -> bool {
     matches!(state, EphemeralState::Idle) && container_running
+}
+
+/// Pure guard for `sleep_if_idle`: only `Idle` with no access inside the wake grace window may
+/// be put to sleep by the reaper.
+pub fn should_sleep_if_idle(state: EphemeralState, since_last_access: Option<Duration>) -> bool {
+    state == EphemeralState::Idle && !matches!(since_last_access, Some(age) if age < WAKE_GRACE)
+}
+
+/// Pure guard for `sleep_if_expired`: only `Running` past both `idle_after_seconds` and the wake
+/// grace window may be put to sleep by the reaper.
+pub fn should_sleep_if_expired(
+    state: EphemeralState,
+    since_last_access: Option<Duration>,
+    idle_after_seconds: u64,
+) -> bool {
+    state == EphemeralState::Running
+        && match since_last_access {
+            Some(age) => age >= Duration::from_secs(idle_after_seconds) && age >= WAKE_GRACE,
+            None => true, // never accessed => eligible to sleep
+        }
 }
 
 impl EphemeralState {
@@ -359,38 +384,93 @@ impl EphemeralManager {
         }
     }
 
+    /// Explicit API sleep (`POST /ephemeral/services/{name}/sleep`): allowed from any known
+    /// non-disabled state (an `Idle` service may still have an orphan container; `Running`,
+    /// `Error` and `Stopping` retry/force the stop). `Disabled` is terminal and rejected.
     pub async fn sleep(&self, name: &str) -> Result<()> {
-        let (cfg, docker) = {
+        let slept = self
+            .sleep_guarded(name, |state, _, _| state != EphemeralState::Disabled, false)
+            .await?;
+        if !slept {
+            anyhow::bail!("ephemeral service {name} is disabled");
+        }
+        Ok(())
+    }
+
+    /// Reaper idle-branch sleep: stops only when the service is still `Idle` and was not touched
+    /// inside the wake grace window, re-checked under `wake_lock` after acquiring it. Best
+    /// effort: without a Docker client (or on any guard rejection) the state stays untouched.
+    /// Returns `true` when the stop ran.
+    pub async fn sleep_if_idle(&self, name: &str) -> Result<bool> {
+        self.sleep_guarded(name, |state, age, _| should_sleep_if_idle(state, age), true)
+            .await
+    }
+
+    /// Reaper expired-branch sleep: stops only when the service is still `Running` and the
+    /// access is older than both `idle_after_seconds` and the wake grace window, re-checked
+    /// under `wake_lock`. Returns `true` when the stop ran.
+    pub async fn sleep_if_expired(&self, name: &str, idle_after_seconds: u64) -> Result<bool> {
+        self.sleep_guarded(
+            name,
+            |state, age, _| should_sleep_if_expired(state, age, idle_after_seconds),
+            false,
+        )
+        .await
+    }
+
+    /// Shared sleep path serialized with `ensure_running` on the per-service `wake_lock`. The
+    /// expected-state/freshness guard runs under the services lock only after `wake_lock` is
+    /// held, so a wake that landed meanwhile either makes this abort or waits for the stop to
+    /// finish before starting the containers again.
+    async fn sleep_guarded<F>(
+        &self,
+        name: &str,
+        allow: F,
+        best_effort_no_docker: bool,
+    ) -> Result<bool>
+    where
+        F: FnOnce(EphemeralState, Option<Duration>, u64) -> bool,
+    {
+        let wake_lock = {
             let map = self.inner.services.lock().await;
             let Some(rt) = map.get(name) else {
                 anyhow::bail!("unknown ephemeral service {name}");
             };
-            (rt.cfg.clone(), self.inner.docker.clone())
+            rt.wake_lock.clone()
+        };
+        let _guard = wake_lock.lock().await;
+        let (cfg, docker, allowed) = {
+            let map = self.inner.services.lock().await;
+            let Some(rt) = map.get(name) else {
+                anyhow::bail!("unknown ephemeral service {name}");
+            };
+            (
+                rt.cfg.clone(),
+                self.inner.docker.clone(),
+                allow(
+                    rt.state,
+                    rt.last_access_instant.map(|inst| inst.elapsed()),
+                    rt.cfg.idle_after_seconds,
+                ),
+            )
+        };
+        if !allowed {
+            return Ok(false);
+        }
+        let docker = match docker {
+            Some(docker) => docker,
+            None if best_effort_no_docker => return Ok(false),
+            None => anyhow::bail!("docker client unavailable (configure --docker-socket)"),
         };
         self.set_state(name, EphemeralState::Stopping, None).await;
-        let result = async {
-            let docker = docker.context("docker client unavailable (configure --docker-socket)")?;
-            for container in &cfg.containers {
-                // ignore "not running" errors? best effort
-                let _ = docker
-                    .stop_container(container, None::<StopContainerOptions>)
-                    .await;
-            }
-            Ok::<(), anyhow::Error>(())
+        for container in &cfg.containers {
+            // ignore "not running" errors? best effort
+            let _ = docker
+                .stop_container(container, None::<StopContainerOptions>)
+                .await;
         }
-        .await;
-        match result {
-            Ok(()) => {
-                self.set_state(name, EphemeralState::Idle, None).await;
-                Ok(())
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                self.set_state(name, EphemeralState::Error, Some(&msg))
-                    .await;
-                Err(e)
-            }
-        }
+        self.set_state(name, EphemeralState::Idle, None).await;
+        Ok(true)
     }
 
     async fn set_state(&self, name: &str, state: EphemeralState, err: Option<&str>) {
@@ -450,8 +530,9 @@ impl EphemeralManager {
                         }
                     }
                 }
-                // Re-read the state after the inspect await: a gate request may have woken the
-                // service meanwhile (Idle -> Starting), in which case it must not be stopped.
+                // Fast-path skip after the inspect await; the authoritative guard (state still
+                // `Idle` and no fresh access) runs inside `sleep_if_idle` under `wake_lock`, so a
+                // wake landing between this read and the stop aborts it instead of racing.
                 let still_should_stop = {
                     let map = self.inner.services.lock().await;
                     map.get(&name)
@@ -462,7 +543,7 @@ impl EphemeralManager {
                     tracing::debug!(service=%name, "reaper: stopping idle service with running container");
                     let mgr = self.clone();
                     tokio::spawn(async move {
-                        let _ = mgr.sleep(&name).await;
+                        let _ = mgr.sleep_if_idle(&name).await;
                     });
                 }
                 continue;
@@ -475,9 +556,10 @@ impl EphemeralManager {
                 None => true, // never accessed => eligible to sleep
             };
             if expired {
+                // `sleep_if_expired` re-checks state and freshness under `wake_lock`.
                 let mgr = self.clone();
                 tokio::spawn(async move {
-                    let _ = mgr.sleep(&name).await;
+                    let _ = mgr.sleep_if_expired(&name, idle_after).await;
                 });
             }
         }
