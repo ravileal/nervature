@@ -1,5 +1,5 @@
 use nervature::db;
-use nervature::ephemeral::{EphemeralManager, EphemeralState};
+use nervature::ephemeral::{idle_container_should_stop, EphemeralManager, EphemeralState};
 use nervature::routes::{EphemeralServiceConfig, EventsConfig};
 
 async fn pool(name: &str) -> sqlx::SqlitePool {
@@ -110,6 +110,62 @@ async fn manager_touch_namespace_marks_access() {
         .unwrap()
         .unwrap();
     assert!(got.last_access_at.is_some());
+}
+
+/// Decision matrix for the reaper's idle-container branch. Only `Idle` + a container that is
+/// actually running may be stopped; `Running` keeps its `last_access` rule and every other state
+/// (`Starting`, `Stopping`, `Error`, `Disabled`) must never be touched by this branch.
+#[test]
+fn idle_container_should_stop_matrix() {
+    let cases = [
+        (EphemeralState::Idle, true, true),
+        (EphemeralState::Idle, false, false),
+        (EphemeralState::Starting, true, false),
+        (EphemeralState::Starting, false, false),
+        (EphemeralState::Running, true, false),
+        (EphemeralState::Running, false, false),
+        (EphemeralState::Stopping, true, false),
+        (EphemeralState::Stopping, false, false),
+        (EphemeralState::Error, true, false),
+        (EphemeralState::Error, false, false),
+        (EphemeralState::Disabled, true, false),
+        (EphemeralState::Disabled, false, false),
+    ];
+    for (state, container_running, expected) in cases {
+        assert_eq!(
+            idle_container_should_stop(state, container_running),
+            expected,
+            "state={} container_running={container_running}",
+            state.as_str()
+        );
+    }
+}
+
+/// The reaper must treat a failed container inspection (or a missing docker client) as best
+/// effort: an `Idle` service stays `Idle`, never flips to `Error`.
+#[tokio::test]
+async fn reap_once_idle_service_without_docker_stays_idle() {
+    let p = pool("reap-idle-no-docker").await;
+    let mgr = EphemeralManager::new(p.clone(), None);
+    mgr.reconcile_replacing(&[svc("svc1", "ns1", 9001)])
+        .await
+        .unwrap();
+    assert_eq!(mgr.list_status().await[0].state, EphemeralState::Idle);
+
+    mgr.reap_once().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let status = mgr.list_status().await;
+    assert_eq!(status[0].state, EphemeralState::Idle);
+    assert_eq!(
+        status[0].last_error, None,
+        "best-effort inspect errors must not mark the service as errored"
+    );
+    let row = db::ephemeral::get_service(&p, "svc1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "idle");
 }
 
 /// Reload is the complete truth: a service that leaves the file is `disabled`, and a service

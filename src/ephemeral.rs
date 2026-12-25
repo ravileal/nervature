@@ -4,7 +4,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use bollard::query_parameters::{StartContainerOptions, StopContainerOptions};
+use bollard::query_parameters::{
+    InspectContainerOptionsBuilder, StartContainerOptions, StopContainerOptions,
+};
 use bollard::Docker;
 use chrono::Utc;
 use serde::Serialize;
@@ -26,6 +28,14 @@ pub enum EphemeralState {
     Stopping,
     Error,
     Disabled,
+}
+
+/// Pure decision for the reaper's idle-container branch: an `Idle` service whose container is
+/// still running (e.g. `compose up` restarted the stack) must be stopped so it does not stay up
+/// 24h. `Running` keeps its `last_access`/`idle_after_seconds` rule; `Starting`, `Stopping`,
+/// `Error` and `Disabled` are never touched by this branch.
+pub fn idle_container_should_stop(state: EphemeralState, container_running: bool) -> bool {
+    matches!(state, EphemeralState::Idle) && container_running
 }
 
 impl EphemeralState {
@@ -395,7 +405,8 @@ impl EphemeralManager {
     }
 
     pub async fn reap_once(&self) {
-        let candidates: Vec<(String, u64, Option<Instant>, EphemeralState)> = {
+        let docker = self.inner.docker.clone();
+        let candidates: Vec<(String, u64, Option<Instant>, EphemeralState, Vec<String>)> = {
             let map = self.inner.services.lock().await;
             map.values()
                 .map(|rt| {
@@ -404,11 +415,58 @@ impl EphemeralManager {
                         rt.cfg.idle_after_seconds,
                         rt.last_access_instant,
                         rt.state,
+                        rt.cfg.containers.clone(),
                     )
                 })
                 .collect()
         };
-        for (name, idle_after, last, state) in candidates {
+        for (name, idle_after, last, state, containers) in candidates {
+            if state == EphemeralState::Idle {
+                // An `Idle` service is expected to be stopped, but a stack restart (`compose up`)
+                // can bring its container back while the hub still believes it is asleep. Stop it
+                // again; inspect/stop failures are best effort and never flip the state to `Error`.
+                let Some(docker) = docker.as_ref() else {
+                    tracing::debug!(service=%name, "reaper: docker unavailable, skipping idle container check");
+                    continue;
+                };
+                let mut any_running = false;
+                for container in &containers {
+                    match docker
+                        .inspect_container(
+                            container,
+                            Some(InspectContainerOptionsBuilder::new().build()),
+                        )
+                        .await
+                    {
+                        Ok(info) => {
+                            let running = info.state.and_then(|s| s.running).unwrap_or(false);
+                            if running {
+                                any_running = true;
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(service=%name, container=%container, error=%e, "reaper: inspect container failed");
+                        }
+                    }
+                }
+                // Re-read the state after the inspect await: a gate request may have woken the
+                // service meanwhile (Idle -> Starting), in which case it must not be stopped.
+                let still_should_stop = {
+                    let map = self.inner.services.lock().await;
+                    map.get(&name)
+                        .map(|rt| idle_container_should_stop(rt.state, any_running))
+                        .unwrap_or(false)
+                };
+                if still_should_stop {
+                    tracing::debug!(service=%name, "reaper: stopping idle service with running container");
+                    let mgr = self.clone();
+                    tokio::spawn(async move {
+                        let _ = mgr.sleep(&name).await;
+                    });
+                }
+                continue;
+            }
             if state != EphemeralState::Running {
                 continue;
             }
